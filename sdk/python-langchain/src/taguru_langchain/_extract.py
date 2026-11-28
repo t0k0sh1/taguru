@@ -33,8 +33,8 @@ from typing import Any
 from pydantic import BaseModel, ConfigDict
 from taguru import LocatorSpec, SchemaDocument, SectionSpec, TypeDef
 
-from ._alphabetic import ALPHABETIC_RANGES
 from ._jis_x0208 import JIS_X0208_IDEOGRAPHS
+from ._unicode_tables import ALPHABETIC_RANGES, ALPHANUMERIC_RANGES, LOWERCASE
 
 # Kept equal to src/extract.rs's PROMPT_VERSION: a prompt revision in either
 # producer must bump both. 3 (ADR 0009 §11.1): system_prompt() gained the
@@ -1340,30 +1340,36 @@ def _foreign_script_reason(fields: list[tuple[str, str, list[str]]]) -> str:
 
 
 _ALPHABETIC_STARTS = tuple(start for start, _end in ALPHABETIC_RANGES)
+_ALPHANUMERIC_STARTS = tuple(start for start, _end in ALPHANUMERIC_RANGES)
+
+
+def _in_ranges(ranges: tuple[tuple[int, int], ...], starts: tuple[int, ...], char: str) -> bool:
+    code = ord(char)
+    slot = bisect_right(starts, code) - 1
+    return slot >= 0 and code <= ranges[slot][1]
+
+
+# The occurrence check reads Rust's own character data (_unicode_tables.py,
+# generated from the toolchain) rather than this interpreter's: str.isalpha is
+# letters only where Rust's Alphabetic adds letter numbers (〇) and vowel
+# signs, and unicodedata / str.lower follow Python's Unicode version (14 on
+# 3.11), not Rust's.
 
 
 def _is_alphabetic(char: str) -> bool:
-    """Rust's ``char::is_alphabetic`` (Unicode's Alphabetic property), read
-    from the generated table: ``str.isalpha`` is letters only, and Alphabetic
-    adds letter numbers (``〇``) and the vowel signs of Indic, Thai, Arabic,
-    Hebrew…, which isalpha would leave as symbols."""
-    code = ord(char)
-    slot = bisect_right(_ALPHABETIC_STARTS, code) - 1
-    return slot >= 0 and code <= ALPHABETIC_RANGES[slot][1]
+    """Rust's ``char::is_alphabetic``."""
+    return _in_ranges(ALPHABETIC_RANGES, _ALPHABETIC_STARTS, char)
 
 
 def _is_alphanumeric(char: str) -> bool:
-    """Rust's ``char::is_alphanumeric``: Alphabetic, or a number of any kind
-    (general category N — ``str.isnumeric`` also takes ideographs with a
-    numeric value)."""
-    return _is_alphabetic(char) or unicodedata.category(char)[0] == "N"
+    """Rust's ``char::is_alphanumeric``: Alphabetic, or general category N."""
+    return _in_ranges(ALPHANUMERIC_RANGES, _ALPHANUMERIC_STARTS, char)
 
 
 def _lowercase(char: str) -> str:
-    """Rust's ``char::to_lowercase`` for one code point: lowercased alone,
-    so ``Σ`` is ``σ`` wherever it stands (``str.lower`` on a whole word
-    turns a final one into ``ς``), and ``İ`` expands to two characters."""
-    return char.lower()
+    """Rust's ``char::to_lowercase`` for one code point: lowercased alone, so
+    ``Σ`` is ``σ`` wherever it stands, and ``İ`` expands to two code points."""
+    return LOWERCASE.get(ord(char), char)
 
 
 def normalize_for_occurrence(text: str) -> str:

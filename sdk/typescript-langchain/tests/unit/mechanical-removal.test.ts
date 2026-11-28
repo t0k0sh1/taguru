@@ -34,6 +34,7 @@ import {
   type ItemRules,
 } from "../../src/extract.js";
 import { JIS_X0208_IDEOGRAPHS } from "../../src/jis-x0208.js";
+import { ALPHABETIC_RANGES, ALPHANUMERIC_RANGES } from "../../src/unicode-tables.js";
 import { TaguruIngester } from "../../src/ingest.js";
 import { FakeServer } from "./stub.js";
 
@@ -817,6 +818,28 @@ describe("nameOccurs (ADR 0013 §4, ADR 0036)", () => {
     expect(occurs("ia xx ab", "İab")).toBe(false);
     expect(occurs("i\u0307a xx ab", "İab")).toBe(true);
     expect(occurs("xi\u0307ab", "İab")).toBe(true);
+  });
+
+  it("follows Rust's Unicode version, not the runtime's", () => {
+    // Unicode 16 lowercases U+1C89 to U+1C8A; the table carries it whatever
+    // Node's ICU knows.
+    expect(normalizeForOccurrence("\u1c89")).toBe("\u1c8a");
+    expect(occurs("\u1c8a Bob", "\u1c89")).toBe(true);
+    // Rust lowercases U+A7DD to U+0277, which Node 24's ICU (Unicode 17)
+    // leaves alone.
+    expect(normalizeForOccurrence("\ua7dd")).toBe("\u0277");
+  });
+
+  it("has well-formed tables: sorted, disjoint, inclusive pairs", () => {
+    for (const ranges of [ALPHABETIC_RANGES, ALPHANUMERIC_RANGES]) {
+      expect(ranges.length % 2).toBe(0);
+      let previousEnd = -2;
+      for (let index = 0; index < ranges.length; index += 2) {
+        const [start, end] = [ranges[index]!, ranges[index + 1]!];
+        expect(previousEnd + 1 < start && start <= end && end <= 0x10ffff).toBe(true);
+        previousEnd = end;
+      }
+    }
   });
 
   it("reads Rust's Alphabetic property", () => {

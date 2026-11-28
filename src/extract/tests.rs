@@ -1067,49 +1067,6 @@ fn name_occurrence_is_whitespace_and_case_blind_and_covers_compounds() {
     assert!(!name_occurs(&haystack, "経理部の田中"));
 }
 
-/// #1101: the Python SDK's occurrence check reads Rust's
-/// `char::is_alphabetic` from a generated table (`str.isalpha` is a
-/// different set), so the checked-in table must be this toolchain's set.
-/// A toolchain on another Unicode version than the table's (the MSRV job)
-/// has nothing to compare against and passes; the version that generated
-/// it fails here once a bump moves the set, until
-/// `scripts/gen_unicode_alphabetic.rs` is re-run.
-#[test]
-fn python_sdk_alphabetic_table_is_the_toolchains_is_alphabetic() {
-    let table = std::fs::read_to_string(concat!(
-        env!("CARGO_MANIFEST_DIR"),
-        "/sdk/python-langchain/src/taguru_langchain/_alphabetic.py"
-    ))
-    .expect("the Python SDK's generated table");
-    let (major, minor, update) = char::UNICODE_VERSION;
-    if !table.contains(&format!("(Unicode {major}.{minor}.{update})")) {
-        return;
-    }
-    let parse = |hex: &str| u32::from_str_radix(hex.trim().trim_start_matches("0x"), 16).unwrap();
-    let ranges: Vec<(u32, u32)> = table
-        .lines()
-        .filter_map(|line| line.trim().strip_prefix('(')?.strip_suffix("),"))
-        .map(|pair| {
-            let (start, end) = pair.split_once(',').expect("a range is a pair");
-            (parse(start), parse(end))
-        })
-        .collect();
-    let mut expected: Vec<(u32, u32)> = Vec::new();
-    for c in (0..=0x10FFFFu32).filter_map(char::from_u32) {
-        if !c.is_alphabetic() {
-            continue;
-        }
-        match expected.last_mut() {
-            Some((_, end)) if *end + 1 == c as u32 => *end = c as u32,
-            _ => expected.push((c as u32, c as u32)),
-        }
-    }
-    assert_eq!(
-        ranges, expected,
-        "regenerate with scripts/gen_unicode_alphabetic.rs"
-    );
-}
-
 /// ADR 0036 (#853): a name written entirely in a sparse script is
 /// covered by whole words and stems, never by character pairs — an
 /// English phrase whose words the segment never uses fails against

@@ -1678,14 +1678,26 @@ def test_occurrence_reads_rusts_alphabetic_property() -> None:
     assert not _occurs("कितना", "कितकित")
 
 
-def test_the_alphabetic_table_is_well_formed() -> None:
+def test_the_unicode_tables_are_well_formed() -> None:
     """Sorted, disjoint, inclusive ranges — what the bisect lookup assumes."""
-    from taguru_langchain._alphabetic import ALPHABETIC_RANGES
+    from taguru_langchain._unicode_tables import ALPHABETIC_RANGES, ALPHANUMERIC_RANGES
 
-    previous_end = -2
-    for start, end in ALPHABETIC_RANGES:
-        assert previous_end + 1 < start <= end <= 0x10FFFF
-        previous_end = end
+    for ranges in (ALPHABETIC_RANGES, ALPHANUMERIC_RANGES):
+        previous_end = -2
+        for start, end in ranges:
+            assert previous_end + 1 < start <= end <= 0x10FFFF
+            previous_end = end
+
+
+def test_occurrence_follows_rusts_unicode_version_not_pythons() -> None:
+    """The tables are Rust's Unicode, whatever this interpreter's is: Unicode
+    16 lowercases U+1C89 to U+1C8A and made U+10D40 a digit, which Python
+    3.11 (Unicode 14) knows neither of."""
+    from taguru_langchain._extract import _is_alphanumeric
+
+    assert normalize_for_occurrence("\u1c89") == "\u1c8a"
+    assert _occurs("\u1c8a Bob", "\u1c89")
+    assert _is_alphanumeric("\U00010d40")
 
 
 def test_mechanical_pass_removes_a_sparse_script_object_the_document_never_uses() -> None:

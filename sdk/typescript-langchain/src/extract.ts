@@ -23,6 +23,7 @@
 import type { LocatorSpec, SchemaDocument, SectionSpec, TypeDef } from "taguru";
 
 import { JIS_X0208_IDEOGRAPHS } from "./jis-x0208.js";
+import { ALPHABETIC_RANGES, ALPHANUMERIC_RANGES, LOWERCASE } from "./unicode-tables.js";
 
 // Kept equal to src/extract.rs's PROMPT_VERSION. 3 (ADR 0009 §11.1):
 // systemPrompt() gained the schema block. 4 (#852): the discipline gained
@@ -1465,18 +1466,43 @@ function foreignIdeographs(name: string, haystack: string): string[] {
   return found;
 }
 
-// Rust's char predicates, by Unicode property rather than JavaScript's
-// nearer built-ins: `\s` adds U+FEFF and is not White_Space, and `\w` is
-// ASCII. Each is tested on one code point.
+// The occurrence check reads Rust's own character data (unicode-tables.ts,
+// generated from the toolchain) rather than this runtime's: `\p{Alphabetic}`
+// and toLowerCase follow Node's ICU, whose Unicode version is not Rust's.
+// White_Space has not changed since Unicode 6.3, so the runtime's serves.
 const WHITE_SPACE = /^\p{White_Space}$/u;
-const ALPHABETIC = /^\p{Alphabetic}$/u;
-const ALPHANUMERIC = /^[\p{Alphabetic}\p{N}]$/u;
+const LOWER = new Map(LOWERCASE);
+
+/** Whether `char`'s code point falls in one of `ranges`' start, end pairs. */
+function inRanges(ranges: readonly number[], char: string): boolean {
+  const code = char.codePointAt(0)!;
+  let low = 0;
+  let high = ranges.length / 2;
+  while (low < high) {
+    const mid = (low + high) >> 1;
+    if (ranges[mid * 2 + 1]! < code) {
+      low = mid + 1;
+    } else {
+      high = mid;
+    }
+  }
+  return low < ranges.length / 2 && ranges[low * 2]! <= code;
+}
+
+/** Rust's `char::is_alphabetic`. */
+function isAlphabetic(char: string): boolean {
+  return inRanges(ALPHABETIC_RANGES, char);
+}
+
+/** Rust's `char::is_alphanumeric`: Alphabetic, or general category N. */
+function isAlphanumeric(char: string): boolean {
+  return inRanges(ALPHANUMERIC_RANGES, char);
+}
 
 /** Rust's `char::to_lowercase` for one code point: lowercased alone, so `Σ`
- * is `σ` wherever it stands (a whole-string toLowerCase turns a final one
- * into `ς`), and `İ` expands to two code points. */
+ * is `σ` wherever it stands, and `İ` expands to two code points. */
 function lowercase(char: string): string {
-  return char.toLowerCase();
+  return LOWER.get(char.codePointAt(0)!) ?? char;
 }
 
 /** The occurrence check's normal form, as mechanical.rs's: every Unicode
@@ -1522,8 +1548,8 @@ function occurrenceGlyphs(name: string): Glyph[] {
     if (WHITE_SPACE.test(char)) {
       return;
     }
-    const wordStart = index === 0 || !ALPHANUMERIC.test(original[index - 1]!);
-    const wordEnd = index === original.length - 1 || !ALPHANUMERIC.test(original[index + 1]!);
+    const wordStart = index === 0 || !isAlphanumeric(original[index - 1]!);
+    const wordEnd = index === original.length - 1 || !isAlphanumeric(original[index + 1]!);
     const lowered = [...lowercase(char)];
     lowered.forEach((low, offset) => {
       glyphs.push({
@@ -1541,7 +1567,7 @@ function occurrenceGlyphs(name: string): Glyph[] {
 function isDenseScript(char: string): boolean {
   const code = char.codePointAt(0)!;
   return (
-    ALPHABETIC.test(char) &&
+    isAlphabetic(char) &&
     ((code >= 0x1100 && code <= 0x11ff) ||
       (code >= 0x2e80 && code <= 0x9fff) ||
       (code >= 0xa960 && code <= 0xa97f) ||
@@ -1555,7 +1581,7 @@ function isDenseScript(char: string): boolean {
 /** ADR 0036 §3.2: a run of letters stops after the first word end of the
  * name inside it; a run holding a digit or symbol is left whole. */
 function clipAtWordEnd(run: readonly Glyph[]): number {
-  if (run.some((glyph) => !ALPHABETIC.test(glyph.char))) {
+  if (run.some((glyph) => !isAlphabetic(glyph.char))) {
     return run.length;
   }
   const end = run.findIndex((glyph) => glyph.wordEnd);
@@ -1566,7 +1592,7 @@ function clipAtWordEnd(run: readonly Glyph[]): number {
  * symbol always; a run of letters as a whole word of three or more letters
  * or a stem of five or more. */
 function sparseRunCounts(run: readonly Glyph[]): boolean {
-  if (run.some((glyph) => !ALPHABETIC.test(glyph.char))) {
+  if (run.some((glyph) => !isAlphabetic(glyph.char))) {
     return true;
   }
   return (

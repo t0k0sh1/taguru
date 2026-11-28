@@ -104,6 +104,9 @@ mod render;
 mod replay;
 #[path = "extract/run.rs"]
 mod run;
+#[path = "extract/sdk_unicode_tables.rs"]
+#[cfg(test)]
+mod sdk_unicode_tables;
 #[path = "extract/segments.rs"]
 mod segments;
 #[path = "extract/signals.rs"]

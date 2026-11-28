@@ -38,7 +38,7 @@ from .test_ingester import (
 # well inside CROSS_CHUNK_BYTES's 40-byte cap for either paragraph, so it
 # stays a clean 2-chunk document, but its content hash (and therefore its
 # checkpoint fingerprint) differs.
-CHANGED_TEXT = "青嶺酒造は1907年創業。\n\n杜氏は高瀬xである。"
+CHANGED_TEXT = "青嶺酒造は1907年創業。\n\n青嶺酒造の杜氏は高瀬x。"
 
 
 class RecordingCheckpointStore:
@@ -1082,10 +1082,12 @@ def test_a_concurrent_run_holding_the_lock_warns_and_this_run_skips_checkpointin
     external = open(lock_path, "a+b")
     fcntl.flock(external.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
     try:
+        # Chunk 1 is reused from the prior run's checkpoint, so the one
+        # model call answers chunk 2.
         ingester, llm = _build_ingester(
             sync_client,
             async_client,
-            [CHUNK1_ANSWER, CHUNK2_CORRECTED_ANSWER],
+            [CHUNK2_CORRECTED_ANSWER],
             checkpoint_store=store,
             chunk_bytes=CROSS_CHUNK_BYTES,
         )
