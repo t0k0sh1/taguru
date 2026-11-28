@@ -120,8 +120,8 @@ through the same lenient validation walk and business-rule checks a
 free-text answer gets — a schema only narrows what shape a well-behaved
 provider can return.
 
-By default, a business-rule-invalid item (a bad weight, a dangling alias,
-an out-of-range question, ...) never gets silently dropped and reported as
+By default, a business-rule-invalid item (a bad weight, an alias whose
+spelling is already an association name, an out-of-range question, ...) never gets silently dropped and reported as
 a success: it earns one targeted, path-addressed corrective turn naming
 exactly which fields are wrong, and the segment fails outright (no
 `/import` call) if it's still invalid afterward. Pass `lossy: true` to
@@ -147,6 +147,13 @@ without a corrective turn, as `taguru extract` removes them (ADR 0013):
   Spacing and letter case do not matter, and a name built from the text's
   own words still counts (`プール最大接続数` from `プールの最大接続数`). The
   source path is not part of the text. Labels and aliases are not checked
+- an alias whose canonical names nothing any chunk's associations contain
+  (it could not import)
+- an alias that still shadows an association name, or still conflicts
+  with an earlier mapping, after its one cross-chunk corrective turn
+  (ADR 0022): an alias records a spelling, never a fact, so the segment's
+  facts import without it. Any other issue still standing after that turn
+  fails the segment
 
 Each removal is listed in `IngestOutcome.removed_items` and in the chunk's `chunk_completed`
 event, worded as `taguru extract` reports it (`aliases[0]: alias equals its

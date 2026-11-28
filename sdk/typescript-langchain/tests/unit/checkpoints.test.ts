@@ -15,6 +15,7 @@ import { FakeServer } from "./stub.js";
 import {
   CHUNK1_ANSWER,
   CHUNK2_CORRECTED_ANSWER,
+  CHUNK2_INVALID_CORRECTION,
   CHUNK2_SHADOWING_ANSWER,
   CROSS_CHUNK_BYTES,
   DOC_TEXT,
@@ -554,13 +555,13 @@ it("a reused chunk still participates in cross-chunk correction", async () => {
   const store = new RecordingCheckpointStore();
   const source = "docs/aomine.md";
   // Both chunks pass Stage 1, but chunk 1's alias shadows chunk 0's object
-  // — Stage 2 flags chunk 1, and even its ONE corrective turn still
-  // shadows, so the bounded re-check fails the whole document. Both
+  // — Stage 2 flags chunk 1, and its ONE corrective reply is itself
+  // invalid, so the whole document fails. Both
   // Stage-1-valid pieces are still checkpointed: checkpointing happens in
   // the Stage 1 loop, never touched by Stage 2's outcome.
   const { ingester: ingester1 } = buildIngester(
     server,
-    [CHUNK1_ANSWER, CHUNK2_SHADOWING_ANSWER, CHUNK2_SHADOWING_ANSWER],
+    [CHUNK1_ANSWER, CHUNK2_SHADOWING_ANSWER, CHUNK2_INVALID_CORRECTION],
     { checkpoint_store: store, chunk_bytes: CROSS_CHUNK_BYTES },
   );
   await expect(ingester1.ingestText(DOC_TEXT, { source })).rejects.toThrow(/cross-chunk/);
@@ -630,7 +631,7 @@ describe("checkpoints survive terminal failures", () => {
     const source = "docs/aomine.md";
     const { ingester } = buildIngester(
       server,
-      [CHUNK1_ANSWER, CHUNK2_SHADOWING_ANSWER, CHUNK2_SHADOWING_ANSWER],
+      [CHUNK1_ANSWER, CHUNK2_SHADOWING_ANSWER, CHUNK2_INVALID_CORRECTION],
       { chunk_bytes: CROSS_CHUNK_BYTES, checkpoint_store: store },
     );
     await expect(ingester.ingestText(DOC_TEXT, { source })).rejects.toThrow(/cross-chunk/);

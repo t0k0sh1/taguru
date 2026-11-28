@@ -108,6 +108,20 @@ CHUNK2_CORRECTED_ANSWER = json.dumps(
 )
 
 
+# A Stage 2 correction that is itself Stage-1-invalid (a wrong-typed weight):
+# the one failure a cross-chunk turn still has for an alias-only issue, now
+# that a still-standing alias issue is removed instead (ADR 0022).
+CHUNK2_INVALID_CORRECTION = json.dumps(
+    {
+        "associations": [
+            {"subject": "青嶺酒造", "label": "杜氏", "object": "高瀬", "weight": "strong"}
+        ],
+        "aliases": [{"alias": "Sake", "canonical": "青嶺酒造", "kind": "concept"}],
+    },
+    ensure_ascii=False,
+)
+
+
 class RecordingFakeChatModel(FakeListChatModel):
     """FakeListChatModel that also records every prompt it was given."""
 
@@ -1109,21 +1123,136 @@ async def test_cross_chunk_alias_issues_get_one_targeted_corrective_turn_async(
     assert len(llm.seen_prompts) == 3
 
 
-def test_a_cross_chunk_correction_that_does_not_fix_the_issue_fails_without_import(
+def test_an_alias_issue_the_correction_leaves_standing_is_removed(
     sync_client: Taguru, async_client: AsyncTaguru, fake_server: FakeServer
 ) -> None:
-    """The bounded re-check, not a second round: a "corrective" reply that
-    still structurally passes Stage 1 (so the single Stage 2 call itself
-    counts as "valid") but repeats the exact same shadowing alias must
-    still fail the segment — Stage 2 never loops for a second attempt."""
+    """ADR 0022, as extract.rs rules it: a "corrective" reply that still
+    shadows is not a second round and not a failure — the alias records a
+    spelling, never a fact, so it is removed with accounting and the
+    segment's facts import."""
+    ingester, llm = make_ingester(
+        sync_client,
+        async_client,
+        [CHUNK1_ANSWER, CHUNK2_SHADOWING_ANSWER, CHUNK2_SHADOWING_ANSWER],
+        chunk_bytes=CROSS_CHUNK_BYTES,
+    )
+    outcome = ingester.ingest_text(DOC_TEXT, source="docs/aomine.md")
+    assert outcome.ok
+    assert len(llm.seen_prompts) == 3
+    assert outcome.removed_items == [
+        "chunk 2/2 aliases[0].alias: names something the associations already contain — "
+        "still so after the corrective turn; removed"
+    ]
+    assert len(fake_server.imported) == 1
+    assert '"alias"' not in fake_server.imported[0]
+
+
+async def test_an_alias_issue_the_correction_leaves_standing_is_removed_async(
+    sync_client: Taguru, async_client: AsyncTaguru, fake_server: FakeServer
+) -> None:
+    """Async twin: the same ADR 0022 removal on the aingest_text path."""
     ingester, _llm = make_ingester(
         sync_client,
         async_client,
         [CHUNK1_ANSWER, CHUNK2_SHADOWING_ANSWER, CHUNK2_SHADOWING_ANSWER],
         chunk_bytes=CROSS_CHUNK_BYTES,
     )
+    outcome = await ingester.aingest_text(DOC_TEXT, source="docs/aomine.md")
+    assert outcome.ok
+    assert outcome.removed_items == [
+        "chunk 2/2 aliases[0].alias: names something the associations already contain — "
+        "still so after the corrective turn; removed"
+    ]
+
+
+CHUNK2_DANGLING_ANSWER = json.dumps(
+    {
+        "associations": [{"subject": "青嶺酒造", "label": "杜氏", "object": "高瀬", "weight": 1.0}],
+        "aliases": [
+            {"alias": "高瀬", "canonical": "高瀬", "kind": "concept"},
+            {"alias": "Aomine", "canonical": "青嶺酒造", "kind": "concept"},
+            {"alias": "蔵元", "canonical": "存在しない", "kind": "concept"},
+        ],
+    },
+    ensure_ascii=False,
+)
+
+
+def test_a_dangling_canonical_is_removed_without_a_corrective_turn(
+    sync_client: Taguru, async_client: AsyncTaguru, fake_server: FakeServer
+) -> None:
+    """ADR 0013's Stage 2 mechanical half through the ingester: chunk 2's
+    third alias names nothing any chunk's associations contain — removed
+    under its answer index (after Stage 1's self-alias removal), with no
+    corrective turn, while the alias that resolves imports."""
+    ingester, llm = make_ingester(
+        sync_client,
+        async_client,
+        [CHUNK1_ANSWER, CHUNK2_DANGLING_ANSWER],
+        chunk_bytes=CROSS_CHUNK_BYTES,
+    )
+    outcome = ingester.ingest_text(DOC_TEXT, source="docs/aomine.md")
+    assert outcome.ok
+    assert len(llm.seen_prompts) == 2
+    assert outcome.correction_attempts == 0
+    assert outcome.removed_items == [
+        "chunk 2/2 aliases[0]: alias equals its canonical",
+        'chunk 2/2 aliases[2]: canonical "存在しない" names nothing the associations contain',
+    ]
+    assert '"Aomine"' in fake_server.imported[0]
+    assert "存在しない" not in fake_server.imported[0]
+
+
+async def test_a_dangling_canonical_is_removed_without_a_corrective_turn_async(
+    sync_client: Taguru, async_client: AsyncTaguru, fake_server: FakeServer
+) -> None:
+    ingester, _llm = make_ingester(
+        sync_client,
+        async_client,
+        [CHUNK1_ANSWER, CHUNK2_DANGLING_ANSWER],
+        chunk_bytes=CROSS_CHUNK_BYTES,
+    )
+    outcome = await ingester.aingest_text(DOC_TEXT, source="docs/aomine.md")
+    assert outcome.ok
+    assert outcome.correction_attempts == 0
+    assert outcome.removed_items[-1] == (
+        'chunk 2/2 aliases[2]: canonical "存在しない" names nothing the associations contain'
+    )
+
+
+SCHEMA_DOC_TEXT = "Person: 青嶺酒造、高瀬。青嶺酒造の杜氏は高瀬。"
+SCHEMA_VIOLATION_ANSWER = json.dumps(
+    {
+        "associations": [
+            {"subject": "青嶺酒造", "label": "schema:type", "object": "Person", "weight": 1.0},
+            {"subject": "高瀬", "label": "schema:type", "object": "Person", "weight": 1.0},
+            {"subject": "青嶺酒造", "label": "杜氏", "object": "高瀬", "weight": 1.0},
+        ],
+        "aliases": [],
+    },
+    ensure_ascii=False,
+)
+
+
+def test_a_non_alias_issue_the_correction_leaves_standing_fails_without_import(
+    sync_client: Taguru, async_client: AsyncTaguru, fake_server: FakeServer
+) -> None:
+    """The bounded re-check, not a second round: a schema domain violation
+    is content, so one that survives the single corrective turn fails the
+    segment (ADR 0001 §8) — only alias issues are removed."""
+    fake_server.schema_document = {
+        "type": "schema",
+        "version": "2026-11-13",
+        "mode": "warn",
+        "closed_labels": False,
+        "types": {"Brewery": {"is_a": []}, "Person": {"is_a": []}},
+        "relations": {"杜氏": {"domain": ["Brewery"], "range": ["Person"]}},
+    }
+    ingester, _llm = make_ingester(
+        sync_client, async_client, [SCHEMA_VIOLATION_ANSWER, SCHEMA_VIOLATION_ANSWER]
+    )
     with pytest.raises(ValueError, match="still has 1 cross-chunk issue.s. after correction"):
-        ingester.ingest_text(DOC_TEXT, source="docs/aomine.md")
+        ingester.ingest_text(SCHEMA_DOC_TEXT, source="docs/aomine.md")
     assert fake_server.imported == []
 
 

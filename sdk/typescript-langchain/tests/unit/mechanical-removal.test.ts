@@ -29,9 +29,12 @@ import {
   mechanicalInterpret,
   nameOccurs,
   normalizeForOccurrence,
+  pruneUncorrectedAliases,
+  pruneUnresolvableAliases,
   removalFromJson,
   removalText,
   type ItemRules,
+  type Removal,
 } from "../../src/extract.js";
 import { JIS_X0208_IDEOGRAPHS } from "../../src/jis-x0208.js";
 import { ALPHABETIC_RANGES, ALPHANUMERIC_RANGES } from "../../src/unicode-tables.js";
@@ -39,14 +42,6 @@ import { TaguruIngester } from "../../src/ingest.js";
 import { FakeServer } from "./stub.js";
 
 const RULES: ItemRules = { paragraphCount: 1, questionsRequested: false };
-
-// tests/fixtures/model_output/removed/ fixtures whose rule this port does not
-// implement yet — each still takes the corrective path here. Listed by name
-// so a fixture added to the shared corpus later fails this test until
-// someone decides which side of the line it falls on.
-const REMOVED_FIXTURES_NOT_YET_PORTED = new Set([
-  "alias_dangling_canonical.json", // Stage 2 prune
-]);
 
 interface RemovedFixture {
   rules: { paragraph_count: number; questions_cap: number };
@@ -63,16 +58,14 @@ describe("mechanicalInterpret (ADR 0013 Stage 1)", () => {
     "../../../../tests/fixtures/model_output/removed",
   );
   const names = readdirSync(fixturesRoot).filter((name) => name.endsWith(".json"));
-  const ported = names.filter((name) => !REMOVED_FIXTURES_NOT_YET_PORTED.has(name));
 
-  it("keeps the pending-fixture list in step with the shared corpus", () => {
-    for (const name of REMOVED_FIXTURES_NOT_YET_PORTED) {
-      expect(names).toContain(name);
-    }
-    expect(ported.length).toBeGreaterThan(0);
+  it("finds the shared corpus", () => {
+    expect(names.length).toBeGreaterThan(0);
   });
 
-  it.each(ported)("removes %s mechanically with zero corrective issues", (name) => {
+  // Through the mechanical pass and then the Stage 2 dangling-canonical
+  // prune, exactly as extract.rs's fixture test runs them.
+  it.each(names)("removes %s mechanically with zero corrective issues", (name) => {
     const fixture = JSON.parse(
       readFileSync(join(fixturesRoot, name), "utf-8"),
     ) as RemovedFixture;
@@ -82,6 +75,7 @@ describe("mechanicalInterpret (ADR 0013 Stage 1)", () => {
     };
     const { output, removed, issues } = mechanicalInterpret(fixture.answer, rules, fixture.segment);
     expect(issues).toEqual([]);
+    pruneUnresolvableAliases([output], [removed]);
     expect(removed.map(removalText)).toEqual(fixture.removed);
     expect(output.associations).toHaveLength(fixture.surviving_associations);
     expect(output.aliases).toHaveLength(fixture.surviving_aliases);
@@ -279,6 +273,10 @@ const REMOVABLE_ITEMS = ["associations[1]: object empty", "aliases[0]: alias equ
 const CHUNK1_SELF_ALIAS = JSON.stringify({
   associations: [{ subject: "青嶺酒造", label: "創業年", object: "1907年", weight: 1.0 }],
   aliases: [{ alias: "1907年", canonical: "1907年", kind: "concept" }],
+});
+const CHUNK1_PLAIN = JSON.stringify({
+  associations: [{ subject: "青嶺酒造", label: "創業年", object: "1907年", weight: 1.0 }],
+  aliases: [],
 });
 const CHUNK2_ANSWER = JSON.stringify({
   associations: [{ subject: "青嶺酒造", label: "杜氏", object: "高瀬", weight: 1.0 }],
@@ -904,5 +902,185 @@ describe("mechanicalInterpret's occurrence check", () => {
     const { removed, issues } = mechanicalInterpret(answer, RULES, "x");
     expect(removed).toEqual([]);
     expect(issues).toEqual(["associations[0].weight: expected finite non-zero number, got 0"]);
+  });
+});
+
+// -- Stage 2 mechanical removal (ADR 0013, ADR 0022, issue #1101) ------------
+
+const aliasOf = (spelling: string, canonical: string | null, kind: string) => ({
+  alias: spelling,
+  canonical,
+  kind,
+});
+const assoc = (subject: string, label: string, object: string) => ({
+  subject,
+  label,
+  object,
+  weight: 1,
+  paragraph: null,
+});
+
+describe("Stage 2 prunes", () => {
+  it("keep shadowing for correction and remove a dangling canonical", () => {
+    const output = {
+      associations: [assoc("青嶺酒造", "杜氏", "高瀬")],
+      aliases: [aliasOf("高瀬", "青嶺酒造", "concept"), aliasOf("蔵元", "存在しない", "concept")],
+      questions: [],
+    };
+    const removed: Removal[] = [];
+    expect(pruneUnresolvableAliases([output], [removed])).toBe(1);
+    expect(removed.map(removalText)).toEqual([
+      'aliases[1]: canonical "存在しない" names nothing the associations contain',
+    ]);
+    expect(removed[0]!.item).toEqual({ alias: "蔵元", canonical: "存在しない", kind: "concept" });
+    expect(output.aliases.map((a) => a.alias)).toEqual(["高瀬"]);
+  });
+
+  it("resolve canonicals across outputs and by kind", () => {
+    const first = {
+      associations: [],
+      aliases: [
+        aliasOf("Aomine", "青嶺酒造", "concept"),
+        aliasOf("蔵元", "存在しない", "concept"),
+        aliasOf("master", "杜氏", "label"),
+        aliasOf("brewer", "青嶺酒造", "label"),
+      ],
+      questions: [],
+    };
+    const second = { associations: [assoc("青嶺酒造", "杜氏", "高瀬")], aliases: [], questions: [] };
+    const removals: Removal[][] = [[], []];
+    expect(pruneUnresolvableAliases([first, second], removals)).toBe(2);
+    expect(removals[0]!.map(removalText)).toEqual([
+      'aliases[1]: canonical "存在しない" names nothing the associations contain',
+      'aliases[3]: canonical "青嶺酒造" names nothing the associations contain',
+    ]);
+    expect(first.aliases.map((a) => a.alias)).toEqual(["Aomine", "master"]);
+  });
+
+  it("leave Stage 1's findings alone", () => {
+    const output = {
+      associations: [],
+      aliases: [aliasOf("x", "x", "concept"), aliasOf("y", null, "concept"), aliasOf("z", "no", "entity")],
+      questions: [],
+    };
+    const removed: Removal[] = [];
+    expect(pruneUnresolvableAliases([output], [removed])).toBe(0);
+    expect(output.aliases).toHaveLength(3);
+  });
+
+  it("record the answer index after Stage 1's removals", () => {
+    const output = {
+      associations: [assoc("a", "l", "b")],
+      aliases: [aliasOf("d", "nowhere", "concept"), aliasOf("X", "a", "concept")],
+      questions: [],
+    };
+    const removed: Removal[] = [{ path: "aliases[0]", reason: "alias equals its canonical", item: null }];
+    expect(pruneUnresolvableAliases([output], [removed])).toBe(1);
+    expect(removed.at(-1)!.path).toBe("aliases[1]");
+  });
+
+  it("remove alias issues the correction left standing and refuse the rest", () => {
+    const first = {
+      associations: [assoc("a", "l", "b")],
+      aliases: [
+        aliasOf("keep", "a", "concept"),
+        aliasOf("a", "b", "concept"),
+        aliasOf("b", "a", "concept"),
+        aliasOf("also", "b", "concept"),
+      ],
+      questions: [],
+    };
+    const second = { associations: [], aliases: [aliasOf("z", "a", "concept")], questions: [] };
+    const removals: Removal[][] = [[], []];
+    expect(
+      pruneUncorrectedAliases(
+        [first, second],
+        removals,
+        [
+          [
+            0,
+            [
+              "aliases[1].alias: names something the associations already contain",
+              "aliases[2].alias: names something the associations already contain",
+              "aliases[2]: conflicts with an earlier alias mapping",
+            ],
+          ],
+          [1, ['aliases[0]: conflicts with an earlier alias mapping "z" to "b"']],
+        ],
+      ),
+    ).toEqual({ pruned: 3, failure: null });
+    expect(removals[0]!.map(removalText)).toEqual([
+      "aliases[2].alias: names something the associations already contain — " +
+        "still so after the corrective turn; removed",
+      "aliases[1].alias: names something the associations already contain — " +
+        "still so after the corrective turn; removed",
+    ]);
+    expect(removals[1]!.map(removalText)).toEqual([
+      'aliases[0]: conflicts with an earlier alias mapping "z" to "b" — ' +
+        "still so after the corrective turn; removed",
+    ]);
+    expect(first.aliases.map((a) => a.alias)).toEqual(["keep", "also"]);
+    expect(second.aliases).toEqual([]);
+    expect(pruneUncorrectedAliases([second], [[]], [[0, ["aliases[5]: x"]]])).toEqual({
+      pruned: 0,
+      failure: null,
+    });
+  });
+
+  it("name an uncorrected alias and a standing issue by their answer index", () => {
+    const make = () => ({
+      output: {
+        associations: [assoc("a", "l", "b"), assoc("c", "l", "d")],
+        aliases: [aliasOf("a", "b", "concept")],
+        questions: [],
+      },
+      removed: [
+        { path: "associations[0]", reason: "subject empty", item: null },
+        { path: "aliases[0]", reason: "alias equals its canonical", item: null },
+      ] as Removal[],
+    });
+    let chunk = make();
+    expect(
+      pruneUncorrectedAliases([chunk.output], [chunk.removed], [[0, ["aliases[0].alias: names something"]]]),
+    ).toEqual({ pruned: 1, failure: null });
+    expect(chunk.removed.at(-1)!.path).toBe("aliases[1].alias");
+    chunk = make();
+    expect(
+      pruneUncorrectedAliases(
+        [chunk.output],
+        [chunk.removed],
+        [[0, ["associations[1].subject: wrong type", "aliases[0]: x"]]],
+      ),
+    ).toEqual({ pruned: 0, failure: [0, ["associations[2].subject: wrong type"]] });
+    expect(chunk.output.aliases).toHaveLength(1);
+  });
+});
+
+describe("TaguruIngester Stage 2 prunes", () => {
+  it("removes a dangling canonical without a corrective turn", async () => {
+    const chunk2 = JSON.stringify({
+      associations: [{ subject: "青嶺酒造", label: "杜氏", object: "高瀬", weight: 1.0 }],
+      aliases: [
+        { alias: "高瀬", canonical: "高瀬", kind: "concept" },
+        { alias: "Aomine", canonical: "青嶺酒造", kind: "concept" },
+        { alias: "蔵元", canonical: "存在しない", kind: "concept" },
+      ],
+    });
+    const server = new FakeServer();
+    const outcome = await new TaguruIngester({
+      context: "sake",
+      llm: new FakeListChatModel({ responses: [CHUNK1_PLAIN, chunk2] }),
+      client: server.client(),
+      questions: 2,
+      chunk_bytes: CROSS_CHUNK_BYTES,
+    }).ingestText(DOC_TEXT, { source: "docs/aomine.md" });
+    expect(outcome.ok).toBe(true);
+    expect(outcome.llm_calls).toBe(2);
+    expect(outcome.correction_attempts).toBe(0);
+    expect(outcome.removed_items).toEqual([
+      "chunk 2/2 aliases[0]: alias equals its canonical",
+      'chunk 2/2 aliases[2]: canonical "存在しない" names nothing the associations contain',
+    ]);
+    expect(server.imported).toHaveLength(1);
   });
 });

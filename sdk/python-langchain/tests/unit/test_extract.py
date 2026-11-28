@@ -46,6 +46,8 @@ from taguru_langchain._extract import (
     name_occurs,
     normalize_for_occurrence,
     parse_model_output,
+    prune_uncorrected_aliases,
+    prune_unresolvable_aliases,
     render_batch,
     schema_output_issues,
     split_paragraphs,
@@ -780,8 +782,10 @@ def test_cross_output_issues_lets_a_canonical_resolved_in_a_later_output_through
     assert cross_output_issues(outputs) == []
 
 
-def test_cross_output_issues_names_dangling_and_shadowing_aliases_by_output() -> None:
-    """Port of extract.rs cross_output_issues_names_dangling_and_shadowing_aliases_by_output."""
+def test_cross_output_issues_names_shadowing_and_leaves_dangling_to_the_prune() -> None:
+    """Port of extract.rs cross_output_issues_names_shadowing_and_leaves_dangling_to_the_prune:
+    the dangling canonical is ADR 0013's mechanical half, so only the
+    shadowing judgment is left for a corrective turn."""
     outputs = [
         ModelOutput(
             associations=[association("青嶺酒造", "杜氏", "高瀬", 1.0)],
@@ -794,10 +798,7 @@ def test_cross_output_issues_names_dangling_and_shadowing_aliases_by_output() ->
     assert cross_output_issues(outputs) == [
         (
             0,
-            [
-                "aliases[0].canonical: names nothing the associations contain",
-                "aliases[1].alias: names something the associations already contain",
-            ],
+            ["aliases[1].alias: names something the associations already contain"],
         )
     ]
 
@@ -999,7 +1000,7 @@ def test_combined_cross_output_issues_merges_alias_and_schema_findings_per_outpu
                 association("青嶺酒造", SCHEMA_TYPE_LABEL, "Person", 1.0),  # wrong type
                 association("青嶺酒造", "杜氏", "高瀬", 1.0),  # domain violation
             ],
-            aliases=[alias("蔵元", "存在しない", "concept")],  # dangling alias
+            aliases=[alias("高瀬", "青嶺酒造", "concept")],  # shadowing alias
         )
     ]
     issues = combined_cross_output_issues(outputs, schema)
@@ -1228,25 +1229,15 @@ def test_render_batch_always_renders_exactly_one_batch_header() -> None:
 
 # -- mechanical removal (ADR 0013 Stage 1, issue #1098) -------------------------
 
-# tests/fixtures/model_output/removed/ fixtures whose rule this port does not
-# implement yet — each still takes the corrective path here. Listed by name so
-# a fixture added to the shared corpus later fails this test until someone
-# decides which side of the line it falls on.
-_REMOVED_FIXTURES_NOT_YET_PORTED = {
-    "alias_dangling_canonical.json",  # Stage 2 prune
-}
-
 
 def test_removed_fixtures_are_removed_mechanically_with_zero_corrective_issues() -> None:
-    """Port of extract.rs removed_fixtures_are_removed_mechanically_with_zero_corrective_issues,
-    for the removal classes this port implements: the same removals, byte for
-    byte, and nothing left for a corrective turn."""
+    """Port of extract.rs removed_fixtures_are_removed_mechanically_with_zero_corrective_issues:
+    every shared fixture, through the mechanical pass and then the Stage 2
+    dangling-canonical prune exactly as the Rust test runs it — the same
+    removals, byte for byte, and nothing left for a corrective turn."""
     paths = sorted((FIXTURES_ROOT / "removed").glob("*.json"))
-    names = {path.name for path in paths}
-    assert _REMOVED_FIXTURES_NOT_YET_PORTED <= names, "a pending fixture was renamed or removed"
-    ported = [path for path in paths if path.name not in _REMOVED_FIXTURES_NOT_YET_PORTED]
-    assert ported, "no removed fixture exercises the ported rules"
-    for path in ported:
+    assert paths, "no removed fixture found"
+    for path in paths:
         fixture = json.loads(path.read_text(encoding="utf-8"))
         rules = ItemRules(
             paragraph_count=fixture["rules"]["paragraph_count"],
@@ -1254,6 +1245,7 @@ def test_removed_fixtures_are_removed_mechanically_with_zero_corrective_issues()
         )
         output, removed, issues = mechanical_interpret(fixture["answer"], rules, fixture["segment"])
         assert issues == [], path.name
+        prune_unresolvable_aliases([output], [removed])
         assert [str(removal) for removal in removed] == fixture["removed"], path.name
         assert len(output.associations) == fixture["surviving_associations"], path.name
         assert len(output.aliases) == fixture["surviving_aliases"], path.name
@@ -1766,3 +1758,150 @@ def test_an_item_with_a_correctable_issue_is_not_occurrence_checked() -> None:
     _output, removed, issues = mechanical_interpret(answer, rules, "x")
     assert removed == []
     assert issues == ["associations[0].weight: expected finite non-zero number, got 0"]
+
+
+# -- Stage 2 mechanical removal (ADR 0013, ADR 0022, issue #1101) --------------
+
+
+def test_prune_keeps_shadowing_and_conflicting_aliases_for_correction() -> None:
+    """Port of the extract.rs test of the same name."""
+    output = ModelOutput(
+        associations=[association("青嶺酒造", "杜氏", "高瀬", 1.0)],
+        aliases=[
+            alias("高瀬", "青嶺酒造", "concept"),  # shadowing — corrective
+            alias("蔵元", "存在しない", "concept"),  # dangling — pruned
+        ],
+    )
+    removed: list[Removal] = []
+    assert prune_unresolvable_aliases([output], [removed]) == 1
+    assert [str(removal) for removal in removed] == [
+        'aliases[1]: canonical "存在しない" names nothing the associations contain'
+    ]
+    assert removed[0].item == {"alias": "蔵元", "canonical": "存在しない", "kind": "concept"}
+    assert [a.alias for a in output.aliases] == ["高瀬"]
+
+
+def test_prune_resolves_canonicals_across_outputs_and_label_kinds() -> None:
+    """Port of extract.rs prune_resolves_canonicals_across_outputs_and_labels_chunks:
+    a canonical that only resolves in ANOTHER output's associations
+    survives, and a label alias is judged against labels."""
+    first = ModelOutput(
+        aliases=[
+            alias("Aomine", "青嶺酒造", "concept"),  # resolves in the second output
+            alias("蔵元", "存在しない", "concept"),  # dangling everywhere
+            alias("master", "杜氏", "label"),  # a label the second output uses
+            alias("brewer", "青嶺酒造", "label"),  # a concept, not a label
+        ]
+    )
+    second = ModelOutput(associations=[association("青嶺酒造", "杜氏", "高瀬", 1.0)])
+    removals: list[list[Removal]] = [[], []]
+    assert prune_unresolvable_aliases([first, second], removals) == 2
+    assert [str(removal) for removal in removals[0]] == [
+        'aliases[1]: canonical "存在しない" names nothing the associations contain',
+        'aliases[3]: canonical "青嶺酒造" names nothing the associations contain',
+    ]
+    assert removals[1] == []
+    assert [a.alias for a in first.aliases] == ["Aomine", "master"]
+
+
+def test_prune_leaves_stage_one_findings_alone() -> None:
+    """A self-alias, a missing field, or an unknown kind is Stage 1's
+    finding — the prune never records it a second time."""
+    output = ModelOutput(
+        aliases=[
+            alias("x", "x", "concept"),
+            ModelAlias(alias="y", canonical=None, kind="concept"),
+            alias("z", "nowhere", "entity"),
+        ]
+    )
+    removed: list[Removal] = []
+    assert prune_unresolvable_aliases([output], [removed]) == 0
+    assert removed == []
+    assert len(output.aliases) == 3
+
+
+def test_stage_two_prunes_record_the_answer_index_after_stage_one_removals() -> None:
+    """Port of the extract.rs test of the same name: the answer's alias 0 was
+    removed by Stage 1, so the dangling output alias 0 is the answer's 1."""
+    output = ModelOutput(
+        associations=[association("a", "l", "b", 1.0)],
+        aliases=[alias("d", "nowhere", "concept"), alias("X", "a", "concept")],
+    )
+    removed = [Removal("aliases[0]", "alias equals its canonical", None)]
+    assert prune_unresolvable_aliases([output], [removed]) == 1
+    assert removed[-1].path == "aliases[1]"
+
+
+def test_prune_uncorrected_aliases_removes_alias_issues_and_refuses_the_rest() -> None:
+    """Port of the extract.rs test of the same name."""
+    first = ModelOutput(
+        associations=[association("a", "l", "b", 1.0)],
+        aliases=[
+            alias("keep", "a", "concept"),
+            alias("a", "b", "concept"),  # shadows — still so
+            alias("b", "a", "concept"),  # shadows — still so
+            alias("also", "b", "concept"),  # fine
+        ],
+    )
+    second = ModelOutput(aliases=[alias("z", "a", "concept")])
+    removals: list[list[Removal]] = [[], []]
+    pruned, failure = prune_uncorrected_aliases(
+        [first, second],
+        removals,
+        [
+            (
+                0,
+                [
+                    "aliases[1].alias: names something the associations already contain",
+                    "aliases[2].alias: names something the associations already contain",
+                    # The same alias flagged twice is removed once.
+                    "aliases[2]: conflicts with an earlier alias mapping",
+                ],
+            ),
+            (1, ['aliases[0]: conflicts with an earlier alias mapping "z" to "b"']),
+        ],
+    )
+    assert (pruned, failure) == (3, None)
+    assert [str(removal) for removal in removals[0]] == [
+        "aliases[2].alias: names something the associations already contain — "
+        "still so after the corrective turn; removed",
+        "aliases[1].alias: names something the associations already contain — "
+        "still so after the corrective turn; removed",
+    ]
+    assert [str(removal) for removal in removals[1]] == [
+        'aliases[0]: conflicts with an earlier alias mapping "z" to "b" — '
+        "still so after the corrective turn; removed"
+    ]
+    assert removals[1][0].item == {"alias": "z", "canonical": "a", "kind": "concept"}
+    assert [a.alias for a in first.aliases] == ["keep", "also"]
+    assert second.aliases == []
+    # An index past the output's aliases is skipped, not raised on.
+    assert prune_uncorrected_aliases([second], [[]], [(0, ["aliases[5]: x"])]) == (0, None)
+
+
+def test_an_uncorrected_alias_and_a_standing_issue_name_their_answer_index() -> None:
+    """Port of the extract.rs test of the same name."""
+
+    def make() -> tuple[ModelOutput, list[Removal]]:
+        output = ModelOutput(
+            associations=[association("a", "l", "b", 1.0), association("c", "l", "d", 1.0)],
+            aliases=[alias("a", "b", "concept")],
+        )
+        removed = [
+            Removal("associations[0]", "subject empty", None),
+            Removal("aliases[0]", "alias equals its canonical", None),
+        ]
+        return output, removed
+
+    output, removed = make()
+    assert prune_uncorrected_aliases(
+        [output], [removed], [(0, ["aliases[0].alias: names something"])]
+    ) == (1, None)
+    assert removed[-1].path == "aliases[1].alias"
+    # A non-alias issue fails the segment, named in answer terms too, and
+    # nothing of that output is removed.
+    output, removed = make()
+    assert prune_uncorrected_aliases(
+        [output], [removed], [(0, ["associations[1].subject: wrong type", "aliases[0]: x"])]
+    ) == (0, (0, ["associations[2].subject: wrong type"]))
+    assert len(output.aliases) == 1

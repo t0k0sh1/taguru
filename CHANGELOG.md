@@ -38,8 +38,16 @@ Entries that change an on-disk format or a response shape say so.
   `char::is_alphabetic`, `char::is_alphanumeric` and `char::to_lowercase`
   from tables generated from the toolchain, because the runtime's own
   versions follow Python's or Node's Unicode version. A Rust test
-  regenerates the tables and checks them. The CLI's remaining rules (the
-  per-segment alias prunes) are not ported yet.
+  regenerates the tables and checks them. The per-segment alias rules
+  followed last, so the SDKs now remove what `taguru extract` removes. An
+  alias whose canonical names nothing any chunk's associations contain is
+  removed instead of being sent back for correction (ADR 0013). An alias
+  that still shadows an association name or still conflicts after its one
+  cross-chunk corrective turn is removed, and the segment imports, instead
+  of the segment failing (ADR 0022). Any other issue still standing after
+  that turn fails the segment as before. The CLI's #758 prune (an alias
+  rewiring a name an earlier segment settled on) and its `--vocabulary`
+  allowlist have no SDK counterpart.
 
 ### Fixed
 
