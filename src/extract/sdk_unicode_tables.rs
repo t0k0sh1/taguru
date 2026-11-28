@@ -10,10 +10,13 @@
 //! TAGURU_REGENERATE_SDK_TABLES=1 cargo test sdk_unicode_tables
 //! ```
 //!
-//! A toolchain on an OLDER Unicode version than the tables' (the MSRV job)
-//! cannot judge them and passes. One on the same or a newer version fails
-//! until the tables are regenerated, so a stable release that moves the sets
-//! is caught where it lands.
+//! The comparison is byte for byte and runs on every toolchain, so a
+//! stable release that moves the sets fails until the tables are
+//! regenerated, and tables generated on a newer toolchain (a nightly) fail
+//! on stable. The one exception is the MSRV job: its older Unicode cannot
+//! judge tables from the current stable, so it sets
+//! `TAGURU_SDK_TABLES_ALLOW_OLDER_UNICODE` and skips the comparison when the
+//! tables are newer than it.
 
 use std::fmt::Write as _;
 use std::path::Path;
@@ -160,8 +163,10 @@ fn sdk_unicode_tables_are_the_toolchains() {
         }
         let actual = std::fs::read_to_string(&full).expect("the SDK's generated table");
         let generated_under = table_version(&actual).expect("the table names its Unicode version");
-        if char::UNICODE_VERSION < generated_under {
-            continue; // an older toolchain (the MSRV job) cannot judge it
+        if char::UNICODE_VERSION < generated_under
+            && std::env::var_os("TAGURU_SDK_TABLES_ALLOW_OLDER_UNICODE").is_some()
+        {
+            continue; // the MSRV job: an older Unicode cannot judge the tables
         }
         if actual != expected {
             let line = actual
