@@ -71,7 +71,7 @@ MODEL_ANSWER = json.dumps(
 # instead (issue #1098).
 INVALID_ASSOCIATION = {"subject": "青嶺酒造", "label": "杜氏", "object": "高瀬", "weight": 0}
 
-DOC_TEXT = "青嶺酒造は1907年創業。\n\n杜氏は高瀬である。"
+DOC_TEXT = "青嶺酒造は1907年創業。\n\n青嶺酒造の杜氏は高瀬。"
 
 # chunk_bytes=40 splits DOC_TEXT into exactly its two paragraphs (one chunk
 # each) — the minimum needed to exercise cross-chunk alias validation
@@ -1448,6 +1448,38 @@ def test_removals_across_chunks_name_their_chunk(
     assert outcome.ok
     assert outcome.chunks == 2
     assert outcome.removed_items == ["chunk 2/2 aliases[0]: alias equals its canonical"]
+
+
+def test_the_occurrence_check_judges_each_chunk_by_its_own_text(
+    sync_client: Taguru, async_client: AsyncTaguru, fake_server: FakeServer
+) -> None:
+    """ADR 0013 §4 through the ingester: chunk 2 names "1907年", which only
+    chunk 1's text states, and "MongoDB", which only the source path spells —
+    both removed without a corrective turn, while chunk 2's own names stay."""
+    chunk2_answer = json.dumps(
+        {
+            "associations": [
+                {"subject": "青嶺酒造", "label": "杜氏", "object": "高瀬", "weight": 1.0},
+                {"subject": "青嶺酒造", "label": "創業年", "object": "1907年", "weight": 1.0},
+                {"subject": "青嶺酒造", "label": "保存先", "object": "MongoDB", "weight": 1.0},
+            ],
+            "aliases": [],
+        },
+        ensure_ascii=False,
+    )
+    ingester, llm = make_ingester(
+        sync_client,
+        async_client,
+        [CHUNK1_ANSWER, chunk2_answer],
+        chunk_bytes=CROSS_CHUNK_BYTES,
+    )
+    outcome = ingester.ingest_text(DOC_TEXT, source="docs/MongoDB.md")
+    assert outcome.ok
+    assert len(llm.seen_prompts) == 2
+    assert outcome.removed_items == [
+        'chunk 2/2 associations[1]: object "1907年" does not appear in the segment text',
+        'chunk 2/2 associations[2]: object "MongoDB" does not appear in the segment text',
+    ]
 
 
 def test_lossy_mode_reports_nothing_removed(

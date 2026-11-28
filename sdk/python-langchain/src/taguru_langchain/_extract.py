@@ -25,6 +25,7 @@ import json
 import math
 import re
 import unicodedata
+from bisect import bisect_right
 from collections.abc import Sequence
 from dataclasses import dataclass, field
 from typing import Any
@@ -32,6 +33,7 @@ from typing import Any
 from pydantic import BaseModel, ConfigDict
 from taguru import LocatorSpec, SchemaDocument, SectionSpec, TypeDef
 
+from ._alphabetic import ALPHABETIC_RANGES
 from ._jis_x0208 import JIS_X0208_IDEOGRAPHS
 
 # Kept equal to src/extract.rs's PROMPT_VERSION: a prompt revision in either
@@ -1186,8 +1188,9 @@ def interpret_model_output(value: Any, rules: ItemRules) -> tuple[ModelOutput, l
 # rule is added or changes what it removes, so a checkpoint piece accepted
 # under the older rules is re-extracted instead of reused unjudged. 1: the
 # item-local rules (#1098). 2: single-character labels and redaction
-# placeholders. 3: ADR 0039's foreign ideographs (#1101).
-MECHANICAL_RULES_VERSION = 3
+# placeholders. 3: ADR 0039's foreign ideographs (#1101). 4: the occurrence
+# check (ADR 0013 §4, ADR 0036).
+MECHANICAL_RULES_VERSION = 4
 
 # -- mechanical removal before corrective turns (ADR 0013, mirrors -------------
 # -- src/extract/mechanical.rs's Stage 1) ---------------------------------------
@@ -1195,9 +1198,9 @@ MECHANICAL_RULES_VERSION = 3
 # Ported so far (issues #1098, #1101): a non-object element, a required field
 # missing/null/empty, an alias whose spelling equals its canonical, a
 # single-character label, a redaction placeholder in a subject, object, or
-# alias spelling, and ADR 0039's foreign ideographs. mechanical.rs's
-# occurrence check and its Stage 2 prunes are not ported yet (#1101); until
-# they are, those items keep this module's corrective path.
+# alias spelling, ADR 0039's foreign ideographs, and the occurrence check
+# (ADR 0013 §4, ADR 0036). mechanical.rs's Stage 2 prunes are not ported yet
+# (#1101); until they are, those items keep this module's corrective path.
 
 # ADR 0038's placeholder form, as src/sensitive.rs matches it. Every class
 # is ASCII, so the pattern means the same in Python's re as in Rust's regex.
@@ -1305,19 +1308,19 @@ def _in_jis_x0208(char: str) -> bool:
     return (JIS_X0208_IDEOGRAPHS[bit // 64] >> (bit % 64)) & 1 == 1
 
 
-def _foreign_ideographs(name: str, segment: str) -> list[str]:
+def _foreign_ideographs(name: str, haystack: str) -> list[str]:
     """ADR 0039 §3.1–3.2: the ideographs of ``name`` outside JIS X 0208 that
     the segment never uses, in first-appearance order, each once. Empty for a
     name in the segment's own script and for a Chinese or Korean segment
-    (every character it uses is in the text). Containment is by character;
-    Rust's normalized haystack leaves ideographs untouched, so the raw
-    segment answers the same."""
+    (every character it uses is in the text). ``haystack`` is the segment's
+    ``normalize_for_occurrence`` form, as in Rust; containment is by
+    character."""
     found: list[str] = []
     for char in name:
         if (
             _is_ideograph(char)
             and not _in_jis_x0208(char)
-            and char not in segment
+            and char not in haystack
             and char not in found
         ):
             found.append(char)
@@ -1334,6 +1337,160 @@ def _foreign_script_reason(fields: list[tuple[str, str, list[str]]]) -> str:
     total = sum(len(chars) for _field, _name, chars in fields)
     noun = "an ideograph" if total == 1 else "ideographs"
     return f"{', '.join(parts)} — {noun} outside the segment's script"
+
+
+_ALPHABETIC_STARTS = tuple(start for start, _end in ALPHABETIC_RANGES)
+
+
+def _is_alphabetic(char: str) -> bool:
+    """Rust's ``char::is_alphabetic`` (Unicode's Alphabetic property), read
+    from the generated table: ``str.isalpha`` is letters only, and Alphabetic
+    adds letter numbers (``〇``) and the vowel signs of Indic, Thai, Arabic,
+    Hebrew…, which isalpha would leave as symbols."""
+    code = ord(char)
+    slot = bisect_right(_ALPHABETIC_STARTS, code) - 1
+    return slot >= 0 and code <= ALPHABETIC_RANGES[slot][1]
+
+
+def _is_alphanumeric(char: str) -> bool:
+    """Rust's ``char::is_alphanumeric``: Alphabetic, or a number of any kind
+    (general category N — ``str.isnumeric`` also takes ideographs with a
+    numeric value)."""
+    return _is_alphabetic(char) or unicodedata.category(char)[0] == "N"
+
+
+def _lowercase(char: str) -> str:
+    """Rust's ``char::to_lowercase`` for one code point: lowercased alone,
+    so ``Σ`` is ``σ`` wherever it stands (``str.lower`` on a whole word
+    turns a final one into ``ς``), and ``İ`` expands to two characters."""
+    return char.lower()
+
+
+def normalize_for_occurrence(text: str) -> str:
+    """The occurrence check's normal form, as mechanical.rs's: every Unicode
+    whitespace character dropped, every code point lowercased on its own."""
+    return "".join(_lowercase(char) for char in text if not _is_unicode_whitespace(char))
+
+
+# mechanical.rs's occurrence constants (ADR 0013, ADR 0036): a covering run
+# needs two characters; a name of three or fewer must appear verbatim; 3/4 of
+# the name must be covered; in a sparse-script name a run of letters counts
+# only as a whole word of three or more letters or a stem of five or more.
+_OCCURRENCE_MIN_RUN = 2
+_OCCURRENCE_VERBATIM_MAX = 3
+_OCCURRENCE_COVERAGE_NUM = 3
+_OCCURRENCE_COVERAGE_DEN = 4
+_SPARSE_WORD_MIN_RUN = 3
+_SPARSE_STEM_MIN_RUN = 5
+
+
+@dataclass(frozen=True)
+class _Glyph:
+    """One character of a name as the cover walks it: lowercased, with
+    whether it opened or closed a word of the ORIGINAL name."""
+
+    char: str
+    word_start: bool
+    word_end: bool
+
+
+def _occurrence_glyphs(name: str) -> list[_Glyph]:
+    """``normalize_for_occurrence`` with word boundaries kept. A boundary is
+    the name's edge or a neighboring non-alphanumeric character, read before
+    whitespace is dropped; a lowercasing that expands keeps the flags on its
+    outermost characters."""
+    glyphs: list[_Glyph] = []
+    last = len(name) - 1
+    for index, char in enumerate(name):
+        if _is_unicode_whitespace(char):
+            continue
+        word_start = index == 0 or not _is_alphanumeric(name[index - 1])
+        word_end = index == last or not _is_alphanumeric(name[index + 1])
+        lowered = _lowercase(char)
+        for offset, low in enumerate(lowered):
+            glyphs.append(
+                _Glyph(
+                    low,
+                    word_start and offset == 0,
+                    word_end and offset == len(lowered) - 1,
+                )
+            )
+    return glyphs
+
+
+def _is_dense_script(char: str) -> bool:
+    """A character of a script where one character is a morpheme — the
+    ranges mechanical.rs's ``is_dense_script`` names, alphabetic only."""
+    code = ord(char)
+    return _is_alphabetic(char) and (
+        0x1100 <= code <= 0x11FF
+        or 0x2E80 <= code <= 0x9FFF
+        or 0xA960 <= code <= 0xA97F
+        or 0xAC00 <= code <= 0xD7FF
+        or 0xF900 <= code <= 0xFAFF
+        or 0xFF66 <= code <= 0xFF9F
+        or 0x20000 <= code <= 0x3347F
+    )
+
+
+def _clip_at_word_end(run: list[_Glyph]) -> int:
+    """ADR 0036 §3.2: a run of letters stops after the first word end of the
+    name inside it; a run holding a digit or symbol is left whole."""
+    if any(not _is_alphabetic(glyph.char) for glyph in run):
+        return len(run)
+    for index, glyph in enumerate(run):
+        if glyph.word_end:
+            return index + 1
+    return len(run)
+
+
+def _sparse_run_counts(run: list[_Glyph]) -> bool:
+    """Whether a sparse-script run covers (ADR 0036): one holding a digit or
+    symbol always; a run of letters as a whole word of three or more letters
+    or a stem of five or more."""
+    if any(not _is_alphabetic(glyph.char) for glyph in run):
+        return True
+    return len(run) >= _SPARSE_STEM_MIN_RUN or (
+        len(run) >= _SPARSE_WORD_MIN_RUN and run[0].word_start and run[-1].word_end
+    )
+
+
+def name_occurs(haystack: str, name: str) -> bool:
+    """Whether a subject/object name plausibly appears in the segment
+    (``haystack`` is its ``normalize_for_occurrence`` form): verbatim, or for
+    a name longer than three characters, greedy coverage by segment
+    substrings. Mirrors mechanical.rs's ``name_occurs``."""
+    glyphs = _occurrence_glyphs(name)
+    needle = "".join(glyph.char for glyph in glyphs)
+    if not needle:
+        return True  # emptiness is _field_absence's finding, not this one's
+    if needle in haystack:
+        return True
+    if len(glyphs) <= _OCCURRENCE_VERBATIM_MAX:
+        return False
+    sparse_script = not any(_is_dense_script(glyph.char) for glyph in glyphs)
+    covered = 0
+    start = 0
+    while start < len(glyphs):
+        # Containment is monotone in run length, so the longest run that the
+        # segment contains binary-searches.
+        low, high = 0, len(glyphs) - start
+        while low < high:
+            mid = (low + high + 1) // 2
+            if needle[start : start + mid] in haystack:
+                low = mid
+            else:
+                high = mid - 1
+        run = glyphs[start : start + low]
+        if sparse_script:
+            low = _clip_at_word_end(run)
+            run = run[:low]
+        if low >= _OCCURRENCE_MIN_RUN and (not sparse_script or _sparse_run_counts(run)):
+            covered += low
+            start += low
+        else:
+            start += 1
+    return covered * _OCCURRENCE_COVERAGE_DEN >= len(glyphs) * _OCCURRENCE_COVERAGE_NUM
 
 
 def _field_absence(obj: dict[str, Any], key: str) -> str | None:
@@ -1355,7 +1512,7 @@ def _absent_fields(obj: dict[str, Any], keys: tuple[str, ...]) -> list[str]:
 
 
 def _association_mechanically(
-    index: int, item: Any, segment: str, issues: list[str], removed: list[Removal]
+    index: int, item: Any, haystack: str, issues: list[str], removed: list[Removal]
 ) -> ModelAssociation | None:
     path = f"associations[{index}]"
     if not isinstance(item, dict):
@@ -1408,16 +1565,28 @@ def _association_mechanically(
             ("subject", parsed.subject),
             ("object", parsed.object),
         )
-        if (chars := _foreign_ideographs(name, segment))
+        if (chars := _foreign_ideographs(name, haystack))
     ]
     if foreign:
         removed.append(Removal(path, _foreign_script_reason(foreign), item))
+        return None
+    # ADR 0013 §4: a subject or object the segment never states is a
+    # fabrication a corrective turn cannot un-invent. Both positions are
+    # checked before anything is recorded, so one record names both. The
+    # label is never checked — it is the model's vocabulary, not a name.
+    fabricated = [
+        f"{field} {_quote_for_issue(name)} does not appear in the segment text"
+        for field, name in (("subject", parsed.subject), ("object", parsed.object))
+        if not name_occurs(haystack, name)
+    ]
+    if fabricated:
+        removed.append(Removal(path, ", ".join(fabricated), item))
         return None
     return parsed
 
 
 def _alias_mechanically(
-    index: int, item: Any, segment: str, issues: list[str], removed: list[Removal]
+    index: int, item: Any, haystack: str, issues: list[str], removed: list[Removal]
 ) -> ModelAlias | None:
     path = f"aliases[{index}]"
     if not isinstance(item, dict):
@@ -1456,7 +1625,7 @@ def _alias_mechanically(
     # repertoire records a form the segment never uses. The canonical is
     # judged where it is asserted — the association it must match.
     if parsed is not None and parsed.alias is not None:
-        chars = _foreign_ideographs(parsed.alias, segment)
+        chars = _foreign_ideographs(parsed.alias, haystack)
         if chars:
             reason = _foreign_script_reason([("alias", parsed.alias, chars)])
             removed.append(Removal(path, reason, item))
@@ -1475,6 +1644,7 @@ def mechanical_interpret(
     ``segment`` is the chunk text the model was shown, without the user
     turn's preamble. Lossy mode never calls this — its contract stays the
     plain lenient walk."""
+    haystack = normalize_for_occurrence(segment)
     issues: list[str] = []
     removed: list[Removal] = []
     obj = value if isinstance(value, dict) else {}
@@ -1483,7 +1653,7 @@ def mechanical_interpret(
     raw = _get_present(obj, "associations")
     if isinstance(raw, list):
         for index, item in enumerate(raw):
-            parsed_association = _association_mechanically(index, item, segment, issues, removed)
+            parsed_association = _association_mechanically(index, item, haystack, issues, removed)
             if parsed_association is not None:
                 associations.append(parsed_association)
     elif raw is not None:
@@ -1493,7 +1663,7 @@ def mechanical_interpret(
     raw = _get_present(obj, "aliases")
     if isinstance(raw, list):
         for index, item in enumerate(raw):
-            parsed_alias = _alias_mechanically(index, item, segment, issues, removed)
+            parsed_alias = _alias_mechanically(index, item, haystack, issues, removed)
             if parsed_alias is not None:
                 aliases.append(parsed_alias)
     elif raw is not None:

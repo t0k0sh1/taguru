@@ -27,6 +27,8 @@ import {
   issueInAnswerTerms,
   MECHANICAL_RULES_VERSION,
   mechanicalInterpret,
+  nameOccurs,
+  normalizeForOccurrence,
   removalFromJson,
   removalText,
   type ItemRules,
@@ -43,8 +45,6 @@ const RULES: ItemRules = { paragraphCount: 1, questionsRequested: false };
 // someone decides which side of the line it falls on.
 const REMOVED_FIXTURES_NOT_YET_PORTED = new Set([
   "alias_dangling_canonical.json", // Stage 2 prune
-  "association_fabricated_object.json", // occurrence check (ADR 0013 §4)
-  "association_fabricated_sparse_object.json", // occurrence check (ADR 0036)
 ]);
 
 interface RemovedFixture {
@@ -100,7 +100,7 @@ describe("mechanicalInterpret (ADR 0013 Stage 1)", () => {
         { alias: "B", canonical: "b", kind: "concept" },
       ],
     };
-    const { output, removed, issues } = mechanicalInterpret(answer, RULES, "");
+    const { output, removed, issues } = mechanicalInterpret(answer, RULES, "a b");
     expect(issues).toEqual([]);
     expect(removed.map(removalText)).toEqual([
       'associations[0]: expected an object, got string "not an object"',
@@ -127,7 +127,7 @@ describe("mechanicalInterpret (ADR 0013 Stage 1)", () => {
         { subject: "青嶺酒造", label: "𠮷", object: "高瀬" },
       ],
     };
-    const { output, removed, issues } = mechanicalInterpret(answer, RULES, "");
+    const { output, removed, issues } = mechanicalInterpret(answer, RULES, "青嶺酒造の杜氏は高瀬。");
     expect(issues).toEqual([]);
     expect(removed.map(removalText)).toEqual([
       'associations[0]: label "の" is a single character — too generic to be a relation',
@@ -148,7 +148,7 @@ describe("mechanicalInterpret (ADR 0013 Stage 1)", () => {
         { alias: "Aomine", canonical: "青嶺酒造", kind: "concept" },
       ],
     };
-    const { output, removed, issues } = mechanicalInterpret(answer, RULES, "");
+    const { output, removed, issues } = mechanicalInterpret(answer, RULES, "青嶺酒造の杜氏は高瀬。");
     expect(issues).toEqual([]);
     expect(removed.map(removalText)).toEqual([
       `associations[0]: subject "${mask}" is a redaction placeholder, ` +
@@ -167,7 +167,8 @@ describe("mechanicalInterpret (ADR 0013 Stage 1)", () => {
         { subject: "<redacted email 1a2b>", label: "連絡先", object: "x" },
       ],
     };
-    const { removed, issues } = mechanicalInterpret(answer, RULES, "");
+    const segment = "«redacted email 1A2B» «redacted email 1a2» <redacted email 1a2b> x";
+    const { removed, issues } = mechanicalInterpret(answer, RULES, segment);
     expect(issues).toEqual([]);
     expect(removed).toEqual([]);
   });
@@ -208,7 +209,7 @@ describe("mechanicalInterpret (ADR 0013 Stage 1)", () => {
       ],
       aliases: [{ alias: "nextest", canonical: "nextest", kind: "concept" }],
     });
-    const { output, removed } = evaluateAnswer(content, RULES, "");
+    const { output, removed } = evaluateAnswer(content, RULES, "青嶺酒造の杜氏は高瀬。");
     expect(removed.map(removalText)).toEqual([
       "associations[1]: object empty",
       "aliases[0]: alias equals its canonical",
@@ -257,7 +258,7 @@ describe("mechanicalInterpret (ADR 0013 Stage 1)", () => {
 
 // -- the ingester ------------------------------------------------------------
 
-const DOC_TEXT = "青嶺酒造は1907年創業。\n\n杜氏は高瀬である。";
+const DOC_TEXT = "青嶺酒造は1907年創業。\n\n青嶺酒造の杜氏は高瀬。";
 // Splits DOC_TEXT into exactly its two paragraphs, one chunk each.
 const CROSS_CHUNK_BYTES = 40;
 
@@ -380,6 +381,28 @@ describe("TaguruIngester mechanical removal (ADR 0013, issue #1098)", () => {
     expect(outcome.ok).toBe(true);
     expect(outcome.correction_attempts).toBe(1);
     expect(outcome.removed_items).toEqual(REMOVABLE_ITEMS);
+  });
+
+  it("judges each chunk's occurrence check by its own text", async () => {
+    // Chunk 1 names "高瀬", which only chunk 2's text states, and "MongoDB",
+    // which only the source path spells: both removed, no corrective turn.
+    const chunk1 = JSON.stringify({
+      associations: [
+        { subject: "青嶺酒造", label: "創業年", object: "1907年", weight: 1.0 },
+        { subject: "青嶺酒造", label: "杜氏", object: "高瀬", weight: 1.0 },
+        { subject: "青嶺酒造", label: "保存先", object: "MongoDB", weight: 1.0 },
+      ],
+      aliases: [],
+    });
+    const outcome = await make([chunk1, CHUNK2_ANSWER], {
+      chunk_bytes: CROSS_CHUNK_BYTES,
+    }).ingestText(DOC_TEXT, { source: "docs/MongoDB.md" });
+    expect(outcome.ok).toBe(true);
+    expect(outcome.llm_calls).toBe(2);
+    expect(outcome.removed_items).toEqual([
+      'chunk 1/2 associations[1]: object "高瀬" does not appear in the segment text',
+      'chunk 1/2 associations[2]: object "MongoDB" does not appear in the segment text',
+    ]);
   });
 
   it("names the chunk of each removal across chunks", async () => {
@@ -509,21 +532,22 @@ describe("TaguruIngester mechanical removal (ADR 0013, issue #1098)", () => {
   it("labels a reused chunk's removals by its position in this run", async () => {
     // Run 1 (26 bytes) chunks the text [ab, c]; run 2 (16 bytes) chunks it
     // [a, b, c] and reuses c, written as chunk 2 of 2.
-    const text = "aaaaaaaa\n\nbbbbbbbb\n\ncccccccccccc";
-    const plain = JSON.stringify({ associations: [{ subject: "a", label: "is", object: "b" }] });
+    // Every chunk spells both names, so the occurrence check keeps them.
+    const text = "xyxyxyxy\n\nyxyxyxyx\n\nxyxyxyxyxyxy";
+    const plain = JSON.stringify({ associations: [{ subject: "x", label: "is", object: "y" }] });
     const selfAlias = JSON.stringify({
-      associations: [{ subject: "c", label: "is", object: "d" }],
-      aliases: [{ alias: "c", canonical: "c", kind: "concept" }],
+      associations: [{ subject: "x", label: "is", object: "y" }],
+      aliases: [{ alias: "x", canonical: "x", kind: "concept" }],
     });
     const store = new MemoryCheckpointStore();
     const fields = { checkpoint_store: store, checkpoint_model_id: "fake-model" };
     const first = await make([plain, selfAlias], { ...fields, chunk_bytes: 26 }).ingestText(text, {
-      source: "docs/abc.md",
+      source: "docs/xy.md",
       dry_run: true,
     });
     expect(first.removed_items).toEqual(["chunk 2/2 aliases[0]: alias equals its canonical"]);
     const second = await make([plain, plain], { ...fields, chunk_bytes: 16 }).ingestText(text, {
-      source: "docs/abc.md",
+      source: "docs/xy.md",
       dry_run: true,
     });
     expect(second.chunks_reused).toBe(1);
@@ -701,4 +725,161 @@ describe("ADR 0039 foreign ideographs (issue #1101)", () => {
     ]);
   });
 
+});
+
+// -- the occurrence check (ADR 0013 §4, ADR 0036, issue #1101) ---------------
+
+const occurs = (segment: string, name: string): boolean =>
+  nameOccurs(normalizeForOccurrence(segment), name);
+
+describe("nameOccurs (ADR 0013 §4, ADR 0036)", () => {
+  it("is whitespace- and case-blind and covers compounds", () => {
+    const segment =
+      "CI のテストランナーは cargo-nextest。プールの最大接続数は 20 だったのを 100 に引き上げた。";
+    expect(occurs(segment, "cargo-nextest")).toBe(true);
+    expect(occurs(segment, "Cargo-Nextest")).toBe(true);
+    expect(occurs(segment, "CI テストランナー")).toBe(true);
+    expect(occurs(segment, "プール最大接続数")).toBe(true);
+    expect(occurs(segment, "20→100")).toBe(true);
+    expect(occurs(segment, "100")).toBe(true);
+    expect(occurs(segment, "k6")).toBe(false);
+    expect(occurs(segment, "MongoDB")).toBe(false);
+    expect(occurs(segment, "経理部の田中")).toBe(false);
+  });
+
+  it("covers sparse-script names by whole words and stems", () => {
+    const segment =
+      "FLEXRec inserts prediction heads at multiple transformer layers. An adaptive " +
+      "continuous router dynamically selects both the number and identity of exits. " +
+      "Experiments use Rust and std tooling; the cwd is fixed.";
+    for (const name of [
+      "prediction heads",
+      "number of exits",
+      "identity of exits",
+      "prediction head insertion",
+      "std cwd",
+      "Rust",
+    ]) {
+      expect(occurs(segment, name), name).toBe(true);
+    }
+    for (const name of [
+      "existing",
+      "Ruby",
+      "a permanent position",
+      "a fixed-term role",
+      "Kubernetes cluster autoscaler",
+      "the quick brown fox jumps",
+      "MongoDB",
+    ]) {
+      expect(occurs(segment, name), name).toBe(false);
+    }
+  });
+
+  it("puts the sparse run minimums exactly at three and five letters", () => {
+    expect(occurs("ab xx cd xx ef xx gh", "ab cd ef gh")).toBe(false);
+    expect(occurs("abc xx def xx ghi", "abc def ghi")).toBe(true);
+    expect(occurs("abcd wxyz", "abcdx wxyzx")).toBe(false);
+    expect(occurs("abcde vwxyz", "abcdex vwxyzx")).toBe(true);
+    expect(occurs("std lib and the path", "std::path")).toBe(true);
+    expect(occurs("std lib and the path", "stdpath")).toBe(false);
+    expect(occurs("abc xx def", "qdef")).toBe(false);
+    expect(occurs("abc xx def", "abcq")).toBe(false);
+    expect(occurs("abcde", "ab cd ef")).toBe(false);
+    expect(occurs("prediction heads are inserted", "prediction head insertion")).toBe(true);
+    expect(occurs("abcdexq xyz", "abcde xyz")).toBe(true);
+  });
+
+  it("keeps the pair rule for sparse runs with digits or symbols", () => {
+    const segment = "was 20, now 100; use -uuu and -c on v1.2";
+    expect(occurs(segment, "20→100")).toBe(true);
+    expect(occurs(segment, "v1.2→v1.3")).toBe(true);
+    expect(occurs(segment, "-uuu -c")).toBe(true);
+  });
+
+  it("keeps the character-pair rule for mixed-script names", () => {
+    const segment = "fn main() の定義と impl ブロック。ｶﾀｶﾅ表記、한글 표기、𠮷野家の例。";
+    for (const name of ["fn定義", "implブロック", "ｶﾀｶﾅ表記", "한글표기", "𠮷野家の例"]) {
+      expect(occurs(segment, name), name).toBe(true);
+    }
+    const jamo = "\u1112\u1161\u11ab of \ua960 of \ud7b0 of";
+    expect(occurs(jamo, "\u1112\u1161\u11ab of")).toBe(true);
+    expect(occurs(jamo, "\ua960\ua960 of")).toBe(true);
+    expect(occurs(jamo, "\ud7b0\ud7b0 of")).toBe(true);
+    expect(occurs(segment, "経理部の田中")).toBe(false);
+  });
+
+  it("lowercases each code point and drops White_Space as Rust does", () => {
+    expect(normalizeForOccurrence("ΟΔΟΣ")).toBe("οδοσ");
+    expect(normalizeForOccurrence("İ")).toBe("i\u0307");
+    // U+0085 is White_Space and U+FEFF is not, the reverse of \s.
+    expect(normalizeForOccurrence("a\u3000b\u0085c\ufeffd\x1ce")).toBe("abc\ufeffd\x1ce");
+    // Expected values checked against mechanical.rs's name_occurs.
+    expect(occurs("ia xx ab", "İab")).toBe(false);
+    expect(occurs("i\u0307a xx ab", "İab")).toBe(true);
+    expect(occurs("xi\u0307ab", "İab")).toBe(true);
+  });
+
+  it("reads Rust's Alphabetic property", () => {
+    // 〇 is a letter number: dense, so the pair rule covers "of" beside it.
+    expect(occurs("〇〇 xx of", "〇〇 of")).toBe(true);
+    // A Devanagari vowel sign is a letter: a sparse word, never a pair.
+    expect(occurs("कितना", "कितकित")).toBe(false);
+  });
+});
+
+describe("mechanicalInterpret's occurrence check", () => {
+  it("removes a sparse-script object the document never uses", () => {
+    const answer = {
+      associations: [
+        {
+          subject: "会計年度任用職員",
+          label: "is not",
+          object: "a permanent position",
+          weight: -1.0,
+          paragraph: 0,
+        },
+        { subject: "会計年度任用職員", label: "任期", object: "一会計年度", weight: 1.0, paragraph: 0 },
+      ],
+      aliases: [],
+    };
+    const { output, removed, issues } = mechanicalInterpret(
+      answer,
+      RULES,
+      "[0] 会計年度任用職員の任期は一会計年度以内とする。",
+    );
+    expect(issues).toEqual([]);
+    expect(removed.map(removalText)).toEqual([
+      'associations[0]: object "a permanent position" does not appear in the segment text',
+    ]);
+    expect(output.associations.map((a) => a.object)).toEqual(["一会計年度"]);
+  });
+
+  it("names both fabricated positions in one record", () => {
+    const answer = { associations: [{ subject: "MongoDB", label: "uses", object: "Redis" }] };
+    const { removed, issues } = mechanicalInterpret(answer, RULES, "PostgreSQL 16");
+    expect(issues).toEqual([]);
+    expect(removed.map(removalText)).toEqual([
+      'associations[0]: subject "MongoDB" does not appear in the segment text, ' +
+        'object "Redis" does not appear in the segment text',
+    ]);
+  });
+
+  it("never checks labels or aliases", () => {
+    const answer = {
+      associations: [{ subject: "青嶺酒造", label: "内包する", object: "高瀬" }],
+      aliases: [{ alias: "Aomine Brewery", canonical: "青嶺酒造", kind: "concept" }],
+    };
+    const { output, removed, issues } = mechanicalInterpret(answer, RULES, "青嶺酒造には高瀬がいる。");
+    expect(issues).toEqual([]);
+    expect(removed).toEqual([]);
+    expect(output.associations).toHaveLength(1);
+    expect(output.aliases).toHaveLength(1);
+  });
+
+  it("leaves an item with a correctable issue on the corrective path", () => {
+    const answer = { associations: [{ subject: "MongoDB", label: "uses", object: "x", weight: 0 }] };
+    const { removed, issues } = mechanicalInterpret(answer, RULES, "x");
+    expect(removed).toEqual([]);
+    expect(issues).toEqual(["associations[0].weight: expected finite non-zero number, got 0"]);
+  });
 });

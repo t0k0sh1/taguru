@@ -1264,26 +1264,27 @@ def test_a_reused_chunks_removals_name_its_current_position(
     """A piece reused under a different chunking keeps the chunk_index of the
     run that wrote it; the removal is still labelled by where the chunk sits
     in THIS run. Run 1 (26 bytes) chunks the text [ab, c]; run 2 (16 bytes)
-    chunks it [a, b, c] and reuses c, written as chunk 2 of 2."""
-    text = "aaaaaaaa\n\nbbbbbbbb\n\ncccccccccccc"
-    plain = json.dumps({"associations": [{"subject": "a", "label": "is", "object": "b"}]})
+    chunks it [a, b, c] and reuses c, written as chunk 2 of 2. Every chunk
+    spells both names, so the occurrence check keeps the associations."""
+    text = "xyxyxyxy\n\nyxyxyxyx\n\nxyxyxyxyxyxy"
+    plain = json.dumps({"associations": [{"subject": "x", "label": "is", "object": "y"}]})
     self_alias = json.dumps(
         {
-            "associations": [{"subject": "c", "label": "is", "object": "d"}],
-            "aliases": [{"alias": "c", "canonical": "c", "kind": "concept"}],
+            "associations": [{"subject": "x", "label": "is", "object": "y"}],
+            "aliases": [{"alias": "x", "canonical": "x", "kind": "concept"}],
         }
     )
     store = RecordingCheckpointStore()
     first, _llm = _build_ingester(
         sync_client, async_client, [plain, self_alias], checkpoint_store=store, chunk_bytes=26
     )
-    assert first.ingest_text(text, source="docs/abc.md", dry_run=True).removed_items == [
+    assert first.ingest_text(text, source="docs/xy.md", dry_run=True).removed_items == [
         "chunk 2/2 aliases[0]: alias equals its canonical"
     ]
     second, _llm2 = _build_ingester(
         sync_client, async_client, [plain, plain], checkpoint_store=store, chunk_bytes=16
     )
-    outcome = second.ingest_text(text, source="docs/abc.md", dry_run=True)
+    outcome = second.ingest_text(text, source="docs/xy.md", dry_run=True)
     assert outcome.chunks_reused == 1
     assert outcome.removed_items == ["chunk 3/3 aliases[0]: alias equals its canonical"]
 

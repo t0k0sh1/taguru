@@ -43,6 +43,8 @@ from taguru_langchain._extract import (
     labeled_document,
     mechanical_interpret,
     merge,
+    name_occurs,
+    normalize_for_occurrence,
     parse_model_output,
     render_batch,
     schema_output_issues,
@@ -1232,8 +1234,6 @@ def test_render_batch_always_renders_exactly_one_batch_header() -> None:
 # decides which side of the line it falls on.
 _REMOVED_FIXTURES_NOT_YET_PORTED = {
     "alias_dangling_canonical.json",  # Stage 2 prune
-    "association_fabricated_object.json",  # occurrence check (ADR 0013 §4)
-    "association_fabricated_sparse_object.json",  # occurrence check (ADR 0036)
 }
 
 
@@ -1274,7 +1274,7 @@ def test_mechanical_pass_removes_each_stage_one_class_with_its_original_item() -
             {"alias": "B", "canonical": "b", "kind": "concept"},
         ],
     }
-    output, removed, issues = mechanical_interpret(answer, rules, "")
+    output, removed, issues = mechanical_interpret(answer, rules, "a b")
     assert issues == []
     assert [str(removal) for removal in removed] == [
         'associations[0]: expected an object, got string "not an object"',
@@ -1340,7 +1340,7 @@ def test_evaluate_answer_accepts_after_mechanical_removal_and_records_it() -> No
         },
         ensure_ascii=False,
     )
-    output, _repairs, removed = evaluate_answer(content, rules, "")
+    output, _repairs, removed = evaluate_answer(content, rules, "青嶺酒造の杜氏は高瀬。")
     assert [str(removal) for removal in removed] == [
         "associations[1]: object empty",
         "aliases[0]: alias equals its canonical",
@@ -1393,7 +1393,7 @@ def test_a_single_character_label_is_removed() -> None:
             {"subject": "青嶺酒造", "label": "杜氏", "object": "高瀬"},
         ]
     }
-    output, removed, issues = mechanical_interpret(answer, rules, "")
+    output, removed, issues = mechanical_interpret(answer, rules, "青嶺酒造の杜氏は高瀬。")
     assert issues == []
     assert [str(removal) for removal in removed] == [
         'associations[0]: label "の" is a single character — too generic to be a relation'
@@ -1416,7 +1416,7 @@ def test_a_redaction_placeholder_is_removed_from_associations_and_aliases() -> N
             {"alias": "Aomine", "canonical": "青嶺酒造", "kind": "concept"},
         ],
     }
-    output, removed, issues = mechanical_interpret(answer, rules, "")
+    output, removed, issues = mechanical_interpret(answer, rules, "青嶺酒造の杜氏は高瀬。")
     assert issues == []
     assert [str(removal) for removal in removed] == [
         f'associations[0]: subject "{mask}" is a redaction placeholder, '
@@ -1437,7 +1437,8 @@ def test_a_placeholder_needs_the_exact_form() -> None:
             {"subject": "<redacted email 1a2b>", "label": "連絡先", "object": "x"},
         ]
     }
-    _output, removed, issues = mechanical_interpret(answer, rules, "")
+    segment = "«redacted email 1A2B» «redacted email 1a2» <redacted email 1a2b> x"
+    _output, removed, issues = mechanical_interpret(answer, rules, segment)
     assert issues == []
     assert removed == []
 
@@ -1560,3 +1561,196 @@ def test_ideographs_outside_the_unified_block_and_kana_are_judged_as_rust_does()
         'associations[0]: subject "𠮷野家" uses 𠮷 — an ideograph outside the segment\'s script',
         'associations[1]: label "说说" uses 说 — an ideograph outside the segment\'s script',
     ]
+
+
+# -- the occurrence check (ADR 0013 §4, ADR 0036, issue #1101) -----------------
+
+
+def _occurs(segment: str, name: str) -> bool:
+    return name_occurs(normalize_for_occurrence(segment), name)
+
+
+def test_name_occurrence_is_whitespace_and_case_blind_and_covers_compounds() -> None:
+    """Port of extract.rs name_occurrence_is_whitespace_and_case_blind_and_covers_compounds."""
+    segment = (
+        "CI のテストランナーは cargo-nextest。プールの最大接続数は 20 だったのを 100 に引き上げた。"
+    )
+    assert _occurs(segment, "cargo-nextest")
+    assert _occurs(segment, "Cargo-Nextest")
+    assert _occurs(segment, "CI テストランナー")
+    assert _occurs(segment, "プール最大接続数")
+    assert _occurs(segment, "20→100")
+    assert _occurs(segment, "100")
+    assert not _occurs(segment, "k6")
+    assert not _occurs(segment, "MongoDB")
+    assert not _occurs(segment, "経理部の田中")
+
+
+def test_sparse_script_names_cover_by_whole_words_and_stems() -> None:
+    """Port of extract.rs sparse_script_names_cover_by_whole_words_and_stems."""
+    segment = (
+        "FLEXRec inserts prediction heads at multiple transformer layers. An adaptive "
+        "continuous router dynamically selects both the number and identity of exits. "
+        "Experiments use Rust and std tooling; the cwd is fixed."
+    )
+    assert _occurs(segment, "prediction heads")
+    assert _occurs(segment, "number of exits")
+    assert _occurs(segment, "identity of exits")
+    assert _occurs(segment, "prediction head insertion")
+    assert _occurs(segment, "std cwd")
+    assert not _occurs(segment, "existing")
+    assert _occurs(segment, "Rust")
+    assert not _occurs(segment, "Ruby")
+    assert not _occurs(segment, "a permanent position")
+    assert not _occurs(segment, "a fixed-term role")
+    assert not _occurs(segment, "Kubernetes cluster autoscaler")
+    assert not _occurs(segment, "the quick brown fox jumps")
+    assert not _occurs(segment, "MongoDB")
+
+
+def test_sparse_script_run_minimums_sit_exactly_at_three_and_five_letters() -> None:
+    """Port of extract.rs sparse_script_run_minimums_sit_exactly_at_three_and_five_letters."""
+    assert not _occurs("ab xx cd xx ef xx gh", "ab cd ef gh")
+    assert _occurs("abc xx def xx ghi", "abc def ghi")
+    assert not _occurs("abcd wxyz", "abcdx wxyzx")
+    assert _occurs("abcde vwxyz", "abcdex vwxyzx")
+    assert _occurs("std lib and the path", "std::path")
+    assert not _occurs("std lib and the path", "stdpath")
+    assert not _occurs("abc xx def", "qdef")
+    assert not _occurs("abc xx def", "abcq")
+    assert not _occurs("abcde", "ab cd ef")
+    assert _occurs("prediction heads are inserted", "prediction head insertion")
+    assert _occurs("abcdexq xyz", "abcde xyz")
+
+
+def test_sparse_script_runs_with_digits_or_symbols_keep_the_pair_rule() -> None:
+    """Port of extract.rs sparse_script_runs_with_digits_or_symbols_keep_the_pair_rule."""
+    segment = "was 20, now 100; use -uuu and -c on v1.2"
+    assert _occurs(segment, "20→100")
+    assert _occurs(segment, "v1.2→v1.3")
+    assert _occurs(segment, "-uuu -c")
+
+
+def test_mixed_script_names_keep_the_character_pair_rule() -> None:
+    """Port of extract.rs mixed_script_names_keep_the_character_pair_rule."""
+    segment = "fn main() の定義と impl ブロック。ｶﾀｶﾅ表記、한글 표기、𠮷野家の例。"
+    assert _occurs(segment, "fn定義")
+    assert _occurs(segment, "implブロック")
+    assert _occurs(segment, "ｶﾀｶﾅ表記")
+    assert _occurs(segment, "한글표기")
+    assert _occurs(segment, "𠮷野家の例")
+    jamo = "한 of ꥠ of ힰ of"
+    assert _occurs(jamo, "한 of")
+    assert _occurs(jamo, "ꥠꥠ of")
+    assert _occurs(jamo, "ힰힰ of")
+    assert not _occurs(segment, "経理部の田中")
+
+
+def test_occurrence_lowercases_and_drops_whitespace_as_rust_does() -> None:
+    """Rust's char-by-char lowercasing and White_Space, not Python's string
+    forms: a capital sigma is σ wherever it stands, İ expands to two code
+    points (so a three-letter name with it is past the verbatim limit), and
+    U+001C-001F are content, not whitespace."""
+    assert normalize_for_occurrence("ΟΔΟΣ") == "οδοσ"
+    assert normalize_for_occurrence("İ") == "i̇"
+    assert normalize_for_occurrence("a　b\u0085c\x1cd") == "abc\x1cd"
+    # İ is judged as its two-code-point lowercase: a segment with a plain
+    # "i" does not cover it, one with the dotted form does. (Expected values
+    # checked against mechanical.rs's name_occurs.)
+    assert not _occurs("ia xx ab", "İab")
+    assert _occurs("i\u0307a xx ab", "İab")
+    assert _occurs("xi\u0307ab", "İab")
+
+
+def test_occurrence_reads_rusts_alphabetic_property() -> None:
+    """Rust's is_alphabetic, not str.isalpha: 〇 is a letter number (dense, so
+    the pair rule), a Devanagari vowel sign is a letter (sparse, so whole
+    words), and the general-category-N digits are alphanumeric word chars."""
+    from taguru_langchain._extract import _is_alphabetic, _is_alphanumeric
+
+    assert _is_alphabetic("〇") and not "〇".isalpha()
+    assert _is_alphabetic("ि") and not "ि".isalpha()
+    assert not _is_alphabetic("1") and _is_alphanumeric("1")
+    assert _is_alphanumeric("Ⅻ") and _is_alphanumeric("½")
+    assert not _is_alphabetic("。") and not _is_alphanumeric("。")
+    assert _is_alphabetic("𠮷") and not _is_alphabetic("\U000e0001")
+    assert _occurs("〇〇 xx of", "〇〇 of")
+    assert not _occurs("कितना", "कितकित")
+
+
+def test_the_alphabetic_table_is_well_formed() -> None:
+    """Sorted, disjoint, inclusive ranges — what the bisect lookup assumes."""
+    from taguru_langchain._alphabetic import ALPHABETIC_RANGES
+
+    previous_end = -2
+    for start, end in ALPHABETIC_RANGES:
+        assert previous_end + 1 < start <= end <= 0x10FFFF
+        previous_end = end
+
+
+def test_mechanical_pass_removes_a_sparse_script_object_the_document_never_uses() -> None:
+    """Port of the extract.rs test of the same name."""
+    rules = ItemRules(paragraph_count=1, questions_requested=False)
+    answer = {
+        "associations": [
+            {
+                "subject": "会計年度任用職員",
+                "label": "is not",
+                "object": "a permanent position",
+                "weight": -1.0,
+                "paragraph": 0,
+            },
+            {
+                "subject": "会計年度任用職員",
+                "label": "任期",
+                "object": "一会計年度",
+                "weight": 1.0,
+                "paragraph": 0,
+            },
+        ],
+        "aliases": [],
+    }
+    segment = "[0] 会計年度任用職員の任期は一会計年度以内とする。"
+    output, removed, issues = mechanical_interpret(answer, rules, segment)
+    assert issues == []
+    assert [str(removal) for removal in removed] == [
+        'associations[0]: object "a permanent position" does not appear in the segment text'
+    ]
+    assert [a.object for a in output.associations] == ["一会計年度"]
+
+
+def test_mechanical_pass_names_both_fabricated_positions_in_one_record() -> None:
+    rules = ItemRules(paragraph_count=1, questions_requested=False)
+    answer = {"associations": [{"subject": "MongoDB", "label": "uses", "object": "Redis"}]}
+    _output, removed, issues = mechanical_interpret(answer, rules, "PostgreSQL 16")
+    assert issues == []
+    assert [str(removal) for removal in removed] == [
+        'associations[0]: subject "MongoDB" does not appear in the segment text, '
+        'object "Redis" does not appear in the segment text'
+    ]
+
+
+def test_mechanical_pass_never_occurrence_checks_labels_or_aliases() -> None:
+    """Port of extract.rs mechanical_pass_never_occurrence_checks_labels: the
+    label is the model's vocabulary, and an alias exists to record a spelling
+    — neither has to appear in the segment."""
+    rules = ItemRules(paragraph_count=1, questions_requested=False)
+    answer = {
+        "associations": [{"subject": "青嶺酒造", "label": "内包する", "object": "高瀬"}],
+        "aliases": [{"alias": "Aomine Brewery", "canonical": "青嶺酒造", "kind": "concept"}],
+    }
+    output, removed, issues = mechanical_interpret(answer, rules, "青嶺酒造には高瀬がいる。")
+    assert issues == []
+    assert removed == []
+    assert len(output.associations) == 1
+    assert len(output.aliases) == 1
+
+
+def test_an_item_with_a_correctable_issue_is_not_occurrence_checked() -> None:
+    """A fabricated name on an item that still needs a corrective turn stays
+    on the corrective path, as every removal rule does."""
+    rules = ItemRules(paragraph_count=1, questions_requested=False)
+    answer = {"associations": [{"subject": "MongoDB", "label": "uses", "object": "x", "weight": 0}]}
+    _output, removed, issues = mechanical_interpret(answer, rules, "x")
+    assert removed == []
+    assert issues == ["associations[0].weight: expected finite non-zero number, got 0"]
