@@ -30,8 +30,16 @@ Entries that change an on-disk format or a response shape say so.
   reused checkpoint chunk skips these checks, so SDK checkpoints now
   record the rule set they were accepted under. A checkpoint from an
   earlier rule set, including every checkpoint written before this change,
-  is re-extracted instead of reused. The CLI's remaining rules (the
-  occurrence check and the per-segment alias prunes) are not ported yet.
+  is re-extracted instead of reused. The occurrence check followed too
+  (ADR 0013 §4, ADR 0036): an association whose subject or object the
+  chunk's text never states is removed. A fake chat model in your own
+  tests now has to answer with names its test document contains, or
+  those associations are removed. Both SDKs read Rust's
+  `char::is_alphabetic`, `char::is_alphanumeric` and `char::to_lowercase`
+  from tables generated from the toolchain, because the runtime's own
+  versions follow Python's or Node's Unicode version. A Rust test
+  regenerates the tables and checks them. The CLI's remaining rules (the
+  per-segment alias prunes) are not ported yet.
 
 ### Fixed
 

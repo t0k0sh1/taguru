@@ -72,7 +72,7 @@ FAKE_EXTRACTIONS = {
     "tanaka2024/2": {
         "associations": [
             {
-                "subject": "tanaka2024 experiment",
+                "subject": "two fermentation conditions",
                 "label": "yeast strain used",
                 "object": "Kyokai No. 901",
                 "weight": 1.0,
@@ -86,7 +86,7 @@ FAKE_EXTRACTIONS = {
             {
                 "subject": "low-temperature long fermentation",
                 "label": "effect on isoamyl acetate",
-                "object": "about 1.8x higher",
+                "object": "approximately 1.8 times higher",
                 "weight": 1.0,
                 "paragraph": 0,
             },
@@ -115,7 +115,7 @@ FAKE_EXTRACTIONS = {
     "sato2023/2": {
         "associations": [
             {
-                "subject": "sato2023 strain comparison",
+                "subject": "yellow koji mold",
                 "label": "strain count",
                 "object": "three",
                 "weight": 1.0,

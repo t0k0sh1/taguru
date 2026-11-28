@@ -32,7 +32,7 @@ export const MODEL_ANSWER = JSON.stringify({
 // instead (issue #1098).
 const INVALID_ASSOCIATION = { subject: "青嶺酒造", label: "杜氏", object: "高瀬", weight: 0 };
 
-export const DOC_TEXT = "青嶺酒造は1907年創業。\n\n杜氏は高瀬である。";
+export const DOC_TEXT = "青嶺酒造は1907年創業。\n\n青嶺酒造の杜氏は高瀬。";
 
 // chunk_bytes: 40 splits DOC_TEXT into exactly its two paragraphs (one chunk
 // each) — the minimum needed to exercise cross-chunk alias validation (issue

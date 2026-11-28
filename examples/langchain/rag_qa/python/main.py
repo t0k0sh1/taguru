@@ -79,7 +79,7 @@ FAKE_EXTRACTIONS = {
     },
     "docs/aomine/visits.md": {
         "associations": [
-            {"subject": "蔵見学", "label": "予約", "object": "必要", "weight": 1.0, "paragraph": 0},
+            {"subject": "蔵見学", "label": "予約", "object": "要予約", "weight": 1.0, "paragraph": 0},
             {"subject": "蔵見学", "label": "所要時間", "object": "60分", "weight": 1.0, "paragraph": 0},
             {"subject": "蔵見学", "label": "定休日", "object": "水曜日", "weight": 1.0, "paragraph": 1},
             {"subject": "試飲", "label": "含まれる", "object": "見学コース", "weight": 1.0, "paragraph": 1},

@@ -83,6 +83,11 @@ jobs:
           tool: cargo-nextest@0.9.143
       - name: Test at the MSRV
         run: cargo nextest run --locked
+        env:
+          # The SDKs' Unicode tables (src/extract/sdk_unicode_tables.rs)
+          # are generated on stable; an older toolchain's Unicode cannot
+          # judge them, so only this job skips that comparison.
+          TAGURU_SDK_TABLES_ALLOW_OLDER_UNICODE: "1"
 
   # Independent of `check`: no Rust toolchain needed, and a newly
   # published CVE turning this red on an unrelated PR is a different

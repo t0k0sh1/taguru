@@ -23,6 +23,7 @@
 import type { LocatorSpec, SchemaDocument, SectionSpec, TypeDef } from "taguru";
 
 import { JIS_X0208_IDEOGRAPHS } from "./jis-x0208.js";
+import { ALPHABETIC_RANGES, ALPHANUMERIC_RANGES, LOWERCASE } from "./unicode-tables.js";
 
 // Kept equal to src/extract.rs's PROMPT_VERSION. 3 (ADR 0009 §11.1):
 // systemPrompt() gained the schema block. 4 (#852): the discipline gained
@@ -1312,19 +1313,20 @@ export function interpretModelOutput(
  * under the older rules is re-extracted instead of reused unjudged. Kept
  * equal to Python's MECHANICAL_RULES_VERSION. 1: the item-local rules
  * (#1098). 2: single-character labels and redaction placeholders. 3:
- * ADR 0039's foreign ideographs (#1101).
+ * ADR 0039's foreign ideographs (#1101). 4: the occurrence check (ADR 0013
+ * §4, ADR 0036).
  */
-export const MECHANICAL_RULES_VERSION = 3;
+export const MECHANICAL_RULES_VERSION = 4;
 
 // -- mechanical removal before corrective turns (ADR 0013, mirrors Python's ---
 // -- mechanical_interpret / src/extract/mechanical.rs's Stage 1) --------------
 //
 // Ported so far (issues #1098, #1101): a non-object element, a required field
 // missing/null/empty, an alias whose spelling equals its canonical, a
-// single-character label, and a redaction placeholder in a subject, object,
-// or alias spelling, and ADR 0039's foreign ideographs. mechanical.rs's
-// occurrence check and its Stage 2 prunes are not ported yet (#1101); until
-// they are, those items keep this module's corrective path.
+// single-character label, a redaction placeholder in a subject, object, or
+// alias spelling, ADR 0039's foreign ideographs, and the occurrence check
+// (ADR 0013 §4, ADR 0036). mechanical.rs's Stage 2 prunes are not ported yet
+// (#1101); until they are, those items keep this module's corrective path.
 
 // ADR 0038's placeholder form, as src/sensitive.rs matches it. Every class is
 // ASCII, so the pattern means the same in JavaScript as in Rust's regex.
@@ -1449,19 +1451,208 @@ function inJisX0208(code: number): boolean {
 /**
  * ADR 0039 §3.1–3.2: the ideographs of `name` outside JIS X 0208 that the
  * segment never uses, in first-appearance order, each once — iterated by
- * code point, so an Extension B ideograph is one character. Containment is
- * by character; Rust's normalized haystack leaves ideographs untouched, so
- * the raw segment answers the same.
+ * code point, so an Extension B ideograph is one character. `haystack` is
+ * the segment's normalizeForOccurrence form, as in Rust; containment is by
+ * character.
  */
-function foreignIdeographs(name: string, segment: string): string[] {
+function foreignIdeographs(name: string, haystack: string): string[] {
   const found: string[] = [];
   for (const char of name) {
     const code = char.codePointAt(0)!;
-    if (isIdeograph(code) && !inJisX0208(code) && !segment.includes(char) && !found.includes(char)) {
+    if (isIdeograph(code) && !inJisX0208(code) && !haystack.includes(char) && !found.includes(char)) {
       found.push(char);
     }
   }
   return found;
+}
+
+// The occurrence check reads Rust's own character data (unicode-tables.ts,
+// generated from the toolchain) rather than this runtime's: `\p{Alphabetic}`
+// and toLowerCase follow Node's ICU, whose Unicode version is not Rust's.
+// White_Space has not changed since Unicode 6.3, so the runtime's serves.
+const WHITE_SPACE = /^\p{White_Space}$/u;
+const LOWER = new Map(LOWERCASE);
+
+/** Whether `char`'s code point falls in one of `ranges`' start, end pairs. */
+function inRanges(ranges: readonly number[], char: string): boolean {
+  const code = char.codePointAt(0)!;
+  let low = 0;
+  let high = ranges.length / 2;
+  while (low < high) {
+    const mid = (low + high) >> 1;
+    if (ranges[mid * 2 + 1]! < code) {
+      low = mid + 1;
+    } else {
+      high = mid;
+    }
+  }
+  return low < ranges.length / 2 && ranges[low * 2]! <= code;
+}
+
+/** Rust's `char::is_alphabetic`. */
+function isAlphabetic(char: string): boolean {
+  return inRanges(ALPHABETIC_RANGES, char);
+}
+
+/** Rust's `char::is_alphanumeric`: Alphabetic, or general category N. */
+function isAlphanumeric(char: string): boolean {
+  return inRanges(ALPHANUMERIC_RANGES, char);
+}
+
+/** Rust's `char::to_lowercase` for one code point: lowercased alone, so `Σ`
+ * is `σ` wherever it stands, and `İ` expands to two code points. */
+function lowercase(char: string): string {
+  return LOWER.get(char.codePointAt(0)!) ?? char;
+}
+
+/** The occurrence check's normal form, as mechanical.rs's: every Unicode
+ * whitespace character dropped, every code point lowercased on its own. */
+export function normalizeForOccurrence(text: string): string {
+  let out = "";
+  for (const char of text) {
+    if (!WHITE_SPACE.test(char)) {
+      out += lowercase(char);
+    }
+  }
+  return out;
+}
+
+// mechanical.rs's occurrence constants (ADR 0013, ADR 0036): a covering run
+// needs two characters; a name of three or fewer must appear verbatim; 3/4
+// of the name must be covered; in a sparse-script name a run of letters
+// counts only as a whole word of three or more letters or a stem of five or
+// more.
+const OCCURRENCE_MIN_RUN = 2;
+const OCCURRENCE_VERBATIM_MAX = 3;
+const OCCURRENCE_COVERAGE_NUM = 3;
+const OCCURRENCE_COVERAGE_DEN = 4;
+const SPARSE_WORD_MIN_RUN = 3;
+const SPARSE_STEM_MIN_RUN = 5;
+
+/** One code point of a name as the cover walks it: lowercased, with whether
+ * it opened or closed a word of the ORIGINAL name. */
+interface Glyph {
+  char: string;
+  wordStart: boolean;
+  wordEnd: boolean;
+}
+
+/** normalizeForOccurrence with word boundaries kept. A boundary is the
+ * name's edge or a neighboring non-alphanumeric code point, read before
+ * whitespace is dropped; a lowercasing that expands keeps the flags on its
+ * outermost code points. */
+function occurrenceGlyphs(name: string): Glyph[] {
+  const original = [...name];
+  const glyphs: Glyph[] = [];
+  original.forEach((char, index) => {
+    if (WHITE_SPACE.test(char)) {
+      return;
+    }
+    const wordStart = index === 0 || !isAlphanumeric(original[index - 1]!);
+    const wordEnd = index === original.length - 1 || !isAlphanumeric(original[index + 1]!);
+    const lowered = [...lowercase(char)];
+    lowered.forEach((low, offset) => {
+      glyphs.push({
+        char: low,
+        wordStart: wordStart && offset === 0,
+        wordEnd: wordEnd && offset === lowered.length - 1,
+      });
+    });
+  });
+  return glyphs;
+}
+
+/** A code point of a script where one character is a morpheme — the ranges
+ * mechanical.rs's `is_dense_script` names, alphabetic only. */
+function isDenseScript(char: string): boolean {
+  const code = char.codePointAt(0)!;
+  return (
+    isAlphabetic(char) &&
+    ((code >= 0x1100 && code <= 0x11ff) ||
+      (code >= 0x2e80 && code <= 0x9fff) ||
+      (code >= 0xa960 && code <= 0xa97f) ||
+      (code >= 0xac00 && code <= 0xd7ff) ||
+      (code >= 0xf900 && code <= 0xfaff) ||
+      (code >= 0xff66 && code <= 0xff9f) ||
+      (code >= 0x20000 && code <= 0x3347f))
+  );
+}
+
+/** ADR 0036 §3.2: a run of letters stops after the first word end of the
+ * name inside it; a run holding a digit or symbol is left whole. */
+function clipAtWordEnd(run: readonly Glyph[]): number {
+  if (run.some((glyph) => !isAlphabetic(glyph.char))) {
+    return run.length;
+  }
+  const end = run.findIndex((glyph) => glyph.wordEnd);
+  return end === -1 ? run.length : end + 1;
+}
+
+/** Whether a sparse-script run covers (ADR 0036): one holding a digit or
+ * symbol always; a run of letters as a whole word of three or more letters
+ * or a stem of five or more. */
+function sparseRunCounts(run: readonly Glyph[]): boolean {
+  if (run.some((glyph) => !isAlphabetic(glyph.char))) {
+    return true;
+  }
+  return (
+    run.length >= SPARSE_STEM_MIN_RUN ||
+    (run.length >= SPARSE_WORD_MIN_RUN && run[0]!.wordStart && run[run.length - 1]!.wordEnd)
+  );
+}
+
+/**
+ * Whether a subject/object name plausibly appears in the segment
+ * (`haystack` is its normalizeForOccurrence form): verbatim, or for a name
+ * longer than three code points, greedy coverage by segment substrings.
+ * Mirrors mechanical.rs's `name_occurs`.
+ */
+export function nameOccurs(haystack: string, name: string): boolean {
+  const glyphs = occurrenceGlyphs(name);
+  const text = (from: number, to: number): string =>
+    glyphs
+      .slice(from, to)
+      .map((glyph) => glyph.char)
+      .join("");
+  const needle = text(0, glyphs.length);
+  if (needle === "") {
+    return true; // emptiness is fieldAbsence's finding, not this one's
+  }
+  if (haystack.includes(needle)) {
+    return true;
+  }
+  if (glyphs.length <= OCCURRENCE_VERBATIM_MAX) {
+    return false;
+  }
+  const sparseScript = !glyphs.some((glyph) => isDenseScript(glyph.char));
+  let covered = 0;
+  let start = 0;
+  while (start < glyphs.length) {
+    // Containment is monotone in run length, so the longest run the segment
+    // contains binary-searches.
+    let low = 0;
+    let high = glyphs.length - start;
+    while (low < high) {
+      const mid = Math.ceil((low + high) / 2);
+      if (haystack.includes(text(start, start + mid))) {
+        low = mid;
+      } else {
+        high = mid - 1;
+      }
+    }
+    let run = glyphs.slice(start, start + low);
+    if (sparseScript) {
+      low = clipAtWordEnd(run);
+      run = run.slice(0, low);
+    }
+    if (low >= OCCURRENCE_MIN_RUN && (!sparseScript || sparseRunCounts(run))) {
+      covered += low;
+      start += low;
+    } else {
+      start += 1;
+    }
+  }
+  return covered * OCCURRENCE_COVERAGE_DEN >= glyphs.length * OCCURRENCE_COVERAGE_NUM;
 }
 
 /** mechanical.rs's `foreign_script_reason`: every offending field of the
@@ -1507,7 +1698,7 @@ function absentFields(obj: Record<string, unknown>, keys: readonly string[]): st
 function associationMechanically(
   index: number,
   item: unknown,
-  segment: string,
+  haystack: string,
   issues: string[],
   removed: Removal[],
 ): ModelAssociation | null {
@@ -1567,7 +1758,7 @@ function associationMechanically(
     ["subject", subject],
     ["object", object],
   ] as const) {
-    const chars = foreignIdeographs(name, segment);
+    const chars = foreignIdeographs(name, haystack);
     if (chars.length > 0) {
       foreign.push([field, name, chars]);
     }
@@ -1576,13 +1767,30 @@ function associationMechanically(
     removed.push({ path, reason: foreignScriptReason(foreign), item });
     return null;
   }
+  // ADR 0013 §4: a subject or object the segment never states is a
+  // fabrication a corrective turn cannot un-invent. Both positions are
+  // checked before anything is recorded, so one record names both. The label
+  // is never checked — it is the model's vocabulary, not a name.
+  const fabricated: string[] = [];
+  for (const [field, name] of [
+    ["subject", subject],
+    ["object", object],
+  ] as const) {
+    if (!nameOccurs(haystack, name)) {
+      fabricated.push(`${field} ${quoteForIssue(name)} does not appear in the segment text`);
+    }
+  }
+  if (fabricated.length > 0) {
+    removed.push({ path, reason: fabricated.join(", "), item });
+    return null;
+  }
   return parsed;
 }
 
 function aliasMechanically(
   index: number,
   item: unknown,
-  segment: string,
+  haystack: string,
   issues: string[],
   removed: Removal[],
 ): ModelAlias | null {
@@ -1625,7 +1833,7 @@ function aliasMechanically(
   // repertoire records a form the segment never uses. The canonical is
   // judged where it is asserted — the association it must match.
   if (typeof spelling === "string") {
-    const chars = foreignIdeographs(spelling, segment);
+    const chars = foreignIdeographs(spelling, haystack);
     if (chars.length > 0) {
       removed.push({ path, reason: foreignScriptReason([["alias", spelling, chars]]), item });
       return null;
@@ -1648,6 +1856,7 @@ export function mechanicalInterpret(
   rules: ItemRules,
   segment: string,
 ): { output: ModelOutput; removed: Removal[]; issues: string[] } {
+  const haystack = normalizeForOccurrence(segment);
   const issues: string[] = [];
   const removed: Removal[] = [];
   const obj = isPlainObject(value) ? value : {};
@@ -1656,7 +1865,7 @@ export function mechanicalInterpret(
   const rawAssociations = getPresent(obj, "associations");
   if (Array.isArray(rawAssociations)) {
     rawAssociations.forEach((item, index) => {
-      const parsed = associationMechanically(index, item, segment, issues, removed);
+      const parsed = associationMechanically(index, item, haystack, issues, removed);
       if (parsed !== null) {
         associations.push(parsed);
       }
@@ -1669,7 +1878,7 @@ export function mechanicalInterpret(
   const rawAliases = getPresent(obj, "aliases");
   if (Array.isArray(rawAliases)) {
     rawAliases.forEach((item, index) => {
-      const parsed = aliasMechanically(index, item, segment, issues, removed);
+      const parsed = aliasMechanically(index, item, haystack, issues, removed);
       if (parsed !== null) {
         aliases.push(parsed);
       }

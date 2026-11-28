@@ -444,6 +444,11 @@ without a corrective turn, as `taguru extract` removes them (ADR 0013):
 - a label, subject, object or alias spelling written with an ideograph
   outside JIS X 0208 that the text itself never uses (`适用法律` for text
   that says `適用法律`, ADR 0039): a second spelling of one term
+- an association whose subject or object the chunk's text never states
+  (ADR 0013 §4, ADR 0036): a fabrication a correction cannot un-invent.
+  Spacing and letter case do not matter, and a name built from the text's
+  own words still counts (`プール最大接続数` from `プールの最大接続数`). The
+  source path is not part of the text. Labels and aliases are not checked
 
 Each removal is listed in `IngestOutcome.removed_items` and in the chunk's `chunk_completed`
 event, worded as `taguru extract` reports it (`aliases[0]: alias equals its

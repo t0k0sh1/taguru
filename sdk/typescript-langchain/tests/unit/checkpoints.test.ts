@@ -27,7 +27,7 @@ import {
 // well inside CROSS_CHUNK_BYTES's 40-byte cap for either paragraph, so it
 // stays a clean 2-chunk document, but its content hash (and therefore its
 // checkpoint fingerprint) differs.
-const CHANGED_TEXT = "青嶺酒造は1907年創業。\n\n杜氏は高瀬xである。";
+const CHANGED_TEXT = "青嶺酒造は1907年創業。\n\n青嶺酒造の杜氏は高瀬x。";
 
 /** In-memory CheckpointStore recording every call in order, seedable with a
  * prior run's bytes — the double every checkpoint/resume test below is

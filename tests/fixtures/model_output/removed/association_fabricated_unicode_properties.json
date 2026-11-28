@@ -1,0 +1,38 @@
+{
+  "rules": {
+    "paragraph_count": 1,
+    "questions_cap": 0
+  },
+  "segment": "[0] 〇〇 xx of. οδοσ. कितना. テストランナー。",
+  "answer": {
+    "associations": [
+      {
+        "subject": "〇〇 of",
+        "label": "names",
+        "object": "テストランナー",
+        "weight": 1.0,
+        "paragraph": 0
+      },
+      {
+        "subject": "ΟΔΟΣ",
+        "label": "names",
+        "object": "テスト　ランナー",
+        "weight": 1.0,
+        "paragraph": 0
+      },
+      {
+        "subject": "कितकित",
+        "label": "names",
+        "object": "テストランナー",
+        "weight": 1.0,
+        "paragraph": 0
+      }
+    ],
+    "aliases": []
+  },
+  "removed": [
+    "associations[2]: subject \"कितकित\" does not appear in the segment text"
+  ],
+  "surviving_associations": 2,
+  "surviving_aliases": 0
+}
