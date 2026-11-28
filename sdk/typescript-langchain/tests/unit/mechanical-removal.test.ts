@@ -8,6 +8,8 @@
 import { readdirSync, readFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
+import { mkdtempSync } from "node:fs";
+import { tmpdir } from "node:os";
 
 import { BaseChatModel } from "@langchain/core/language_models/chat_models";
 import { AIMessage, AIMessageChunk, type BaseMessage } from "@langchain/core/messages";
@@ -17,6 +19,7 @@ import { describe, expect, it } from "vitest";
 
 import {
   DocumentCheckpoints,
+  FilesystemCheckpointStore,
   type CheckpointFingerprint,
   type CheckpointStore,
 } from "../../src/checkpoints.js";
@@ -1082,5 +1085,99 @@ describe("TaguruIngester Stage 2 prunes", () => {
       'chunk 2/2 aliases[2]: canonical "存在しない" names nothing the associations contain',
     ]);
     expect(server.imported).toHaveLength(1);
+  });
+
+  it("prunes chunks that share one checkpoint piece independently", async () => {
+    // A long paragraph of repeated text splits into identical pieces, and
+    // identical pieces reuse one checkpoint piece. Chunk 3's correction
+    // makes "cd" an association name, so both reused chunks' "cd" alias is
+    // removed and nothing else: on a shared output the second removal would
+    // take "Aomine", and a shared removals list would list every removal
+    // under both chunks.
+    const text = "ab。".repeat(16) + "\n\ncd ab。";
+    const repeated = JSON.stringify({
+      associations: [{ subject: "ab", label: "is", object: "ab。ab", weight: 1.0 }],
+      aliases: [
+        { alias: "cd", canonical: "ab", kind: "concept" },
+        { alias: "Aomine", canonical: "ab", kind: "concept" },
+      ],
+    });
+    const third = JSON.stringify({
+      associations: [],
+      aliases: [{ alias: "ab", canonical: "ab。ab", kind: "concept" }],
+    });
+    const thirdCorrected = JSON.stringify({
+      associations: [{ subject: "cd", label: "is", object: "ab", weight: 1.0 }],
+    });
+    const store = new FilesystemCheckpointStore(mkdtempSync(join(tmpdir(), "taguru-shared-")));
+    const server = new FakeServer();
+    const build = (responses: string[]) =>
+      new TaguruIngester({
+        context: "sake",
+        llm: new FakeListChatModel({ responses }),
+        client: server.client(),
+        checkpoint_store: store,
+        checkpoint_model_id: "fake-model",
+        chunk_bytes: 44,
+      });
+    // Run 1 checkpoints the repeated piece (chunk 2 already reuses it), then
+    // fails on chunk 3.
+    await expect(
+      build([repeated, "not json", "not json"]).ingestText(text, { source: "docs/repeated.md" }),
+    ).rejects.toThrow();
+    // Run 2 reuses that one piece for chunks 1 and 2.
+    const outcome = await build([third, thirdCorrected]).ingestText(text, {
+      source: "docs/repeated.md",
+    });
+    expect(outcome.ok).toBe(true);
+    expect(outcome.chunks_reused).toBe(2);
+    expect(outcome.removed_items).toEqual([
+      "chunk 1/3 aliases[0].alias: names something the associations already contain — " +
+        "still so after the corrective turn; removed",
+      "chunk 2/3 aliases[0].alias: names something the associations already contain — " +
+        "still so after the corrective turn; removed",
+    ]);
+    expect(server.imported[0]).toContain('"alias":"Aomine"');
+  });
+
+  it("names a reused chunk's Stage 2 failure by its position in this run", async () => {
+    // A reused piece carries the chunk_index of the run that wrote it. Run 1
+    // (26 bytes) chunks the text [ab, c]; run 2 (16 bytes) chunks it
+    // [a, b, c] and reuses c, written as chunk 2 of 2. Its standing schema
+    // violation must fail the segment as chunk 3/3, where it sits now.
+    const server = new FakeServer();
+    server.schemaDocument = {
+      type: "schema",
+      version: "2026-11-13",
+      mode: "warn",
+      closed_labels: false,
+      types: { xy: { is_a: [] }, yx: { is_a: [] } },
+      relations: { is: { domain: ["xy"], range: ["yx"] } },
+    };
+    const text = "xyxyxyxy\n\nyxyxyxyx\n\nxyxyxyxyxyxy";
+    const plain = JSON.stringify({ associations: [{ subject: "x", label: "near", object: "y" }] });
+    const violation = JSON.stringify({
+      associations: [
+        { subject: "x", label: "schema:type", object: "yx" },
+        { subject: "y", label: "schema:type", object: "yx" },
+        { subject: "x", label: "is", object: "y" },
+      ],
+    });
+    const store = new FilesystemCheckpointStore(mkdtempSync(join(tmpdir(), "taguru-position-")));
+    const build = (responses: string[], chunkBytes: number) =>
+      new TaguruIngester({
+        context: "sake",
+        llm: new FakeListChatModel({ responses }),
+        client: server.client(),
+        checkpoint_store: store,
+        checkpoint_model_id: "fake-model",
+        chunk_bytes: chunkBytes,
+      });
+    await expect(
+      build([plain, violation, violation], 26).ingestText(text, { source: "docs/xy.md" }),
+    ).rejects.toThrow(/chunk 2\/2: still has 1 cross-chunk/);
+    await expect(
+      build([plain, plain, violation], 16).ingestText(text, { source: "docs/xy.md" }),
+    ).rejects.toThrow(/chunk 3\/3: still has 1 cross-chunk/);
   });
 });

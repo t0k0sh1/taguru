@@ -599,10 +599,11 @@ function finishStageTwo(
     }
     const { pruned, failure } = pruneUncorrectedAliases(outputs, removals, remaining);
     if (failure !== null) {
+      // Its position in this run, as every Stage 2 label: a reused piece
+      // carries the chunkIndex of the run that wrote it.
       const [recordIndex, issues] = failure;
-      const chunkIndex = records[recordIndex]!.chunkIndex;
       throw new Error(
-        `chunk ${chunkIndex + 1}/${chunkTotal}: still has ${issues.length} cross-chunk ` +
+        `chunk ${recordIndex + 1}/${chunkTotal}: still has ${issues.length} cross-chunk ` +
           `issue(s) after correction: ${issues.join("; ")}`,
       );
     }
@@ -814,7 +815,9 @@ export class TaguruIngester {
       schema,
     )) {
       const chunkRecord = records[recordIndex]!;
-      const label = `chunk ${chunkRecord.chunkIndex + 1}/${chunkTotal}`;
+      // Named by where the chunk sits in THIS run: a reused piece carries the
+      // chunkIndex of the run that wrote it, under that chunking.
+      const label = `chunk ${recordIndex + 1}/${chunkTotal}`;
       const messages: BaseMessage[] = [
         new SystemMessage(system),
         new HumanMessage(chunkRecord.user),
@@ -834,7 +837,7 @@ export class TaguruIngester {
       this.emit({
         kind: "attempt_started",
         source: outcome.source,
-        chunk_index: chunkRecord.chunkIndex,
+        chunk_index: recordIndex,
         attempt: 1,
         max_attempts: 1,
         stage: "cross_chunk",
@@ -859,7 +862,7 @@ export class TaguruIngester {
       this.emit({
         kind: "attempt_failed",
         source: outcome.source,
-        chunk_index: chunkRecord.chunkIndex,
+        chunk_index: recordIndex,
         attempt: 1,
         max_attempts: 1,
         parse_error: message,
@@ -1443,12 +1446,15 @@ export class TaguruIngester {
     if (cached === null) {
       return null;
     }
+    // Copies, not the piece's own objects: Stage 2 rewrites a record's output
+    // and appends to its removals, and a long paragraph of repeated text
+    // splits into identical pieces that look up one piece.
     return {
-      output: cached.output,
+      output: structuredClone(cached.output),
       chunkIndex: cached.chunk_index,
       user: cached.user,
       answer: cached.answer,
-      removed: cached.removed,
+      removed: [...cached.removed],
       segment: piece,
     };
   }

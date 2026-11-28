@@ -428,10 +428,11 @@ def _finish_stage_two(
             break
         pruned, failure = prune_uncorrected_aliases(outputs, removals, remaining)
         if failure is not None:
+            # Its position in this run, as every Stage 2 label: a reused
+            # piece carries the chunk_index of the run that wrote it.
             record_index, issues = failure
-            chunk_index = records[record_index].chunk_index
             raise ValueError(
-                f"chunk {chunk_index + 1}/{chunk_total}: still has {len(issues)} cross-chunk "
+                f"chunk {record_index + 1}/{chunk_total}: still has {len(issues)} cross-chunk "
                 f"issue(s) after correction: {'; '.join(issues)}"
             )
         if pruned == 0:
@@ -846,12 +847,15 @@ class TaguruIngester:
         cached = checkpoints.lookup(self._piece_hash(piece))
         if cached is None:
             return None
+        # Copies, not the piece's own objects: Stage 2 rewrites a record's
+        # output and appends to its removals, and a long paragraph of
+        # repeated text splits into identical pieces that look up one piece.
         return _ChunkRecord(
-            output=cached.output,
+            output=cached.output.model_copy(deep=True),
             chunk_index=cached.chunk_index,
             user=cached.user,
             answer=cached.answer,
-            removed=cached.removed,
+            removed=list(cached.removed),
             segment=piece,
         )
 
@@ -1381,7 +1385,9 @@ class TaguruIngester:
             [r.output for r in records], schema
         ):
             record = records[record_index]
-            label = f"chunk {record.chunk_index + 1}/{chunk_total}"
+            # Named by where the chunk sits in THIS run: a reused piece carries
+            # the chunk_index of the run that wrote it, under that chunking.
+            label = f"chunk {record_index + 1}/{chunk_total}"
             # The checks indexed the output; the model is shown its answer,
             # where the mechanical pass's removals still stand.
             answer_issues = [
@@ -1395,7 +1401,7 @@ class TaguruIngester:
             self._emit(
                 AttemptStarted(
                     source=source,
-                    chunk_index=record.chunk_index,
+                    chunk_index=record_index,
                     attempt=1,
                     max_attempts=1,
                     stage="cross_chunk",
@@ -1421,7 +1427,7 @@ class TaguruIngester:
             self._emit(
                 AttemptFailed(
                     source=source,
-                    chunk_index=record.chunk_index,
+                    chunk_index=record_index,
                     attempt=1,
                     max_attempts=1,
                     parse_error=message,
@@ -1895,7 +1901,9 @@ class TaguruIngester:
             [r.output for r in records], schema
         ):
             record = records[record_index]
-            label = f"chunk {record.chunk_index + 1}/{chunk_total}"
+            # Named by where the chunk sits in THIS run: a reused piece carries
+            # the chunk_index of the run that wrote it, under that chunking.
+            label = f"chunk {record_index + 1}/{chunk_total}"
             # The checks indexed the output; the model is shown its answer,
             # where the mechanical pass's removals still stand.
             answer_issues = [
@@ -1909,7 +1917,7 @@ class TaguruIngester:
             self._emit(
                 AttemptStarted(
                     source=source,
-                    chunk_index=record.chunk_index,
+                    chunk_index=record_index,
                     attempt=1,
                     max_attempts=1,
                     stage="cross_chunk",
@@ -1935,7 +1943,7 @@ class TaguruIngester:
             self._emit(
                 AttemptFailed(
                     source=source,
-                    chunk_index=record.chunk_index,
+                    chunk_index=record_index,
                     attempt=1,
                     max_attempts=1,
                     parse_error=message,

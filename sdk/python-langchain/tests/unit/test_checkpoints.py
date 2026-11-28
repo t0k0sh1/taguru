@@ -1350,3 +1350,108 @@ def test_a_checkpoint_from_an_older_rule_set_is_not_reused(
     assert outcome.ok
     assert outcome.chunks_reused == 0
     assert len(llm.seen_prompts) == 2
+
+
+def test_chunks_sharing_one_checkpoint_piece_are_pruned_independently(
+    sync_client: Taguru, async_client: AsyncTaguru, fake_server: FakeServer
+) -> None:
+    """A long paragraph of repeated text splits into identical pieces, and
+    identical pieces reuse one checkpoint piece. Each record gets its own
+    copy: chunk 3's correction makes "cd" an association name, so both reused
+    chunks' "cd" alias is removed and nothing else. On a shared output the
+    second removal would take "Aomine" instead, and a shared ``removed``
+    would list every removal under both chunks."""
+    text = "ab。" * 16 + "\n\ncd ab。"
+    repeated = json.dumps(
+        {
+            "associations": [{"subject": "ab", "label": "is", "object": "ab。ab", "weight": 1.0}],
+            "aliases": [
+                {"alias": "cd", "canonical": "ab", "kind": "concept"},
+                {"alias": "Aomine", "canonical": "ab", "kind": "concept"},
+            ],
+        }
+    )
+    third = json.dumps(
+        {"associations": [], "aliases": [{"alias": "ab", "canonical": "ab。ab", "kind": "concept"}]}
+    )
+    third_corrected = json.dumps(
+        {"associations": [{"subject": "cd", "label": "is", "object": "ab", "weight": 1.0}]}
+    )
+    store = RecordingCheckpointStore()
+    # Run 1 checkpoints the repeated piece (chunk 2 already reuses it), then
+    # fails on chunk 3.
+    first, _llm = _build_ingester(
+        sync_client,
+        async_client,
+        [repeated, "not json", "not json"],
+        checkpoint_store=store,
+        chunk_bytes=44,
+    )
+    with pytest.raises(ValueError):
+        first.ingest_text(text, source="docs/repeated.md")
+    # Run 2 reuses that one piece for chunks 1 and 2.
+    ingester, llm = _build_ingester(
+        sync_client,
+        async_client,
+        [third, third_corrected],
+        checkpoint_store=store,
+        chunk_bytes=44,
+    )
+    outcome = ingester.ingest_text(text, source="docs/repeated.md")
+    assert outcome.ok
+    assert outcome.chunks_reused == 2
+    assert len(llm.seen_prompts) == 2
+    assert outcome.removed_items == [
+        "chunk 1/3 aliases[0].alias: names something the associations already contain — "
+        "still so after the corrective turn; removed",
+        "chunk 2/3 aliases[0].alias: names something the associations already contain — "
+        "still so after the corrective turn; removed",
+    ]
+    assert '"alias":"Aomine"' in fake_server.imported[0]
+
+
+def test_a_stage_two_failure_names_a_reused_chunk_by_its_position_in_this_run(
+    sync_client: Taguru, async_client: AsyncTaguru, fake_server: FakeServer
+) -> None:
+    """A reused piece carries the chunk_index of the run that wrote it. Run 1
+    (26 bytes) chunks the text [ab, c]; run 2 (16 bytes) chunks it [a, b, c]
+    and reuses c, written as chunk 2 of 2. Its standing schema violation must
+    fail the segment as chunk 3/3, where it sits now."""
+    fake_server.schema_document = {
+        "type": "schema",
+        "version": "2026-11-13",
+        "mode": "warn",
+        "closed_labels": False,
+        "types": {"xy": {"is_a": []}, "yx": {"is_a": []}},
+        "relations": {"is": {"domain": ["xy"], "range": ["yx"]}},
+    }
+    text = "xyxyxyxy\n\nyxyxyxyx\n\nxyxyxyxyxyxy"
+    plain = json.dumps({"associations": [{"subject": "x", "label": "near", "object": "y"}]})
+    violation = json.dumps(
+        {
+            "associations": [
+                {"subject": "x", "label": "schema:type", "object": "yx"},
+                {"subject": "y", "label": "schema:type", "object": "yx"},
+                {"subject": "x", "label": "is", "object": "y"},
+            ]
+        }
+    )
+    store = RecordingCheckpointStore()
+    first, _llm = _build_ingester(
+        sync_client,
+        async_client,
+        [plain, violation, violation],
+        checkpoint_store=store,
+        chunk_bytes=26,
+    )
+    with pytest.raises(ValueError, match="chunk 2/2: still has 1 cross-chunk"):
+        first.ingest_text(text, source="docs/xy.md")
+    second, _llm2 = _build_ingester(
+        sync_client,
+        async_client,
+        [plain, plain, violation],
+        checkpoint_store=store,
+        chunk_bytes=16,
+    )
+    with pytest.raises(ValueError, match="chunk 3/3: still has 1 cross-chunk"):
+        second.ingest_text(text, source="docs/xy.md")
