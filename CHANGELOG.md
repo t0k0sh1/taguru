@@ -7,6 +7,19 @@ Entries that change an on-disk format or a response shape say so.
 
 ## [Unreleased]
 
+## [0.11.2] - 2026-11-29
+
+A patch release. The LangChain ingesters (Python and TypeScript) now
+remove what `taguru extract` removes instead of failing the segment
+(#1098, #1101). They report each removal in the new
+`IngestOutcome.removed_items` and in the `chunk_completed` event. SDK
+checkpoints from earlier builds are re-extracted, not reused. The router's
+route map can pin a context's id to its shard (#1108, ADR 0058). Existing
+maps keep working, unless a line is keyed by a display name shaped like a
+UUID (see **Changed**). `taguru extract`'s cross-chunk corrective turn now
+names the item the model actually wrote (see **Fixed**). No on-disk format
+or HTTP response shape changes.
+
 ### Changed
 
 - **The router's route map can pin a context's id to its shard** (#1108,
@@ -5461,7 +5474,8 @@ OTLP tracing, OAuth for remote MCP), the MCP stdio bridge, and the
 offline tooling (`import`, `extract`, `inspect`, `estimate`).
 Published to crates.io and GHCR.
 
-[Unreleased]: https://github.com/t0k0sh1/taguru/compare/v0.11.1...HEAD
+[Unreleased]: https://github.com/t0k0sh1/taguru/compare/v0.11.2...HEAD
+[0.11.2]: https://github.com/t0k0sh1/taguru/compare/v0.11.1...v0.11.2
 [0.11.1]: https://github.com/t0k0sh1/taguru/compare/v0.11.0...v0.11.1
 [0.11.0]: https://github.com/t0k0sh1/taguru/compare/v0.10.0...v0.11.0
 [0.10.0]: https://github.com/t0k0sh1/taguru/compare/v0.9.7...v0.10.0
