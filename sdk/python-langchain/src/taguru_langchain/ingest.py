@@ -71,6 +71,8 @@ from ._extract import (
     labeled_document,
     mechanical_interpret,
     merge,
+    prune_uncorrected_aliases,
+    prune_unresolvable_aliases,
     render_batch,
     reparse_batch,
     split_paragraphs,
@@ -404,6 +406,38 @@ def _removed_items(records: list[_ChunkRecord], chunk_total: int) -> list[str]:
         prefix = f"chunk {position + 1}/{chunk_total} " if chunk_total > 1 else ""
         items.extend(f"{prefix}{removal}" for removal in record.removed)
     return items
+
+
+def _finish_stage_two(
+    records: list[_ChunkRecord], schema: SchemaDocument | None, chunk_total: int
+) -> None:
+    """Stage 2 after its corrective turns, as extract.rs runs it. Re-check
+    rather than trust the single corrective turn blindly: a correction can
+    rename an association another chunk's alias depended on. ADR 0022: an
+    alias issue still standing is removed with accounting (each pass can only
+    shrink the issue set, so the loop ends); anything else standing fails the
+    segment, named in answer terms. Then ADR 0013's mechanical half: an alias
+    whose canonical names nothing any chunk's associations contain is
+    removed. Every removal lands on its record's ``removed`` under its
+    answer index."""
+    outputs = [record.output for record in records]
+    removals = [record.removed for record in records]
+    while True:
+        remaining = combined_cross_output_issues(outputs, schema)
+        if not remaining:
+            break
+        pruned, failure = prune_uncorrected_aliases(outputs, removals, remaining)
+        if failure is not None:
+            # Its position in this run, as every Stage 2 label: a reused
+            # piece carries the chunk_index of the run that wrote it.
+            record_index, issues = failure
+            raise ValueError(
+                f"chunk {record_index + 1}/{chunk_total}: still has {len(issues)} cross-chunk "
+                f"issue(s) after correction: {'; '.join(issues)}"
+            )
+        if pruned == 0:
+            break
+    prune_unresolvable_aliases(outputs, removals)
 
 
 @dataclass
@@ -813,12 +847,15 @@ class TaguruIngester:
         cached = checkpoints.lookup(self._piece_hash(piece))
         if cached is None:
             return None
+        # Copies, not the piece's own objects: Stage 2 rewrites a record's
+        # output and appends to its removals, and a long paragraph of
+        # repeated text splits into identical pieces that look up one piece.
         return _ChunkRecord(
-            output=cached.output,
+            output=cached.output.model_copy(deep=True),
             chunk_index=cached.chunk_index,
             user=cached.user,
             answer=cached.answer,
-            removed=cached.removed,
+            removed=list(cached.removed),
             segment=piece,
         )
 
@@ -1339,15 +1376,18 @@ class TaguruIngester:
         fetched — rebuilding THAT chunk's own conversation base (never the
         whole document's) and replaying its own final answer as the prior
         bad turn. Bounded to exactly one extra call per offending chunk
-        regardless of ``max_attempts``: a still-invalid,
-        still-cross-conflicting, length-limited, refused, or empty reply
-        fails the segment outright — Stage 2 never loops a second round.
-        Mirrors extract.rs's ``correct_cross_output_issues``."""
+        regardless of ``max_attempts``: a still-invalid, length-limited,
+        refused, or empty reply fails the segment outright — Stage 2 never
+        loops a second round. What the re-check still flags afterwards is
+        ``_finish_stage_two``'s to rule on. Mirrors extract.rs's
+        ``correct_cross_output_issues``."""
         for record_index, issues in combined_cross_output_issues(
             [r.output for r in records], schema
         ):
             record = records[record_index]
-            label = f"chunk {record.chunk_index + 1}/{chunk_total}"
+            # Named by where the chunk sits in THIS run: a reused piece carries
+            # the chunk_index of the run that wrote it, under that chunking.
+            label = f"chunk {record_index + 1}/{chunk_total}"
             # The checks indexed the output; the model is shown its answer,
             # where the mechanical pass's removals still stand.
             answer_issues = [
@@ -1361,7 +1401,7 @@ class TaguruIngester:
             self._emit(
                 AttemptStarted(
                     source=source,
-                    chunk_index=record.chunk_index,
+                    chunk_index=record_index,
                     attempt=1,
                     max_attempts=1,
                     stage="cross_chunk",
@@ -1387,7 +1427,7 @@ class TaguruIngester:
             self._emit(
                 AttemptFailed(
                     source=source,
-                    chunk_index=record.chunk_index,
+                    chunk_index=record_index,
                     attempt=1,
                     max_attempts=1,
                     parse_error=message,
@@ -1400,19 +1440,7 @@ class TaguruIngester:
             )
             raise ValueError(message)
 
-        # Re-check rather than trust the single corrective turn blindly: a
-        # correction can rename an association another chunk's alias
-        # depended on, introducing a FRESH cross-chunk issue. This is the
-        # bounded re-check, not a second round — any issue here fails the
-        # segment.
-        recheck = combined_cross_output_issues([r.output for r in records], schema)
-        if recheck:
-            record_index, issues = recheck[0]
-            chunk_index = records[record_index].chunk_index
-            raise ValueError(
-                f"chunk {chunk_index + 1}/{chunk_total}: still has {len(issues)} cross-chunk "
-                f"issue(s) after correction: {'; '.join(issues)}"
-            )
+        _finish_stage_two(records, schema, chunk_total)
 
     # -- async ------------------------------------------------------------------
 
@@ -1873,7 +1901,9 @@ class TaguruIngester:
             [r.output for r in records], schema
         ):
             record = records[record_index]
-            label = f"chunk {record.chunk_index + 1}/{chunk_total}"
+            # Named by where the chunk sits in THIS run: a reused piece carries
+            # the chunk_index of the run that wrote it, under that chunking.
+            label = f"chunk {record_index + 1}/{chunk_total}"
             # The checks indexed the output; the model is shown its answer,
             # where the mechanical pass's removals still stand.
             answer_issues = [
@@ -1887,7 +1917,7 @@ class TaguruIngester:
             self._emit(
                 AttemptStarted(
                     source=source,
-                    chunk_index=record.chunk_index,
+                    chunk_index=record_index,
                     attempt=1,
                     max_attempts=1,
                     stage="cross_chunk",
@@ -1913,7 +1943,7 @@ class TaguruIngester:
             self._emit(
                 AttemptFailed(
                     source=source,
-                    chunk_index=record.chunk_index,
+                    chunk_index=record_index,
                     attempt=1,
                     max_attempts=1,
                     parse_error=message,
@@ -1926,14 +1956,7 @@ class TaguruIngester:
             )
             raise ValueError(message)
 
-        recheck = combined_cross_output_issues([r.output for r in records], schema)
-        if recheck:
-            record_index, issues = recheck[0]
-            chunk_index = records[record_index].chunk_index
-            raise ValueError(
-                f"chunk {chunk_index + 1}/{chunk_total}: still has {len(issues)} cross-chunk "
-                f"issue(s) after correction: {'; '.join(issues)}"
-            )
+        _finish_stage_two(records, schema, chunk_total)
 
     # -- lifecycle -------------------------------------------------------------
 

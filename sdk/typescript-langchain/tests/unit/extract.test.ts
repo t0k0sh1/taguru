@@ -620,7 +620,7 @@ describe("crossOutputIssues (extract.rs/Python golden ports)", () => {
     expect(crossOutputIssues(outputs)).toEqual([]);
   });
 
-  it("names dangling and shadowing aliases by output", () => {
+  it("names shadowing and leaves a dangling canonical to the prune (ADR 0013)", () => {
     const outputs = [
       output({
         associations: [association("青嶺酒造", "杜氏", "高瀬", 1.0)],
@@ -633,10 +633,7 @@ describe("crossOutputIssues (extract.rs/Python golden ports)", () => {
     expect(crossOutputIssues(outputs)).toEqual([
       [
         0,
-        [
-          "aliases[0].canonical: names nothing the associations contain",
-          "aliases[1].alias: names something the associations already contain",
-        ],
+        ["aliases[1].alias: names something the associations already contain"],
       ],
     ]);
   });
@@ -818,7 +815,7 @@ describe("combinedCrossOutputIssues", () => {
           association("青嶺酒造", SCHEMA_TYPE_LABEL, "Person", 1.0), // wrong type
           association("青嶺酒造", "杜氏", "高瀬", 1.0), // domain violation
         ],
-        aliases: [alias("蔵元", "存在しない", "concept")], // dangling alias
+        aliases: [alias("高瀬", "青嶺酒造", "concept")], // shadowing alias
       }),
     ];
     const issues = combinedCrossOutputIssues(outputs, schema);

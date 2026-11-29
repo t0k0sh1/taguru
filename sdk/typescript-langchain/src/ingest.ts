@@ -49,6 +49,8 @@ import {
   isEmptyAnswer,
   labeledDocument,
   merge,
+  pruneUncorrectedAliases,
+  pruneUnresolvableAliases,
   renderBatch,
   reparseBatch,
   splitParagraphs,
@@ -573,6 +575,45 @@ interface ChunkRecord {
  * reused checkpoint piece carries from the run that wrote it, under that
  * run's chunking.
  */
+/**
+ * Stage 2 after its corrective turns, as extract.rs runs it. Re-check rather
+ * than trust the single corrective turn blindly: a correction can rename an
+ * association another chunk's alias depended on. ADR 0022: an alias issue
+ * still standing is removed with accounting (each pass can only shrink the
+ * issue set, so the loop ends); anything else standing fails the segment,
+ * named in answer terms. Then ADR 0013's mechanical half: an alias whose
+ * canonical names nothing any chunk's associations contain is removed.
+ * Every removal lands on its record's `removed` under its answer index.
+ */
+function finishStageTwo(
+  records: ChunkRecord[],
+  schema: SchemaDocument | null,
+  chunkTotal: number,
+): void {
+  const outputs = records.map((record) => record.output);
+  const removals = records.map((record) => record.removed);
+  for (;;) {
+    const remaining = combinedCrossOutputIssues(outputs, schema);
+    if (remaining.length === 0) {
+      break;
+    }
+    const { pruned, failure } = pruneUncorrectedAliases(outputs, removals, remaining);
+    if (failure !== null) {
+      // Its position in this run, as every Stage 2 label: a reused piece
+      // carries the chunkIndex of the run that wrote it.
+      const [recordIndex, issues] = failure;
+      throw new Error(
+        `chunk ${recordIndex + 1}/${chunkTotal}: still has ${issues.length} cross-chunk ` +
+          `issue(s) after correction: ${issues.join("; ")}`,
+      );
+    }
+    if (pruned === 0) {
+      break;
+    }
+  }
+  pruneUnresolvableAliases(outputs, removals);
+}
+
 function removedItems(records: ChunkRecord[], chunkTotal: number): string[] {
   const items: string[] = [];
   for (const [position, record] of records.entries()) {
@@ -774,7 +815,9 @@ export class TaguruIngester {
       schema,
     )) {
       const chunkRecord = records[recordIndex]!;
-      const label = `chunk ${chunkRecord.chunkIndex + 1}/${chunkTotal}`;
+      // Named by where the chunk sits in THIS run: a reused piece carries the
+      // chunkIndex of the run that wrote it, under that chunking.
+      const label = `chunk ${recordIndex + 1}/${chunkTotal}`;
       const messages: BaseMessage[] = [
         new SystemMessage(system),
         new HumanMessage(chunkRecord.user),
@@ -794,7 +837,7 @@ export class TaguruIngester {
       this.emit({
         kind: "attempt_started",
         source: outcome.source,
-        chunk_index: chunkRecord.chunkIndex,
+        chunk_index: recordIndex,
         attempt: 1,
         max_attempts: 1,
         stage: "cross_chunk",
@@ -819,7 +862,7 @@ export class TaguruIngester {
       this.emit({
         kind: "attempt_failed",
         source: outcome.source,
-        chunk_index: chunkRecord.chunkIndex,
+        chunk_index: recordIndex,
         attempt: 1,
         max_attempts: 1,
         parse_error: message,
@@ -832,22 +875,7 @@ export class TaguruIngester {
       throw new Error(message);
     }
 
-    // Re-check rather than trust the single corrective turn blindly: a
-    // correction can rename an association another chunk's alias depended
-    // on, introducing a FRESH cross-chunk issue. This is the bounded
-    // re-check, not a second round — any issue here fails the segment.
-    const recheck = combinedCrossOutputIssues(
-      records.map((r) => r.output),
-      schema,
-    );
-    if (recheck.length > 0) {
-      const [recordIndex, issues] = recheck[0]!;
-      const chunkIndex = records[recordIndex]!.chunkIndex;
-      throw new Error(
-        `chunk ${chunkIndex + 1}/${chunkTotal}: still has ${issues.length} cross-chunk ` +
-          `issue(s) after correction: ${issues.join("; ")}`,
-      );
-    }
+    finishStageTwo(records, schema, chunkTotal);
   }
 
   /**
@@ -1418,12 +1446,15 @@ export class TaguruIngester {
     if (cached === null) {
       return null;
     }
+    // Copies, not the piece's own objects: Stage 2 rewrites a record's output
+    // and appends to its removals, and a long paragraph of repeated text
+    // splits into identical pieces that look up one piece.
     return {
-      output: cached.output,
+      output: structuredClone(cached.output),
       chunkIndex: cached.chunk_index,
       user: cached.user,
       answer: cached.answer,
-      removed: cached.removed,
+      removed: [...cached.removed],
       segment: piece,
     };
   }

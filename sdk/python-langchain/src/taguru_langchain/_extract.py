@@ -1189,7 +1189,8 @@ def interpret_model_output(value: Any, rules: ItemRules) -> tuple[ModelOutput, l
 # under the older rules is re-extracted instead of reused unjudged. 1: the
 # item-local rules (#1098). 2: single-character labels and redaction
 # placeholders. 3: ADR 0039's foreign ideographs (#1101). 4: the occurrence
-# check (ADR 0013 §4, ADR 0036).
+# check (ADR 0013 §4, ADR 0036). The Stage 2 prunes need no bump: they run
+# over every chunk of the segment, reused ones included, on every run.
 MECHANICAL_RULES_VERSION = 4
 
 # -- mechanical removal before corrective turns (ADR 0013, mirrors -------------
@@ -1199,8 +1200,10 @@ MECHANICAL_RULES_VERSION = 4
 # missing/null/empty, an alias whose spelling equals its canonical, a
 # single-character label, a redaction placeholder in a subject, object, or
 # alias spelling, ADR 0039's foreign ideographs, and the occurrence check
-# (ADR 0013 §4, ADR 0036). mechanical.rs's Stage 2 prunes are not ported yet
-# (#1101); until they are, those items keep this module's corrective path.
+# (ADR 0013 §4, ADR 0036). Stage 2's prunes (a dangling canonical, an alias
+# issue a corrective turn left standing) are prune_unresolvable_aliases and
+# prune_uncorrected_aliases below. #758's claimed-name prune and ADR 0015's
+# vocabulary allowlist have no counterpart: the SDKs take no --vocabulary.
 
 # ADR 0038's placeholder form, as src/sensitive.rs matches it. Every class
 # is ASCII, so the pattern means the same in Python's re as in Rust's regex.
@@ -1272,17 +1275,25 @@ def issue_in_answer_terms(output: ModelOutput, removed: Sequence[Removal], issue
         if found is None:
             continue
         index, after = found
-        gone = {
-            hit[0] for removal in removed if (hit := _array_index(removal.path, array)) is not None
-        }
-        positions: list[int] = []
-        candidate = 0
-        while len(positions) <= max(index, survivors - 1):
-            if candidate not in gone:
-                positions.append(candidate)
-            candidate += 1
+        positions = _answer_positions(removed, array, max(survivors, index + 1))
         return f"{array}[{positions[index]}]{after}"
     return issue
+
+
+def _answer_positions(removed: Sequence[Removal], array: str, survivors: int) -> list[int]:
+    """Where each item still in an output's ``array`` sat in the model's
+    answer: the answer indices no removal recorded so far names, in order.
+    Every removal path is an answer index — Stage 1 walks the answer itself,
+    and the Stage 2 prunes record through this — so the output's item ``i``
+    is the answer's item ``positions[i]``. Mirrors mechanical.rs."""
+    gone = {hit[0] for removal in removed if (hit := _array_index(removal.path, array)) is not None}
+    positions: list[int] = []
+    candidate = 0
+    while len(positions) < survivors:
+        if candidate not in gone:
+            positions.append(candidate)
+        candidate += 1
+    return positions
 
 
 def _is_ideograph(char: str) -> bool:
@@ -1738,20 +1749,10 @@ def cross_output_issues(outputs: list[ModelOutput]) -> list[tuple[int, list[str]
     chunk-1 alias whose canonical only shows up in chunk 3 still lands).
     Returns one entry per output index that contributed at least one
     issue, in output order, so the caller can address a single targeted
-    corrective turn per offending output."""
-    concept_names: set[str] = set()
-    label_names: set[str] = set()
-    for output in outputs:
-        for item in output.associations:
-            subject = (item.subject or "").strip()
-            label = (item.label or "").strip()
-            object_ = (item.object or "").strip()
-            if subject:
-                concept_names.add(subject)
-            if object_:
-                concept_names.add(object_)
-            if label:
-                label_names.add(label)
+    corrective turn per offending output. Since ADR 0013 this is only the
+    CORRECTIVE half (shadowing, conflicting mappings): a dangling canonical
+    cannot import, so ``prune_unresolvable_aliases`` removes it instead."""
+    concept_names, label_names = _association_name_sets(outputs)
 
     # First-registered spelling -> canonical wins, exactly like merge()'s
     # fold: a later output naming the same spelling with a DIFFERENT
@@ -1779,7 +1780,9 @@ def cross_output_issues(outputs: list[ModelOutput]) -> list[tuple[int, list[str]
                 issues.append(f"{path}.alias: names something the associations already contain")
                 continue
             if canonical not in names:
-                issues.append(f"{path}.canonical: names nothing the associations contain")
+                # ADR 0013: the mechanical half, removed by
+                # prune_unresolvable_aliases after any corrective turns. It
+                # still never registers a mapping here.
                 continue
             existing = registry.get(spelling)
             if existing is None:
@@ -1794,6 +1797,115 @@ def cross_output_issues(outputs: list[ModelOutput]) -> list[tuple[int, list[str]
         if issues:
             issues_by_output.append((output_index, issues))
     return issues_by_output
+
+
+def _association_name_sets(outputs: Sequence[ModelOutput]) -> tuple[set[str], set[str]]:
+    """The merged name sets every cross-output judgment is made against:
+    every non-empty subject/object spelling (concepts) and label spelling
+    across ALL outputs. Shared by ``cross_output_issues`` and
+    ``prune_unresolvable_aliases`` so the two halves of Stage 2 can never
+    disagree on what "the associations contain"."""
+    concept_names: set[str] = set()
+    label_names: set[str] = set()
+    for output in outputs:
+        for item in output.associations:
+            subject = (item.subject or "").strip()
+            label = (item.label or "").strip()
+            object_ = (item.object or "").strip()
+            if subject:
+                concept_names.add(subject)
+            if object_:
+                concept_names.add(object_)
+            if label:
+                label_names.add(label)
+    return concept_names, label_names
+
+
+def prune_unresolvable_aliases(
+    outputs: Sequence[ModelOutput], removals: Sequence[list[Removal]]
+) -> int:
+    """The Stage 2 mechanical half (ADR 0013): an alias whose canonical names
+    nothing ANY output's associations contain cannot import — merge() would
+    drop it — so it is removed, and recorded on that output's ``removals``
+    under its answer index, instead of spending a corrective turn. Shadowing
+    and conflicting mappings stay corrective. Called after the corrective
+    turns, so a dangling alias a correction introduces lands here too.
+    Returns how many were removed. Mirrors mechanical.rs."""
+    concept_names, label_names = _association_name_sets(outputs)
+    count = 0
+    for output, removed in zip(outputs, removals, strict=True):
+        positions = _answer_positions(removed, "aliases", len(output.aliases))
+        kept: list[ModelAlias] = []
+        for position, alias_item in zip(positions, output.aliases, strict=True):
+            spelling, canonical, kind = alias_item.alias, alias_item.canonical, alias_item.kind
+            names = concept_names if kind == "concept" else label_names if kind == "label" else None
+            if (
+                spelling is None
+                or canonical is None
+                or names is None
+                or spelling == canonical  # Stage 1's finding, not this one's
+                or spelling in names  # shadowing: corrective
+                or canonical in names  # resolvable
+            ):
+                kept.append(alias_item)
+                continue
+            removed.append(
+                Removal(
+                    f"aliases[{position}]",
+                    f"canonical {_quote_for_issue(canonical)} names nothing the associations "
+                    "contain",
+                    alias_item.model_dump(),
+                )
+            )
+            count += 1
+        output.aliases = kept
+    return count
+
+
+def prune_uncorrected_aliases(
+    outputs: Sequence[ModelOutput],
+    removals: Sequence[list[Removal]],
+    issues_by_output: Sequence[tuple[int, list[str]]],
+) -> tuple[int, tuple[int, list[str]] | None]:
+    """ADR 0022: what the Stage 2 re-check still flags after the one
+    corrective turn. An alias issue (a spelling that still shadows, a mapping
+    that still conflicts) is removed with accounting — an alias records a
+    spelling, never a fact. Anything else is content: the first output with
+    such an issue is returned as ``(output_index, issues)``, in answer terms,
+    for the caller to fail the segment with. Returns ``(removed_count,
+    failure)``. Mirrors mechanical.rs."""
+    count = 0
+    for output_index, issues in issues_by_output:
+        output, removed = outputs[output_index], removals[output_index]
+        non_alias = [
+            issue_in_answer_terms(output, removed, issue)
+            for issue in issues
+            if _array_index(issue, "aliases") is None
+        ]
+        if non_alias:
+            return count, (output_index, non_alias)
+        # Translated before any removal below shifts the output.
+        doomed: dict[int, str] = {}
+        for issue in issues:
+            found = _array_index(issue, "aliases")
+            if found is not None and found[0] not in doomed:
+                doomed[found[0]] = issue_in_answer_terms(output, removed, issue)
+        aliases = list(output.aliases)
+        for index in sorted(doomed, reverse=True):
+            if index >= len(aliases):
+                continue
+            alias_item = aliases.pop(index)
+            path, _sep, finding = doomed[index].partition(": ")
+            removed.append(
+                Removal(
+                    path,
+                    f"{finding} — still so after the corrective turn; removed",
+                    alias_item.model_dump(),
+                )
+            )
+            count += 1
+        output.aliases = aliases
+    return count, None
 
 
 def schema_output_issues(

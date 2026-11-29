@@ -120,17 +120,20 @@ through the same lenient validation walk and business-rule checks a
 free-text answer gets — a schema only narrows what shape a well-behaved
 provider can return.
 
-By default, a business-rule-invalid item (a bad weight, a dangling alias,
-an out-of-range question, ...) never gets silently dropped and reported as
-a success: it earns one targeted, path-addressed corrective turn naming
-exactly which fields are wrong, and the segment fails outright (no
-`/import` call) if it's still invalid afterward. Pass `lossy: true` to
-restore the old drop-and-proceed behavior instead — the source still
-imports, and `IngestOutcome.invalid_dropped` counts what got silently
-discarded.
+By default, a business-rule-invalid item (a bad weight, an out-of-range
+question, a schema domain/range violation, ...) never gets silently dropped
+and reported as a success: it earns one targeted, path-addressed corrective
+turn naming exactly which fields are wrong, and the segment fails outright
+(no `/import` call) if it's still invalid afterward. Alias issues are the one
+exception, described below: an alias records a spelling, never a fact, so one
+still wrong after its corrective turn is removed and the segment imports.
+Pass `lossy: true` to restore the old drop-and-proceed behavior instead — the
+source still imports, and `IngestOutcome.invalid_dropped` counts what got
+silently discarded.
 
-Some items carry nothing a correction could save, so they are removed
-without a corrective turn, as `taguru extract` removes them (ADR 0013):
+Some items carry nothing a correction could save, so they are removed, as
+`taguru extract` removes them (ADR 0013). Within each chunk's answer, before
+any corrective turn:
 
 - an array element that is not an object
 - an association or alias with a required field missing, null or empty
@@ -148,11 +151,20 @@ without a corrective turn, as `taguru extract` removes them (ADR 0013):
   own words still counts (`プール最大接続数` from `プールの最大接続数`). The
   source path is not part of the text. Labels and aliases are not checked
 
-Each removal is listed in `IngestOutcome.removed_items` and in the chunk's `chunk_completed`
-event, worded as `taguru extract` reports it (`aliases[0]: alias equals its
-canonical`). If the same answer also has an item a correction can fix, the
-whole answer still goes back for correction, and only the removals in the
-answer finally accepted are listed.
+Across the segment's chunks, after the cross-chunk corrective turns:
+
+- an alias whose canonical names nothing any chunk's associations contain
+  (it could not import)
+- an alias that still shadows an association name, or still conflicts with
+  an earlier mapping, after its one cross-chunk corrective turn (ADR 0022)
+
+Every removal is listed in `IngestOutcome.removed_items`, worded as `taguru
+extract` reports it (`aliases[0]: alias equals its canonical`). A chunk's
+`chunk_completed` event lists that chunk's own removals; the cross-chunk
+ones happen after every chunk has completed, so they are in
+`IngestOutcome.removed_items` only. If the same answer also has an item a
+correction can fix, the whole answer still goes back for correction, and
+only the removals in the answer finally accepted are listed.
 
 `TaguruIngester` also takes the same bounded structured-output controls as
 `taguru extract` and the Python SDK, all defaulting to today's unbounded,

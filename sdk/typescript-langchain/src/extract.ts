@@ -1314,7 +1314,8 @@ export function interpretModelOutput(
  * equal to Python's MECHANICAL_RULES_VERSION. 1: the item-local rules
  * (#1098). 2: single-character labels and redaction placeholders. 3:
  * ADR 0039's foreign ideographs (#1101). 4: the occurrence check (ADR 0013
- * §4, ADR 0036).
+ * §4, ADR 0036). The Stage 2 prunes need no bump: they run over every chunk
+ * of the segment, reused ones included, on every run.
  */
 export const MECHANICAL_RULES_VERSION = 4;
 
@@ -1325,8 +1326,10 @@ export const MECHANICAL_RULES_VERSION = 4;
 // missing/null/empty, an alias whose spelling equals its canonical, a
 // single-character label, a redaction placeholder in a subject, object, or
 // alias spelling, ADR 0039's foreign ideographs, and the occurrence check
-// (ADR 0013 §4, ADR 0036). mechanical.rs's Stage 2 prunes are not ported yet
-// (#1101); until they are, those items keep this module's corrective path.
+// (ADR 0013 §4, ADR 0036). Stage 2's prunes (a dangling canonical, an alias
+// issue a corrective turn left standing) are pruneUnresolvableAliases and
+// pruneUncorrectedAliases below. #758's claimed-name prune and ADR 0015's
+// vocabulary allowlist have no counterpart: the SDKs take no --vocabulary.
 
 // ADR 0038's placeholder form, as src/sensitive.rs matches it. Every class is
 // ASCII, so the pattern means the same in JavaScript as in Rust's regex.
@@ -1404,22 +1407,34 @@ export function issueInAnswerTerms(
       continue;
     }
     const [index, after] = found;
-    const gone = new Set<number>();
-    for (const removal of removed) {
-      const hit = arrayIndex(removal.path, array);
-      if (hit !== null) {
-        gone.add(hit[0]);
-      }
-    }
-    const positions: number[] = [];
-    for (let candidate = 0; positions.length <= Math.max(index, survivors - 1); candidate += 1) {
-      if (!gone.has(candidate)) {
-        positions.push(candidate);
-      }
-    }
+    const positions = answerPositions(removed, array, Math.max(survivors, index + 1));
     return `${array}[${positions[index]}]${after}`;
   }
   return issue;
+}
+
+/**
+ * Where each item still in an output's `array` sat in the model's answer:
+ * the answer indices no removal recorded so far names, in order. Every
+ * removal path is an answer index — Stage 1 walks the answer itself, and the
+ * Stage 2 prunes record through this — so the output's item `i` is the
+ * answer's item `positions[i]`. Mirrors mechanical.rs.
+ */
+function answerPositions(removed: readonly Removal[], array: string, survivors: number): number[] {
+  const gone = new Set<number>();
+  for (const removal of removed) {
+    const hit = arrayIndex(removal.path, array);
+    if (hit !== null) {
+      gone.add(hit[0]);
+    }
+  }
+  const positions: number[] = [];
+  for (let candidate = 0; positions.length < survivors; candidate += 1) {
+    if (!gone.has(candidate)) {
+      positions.push(candidate);
+    }
+  }
+  return positions;
 }
 
 // The JIS X 0208 bitset, one BigInt per 64 code points from U+4E00 — parsed
@@ -1955,21 +1970,12 @@ export function parseModelOutput(content: string): ModelOutput {
  * alias whose canonical only shows up in chunk 3 still lands). Returns one
  * entry per output index that contributed at least one issue, in output
  * order, so the caller can address a single targeted corrective turn per
- * offending output.
+ * offending output. Since ADR 0013 this is only the CORRECTIVE half
+ * (shadowing, conflicting mappings): a dangling canonical cannot import, so
+ * pruneUnresolvableAliases removes it instead.
  */
 export function crossOutputIssues(outputs: ModelOutput[]): Array<[number, string[]]> {
-  const conceptNames = new Set<string>();
-  const labelNames = new Set<string>();
-  for (const output of outputs) {
-    for (const item of output.associations) {
-      const subject = (item.subject ?? "").trim();
-      const label = (item.label ?? "").trim();
-      const object = (item.object ?? "").trim();
-      if (subject) conceptNames.add(subject);
-      if (object) conceptNames.add(object);
-      if (label) labelNames.add(label);
-    }
-  }
+  const [conceptNames, labelNames] = associationNameSets(outputs);
 
   // First-registered spelling -> canonical wins, exactly like merge()'s
   // fold: a later output naming the same spelling with a DIFFERENT
@@ -2006,7 +2012,8 @@ export function crossOutputIssues(outputs: ModelOutput[]): Array<[number, string
         return;
       }
       if (!names.has(canonical)) {
-        issues.push(`${path}.canonical: names nothing the associations contain`);
+        // ADR 0013: the mechanical half, removed by pruneUnresolvableAliases
+        // after any corrective turns. It still never registers a mapping.
         return;
       }
       const existing = registry.get(spelling);
@@ -2026,6 +2033,135 @@ export function crossOutputIssues(outputs: ModelOutput[]): Array<[number, string
     }
   });
   return issuesByOutput;
+}
+
+/**
+ * The merged name sets every cross-output judgment is made against: every
+ * non-empty subject/object spelling (concepts) and label spelling across ALL
+ * outputs. Shared by crossOutputIssues and pruneUnresolvableAliases so the
+ * two halves of Stage 2 can never disagree on what "the associations
+ * contain".
+ */
+function associationNameSets(outputs: readonly ModelOutput[]): [Set<string>, Set<string>] {
+  const conceptNames = new Set<string>();
+  const labelNames = new Set<string>();
+  for (const output of outputs) {
+    for (const item of output.associations) {
+      const subject = (item.subject ?? "").trim();
+      const label = (item.label ?? "").trim();
+      const object = (item.object ?? "").trim();
+      if (subject) conceptNames.add(subject);
+      if (object) conceptNames.add(object);
+      if (label) labelNames.add(label);
+    }
+  }
+  return [conceptNames, labelNames];
+}
+
+/** An alias as a removal records it: all three fields, null when absent,
+ * as Rust serializes `ModelAlias`. */
+function aliasItem(alias: ModelAlias): Record<string, string | null> {
+  return {
+    alias: alias.alias ?? null,
+    canonical: alias.canonical ?? null,
+    kind: alias.kind ?? null,
+  };
+}
+
+/**
+ * The Stage 2 mechanical half (ADR 0013): an alias whose canonical names
+ * nothing ANY output's associations contain cannot import — merge() would
+ * drop it — so it is removed, and recorded on that output's `removals` under
+ * its answer index, instead of spending a corrective turn. Shadowing and
+ * conflicting mappings stay corrective. Called after the corrective turns,
+ * so a dangling alias a correction introduces lands here too. Returns how
+ * many were removed. Mirrors mechanical.rs.
+ */
+export function pruneUnresolvableAliases(
+  outputs: readonly ModelOutput[],
+  removals: readonly Removal[][],
+): number {
+  const [conceptNames, labelNames] = associationNameSets(outputs);
+  let count = 0;
+  outputs.forEach((output, outputIndex) => {
+    const removed = removals[outputIndex]!;
+    const positions = answerPositions(removed, "aliases", output.aliases.length);
+    output.aliases = output.aliases.filter((alias, index) => {
+      const { alias: spelling, canonical, kind } = alias;
+      const names = kind === "concept" ? conceptNames : kind === "label" ? labelNames : null;
+      if (
+        typeof spelling !== "string" ||
+        typeof canonical !== "string" ||
+        names === null ||
+        spelling === canonical || // Stage 1's finding, not this one's
+        names.has(spelling) || // shadowing: corrective
+        names.has(canonical) // resolvable
+      ) {
+        return true;
+      }
+      removed.push({
+        path: `aliases[${positions[index]}]`,
+        reason: `canonical ${quoteForIssue(canonical)} names nothing the associations contain`,
+        item: aliasItem(alias),
+      });
+      count += 1;
+      return false;
+    });
+  });
+  return count;
+}
+
+/**
+ * ADR 0022: what the Stage 2 re-check still flags after the one corrective
+ * turn. An alias issue (a spelling that still shadows, a mapping that still
+ * conflicts) is removed with accounting — an alias records a spelling, never
+ * a fact. Anything else is content: the first output with such an issue is
+ * returned as `failure`, in answer terms, for the caller to fail the segment
+ * with. Mirrors mechanical.rs.
+ */
+export function pruneUncorrectedAliases(
+  outputs: readonly ModelOutput[],
+  removals: readonly Removal[][],
+  issuesByOutput: ReadonlyArray<readonly [number, readonly string[]]>,
+): { pruned: number; failure: [number, string[]] | null } {
+  let pruned = 0;
+  for (const [outputIndex, issues] of issuesByOutput) {
+    const output = outputs[outputIndex]!;
+    const removed = removals[outputIndex]!;
+    const nonAlias = issues
+      .filter((issue) => arrayIndex(issue, "aliases") === null)
+      .map((issue) => issueInAnswerTerms(output, removed, issue));
+    if (nonAlias.length > 0) {
+      return { pruned, failure: [outputIndex, nonAlias] };
+    }
+    // Translated before any removal below shifts the output.
+    const doomed = new Map<number, string>();
+    for (const issue of issues) {
+      const found = arrayIndex(issue, "aliases");
+      if (found !== null && !doomed.has(found[0])) {
+        doomed.set(found[0], issueInAnswerTerms(output, removed, issue));
+      }
+    }
+    const aliases = [...output.aliases];
+    for (const index of [...doomed.keys()].sort((a, b) => b - a)) {
+      if (index >= aliases.length) {
+        continue;
+      }
+      const [alias] = aliases.splice(index, 1);
+      const text = doomed.get(index)!;
+      const split = text.indexOf(": ");
+      const [path, finding] =
+        split === -1 ? [text, ""] : [text.slice(0, split), text.slice(split + 2)];
+      removed.push({
+        path,
+        reason: `${finding} — still so after the corrective turn; removed`,
+        item: aliasItem(alias!),
+      });
+      pruned += 1;
+    }
+    output.aliases = aliases;
+  }
+  return { pruned, failure: null };
 }
 
 /**

@@ -56,6 +56,13 @@ export const CHUNK2_CORRECTED_ANSWER = JSON.stringify({
   associations: [{ subject: "青嶺酒造", label: "杜氏", object: "高瀬", weight: 1.0 }],
   aliases: [{ alias: "Sake", canonical: "青嶺酒造", kind: "concept" }],
 });
+// A Stage 2 correction that is itself Stage-1-invalid (a wrong-typed
+// weight): the one failure a cross-chunk turn still has for an alias-only
+// issue, now that a still-standing alias issue is removed (ADR 0022).
+export const CHUNK2_INVALID_CORRECTION = JSON.stringify({
+  associations: [{ subject: "青嶺酒造", label: "杜氏", object: "高瀬", weight: "strong" }],
+  aliases: [{ alias: "Sake", canonical: "青嶺酒造", kind: "concept" }],
+});
 
 export const make = (server: FakeServer, responses: string[], fields: Record<string, unknown> = {}) =>
   new TaguruIngester({
@@ -743,21 +750,53 @@ describe("TaguruIngester (issue #181: lossless JSON repair and path-specific cor
     expect(crossChunkStarted[0]!.chunk_index).toBe(1);
   });
 
-  it("fails without import when a cross-chunk correction still leaves the issue (bounded re-check)", async () => {
-    // The "corrective" answer repeats the exact same shadowing alias — it
-    // still passes Stage 1 alone, so only the bounded re-check (not a
-    // second round) catches that the correction never actually fixed it.
+  it("removes an alias issue the correction leaves standing (ADR 0022)", async () => {
+    // The "corrective" answer repeats the exact same shadowing alias. Not a
+    // second round and not a failure: the alias records a spelling, never a
+    // fact, so it is removed with accounting and the facts import.
     const server = new FakeServer();
+    const outcome = await makeWithMessages(
+      server,
+      [
+        new AIMessage(CHUNK1_ANSWER),
+        new AIMessage(CHUNK2_SHADOWING_ANSWER),
+        new AIMessage(CHUNK2_SHADOWING_ANSWER),
+      ],
+      { chunk_bytes: CROSS_CHUNK_BYTES },
+    ).ingester.ingestText(DOC_TEXT, { source: "docs/aomine.md" });
+    expect(outcome.ok).toBe(true);
+    expect(outcome.removed_items).toEqual([
+      "chunk 2/2 aliases[0].alias: names something the associations already contain — " +
+        "still so after the corrective turn; removed",
+    ]);
+    expect(server.imported).toHaveLength(1);
+  });
+
+  it("fails without import when a non-alias issue survives the correction (bounded re-check)", async () => {
+    // A schema domain violation is content: one that survives the single
+    // corrective turn fails the segment (ADR 0001 §8).
+    const server = new FakeServer();
+    server.schemaDocument = {
+      type: "schema",
+      version: "2026-11-13",
+      mode: "warn",
+      closed_labels: false,
+      types: { Brewery: { is_a: [] }, Person: { is_a: [] } },
+      relations: { 杜氏: { domain: ["Brewery"], range: ["Person"] } },
+    };
+    const violation = JSON.stringify({
+      associations: [
+        { subject: "青嶺酒造", label: "schema:type", object: "Person", weight: 1.0 },
+        { subject: "高瀬", label: "schema:type", object: "Person", weight: 1.0 },
+        { subject: "青嶺酒造", label: "杜氏", object: "高瀬", weight: 1.0 },
+      ],
+      aliases: [],
+    });
     await expect(
-      makeWithMessages(
-        server,
-        [
-          new AIMessage(CHUNK1_ANSWER),
-          new AIMessage(CHUNK2_SHADOWING_ANSWER),
-          new AIMessage(CHUNK2_SHADOWING_ANSWER),
-        ],
-        { chunk_bytes: CROSS_CHUNK_BYTES },
-      ).ingester.ingestText(DOC_TEXT, { source: "docs/aomine.md" }),
+      makeWithMessages(server, [new AIMessage(violation), new AIMessage(violation)]).ingester.ingestText(
+        "Person: 青嶺酒造、高瀬。青嶺酒造の杜氏は高瀬。",
+        { source: "docs/aomine.md" },
+      ),
     ).rejects.toThrow(/still has 1 cross-chunk issue\(s\) after correction/);
     expect(server.imported).toEqual([]);
   });
