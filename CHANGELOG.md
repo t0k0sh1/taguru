@@ -10,15 +10,18 @@ Entries that change an on-disk format or a response shape say so.
 ## [0.11.2] - 2026-11-29
 
 A patch release. The LangChain ingesters (Python and TypeScript) now
-remove what `taguru extract` removes instead of failing the segment
-(#1098, #1101). They report each removal in the new
-`IngestOutcome.removed_items` and in the `chunk_completed` event. SDK
-checkpoints from earlier builds are re-extracted, not reused. The router's
+apply `taguru extract`'s mechanical removal rules instead of failing the
+segment (#1098, #1101). The exceptions are the CLI's #758 prune and its
+`--vocabulary` allowlist, which have no SDK counterpart. The ingesters
+report each removal in the new `IngestOutcome.removed_items` and in the
+`chunk_completed` event. SDK checkpoints now record removals and the rule
+set they were accepted under. Checkpoints from earlier builds still load,
+but are re-extracted instead of reused. The router's
 route map can pin a context's id to its shard (#1108, ADR 0058). Existing
 maps keep working, unless a line is keyed by a display name shaped like a
 UUID (see **Changed**). `taguru extract`'s cross-chunk corrective turn now
-names the item the model actually wrote (see **Fixed**). No on-disk format
-or HTTP response shape changes.
+names the item the model actually wrote (see **Fixed**). The server's
+on-disk formats and HTTP response shapes are unchanged.
 
 ### Changed
 
