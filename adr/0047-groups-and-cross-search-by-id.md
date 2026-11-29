@@ -8,7 +8,7 @@
   ADR 0045 (id apart from name; §2.7 no compatibility), ADR 0042
   (`type` / `version` / `id` columns), #961 decision 1 (a context's
   `name` is not unique)
-- **Supersedes**: — / **Superseded by**: —
+- **Supersedes**: — / **Superseded by**: ADR 0058 (partially — §6's name-keyed route map)
 
 Once Accepted, this document's Decision is immutable: a changed decision gets a
 new `adr/000N-*.md` that names this one in *Supersedes*, never an edit here.

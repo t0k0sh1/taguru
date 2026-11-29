@@ -36,7 +36,8 @@ directory.
 When several writers each own a disjoint set of contexts, `taguru
 router` puts one front door on the fleet: a stateless router (no
 volume, no keys — shards enforce auth) whose `TAGURU_ROUTE_MAP` file
-says which shard owns which context, with groups and cross-context
+says which shard holds a context (by id) and where a new one lands
+(by name), with groups and cross-context
 search spanning every shard under the single-instance merge
 semantics. The `docker-compose.yml` carries a commented example;
 the topology notes live in the
@@ -55,8 +56,9 @@ configuration, and keeps the base render-equivalent to
 `kubernetes.yaml`.
 Moving a context, in order: quiesce its writes → `taguru export` →
 DELETE it through the router (the old shard drops it, group
-projections included) → map edit + rolling router restart →
-re-import through the router, which now routes it to the new shard.
+projections included) → point the context's id line at the new
+shard + rolling router restart → re-import through the router, which
+now places it there.
 
 All pin the image version on purpose (`latest` moves), keep the
 credentials out of the manifest, and leave TLS to the layer in front —

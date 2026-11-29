@@ -46,8 +46,9 @@ pub(crate) async fn run(config: Option<PathBuf>) {
         Ok(path) if !path.trim().is_empty() => PathBuf::from(path),
         _ => {
             tracing::error!(
-                "route mode needs TAGURU_ROUTE_MAP: a file of 'context = shard-url' lines \
-                 (plus an optional '* = shard-url' fallback) that says where contexts live"
+                "route mode needs TAGURU_ROUTE_MAP: a file of 'context-id = shard-url' and \
+                 'name = shard-url' lines (plus an optional '* = shard-url' fallback) that \
+                 says where contexts live and where new ones land"
             );
             std::process::exit(1);
         }
@@ -68,7 +69,8 @@ pub(crate) async fn run(config: Option<PathBuf>) {
     };
     info!(
         shards = map.shards.len(),
-        contexts = map.contexts.len(),
+        ids = map.ids.len(),
+        names = map.names.len(),
         fallback = map.fallback.map(|index| map.shards[index].clone()),
         "route map loaded"
     );
@@ -203,7 +205,8 @@ pub(crate) async fn run(config: Option<PathBuf>) {
     info!(
         addr = %listener.local_addr().unwrap(),
         shards = booted_map.shards.len(),
-        mapped_contexts = booted_map.contexts.len(),
+        mapped_ids = booted_map.ids.len(),
+        mapped_names = booted_map.names.len(),
         timeout_secs,
         max_body_mib = max_body_bytes / (1024 * 1024),
         "router ready — stateless; auth, grants, and rate limits are enforced by the shards",
@@ -242,7 +245,8 @@ pub(super) fn reload_route_map(state: &RouterState, bytes: &[u8], trigger: &str)
             info!(
                 trigger,
                 shards = map.shards.len(),
-                contexts = map.contexts.len(),
+                ids = map.ids.len(),
+                names = map.names.len(),
                 fallback = map.fallback.map(|index| map.shards[index].clone()),
                 "route map reloaded"
             );

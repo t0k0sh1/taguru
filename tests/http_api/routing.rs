@@ -2541,3 +2541,186 @@ fn a_single_shard_router_refuses_an_import_create_the_map_does_not_route() {
     let (status, body) = post_import(&router, &format!("{header}\n"), None);
     assert_eq!(status, 200, "{body}");
 }
+
+/// ADR 0058 §2.2: an id line is where the router sends first, so a
+/// pinned context costs no probe at all — and a line naming the wrong
+/// shard is only a hint: that shard's 404 answers once, the router
+/// forgets the line, and the next call probes and finds the holder.
+#[test]
+fn a_pinned_context_needs_no_probe_and_a_wrong_pin_heals_after_one_404() {
+    let shard_a = Server::start("pin-a");
+    let shard_b = Server::start("pin-b");
+    let right = shard_a.create_context("right");
+    let wrong = shard_b.create_context("wrong");
+    let router = Server::start_router(
+        "pin",
+        &format!(
+            "{right} = {a}\n{wrong} = {a}\n* = {b}\n",
+            a = shard_a.base,
+            b = shard_b.base
+        ),
+        &[],
+    );
+    for _ in 0..3 {
+        router.ok("GET", &format!("/contexts/{right}"), None);
+        router.ok(
+            "POST",
+            "/recall",
+            Some(json!({"context_ids": [right], "cue": "麹"})),
+        );
+    }
+    assert_eq!(
+        shard_request_count(&router, &shard_b.base, "http_error")
+            + shard_request_count(&router, &shard_b.base, "ok"),
+        0,
+        "a pinned context must never probe the other shard"
+    );
+
+    let (status, body) = router.call("GET", &format!("/contexts/{wrong}"), None);
+    assert_eq!(status, 404, "the pinned shard's own answer: {body}");
+    let row = router.ok("GET", &format!("/contexts/{wrong}"), None);
+    assert_eq!(row["name"], json!("wrong"), "{row}");
+    router.ok("GET", &format!("/contexts/{wrong}"), None);
+    assert_eq!(
+        shard_request_count(&router, &shard_b.base, "ok"),
+        3,
+        "one probe found the holder, then two calls went straight to it"
+    );
+}
+
+/// ADR 0058 §2.3: an id no shard holds lands on its id line's shard,
+/// ahead of the line its create name routes to — moving a context is
+/// re-pointing one line, not renaming.
+#[test]
+fn an_import_lands_a_pinned_id_on_its_line_not_where_its_name_routes() {
+    let shard_a = Server::start("pin-import-a");
+    let shard_b = Server::start("pin-import-b");
+    let id = "0190c0de-0000-7000-8000-000000000001";
+    let router = Server::start_router(
+        "pin-import",
+        &format!(
+            "{id} = {b}\nsake = {a}\n* = {a}\n",
+            a = shard_a.base,
+            b = shard_b.base
+        ),
+        &[],
+    );
+    let header = json!({
+        "type": "source", "context_id": id, "id": "doc",
+        "create": {"name": "sake"},
+    });
+    let (status, body) = post_import(&router, &format!("{header}\n"), None);
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(shard_b.call("GET", &format!("/contexts/{id}"), None).0, 200);
+    assert_eq!(shard_a.call("GET", &format!("/contexts/{id}"), None).0, 404);
+}
+
+/// ADR 0058 §2.2: a write that PLACES data refuses an id one shard
+/// holds while the map pins it to another — the move is half-done, and
+/// either shard would be a silent guess. Nothing lands anywhere.
+#[test]
+fn an_id_held_away_from_its_pin_refuses_imports_and_group_writes() {
+    let shard_a = Server::start("pin-conflict-a");
+    let shard_b = Server::start("pin-conflict-b");
+    let id = shard_a.create_context("sake");
+    // On its own line's shard: writes go through as before.
+    let fine = shard_b.create_context("fine");
+    // No `*`: the create name below routes nowhere, which must not let
+    // the import skip the pin check.
+    let router = Server::start_router(
+        "pin-conflict",
+        &format!(
+            "{id} = {b}\n{fine} = {b}\nother = {a}\n",
+            a = shard_a.base,
+            b = shard_b.base
+        ),
+        &[],
+    );
+    let header = json!({
+        "type": "source", "context_id": id, "id": "doc",
+        "create": {"name": "unrouted"},
+    });
+    let (status, body) = post_import(&router, &format!("{header}\n"), None);
+    assert_eq!(status, 409, "{body}");
+    assert_eq!(body["code"], "conflict", "{body}");
+    let error = body["error"].as_str().unwrap();
+    assert!(error.contains(&shard_a.base), "names the holder: {body}");
+    assert!(error.contains(&shard_b.base), "names the pin: {body}");
+    assert!(error.contains("nothing was applied"), "{body}");
+    let (status, body) = router.call(
+        "POST",
+        "/groups",
+        Some(json!({"name": "g", "context_ids": [id]})),
+    );
+    assert_eq!(status, 409, "{body}");
+    assert_eq!(body["code"], "conflict", "{body}");
+    for shard in [&shard_a, &shard_b] {
+        assert_eq!(shard.ok("GET", "/groups", None)["total"], json!(0));
+    }
+    let sources = shard_a.ok("GET", &format!("/contexts/{id}/sources"), None);
+    assert_eq!(sources["total"], json!(0), "{sources}");
+    // A schema record and a group record with no batch beside them take
+    // their own placement paths, which must check the pin as well.
+    let schema = format!(
+        "{{\"type\": \"schema\", \"context_id\": \"{id}\", \"mode\": \"warn\", \
+         \"closed_labels\": false, \"types\": {{}}, \"relations\": {{}}}}\n"
+    );
+    let group = format!(
+        "{{\"type\": \"group\", \"id\": \"00000000-0000-4000-9000-670000000001\", \
+         \"name\": \"g\", \"context_ids\": [\"{id}\"]}}\n"
+    );
+    for stream in [schema, group] {
+        let (status, body) = post_import(&router, &stream, None);
+        assert_eq!(status, 409, "{stream}: {body}");
+        assert_eq!(body["code"], "conflict", "{body}");
+    }
+    let (status, body) = shard_a.call("GET", &format!("/contexts/{id}/schema"), None);
+    assert_eq!(status, 404, "no schema landed on the holder: {body}");
+    for shard in [&shard_a, &shard_b] {
+        assert_eq!(shard.ok("GET", "/groups", None)["total"], json!(0));
+    }
+
+    let header = json!({"type": "source", "context_id": fine, "id": "doc"});
+    let (status, body) = post_import(&router, &format!("{header}\n"), None);
+    assert_eq!(status, 200, "a pin that matches its holder places: {body}");
+    router.ok(
+        "POST",
+        "/groups",
+        Some(json!({"name": "g", "context_ids": [fine]})),
+    );
+    assert_eq!(shard_b.ok("GET", "/groups", None)["total"], json!(1));
+}
+
+/// ADR 0058 §2.4: of a stray listed by two shards, the copy on the
+/// id line's shard is the row — ahead of where its name would route.
+#[test]
+fn a_listed_stray_keeps_the_copy_its_id_line_names() {
+    let deterministic = &[("TAGURU_TEST_DETERMINISTIC_IDS", "1")][..];
+    let shard_a = Server::start_with_env("pin-stray-a", deterministic);
+    let shard_b = Server::start_with_env("pin-stray-b", deterministic);
+    for (shard, tag) in [(&shard_a, "A"), (&shard_b, "B")] {
+        shard.ok(
+            "POST",
+            "/contexts",
+            Some(json!({"name": "ctx", "description": format!("ctx@{tag}")})),
+        );
+    }
+    let id = shard_a.cx("ctx");
+    assert_eq!(shard_b.cx("ctx"), id, "the seeded stray must collide");
+    for (map, expected) in [
+        (format!("ctx = {}\n", shard_a.base), "ctx@A"),
+        (
+            format!("ctx = {}\n{id} = {}\n", shard_a.base, shard_b.base),
+            "ctx@B",
+        ),
+    ] {
+        let router = Server::start_router("pin-stray", &map, &[]);
+        let listing = router.ok("GET", "/contexts", None);
+        assert_eq!(listing["total"], json!(1), "{listing}");
+        assert_eq!(
+            listing["contexts"][0]["description"],
+            json!(expected),
+            "{map}: {listing}"
+        );
+    }
+}

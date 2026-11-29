@@ -351,11 +351,12 @@ pub(super) async fn merge_contexts(
                         total += page.result.total;
                         for entry in page.result.contexts {
                             match rows.get(&entry.id) {
-                                // The map's owner wins the row (the map
-                                // still keys on display names), and the
+                                // The map's owner wins the row — the id's
+                                // line, else where its name would be
+                                // created (ADR 0058 §2.4) — and the
                                 // duplicate leaves the total.
                                 Some((held_shard, _))
-                                    if map.shard_of(&entry.name) != Some(shard)
+                                    if map.listing_owner(&entry.id, &entry.name) != Some(shard)
                                         || *held_shard == shard =>
                                 {
                                     total = total.saturating_sub(1);

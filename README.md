@@ -349,7 +349,7 @@ load-bearing ones:
 | `TAGURU_TAKEOVER` | off | `1` (or `serve --take-over`) acknowledges deposing the bucket's newest writer while it still looks alive — starting a writer against a bucket IS the promotion act |
 | `TAGURU_REPLICA` | off | `1` (or `serve --replica`) serves the bucket lineage read-only, tailing it continuously: reads scale across replicas, writes answer 403 `read_only_replica` naming the writer, per-`context` lag on `/metrics` |
 | `TAGURU_WRITER_URL` | — | Where a replica's write-refusal points clients (the writer's base URL / LB name); unset = the refusal names only the bucket's fence holder |
-| `TAGURU_ROUTE_MAP` | — | `taguru router` only: the `context`→shard map file (`context = shard-url` per line, optional `* = shard-url` fallback); edits hot-reload via the file watch, or immediately on SIGHUP (unix) — no restart |
+| `TAGURU_ROUTE_MAP` | — | `taguru router` only: the `context`→shard map file (`context-id = shard-url` for where a context lives, `name = shard-url` for where a new one lands, optional `* = shard-url` fallback); edits hot-reload via the file watch, or immediately on SIGHUP (unix) — no restart |
 | `TAGURU_CACHE_BYTES` | 512 MiB | Resident budget for unpinned `contexts` (LRU eviction) |
 | `TAGURU_RETRIEVAL_CACHE_BYTES` | 32 MiB | Exact-match result cache for recall/query/passage search — an identical request against an unchanged corpus answers without re-running the search; invalidated by the revision counters (`0` = off; below ~16 KiB seats no response at all, so it is pure cost rather than a smaller cache — a boot-time warning fires under that floor) |
 | `TAGURU_SEMANTIC_CACHE_THRESHOLD` | unset (off) | Semantic tier over the exact cache, passage search only: a paraphrased query whose embedding cosine clears this floor (`[0,1]`; start at `0.94`) AND passes a negation/number/entity guard serves the equivalent earlier query's cached result. Needs the exact cache and `TAGURU_EMBED_PASSAGES` |
@@ -450,10 +450,16 @@ and [Internal architecture](https://t0k0sh1.github.io/taguru/architecture.html).
   and is rehearsed by an integration test.
 - **Sharding, with one front door.** `taguru router` is a stateless
   scatter-gather router over sharded instances: `TAGURU_ROUTE_MAP`
-  names a file of `context-name = shard-url` lines (plus an optional
-  `* = shard-url` fallback) that decides where NEW `contexts` land, by
-  the name a create carries. Existing `contexts` are addressed by id:
-  the router asks the shards which one holds an id (a `GET
+  names a file of two kinds of line plus an optional `* = shard-url`
+  fallback (ADR 0058). A `name = shard-url` line decides where a NEW
+  `context` lands, by the name a create carries. A
+  `context-id = shard-url` line says which shard holds an existing
+  `context`: the router sends there with no probe, and an import of
+  that id lands there. The line is a hint, not the truth. If its shard
+  answers 404, the router forgets it and probes next time, and an
+  import or `group` write for an id that another shard holds is
+  refused with 409 until the move or the line is fixed. For an
+  unpinned id, the router asks the shards which one holds it (a `GET
   /contexts/{id}` probe with the caller's own credentials, which each
   shard's rate limit counts) and caches the answer, so only the first
   request naming an id (per router, and again after a map reload)
@@ -466,7 +472,8 @@ and [Internal architecture](https://t0k0sh1.github.io/taguru/architecture.html).
   shard verbatim). `groups` exist on every shard under one id, each
   copy holding the members that live on its shard; `/import` splits
   its source stream by `context_id` (the shard holding the id, else
-  the shard its `create` name routes to) and dry-run-preflights each
+  its id line's shard, else the shard its `create` name routes to)
+  and dry-run-preflights each
   shard's share of whole source files and projected `group` records alike,
   so a stream one instance would refuse with nothing applied is
   refused the same way here (a v0.9.7 stream is refused outright:
@@ -480,9 +487,9 @@ and [Internal architecture](https://t0k0sh1.github.io/taguru/architecture.html).
   in the envelope) and refuses routed verbs with 502
   `shard_unreachable`. Moving a `context`, in order: quiesce its
   writes → `taguru export` → DELETE it through the router (the old
-  shard also sweeps its `group` projections) → edit the map so its
-  name routes to the new shard, and let every router reload it →
-  re-import through the router, which now routes it to the new shard.
+  shard also sweeps its `group` projections) → point the context's
+  id line at the new shard, and let every router reload the map →
+  re-import through the router, which now places it on the new shard.
   Delete before re-import — a leftover copy keeps answering the old
   shard's slice of every `group` fan-out. The router refuses an id it
   finds on two shards, but it only looks when it probes: on its first

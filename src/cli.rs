@@ -43,7 +43,8 @@ USAGE:
   taguru router [--config FILE]         start the stateless scatter-gather
                                         router over sharded instances:
                                         TAGURU_ROUTE_MAP names a file of
-                                        'context = shard-url' lines (plus an
+                                        'context-id = shard-url' and
+                                        'name = shard-url' lines (plus an
                                         optional '* = shard-url' fallback);
                                         context verbs proxy to the owning
                                         shard, cross-context recall/query/
@@ -267,9 +268,11 @@ ENVIRONMENT (every knob; unset = the shown default):
                                name); unset = the refusal names only the
                                bucket's fence holder
   TAGURU_ROUTE_MAP             router mode only: the context→shard map file,
-                               'context = shard-url' per line, # comments,
-                               optional '* = shard-url' for contexts the map
-                               does not name; edits hot-reload like the auth
+                               'context-id = shard-url' (where a context
+                               lives) or 'name = shard-url' (where a new
+                               one lands) per line, # comments, optional
+                               '* = shard-url' for names the map does not
+                               list; edits hot-reload like the auth
                                table (SIGHUP, or the file's own watch, ~5s)
                                — a broken edit keeps the previous map
   TAGURU_API_TOKEN             bearer token; unset = UNAUTHENTICATED

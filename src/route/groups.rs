@@ -331,21 +331,22 @@ async fn project_body(
             if owner_of.contains_key(member) {
                 continue;
             }
-            let noted = match probe_owner(state, map, member, headers, deadline, started_at).await {
-                Located::Shard(shard) => {
-                    owner_of.insert(member.clone(), shard);
-                    Ok(())
-                }
-                Located::Missing => refusal.note(api::error(
-                    ErrorCode::NoContext,
-                    format!("context '{member}' not found; nothing was applied"),
-                    started_at,
-                )),
-                Located::Answered(response)
-                | Located::Unreached {
-                    refusal: response, ..
-                } => refusal.note(response),
-            };
+            let noted =
+                match probe_placement(state, map, member, headers, deadline, started_at).await {
+                    Located::Shard(shard) => {
+                        owner_of.insert(member.clone(), shard);
+                        Ok(())
+                    }
+                    Located::Missing => refusal.note(api::error(
+                        ErrorCode::NoContext,
+                        format!("context '{member}' not found; nothing was applied"),
+                        started_at,
+                    )),
+                    Located::Answered(response)
+                    | Located::Unreached {
+                        refusal: response, ..
+                    } => refusal.note(response),
+                };
             noted.map_err(Unprojectable::Refusal)?;
         }
     }

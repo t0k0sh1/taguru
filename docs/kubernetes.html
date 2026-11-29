@@ -252,9 +252,13 @@ kubectl -n taguru apply -f kubernetes.yaml</code></pre>
       Service.
     </p>
     <p>
-      The map is boring on purpose: <code>context = shard-url</code> per line (point each URL
-      at that shard's writer Service), plus an optional <code>* = shard-url</code> fallback
-      for <code>contexts</code> the map does not name. Set <code>TAGURU_ROUTE_MAP</code> to the mounted
+      The map is boring on purpose: one <code>key = shard-url</code> per line, each URL pointing
+      at that shard's writer Service. The key is a <code>context</code> id or a display name
+      (ADR 0058). A <code>context-id = shard-url</code> line says where an existing
+      <code>context</code> lives. The router sends there with no probe, and if that shard
+      answers 404 it forgets the line and probes. A <code>name = shard-url</code> line says
+      where a <code>context</code> created under that name lands, and an optional
+      <code>* = shard-url</code> fallback takes the names the map does not list. Set <code>TAGURU_ROUTE_MAP</code> to the mounted
       path. The map hot-reloads exactly like the auth table (issue #515): SIGHUP, or the
       file's own content-digest watch (~5s — it sees the kubelet's atomic symlink swap, so
       a plain non-hashed ConfigMap propagates by itself, no roll), with a broken edit
@@ -278,8 +282,10 @@ kubectl -n taguru apply -f kubernetes.yaml</code></pre>
       <code>/metrics</code> (<code>taguru_router_shard_requests_total</code>). Moving a
       <code>context</code> between shards is a runbook, not a protocol — in order: quiesce its writes →
       <code>taguru export</code> → DELETE it through the router (the old shard drops it,
-      <code>group</code> projections included) → edit the ConfigMap → re-import through the router,
-      which now routes it to the new shard.
+      <code>group</code> projections included) → point the context's id line in the ConfigMap at
+      the new shard → re-import through the router, which now places it there. An import or
+      <code>group</code> write for an id held on one shard but pinned to another is refused
+      with <code>409 conflict</code>, so a half-done move cannot be written past.
       Delete before re-import: a leftover copy keeps answering the old shard's slice of
       every <code>group</code> fan-out. And let the reload land everywhere before re-importing — a
       router still holding the old map would route the stream back to the old shard
