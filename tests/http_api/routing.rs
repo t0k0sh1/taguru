@@ -2623,12 +2623,23 @@ fn an_id_held_away_from_its_pin_refuses_imports_and_group_writes() {
     let shard_a = Server::start("pin-conflict-a");
     let shard_b = Server::start("pin-conflict-b");
     let id = shard_a.create_context("sake");
+    // On its own line's shard: writes go through as before.
+    let fine = shard_b.create_context("fine");
+    // No `*`: the create name below routes nowhere, which must not let
+    // the import skip the pin check.
     let router = Server::start_router(
         "pin-conflict",
-        &format!("{id} = {b}\n* = {a}\n", a = shard_a.base, b = shard_b.base),
+        &format!(
+            "{id} = {b}\n{fine} = {b}\nother = {a}\n",
+            a = shard_a.base,
+            b = shard_b.base
+        ),
         &[],
     );
-    let header = json!({"type": "source", "context_id": id, "id": "doc"});
+    let header = json!({
+        "type": "source", "context_id": id, "id": "doc",
+        "create": {"name": "unrouted"},
+    });
     let (status, body) = post_import(&router, &format!("{header}\n"), None);
     assert_eq!(status, 409, "{body}");
     assert_eq!(body["code"], "conflict", "{body}");
@@ -2648,6 +2659,16 @@ fn an_id_held_away_from_its_pin_refuses_imports_and_group_writes() {
     }
     let sources = shard_a.ok("GET", &format!("/contexts/{id}/sources"), None);
     assert_eq!(sources["total"], json!(0), "{sources}");
+
+    let header = json!({"type": "source", "context_id": fine, "id": "doc"});
+    let (status, body) = post_import(&router, &format!("{header}\n"), None);
+    assert_eq!(status, 200, "a pin that matches its holder places: {body}");
+    router.ok(
+        "POST",
+        "/groups",
+        Some(json!({"name": "g", "context_ids": [fine]})),
+    );
+    assert_eq!(shard_b.ok("GET", "/groups", None)["total"], json!(1));
 }
 
 /// ADR 0058 §2.4: of a stray listed by two shards, the copy on the
