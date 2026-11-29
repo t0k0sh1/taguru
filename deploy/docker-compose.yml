@@ -11,7 +11,7 @@ services:
     # Upgrading from 0.9.7? 0.10.0 refuses a data directory (or bucket)
     # 0.9.7 wrote: export and re-import first - deploy/README.md,
     # "Upgrading from 0.9.7".
-    image: ghcr.io/t0k0sh1/taguru:0.11.1 # pin; `latest` moves
+    image: ghcr.io/t0k0sh1/taguru:0.11.2 # pin; `latest` moves
     ports:
       - "127.0.0.1:8248:8248"
     environment:
@@ -48,7 +48,7 @@ services:
   # start a writer against the bucket with TAGURU_TAKEOVER=1.
   #
   # taguru-replica:
-  #   image: ghcr.io/t0k0sh1/taguru:0.11.1
+  #   image: ghcr.io/t0k0sh1/taguru:0.11.2
   #   ports:
   #     - "127.0.0.1:8249:8248"
   #   environment:
@@ -83,7 +83,7 @@ services:
   # then re-import through the router — which now places it there.
   #
   # taguru-router:
-  #   image: ghcr.io/t0k0sh1/taguru:0.11.1
+  #   image: ghcr.io/t0k0sh1/taguru:0.11.2
   #   command: ["router"]
   #   ports:
   #     - "127.0.0.1:8250:8248"
