@@ -67,17 +67,20 @@ services:
   # span all of them with the single-instance merge semantics, /mcp
   # included. Stateless: no volume, and NO keys here — the router
   # forwards Authorization and the shards enforce it (give every shard
-  # the same keyring). The map file, one `context = shard-url` per line
-  # plus an optional `* = shard-url` fallback:
+  # the same keyring). The map file: `context-id = shard-url` says
+  # where an existing context lives, `name = shard-url` where a new
+  # one created under that name lands, and `* = shard-url` takes the
+  # names no line lists:
   #
+  #   0190c0de-0000-7000-8000-000000000001 = http://taguru-2:8248
   #   sake      = http://taguru:8248
   #   archive   = http://taguru-2:8248
   #   *         = http://taguru:8248
   #
   # Moving a context, in order: quiesce its writes, `taguru export`,
-  # DELETE it through the router (the old shard drops it), edit the
-  # map, `docker compose restart taguru-router`, then re-import
-  # through the router — which now routes it to the new shard.
+  # DELETE it through the router (the old shard drops it), point its
+  # id line at the new shard, `docker compose restart taguru-router`,
+  # then re-import through the router — which now places it there.
   #
   # taguru-router:
   #   image: ghcr.io/t0k0sh1/taguru:0.11.1

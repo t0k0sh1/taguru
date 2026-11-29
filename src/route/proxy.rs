@@ -312,6 +312,52 @@ pub(super) async fn probe_owner(
     ask_shards(state, map, &shards, id, headers, deadline, started_at).await
 }
 
+/// [`probe_owner`] checked against the route map's id line, for the
+/// callers that PLACE data by the verdict (ADR 0058 §2.2): an id that
+/// one shard holds while the map pins it to another is a move left
+/// half-done — the copy should be gone, or the line is stale — and
+/// writing to either shard would pick one side silently, so it is
+/// refused. A pinned id no shard holds comes back [`Located::Missing`]
+/// for the caller to place on [`RouteMap::pinned`].
+pub(super) async fn probe_placement(
+    state: &RouterState,
+    map: &RouteMap,
+    id: &str,
+    headers: &HeaderMap,
+    deadline: Deadline,
+    started_at: Instant,
+) -> Located {
+    let located = probe_owner(state, map, id, headers, deadline, started_at).await;
+    match (located, map.pinned(id)) {
+        (Located::Shard(holder), Some(pinned)) if holder != pinned => {
+            Located::Answered(pin_conflict(map, id, holder, pinned, started_at))
+        }
+        (located, _) => located,
+    }
+}
+
+/// The refusal [`probe_placement`] gives an id held away from its
+/// id line.
+fn pin_conflict(
+    map: &RouteMap,
+    id: &str,
+    holder: usize,
+    pinned: usize,
+    started_at: Instant,
+) -> Response {
+    api::error(
+        ErrorCode::Conflict,
+        format!(
+            "context '{id}' is held by shard {}, but the route map pins it to {} — a move \
+             left half-done? delete the copy that should not be there, or correct the id's \
+             line in TAGURU_ROUTE_MAP; nothing was applied",
+            map.url(holder),
+            map.url(pinned)
+        ),
+        started_at,
+    )
+}
+
 /// [`probe_owner`] without its single-shard shortcut: always asks
 /// every shard in `shards` whether it holds `id`, so a lone shard's
 /// 404 still comes back as [`Located::Missing`].

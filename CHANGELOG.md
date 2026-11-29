@@ -9,6 +9,24 @@ Entries that change an on-disk format or a response shape say so.
 
 ### Changed
 
+- **The router's route map can pin a context's id to its shard** (#1108,
+  ADR 0058). A `TAGURU_ROUTE_MAP` line whose key is a context id
+  (`0190c0de-… = http://shard-b:8248`) says which shard holds that
+  context. The router sends requests there without probing the other
+  shards, and an import of the id lands there ahead of the line its
+  `create` name routes to. Moving a context is now re-pointing one id
+  line, not editing a name line that moves every context created under
+  that name. The line is a hint: if its shard answers 404, the router
+  forgets it and probes on the next request. Imports and group writes
+  for an id that one shard holds while its line names another are
+  refused with `409 conflict` and nothing applied, so a half-done move
+  is not written past. Of a context listed by two shards, `GET
+  /contexts` keeps the copy on the id line's shard. Name lines and `*`
+  are unchanged, so existing maps keep working. The exception is a
+  line keyed by a display name that is a UUID (or a UUID in another
+  spelling, such as uppercase), which is now refused at boot and
+  reload with the canonical id spelled out. The boot and reload log
+  lines count `ids` and `names` in place of `contexts`.
 - **The LangChain ingesters (Python and TypeScript) remove unsalvageable
   items instead of failing the segment** (#1098). Three kinds of item are
   now removed before any corrective turn, as `taguru extract` has removed

@@ -2,26 +2,29 @@
 //! a stateless scatter-gather router over sharded
 //! instances (issue #130) — the write-scaling leg beside the replica
 //! pool's read scaling. One URL serves the whole HTTP surface over a
-//! static `context`-name→shard map; `groups` and multi-`context` search
+//! static `context`→shard map; `groups` and multi-`context` search
 //! span shards with the exact single-instance merge semantics.
 //!
 //! **What the router is.** A mode of the same binary with no data
 //! directory, no lock, and no durable state of any kind — run as many
-//! as the load balancer wants. Config is one file (`TAGURU_ROUTE_MAP`):
-//! `name = shard-url` lines plus an optional `* = shard-url`
-//! fallback for names the map does not list. The map decides where NEW
-//! `contexts` land — by the display name a `POST /contexts` body or an
-//! import header's `create` block carries; it says nothing about a
-//! `context` that already exists. The map hot-reloads
+//! as the load balancer wants. Config is one file (`TAGURU_ROUTE_MAP`,
+//! ADR 0058) of two kinds of line plus an optional `* = shard-url`
+//! fallback. A `context-id = shard-url` line says which shard holds an
+//! existing `context` — a hint the router sends to first, checked by
+//! the shards before data is placed, and where an import of that id
+//! lands when no shard holds it. A `name = shard-url` line decides
+//! where a NEW `context` lands, by the display name a `POST /contexts`
+//! body or an import header's `create` block carries; `*` takes the
+//! names no line lists. The map hot-reloads
 //! (issue #515) exactly like the keyring: SIGHUP, or the map file's
 //! own content-digest watch (~5s), swaps it at runtime — a broken
 //! edit is refused whole and the old map keeps serving; requests
 //! already in flight finish on the snapshot they started with.
 //! Moving a `context` between shards, in order: quiesce its writes,
 //! `taguru export` it, DELETE it through the router (the old shard
-//! drops it — and sweeps it from its `group` projections), edit the
-//! map so its name routes to the new shard, then re-import through
-//! the router (the export's `create` block now routes it there). The
+//! drops it — and sweeps it from its `group` projections), point its
+//! id line at the new shard, then re-import through the router (the
+//! id line now places it there). The
 //! delete must precede the re-import (a copy left on the old shard
 //! keeps answering that shard's slice of every `group` fan-out —
 //! duplicate hits, not just a stale listing — and makes the id a
@@ -29,23 +32,26 @@
 //! have reloaded first too: one still holding the old map would route
 //! the re-import back to the old shard.
 //!
-//! **Routing.** Paths and bodies name `contexts` by id (#964), which
-//! the name-keyed map cannot answer, so the owner of an id is asked of
-//! the shards: one `GET /contexts/{id}` per shard, with the caller's
-//! own credentials ([`proxy::locate_owner`]; a single-shard map skips
-//! it). Each probe is a request every shard's rate limiter charges to
-//! the caller's key, so the verdict is cached per map snapshot (filled
-//! by a probe or by a router create, forgotten on the owner's 404/409,
-//! on a router DELETE, and with every reload): a steady-state call
-//! costs the owner one request, as on a single instance, and only the
-//! first touch of an id costs one probe per shard. `group` writes and
-//! `/import` always probe ([`proxy::probe_owner`]) — they place data
-//! by the verdict, and a stale one would misplace it. `context`-scoped
+//! **Routing.** Paths and bodies name `contexts` by id (#964). An id
+//! the map has no line for is asked of the shards: one
+//! `GET /contexts/{id}` per shard, with the caller's own credentials
+//! ([`proxy::locate_owner`]; a single-shard map skips it). Each probe
+//! is a request every shard's rate limiter charges to the caller's
+//! key, so the verdict is cached per map snapshot (seeded with the
+//! map's id lines, filled by a probe or by a router create, forgotten
+//! on the owner's 404/409, on a router DELETE, and with every reload):
+//! a steady-state call costs the owner one request, as on a single
+//! instance, and only the first touch of an unpinned id costs one
+//! probe per shard. `group` writes and `/import` always probe
+//! ([`proxy::probe_placement`]) — they place data by the verdict, and a
+//! stale one would misplace it — and refuse an id held away from its
+//! id line. `context`-scoped
 //! verbs proxy verbatim (streamed both ways) to the owning shard, so
 //! their responses — including error shapes, 404s, and exports — are
 //! the shard's own bytes. `/import` splits the batch stream by each
-//! batch's `context_id` (the shard holding the id, else the shard the
-//! first batch's `create.name` routes to), validates the WHOLE stream
+//! batch's `context_id` (the shard holding the id, else its id line's
+//! shard, else the shard the first batch's `create.name` routes to),
+//! validates the WHOLE stream
 //! first with the same parser the shard runs, and dry-run-preflights
 //! every chunk so a stream the single instance would refuse whole is
 //! refused whole here too, with nothing applied. A v0.9.7 stream is
@@ -174,7 +180,7 @@ use groups::{
 use import::route_import;
 use maintenance::{broadcast_flush, broadcast_maintenance};
 use proxy::{
-    FirstRefusal, Located, ask_shards, forgets_owner, locate_owner, probe_owner,
+    FirstRefusal, Located, ask_shards, forgets_owner, locate_owner, probe_owner, probe_placement,
     proxy_context_root, proxy_context_sub,
 };
 #[cfg(test)]
@@ -335,6 +341,61 @@ mod tests {
         // Without a fallback, unmapped contexts have no shard at all.
         let map = RouteMap::parse("sake = http://a:1\n").unwrap();
         assert_eq!(map.shard_of("unmapped"), None);
+    }
+
+    const PINNED: &str = "0190c0de-0000-7000-8000-000000000001";
+
+    /// ADR 0058 §2.1: a canonical UUID key is an id line — it seeds the
+    /// owner cache and answers `pinned`, never `shard_of` — and every
+    /// other key but `*` is a name line, which never answers `pinned`.
+    #[test]
+    fn the_route_map_tells_id_lines_from_name_lines() {
+        let map = RouteMap::parse(&format!(
+            "{PINNED} = http://b:8248\nsake = http://a:8248\n* = http://a:8248\n"
+        ))
+        .expect("id and name lines mix");
+        assert_eq!(map.shards, vec!["http://b:8248", "http://a:8248"]);
+        assert_eq!(map.pinned(PINNED), Some(0));
+        assert_eq!(
+            map.owners.get(PINNED),
+            Some(0),
+            "an id line seeds the cache"
+        );
+        assert_eq!(map.owners.len(), 1, "a name line seeds nothing");
+        assert_eq!(map.pinned("sake"), None);
+        assert_eq!(map.shard_of(PINNED), Some(1), "an id is no create name");
+        assert_eq!(map.shard_of("sake"), Some(1));
+        // The listed copy of a stray: the id line, else the name's line.
+        assert_eq!(map.listing_owner(PINNED, "sake"), Some(0));
+        let other = "0190c0de-0000-7000-8000-000000000002";
+        assert_eq!(map.listing_owner(other, "sake"), Some(1));
+        let unrouted = RouteMap::parse("sake = http://a:1\n").unwrap();
+        assert_eq!(unrouted.listing_owner(other, "elsewhere"), None);
+    }
+
+    #[test]
+    fn the_route_map_refuses_an_id_twice_and_a_misspelled_id() {
+        let twice = RouteMap::parse(&format!("{PINNED} = http://a:1\n{PINNED} = http://b:1\n"))
+            .expect_err("an id pinned twice is a config bug");
+        assert!(twice.contains("line 2"), "{twice}");
+        assert!(twice.contains("context id"), "{twice}");
+        // Every other spelling the uuid crate reads is refused with the
+        // canonical one, never taken for a display name.
+        for key in [
+            PINNED.to_uppercase(),
+            PINNED.replace('-', ""),
+            format!("{{{PINNED}}}"),
+            format!("urn:uuid:{PINNED}"),
+        ] {
+            let refused = RouteMap::parse(&format!("# fleet\n{key} = http://a:1\n"))
+                .expect_err("a misspelled id would be a silent name line");
+            assert!(refused.contains("line 2"), "{key}: {refused}");
+            assert!(refused.contains(&format!("'{PINNED}'")), "{key}: {refused}");
+        }
+        // An id and a name are separate keys: one of each never clashes.
+        let both = RouteMap::parse(&format!("{PINNED} = http://a:1\nsake = http://a:1\n"))
+            .expect("an id line and a name line are different keys");
+        assert_eq!(both.shards.len(), 1);
     }
 
     /// A bare scheme passes the `http://` prefix check but names no

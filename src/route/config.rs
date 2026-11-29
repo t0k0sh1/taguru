@@ -3,18 +3,23 @@
 
 use super::*;
 
-/// The `context`→shard map, parsed from `TAGURU_ROUTE_MAP`. Shards are
-/// deduped by URL in file order; `fallback` is the `*` entry.
+/// The `context`→shard map, parsed from `TAGURU_ROUTE_MAP` (ADR 0058).
+/// Shards are deduped by URL in file order. A line keyed by a context
+/// id (`ids`) says which shard holds an existing context; one keyed by
+/// a display name (`names`) says where a context created under that
+/// name lands; `fallback` is the `*` entry, for creates no name line
+/// routes.
 #[derive(Debug)]
 pub(crate) struct RouteMap {
     pub(super) shards: Vec<String>,
-    pub(super) contexts: BTreeMap<String, usize>,
+    pub(super) ids: BTreeMap<String, usize>,
+    pub(super) names: BTreeMap<String, usize>,
     pub(super) fallback: Option<usize>,
     /// Which shard answered for a context id, learned from ownership
-    /// probes. It lives inside the snapshot on purpose: a hot reload
-    /// builds a new `RouteMap`, so the cache starts empty with every
-    /// new map, and an index stored here always indexes THIS map's
-    /// shard list.
+    /// probes and seeded with the map's id lines. It lives inside the
+    /// snapshot on purpose: a hot reload builds a new `RouteMap`, so
+    /// the cache restarts from the new map's id lines, and an index
+    /// stored here always indexes THIS map's shard list.
     pub(super) owners: OwnerCache,
 }
 
@@ -29,8 +34,10 @@ pub(super) const OWNER_CACHE_CAPACITY: usize = 65_536;
 /// costs the owning shard one request, as a single instance would.
 /// Entries are forgotten when the owner answers a 404 or 409 for the
 /// id, when a router `DELETE` drops the context, and whenever the map
-/// reloads. Bounded: once full, an arbitrary entry is evicted for
-/// each new id.
+/// reloads. An id line is only the entry the cache starts with: it is
+/// forgotten the same way, so a line naming the wrong shard costs one
+/// 404 and then the probes (ADR 0058 §2.2). Bounded: once full, an
+/// arbitrary entry is evicted for each new id.
 #[derive(Debug, Default)]
 pub(super) struct OwnerCache {
     entries: Mutex<std::collections::HashMap<String, usize>>,
@@ -63,13 +70,17 @@ impl OwnerCache {
 }
 
 impl RouteMap {
-    /// One `context = url` per line (`*` for the fallback), `#`
-    /// comments and blank lines ignored — the same boring dialect as
-    /// the config file. Refused whole on the first malformed line:
-    /// a route map with a silent hole misroutes forever.
+    /// One `key = url` per line, `#` comments and blank lines ignored —
+    /// the same boring dialect as the config file. The key is a context
+    /// id when it is a canonical UUID, `*` for the fallback, and a
+    /// display name otherwise; a key that reads as a UUID in any other
+    /// spelling is refused rather than taken for a name (ADR 0058 §2.1).
+    /// Refused whole on the first malformed line: a route map with a
+    /// silent hole misroutes forever.
     pub(crate) fn parse(text: &str) -> Result<Self, String> {
         let mut shards: Vec<String> = Vec::new();
-        let mut contexts = BTreeMap::new();
+        let mut ids = BTreeMap::new();
+        let mut names = BTreeMap::new();
         let mut fallback = None;
         let shard_index = |url: &str, shards: &mut Vec<String>| -> usize {
             let url = url.trim_end_matches('/').to_string();
@@ -87,14 +98,15 @@ impl RouteMap {
             if line.is_empty() || line.starts_with('#') {
                 continue;
             }
-            let Some((name, url)) = line.split_once('=') else {
+            let Some((key, url)) = line.split_once('=') else {
                 return Err(format!(
-                    "line {number}: expected 'context = shard-url' (or '* = shard-url')"
+                    "line {number}: expected 'context-id = shard-url', 'name = shard-url', \
+                     or '* = shard-url'"
                 ));
             };
-            let (name, url) = (name.trim(), url.trim());
-            if name.is_empty() {
-                return Err(format!("line {number}: the context name is empty"));
+            let (key, url) = (key.trim(), url.trim());
+            if key.is_empty() {
+                return Err(format!("line {number}: the context id or name is empty"));
             }
             if !url.starts_with("http://") && !url.starts_with("https://") {
                 return Err(format!(
@@ -130,31 +142,67 @@ impl RouteMap {
             if host.is_empty() {
                 return Err(format!("line {number}: the shard URL names no host"));
             }
-            if name == "*" {
+            if key == "*" {
                 if fallback.is_some() {
                     return Err(format!("line {number}: '*' fallback given twice"));
                 }
                 fallback = Some(shard_index(url, &mut shards));
-            } else if contexts
-                .insert(name.to_string(), shard_index(url, &mut shards))
+            } else if crate::registry::is_context_id(key) {
+                if ids
+                    .insert(key.to_string(), shard_index(url, &mut shards))
+                    .is_some()
+                {
+                    return Err(format!("line {number}: context id '{key}' is mapped twice"));
+                }
+            } else if let Ok(id) = uuid::Uuid::try_parse(key) {
+                // Taken for a name, it would never match the id it
+                // spells — the silent hole this parse exists to refuse.
+                return Err(format!(
+                    "line {number}: '{key}' reads as a context id but is not spelled as one \
+                     — write the id as '{id}' (a display name cannot be routed in a UUID's \
+                     shape)"
+                ));
+            } else if names
+                .insert(key.to_string(), shard_index(url, &mut shards))
                 .is_some()
             {
-                return Err(format!("line {number}: context '{name}' is mapped twice"));
+                return Err(format!(
+                    "line {number}: context name '{key}' is mapped twice"
+                ));
             }
         }
         if shards.is_empty() {
             return Err("the route map names no shards".to_string());
         }
+        let owners = OwnerCache::default();
+        for (id, shard) in &ids {
+            owners.remember(id, *shard);
+        }
         Ok(Self {
             shards,
-            contexts,
+            ids,
+            names,
             fallback,
-            owners: OwnerCache::default(),
+            owners,
         })
     }
 
-    pub(super) fn shard_of(&self, context: &str) -> Option<usize> {
-        self.contexts.get(context).copied().or(self.fallback)
+    /// Where a context created under `name` lands: its name line, else
+    /// the `*` fallback.
+    pub(super) fn shard_of(&self, name: &str) -> Option<usize> {
+        self.names.get(name).copied().or(self.fallback)
+    }
+
+    /// The shard the map's id line names for `id`, if it has one.
+    pub(super) fn pinned(&self, id: &str) -> Option<usize> {
+        self.ids.get(id).copied()
+    }
+
+    /// Which copy of a context two shards both list is the map's: the
+    /// shard its id line names, else the one its name would be created
+    /// on.
+    pub(super) fn listing_owner(&self, id: &str, name: &str) -> Option<usize> {
+        self.pinned(id).or_else(|| self.shard_of(name))
     }
 
     pub(super) fn all(&self) -> impl Iterator<Item = usize> {

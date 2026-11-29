@@ -42,12 +42,12 @@ pub(super) async fn route_import(
     // Route every batch before anything ships: a stream naming an
     // unroutable context refuses whole, like any other invalid stream.
     let mut chunks: Vec<(usize, Vec<std::ops::Range<usize>>)> = Vec::new();
-    // The route map keys on display names, but the stream's headers
-    // carry ids (#965): an id some shard already holds routes to that
-    // shard (asked once per distinct id), and an id nobody holds yet
-    // lands where its create block's NAME routes — the one place the
-    // map's vocabulary still applies. Later batches and schema records
-    // of the same id follow the first batch's verdict.
+    // The stream's headers carry ids (#965): an id some shard already
+    // holds routes to that shard (asked once per distinct id; one held
+    // away from its id line is refused, ADR 0058 §2.2), and an id
+    // nobody holds yet lands on its id line's shard, else where its
+    // create block's NAME routes. Later batches and schema records of
+    // the same id follow the first batch's verdict.
     let mut owner_of: BTreeMap<String, usize> = BTreeMap::new();
     for (batch, range) in stream.batches.iter().zip(slices) {
         let shard = match owner_of.get(&batch.context_id) {
@@ -60,10 +60,12 @@ pub(super) async fn route_import(
                 // `probe_owner`'s single-shard shortcut would answer
                 // `Shard(only)` without asking and let the lone shard
                 // create a context the map does not route.
-                let unrouted_create = batch
-                    .create
-                    .as_ref()
-                    .is_some_and(|spec| map.shard_of(&spec.name).is_none());
+                let pinned = map.pinned(&batch.context_id);
+                let unrouted_create = pinned.is_none()
+                    && batch
+                        .create
+                        .as_ref()
+                        .is_some_and(|spec| map.shard_of(&spec.name).is_none());
                 let located = if unrouted_create {
                     let shards: Vec<usize> = map.all().collect();
                     ask_shards(
@@ -77,7 +79,7 @@ pub(super) async fn route_import(
                     )
                     .await
                 } else {
-                    probe_owner(
+                    probe_placement(
                         &state,
                         &map,
                         &batch.context_id,
@@ -91,8 +93,9 @@ pub(super) async fn route_import(
                     Located::Shard(shard) => shard,
                     Located::Answered(response) => return response,
                     Located::Unreached { refusal, .. } => return refusal,
-                    Located::Missing => match &batch.create {
-                        Some(spec) => {
+                    Located::Missing => match (pinned, &batch.create) {
+                        (Some(shard), _) => shard,
+                        (None, Some(spec)) => {
                             // The refusal `POST /contexts` gives the same
                             // name — a bad input, not a missing context:
                             // nothing holds the id, and the map says
@@ -117,7 +120,7 @@ pub(super) async fn route_import(
                         // its own words at the stage a single instance
                         // would — the router stays equivalent instead of
                         // inventing a refusal of its own.
-                        None => FIRST_SHARD,
+                        (None, None) => FIRST_SHARD,
                     },
                 };
                 owner_of.insert(batch.context_id.clone(), shard);
@@ -146,7 +149,9 @@ pub(super) async fn route_import(
         let shard = match owner_of.get(context_id) {
             Some(shard) => *shard,
             None => {
-                match probe_owner(&state, &map, context_id, &headers, deadline, started_at).await {
+                match probe_placement(&state, &map, context_id, &headers, deadline, started_at)
+                    .await
+                {
                     Located::Shard(shard) => shard,
                     Located::Answered(response) => return response,
                     Located::Unreached { refusal, .. } => return refusal,
@@ -184,7 +189,9 @@ pub(super) async fn route_import(
             let shard = match owner_of.get(member) {
                 Some(shard) => *shard,
                 None => {
-                    match probe_owner(&state, &map, member, &headers, deadline, started_at).await {
+                    match probe_placement(&state, &map, member, &headers, deadline, started_at)
+                        .await
+                    {
                         Located::Shard(shard) => shard,
                         Located::Answered(response) => return response,
                         Located::Unreached { refusal, .. } => return refusal,

@@ -6,7 +6,7 @@
 - **Related**: ADR 0045 (§2.2 grants/quotas on the id; §2.7 no
   compatibility), ADR 0046/0047 (every column that points at a context
   carries its id), #959 (`TAGURU_KEY_GRANTS`), #961 decisions 3 and 4
-- **Supersedes**: — / **Superseded by**: —
+- **Supersedes**: — / **Superseded by**: ADR 0058 (partially — §8's route map exclusion)
 
 Once Accepted, this document's Decision is immutable: a changed decision gets a
 new `adr/000N-*.md` that names this one in *Supersedes*, never an edit here.
