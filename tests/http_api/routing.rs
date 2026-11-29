@@ -2659,6 +2659,26 @@ fn an_id_held_away_from_its_pin_refuses_imports_and_group_writes() {
     }
     let sources = shard_a.ok("GET", &format!("/contexts/{id}/sources"), None);
     assert_eq!(sources["total"], json!(0), "{sources}");
+    // A schema record and a group record with no batch beside them take
+    // their own placement paths, which must check the pin as well.
+    let schema = format!(
+        "{{\"type\": \"schema\", \"context_id\": \"{id}\", \"mode\": \"warn\", \
+         \"closed_labels\": false, \"types\": {{}}, \"relations\": {{}}}}\n"
+    );
+    let group = format!(
+        "{{\"type\": \"group\", \"id\": \"00000000-0000-4000-9000-670000000001\", \
+         \"name\": \"g\", \"context_ids\": [\"{id}\"]}}\n"
+    );
+    for stream in [schema, group] {
+        let (status, body) = post_import(&router, &stream, None);
+        assert_eq!(status, 409, "{stream}: {body}");
+        assert_eq!(body["code"], "conflict", "{body}");
+    }
+    let (status, body) = shard_a.call("GET", &format!("/contexts/{id}/schema"), None);
+    assert_eq!(status, 404, "no schema landed on the holder: {body}");
+    for shard in [&shard_a, &shard_b] {
+        assert_eq!(shard.ok("GET", "/groups", None)["total"], json!(0));
+    }
 
     let header = json!({"type": "source", "context_id": fine, "id": "doc"});
     let (status, body) = post_import(&router, &format!("{header}\n"), None);

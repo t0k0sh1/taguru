@@ -67,9 +67,16 @@ with `GET /contexts/{id}`. That left three gaps:
 ## 3. Consequences
 
 - Existing maps keep working unchanged: every line in them is a name line.
-  The exception is a line keyed by a display name that is a UUID, which the
-  router now refuses at boot or reload. The old map keeps serving after a
-  refused reload.
+  There are two exceptions, and they behave differently:
+  - A line keyed by a display name that is a UUID in a non-canonical spelling
+    (uppercase, unhyphenated, braced, `urn:uuid:`) is refused at boot or
+    reload, and the error names the canonical spelling. The old map keeps
+    serving after a refused reload.
+  - A line keyed by a display name that is a canonical UUID is NOT refused. It
+    now parses as an id line, so it no longer routes creates of that name:
+    those fall to `*`, or are refused as unrouted when there is no `*`.
+    Nothing at boot flags it, so an operator with such a name must check the
+    map by hand.
 - Operators who pin ids pay no probe for those contexts. A stale pin heals
   after one 404 on reads, but blocks imports and group writes for that id
   until the map or the stray is fixed. Those writes are the ones where

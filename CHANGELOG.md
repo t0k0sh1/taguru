@@ -22,10 +22,13 @@ Entries that change an on-disk format or a response shape say so.
   refused with `409 conflict` and nothing applied, so a half-done move
   is not written past. Of a context listed by two shards, `GET
   /contexts` keeps the copy on the id line's shard. Name lines and `*`
-  are unchanged, so existing maps keep working. The exception is a
-  line keyed by a display name that is a UUID (or a UUID in another
-  spelling, such as uppercase), which is now refused at boot and
-  reload with the canonical id spelled out. The boot and reload log
+  are unchanged, so existing maps keep working, with two exceptions
+  for a display name shaped like a UUID. A line keyed by a
+  non-canonical spelling (uppercase, unhyphenated, braced,
+  `urn:uuid:`) is now refused at boot and reload, with the canonical
+  id spelled out. A line keyed by a canonical UUID is not refused: it
+  is now read as an id line, so creates under that name fall to `*`
+  (or are refused as unrouted without one). The boot and reload log
   lines count `ids` and `names` in place of `contexts`.
 - **The LangChain ingesters (Python and TypeScript) remove unsalvageable
   items instead of failing the segment** (#1098). Three kinds of item are
