@@ -177,7 +177,7 @@ impl HttpEmbeddings {
 
 /// The one provider selection every entrance (serve, import,
 /// taguru-code sync) shares. `TAGURU_EMBED_URL` unset = lane off, as
-/// ever; the special value `local` (spike #474) picks the in-process
+/// ever; the special value `local` (#474) picks the in-process
 /// provider when the binary carries the (default) `local-embed`
 /// feature, and
 /// warns-then-disables when it does not — a URL scheme was ruled out
@@ -331,7 +331,7 @@ fn cache_dir_from(
     })
 }
 
-/// In-process provider (spike #474): a fastembed ONNX model,
+/// In-process provider (#474): a fastembed ONNX model,
 /// downloaded once into [`model_cache_dir`] and run on the CPU — the
 /// embedding lane with no external service to stand up. Selected by
 /// `TAGURU_EMBED_URL=local` + `TAGURU_EMBED_MODEL` naming one of
@@ -378,7 +378,7 @@ mod local {
         /// sit out another batch's inference first.
         shutdown: ShutdownFlag,
         /// fastembed's session, serialized behind a lock: one
-        /// inference at a time is the spike's posture (the refresh
+        /// inference at a time is the current posture (the refresh
         /// paths batch internally, so parallel sessions would buy
         /// throughput at a memory multiple — a later measurement).
         engine: Mutex<fastembed::TextEmbedding>,
@@ -583,7 +583,7 @@ mod local {
             dot / (norm(a) * norm(b))
         }
 
-        /// The spike's feasibility probe — downloads a real model
+        /// The local provider's feasibility probe — downloads a real model
         /// (~30 MB, network) so it never runs in the default suite:
         /// `cargo test -- --ignored local_model`
         #[test]

@@ -106,10 +106,11 @@ reqwest = { version = "0.13.4", default-features = false, features = ["rustls", 
 # and widen deny.toml's audit surface (MIT licensed, cargo-deny clean).
 tree-sitter = "0.26.11"
 tree-sitter-rust = "0.24.2"
-# Spike #474: in-process embedding provider (TAGURU_EMBED_URL=local) —
+# In-process embedding provider (#474, TAGURU_EMBED_URL=local) —
 # downloads an ONNX model once and embeds without any external
-# service. Optional and feature-gated: it pulls ONNX Runtime (a native
-# library), which the default dependency-light build must not carry.
+# service. Optional behind `local-embed`, which is ON by default (see
+# [features]): it pulls ONNX Runtime (a native library), so
+# `--no-default-features` builds the slim binary without it.
 # Default features off: image-models would drag the image codec tree
 # (exr/rav1e, one of the two RUSTSEC-2024-0436 `paste` paths) for
 # CLIP-style models this crate never runs, and the TLS pair goes
