@@ -91,7 +91,8 @@ jobs:
 
   # Independent of `check`: no Rust toolchain needed, and a newly
   # published CVE turning this red on an unrelated PR is a different
-  # signal from a fmt/clippy/test failure.
+  # signal from a fmt/clippy/test failure. advisories.yml runs the same
+  # job weekly: keep the two in step.
   advisories:
     runs-on: ubuntu-latest
     timeout-minutes: 10
