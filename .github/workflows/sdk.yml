@@ -4,10 +4,18 @@ on:
   push:
     branches: [main]
   pull_request:
+  # Weekly, so a new pip-audit / npm audit advisory against the locked
+  # or freshly resolved SDK dependencies surfaces even while no push or
+  # PR runs this workflow. Rust's cargo deny runs in advisories.yml.
+  schedule:
+    - cron: "17 3 * * 1"
+  workflow_dispatch:
 
-# A newer push to the same branch/PR supersedes the running check.
+# A newer push to the same branch/PR supersedes the running check. The
+# event name keeps a scheduled run on main and a push to main from
+# cancelling each other.
 concurrency:
-  group: ${{ github.workflow }}-${{ github.ref }}
+  group: ${{ github.workflow }}-${{ github.event_name }}-${{ github.ref }}
   cancel-in-progress: true
 
 permissions:
