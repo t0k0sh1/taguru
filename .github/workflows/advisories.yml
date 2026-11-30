@@ -1,0 +1,29 @@
+name: Advisories
+
+# ci.yml's `advisories` job only runs on push and pull_request, so a
+# RustSec advisory published while the repository is quiet would go
+# unseen until the next PR. This runs the same check weekly; keep the
+# job below in step with ci.yml's `advisories` job. The SDK audits
+# (pip-audit, npm audit) get their weekly run from sdk.yml's own
+# schedule. GitHub disables scheduled triggers on a public repository
+# after 60 days without activity, so a long quiet spell ends this run
+# too: re-enable it from the Actions tab.
+on:
+  schedule:
+    - cron: "17 3 * * 1"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  cargo-deny:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: EmbarkStudios/cargo-deny-action@v2
+        with:
+          command: check advisories
