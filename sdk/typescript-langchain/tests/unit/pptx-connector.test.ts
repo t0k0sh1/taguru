@@ -15,6 +15,8 @@ import {
 } from "../../src/ingest-connectors/document.js";
 import {
   addBody,
+  addCategoryChart,
+  addChart,
   addGroup,
   addNotes,
   addTable,
@@ -24,8 +26,10 @@ import {
   corruptPptx,
   encryptedPptx,
   pptxBytes,
+  replacePart,
   saveBytes,
   setCoreTitle,
+  withAlternateContentChart,
   withOleObject,
   withSmartart,
 } from "../pptx.js";
@@ -82,7 +86,7 @@ test("table becomes one paragraph with a slide locator", async () => {
   const document = await new PptxConnector().read(path);
 
   expect(document.diagnostics).toEqual([]);
-  expect(document.text).toBe("Intro\n\nA1 | B1\nA2 | B2");
+  expect(document.text).toBe("Intro\n\n| A1 | B1 |\n| A2 | B2 |");
   expect(document.locators.map((entry) => entry.locator)).toEqual([
     { kind: "slide", value: "1" },
     { kind: "slide", value: "1" },
@@ -172,11 +176,14 @@ test("built text resplits into exactly the paragraphs the locators and sections 
     ["A2", "B2"],
   ]);
   addNotes(slide1, ["Notes."]);
+  // A chart paragraph spans several lines and must stay one paragraph.
+  addCategoryChart(slide1, ["a", "b"], [["s", ["1", "2"]]], { title: "Chart" });
   const slide2 = addTitleSlide(presentation, "Second Slide");
   addBody(slide2, ["More body."]);
   const path = await write("deck.pptx", saveBytes(presentation));
   const document = await new PptxConnector().read(path);
 
+  expect(document.text).toContain("Chart\n| | s |\n| a | 1 |\n| b | 2 |");
   const resplit = splitParagraphs(document.text);
   expect(resplit.join("\n\n")).toBe(document.text);
   for (const entry of document.locators) {
@@ -226,15 +233,329 @@ test.each([
   },
 );
 
-test("chart content is named partial_extraction", async () => {
+test("a chart becomes one table paragraph with the slide locator", async () => {
+  // ADR 0059: read from the chart part — title, axis title, then "| | |"
+  // rows — carrying the slide's locator like every other body paragraph.
+  const presentation = blankPresentation();
+  const slide = addTitleSlide(presentation, "業績");
+  addCategoryChart(
+    slide,
+    ["2024", "2025"],
+    [
+      ["売上", ["1", "2"]],
+      ["利益", ["3", "4.5"]],
+    ],
+    { title: "年度別売上", valueAxisTitle: "百万円" },
+  );
+  const path = await write("deck.pptx", saveBytes(presentation));
+  const document = await new PptxConnector().read(path);
+
+  expect(document.diagnostics).toEqual([]);
+  expect(document.text).toBe(
+    "業績\n\n年度別売上\n百万円\n| | 売上 | 利益 |\n| 2024 | 1 | 3 |\n| 2025 | 2 | 4.5 |",
+  );
+  expect(document.locators.map((entry) => entry.locator)).toEqual([
+    { kind: "slide", value: "1" },
+    { kind: "slide", value: "1" },
+  ]);
+});
+
+test("a chart inside a group is read", async () => {
+  const presentation = blankPresentation();
+  const slide = addTitleSlide(presentation, null);
+  addCategoryChart(slide, ["a"], [["s", ["1"]]], { inGroup: true });
+  const path = await write("deck.pptx", saveBytes(presentation));
+
+  expect((await new PptxConnector().read(path)).text).toBe("| | s |\n| a | 1 |");
+});
+
+test("a chart-only deck is no longer ocr_required", async () => {
+  const presentation = blankPresentation();
+  addChart(addTitleSlide(presentation, null));
+  const path = await write("deck.pptx", saveBytes(presentation));
+  const document = await new PptxConnector().read(path);
+
+  // A paragraph's leading space is stripped like any other paragraph's.
+  expect(document.text).toBe("| | Series 1 |\n| a | 1 |\n| b | 2 |");
+  expect(document.diagnostics).toEqual([]);
+});
+
+test("extractCharts: false names the chart as before", async () => {
   const raw = pptxBytes({ bodies: ["Body."], chart: true });
+  const path = await write("deck.pptx", raw);
+
+  const defaultDocument = await new PptxConnector().read(path);
+  const document = await new PptxConnector({ extractCharts: false }).read(path);
+
+  expect(document.text).toBe("Body.");
+  expect(
+    document.diagnostics.map((diagnostic) => [diagnostic.code, diagnostic.message]),
+  ).toEqual([
+    [
+      "partial_extraction",
+      "chart content is present but not extracted by this connector",
+    ],
+  ]);
+  expect(document.fingerprintInputs.parseOptionsDigest).not.toBe(
+    defaultDocument.fingerprintInputs.parseOptionsDigest,
+  );
+});
+
+test("chart rows past the cap are dropped and named", async () => {
+  const presentation = blankPresentation();
+  const slide = addTitleSlide(presentation, null);
+  addCategoryChart(slide, ["a", "b", "c"], [["s", ["1", "2", "3"]]]);
+  addCategoryChart(slide, ["x"], [["t", ["9"]]]);
+  const path = await write("deck.pptx", saveBytes(presentation));
+
+  const defaultDocument = await new PptxConnector().read(path);
+  const document = await new PptxConnector({ maxChartRows: 2 }).read(path);
+
+  expect(document.text).toBe("| | s |\n| a | 1 |\n| b | 2 |\n\n| | t |\n| x | 9 |");
+  expect(
+    document.diagnostics.map((diagnostic) => [diagnostic.code, diagnostic.message]),
+  ).toEqual([["partial_extraction", "chart 1 on slide 1 truncated to 2 of 3 rows"]]);
+  expect(document.fingerprintInputs.parseOptionsDigest).not.toBe(
+    defaultDocument.fingerprintInputs.parseOptionsDigest,
+  );
+});
+
+describe.each([
+  ["the part is gone: the relationship dangles", null],
+  ["well-formed, but not a chart part", '<?xml version="1.0"?><x/>'],
+])("an unreadable chart is named and the rest is kept (%s)", (_label, replacement) => {
+  test("the other chart and the body survive", async () => {
+    const presentation = blankPresentation();
+    const slide = addTitleSlide(presentation, null);
+    addBody(slide, ["Body."]);
+    addChart(slide);
+    addChart(slide);
+    const raw = replacePart(
+      saveBytes(presentation),
+      "ppt/charts/chart2.xml",
+      replacement,
+    );
+    const path = await write("deck.pptx", withSmartart(raw));
+    const document = await new PptxConnector().read(path);
+
+    expect(document.text).toBe("Body.\n\n| | Series 1 |\n| a | 1 |\n| b | 2 |");
+    expect(
+      document.diagnostics.map((diagnostic) => [diagnostic.code, diagnostic.message]),
+    ).toEqual([
+      [
+        "partial_extraction",
+        "SmartArt diagram content is present but not extracted by this connector; " +
+          "chart 2 on slide 1 could not be read",
+      ],
+    ]);
+  });
+});
+
+test("a chart whose relationship is not a chart relationship could not be read", async () => {
+  const presentation = blankPresentation();
+  const slide = addTitleSlide(presentation, null);
+  addBody(slide, ["Body."]);
+  addChart(slide);
+  const raw = saveBytes(presentation);
+  const relsName = "ppt/slides/_rels/slide1.xml.rels";
+  const rels = new TextDecoder().decode(
+    (await import("fflate")).unzipSync(raw)[relsName]!,
+  );
+  const path = await write(
+    "deck.pptx",
+    replacePart(raw, relsName, rels.replace("/relationships/chart\"", "/relationships/image\"")),
+  );
+  const document = await new PptxConnector().read(path);
+
+  expect(document.text).toBe("Body.");
+  expect(document.diagnostics.map((diagnostic) => diagnostic.message)).toEqual([
+    "chart 1 on slide 1 could not be read",
+  ]);
+});
+
+test("a chart frame without a chart reference could not be read", async () => {
+  const presentation = blankPresentation();
+  const slide = addTitleSlide(presentation, null);
+  addBody(slide, ["Body."]);
+  addChart(slide);
+  const raw = saveBytes(presentation);
+  const slideName = "ppt/slides/slide1.xml";
+  const xml = new TextDecoder().decode((await import("fflate")).unzipSync(raw)[slideName]!);
+  const path = await write(
+    "deck.pptx",
+    replacePart(raw, slideName, xml.replace(/<c:chart [^>]*\/>/, "")),
+  );
+  const document = await new PptxConnector().read(path);
+
+  expect(document.text).toBe("Body.");
+  expect(document.diagnostics.map((diagnostic) => diagnostic.message)).toEqual([
+    "chart 1 on slide 1 could not be read",
+  ]);
+});
+
+test("a chart reference with no r:id could not be read", async () => {
+  const presentation = blankPresentation();
+  const slide = addTitleSlide(presentation, null);
+  addBody(slide, ["Body."]);
+  addChart(slide);
+  const raw = saveBytes(presentation);
+  const slideName = "ppt/slides/slide1.xml";
+  const xml = new TextDecoder().decode((await import("fflate")).unzipSync(raw)[slideName]!);
+  const patched = xml.replace(/(<c:chart\b[^>]*?) r:id="[^"]*"/, "$1");
+  expect(patched).not.toBe(xml);
+  const path = await write("deck.pptx", replacePart(raw, slideName, patched));
+  const document = await new PptxConnector().read(path);
+
+  expect(document.text).toBe("Body.");
+  expect(document.diagnostics.map((diagnostic) => diagnostic.message)).toEqual([
+    "chart 1 on slide 1 could not be read",
+  ]);
+});
+
+test("a deck of only unreadable charts names them in ocr_required", async () => {
+  // With no paragraph left, the read fails `ocr_required`; the charts that
+  // could not be read are still named, in its message.
+  const presentation = blankPresentation();
+  addChart(addTitleSlide(presentation, null));
+  const raw = replacePart(
+    saveBytes(presentation),
+    "ppt/charts/chart1.xml",
+    '<?xml version="1.0"?><not-a-chart/>',
+  );
   const path = await write("deck.pptx", raw);
   const document = await new PptxConnector().read(path);
 
-  expect(document.diagnostics.map((diagnostic) => diagnostic.code)).toEqual([
-    "partial_extraction",
+  expect(
+    document.diagnostics.map((diagnostic) => [diagnostic.code, diagnostic.message]),
+  ).toEqual([
+    [
+      "ocr_required",
+      "no extractable text (an image-only presentation, or a genuinely empty one); " +
+        "chart 1 on slide 1 could not be read",
+    ],
   ]);
-  expect(document.diagnostics[0]!.message).toContain("chart");
+});
+
+test("a chart the walk never reaches is still named", async () => {
+  // A chart inside `mc:AlternateContent` gets no paragraph; the marker
+  // scan names it because the slides hold more chart references than the
+  // walk reached (ADR 0059 §2.8).
+  const raw = withAlternateContentChart(pptxBytes({ bodies: ["Body."], chart: true }));
+  const path = await write("deck.pptx", raw);
+  const document = await new PptxConnector().read(path);
+
+  expect(document.text).toContain("Body.");
+  expect(
+    document.diagnostics.map((diagnostic) => [diagnostic.code, diagnostic.message]),
+  ).toEqual([
+    ["partial_extraction", "chart content is present but not extracted by this connector"],
+  ]);
+});
+
+test("a chart frame on a slide without a relationships part could not be read", async () => {
+  const presentation = blankPresentation();
+  const slide = addTitleSlide(presentation, null);
+  addBody(slide, ["Body."]);
+  addChart(slide);
+  const raw = replacePart(saveBytes(presentation), "ppt/slides/_rels/slide1.xml.rels", null);
+  const path = await write("deck.pptx", raw);
+  const document = await new PptxConnector().read(path);
+
+  expect(document.text).toBe("Body.");
+  expect(document.diagnostics.map((diagnostic) => diagnostic.message)).toEqual([
+    "chart 1 on slide 1 could not be read",
+  ]);
+});
+
+test("a chart with no readable data is named", async () => {
+  // With chart extraction on, the marker scan does not name a chart the
+  // walk reached, so a chart that yields no text is named by the chart
+  // path itself.
+  const raw = replacePart(
+    pptxBytes({ bodies: ["Body."], chart: true }),
+    "ppt/charts/chart1.xml",
+    '<?xml version="1.0"?>' +
+      '<c:chartSpace xmlns:c="http://schemas.openxmlformats.org/drawingml/2006/chart"/>',
+  );
+  const path = await write("deck.pptx", raw);
+  const document = await new PptxConnector().read(path);
+
+  expect(document.text).toBe("Body.");
+  expect(
+    document.diagnostics.map((diagnostic) => [diagnostic.code, diagnostic.message]),
+  ).toEqual([["partial_extraction", "chart 1 on slide 1 has no readable data"]]);
+});
+
+test("a chart on a slide outside ppt/slides/ resolves against the slide's own folder", async () => {
+  const presentation = blankPresentation();
+  const slide = addTitleSlide(presentation, null);
+  addBody(slide, ["Body."]);
+  addChart(slide);
+  const { unzipSync, zipSync } = await import("fflate");
+  const entries = unzipSync(saveBytes(presentation));
+  const decode = (name: string): string => new TextDecoder().decode(entries[name]!);
+  const encode = (text: string): Uint8Array => new TextEncoder().encode(text);
+  const moved: Record<string, Uint8Array> = {};
+  for (const [name, bytes] of Object.entries(entries)) {
+    if (name !== "ppt/slides/slide1.xml" && name !== "ppt/slides/_rels/slide1.xml.rels") {
+      moved[name] = bytes;
+    }
+  }
+  moved["ppt/slides/deck/slide1.xml"] = entries["ppt/slides/slide1.xml"]!;
+  moved["ppt/slides/deck/_rels/slide1.xml.rels"] = encode(
+    decode("ppt/slides/_rels/slide1.xml.rels").replaceAll('Target="../', 'Target="../../'),
+  );
+  moved["ppt/_rels/presentation.xml.rels"] = encode(
+    decode("ppt/_rels/presentation.xml.rels").replace(
+      'Target="slides/slide1.xml"',
+      'Target="slides/deck/slide1.xml"',
+    ),
+  );
+  const path = await write("deck.pptx", zipSync(moved));
+  const document = await new PptxConnector().read(path);
+
+  expect(document.text).toBe("Body.\n\n| | Series 1 |\n| a | 1 |\n| b | 2 |");
+  expect(document.diagnostics).toEqual([]);
+});
+
+describe.each([
+  [2.5, TypeError],
+  [Number.NaN, TypeError],
+  [-1, RangeError],
+])("maxChartRows %s", (value, error) => {
+  test("is refused at construction", () => {
+    expect(() => new PptxConnector({ maxChartRows: value })).toThrow(error);
+  });
+});
+
+test("a malformed chart part makes the deck corrupt", async () => {
+  // ADR 0059 §2.7: the Python twin's python-pptx parses every part when
+  // it opens the package; this port follows the same rule.
+  const raw = replacePart(
+    pptxBytes({ bodies: ["Body."], chart: true }),
+    "ppt/charts/chart1.xml",
+    "<not-xml",
+  );
+  const path = await write("deck.pptx", raw);
+
+  expect(
+    (await new PptxConnector().read(path)).diagnostics.map((diagnostic) => diagnostic.code),
+  ).toEqual(["corrupt"]);
+});
+
+test("the parser version moved for chart extraction", () => {
+  // ADR 0059 §2.9: a checkpoint recorded before charts were read must not
+  // skip re-reading the deck.
+  expect(new PptxConnector().parserVersion).toBe("1.1.0");
+});
+
+test("numeric-looking slide and table text is kept verbatim", async () => {
+  // fast-xml-parser turns "007" into 7 unless told not to; the Python
+  // twin keeps the string.
+  const raw = pptxBytes({ bodies: ["007"], table: [["1.0E+3", "0123"]] });
+  const path = await write("deck.pptx", raw);
+
+  expect((await new PptxConnector().read(path)).text).toBe("007\n\n| 1.0E+3 | 0123 |");
 });
 
 test("corrupt pptx variants are reported as corrupt", async () => {
@@ -432,7 +753,7 @@ test("extractTables false drops the table entirely", async () => {
   const defaultDocument = await new PptxConnector().read(path);
   const document = await new PptxConnector({ extractTables: false }).read(path);
 
-  expect(defaultDocument.text).toContain("A1 | B1");
+  expect(defaultDocument.text).toContain("| A1 | B1 |");
   expect(document.text).toBe("Intro");
   expect(document.fingerprintInputs.parseOptionsDigest).not.toBe(
     defaultDocument.fingerprintInputs.parseOptionsDigest,

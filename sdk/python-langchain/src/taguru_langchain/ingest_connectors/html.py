@@ -70,7 +70,7 @@ import httpx
 from taguru import Locator
 
 from .._extract import MAX_PASSAGE_BYTES
-from ._structure import byte_len, fit_breadcrumb, sanitize_paragraph_text
+from ._structure import byte_len, fit_breadcrumb, sanitize_paragraph_text, table_row
 from .document import (
     MAX_SECTION_BYTES,
     ConnectorDocument,
@@ -85,7 +85,7 @@ from .document import (
 from .sources import canonicalize_url, check_source_id, file_source_id
 
 PARSER_NAME: Final = "taguru-html-connector"
-PARSER_VERSION: Final = "1.0.0"
+PARSER_VERSION: Final = "1.1.0"
 
 _SUPPORTED_SUFFIXES: Final = frozenset({".html", ".htm", ".xhtml"})
 _SUPPORTED_URL_SCHEMES: Final = frozenset({"http", "https"})
@@ -591,7 +591,7 @@ class _Extractor:
                 if isinstance(cell, _Node) and cell.tag in ("td", "th")
             ]
             if any(cells):
-                rows.append(" | ".join(cells))
+                rows.append(table_row(cells))
         if rows:
             self._commit_paragraph("\n".join(rows))
 

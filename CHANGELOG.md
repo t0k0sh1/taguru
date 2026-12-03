@@ -7,6 +7,49 @@ Entries that change an on-disk format or a response shape say so.
 
 ## [Unreleased]
 
+### Added
+
+- **PPTX charts become text** (#1117, ADR 0059). `PptxConnector` (Python
+  and TypeScript) now reads each chart's own part and turns it into one
+  paragraph on the slide's `slide` locator: the chart title, the axis
+  titles, then table rows (`| | 売上 | 利益 |`) of series names, categories
+  and values. Values
+  are copied verbatim from the chart's cache, which in a PPTX is the only
+  place the numbers live (the source workbook is embedded). A chart that
+  cannot be read, holds no data, or has more rows than `max_chart_rows`
+  (default 1000; `maxChartRows` in TypeScript), is named in
+  `partial_extraction` instead of failing the deck. When charts would push
+  the deck's text past the passage cap, the largest are left out and named
+  instead. `extract_charts=False`
+  (`extractCharts: false`) keeps the old behavior. The connector's parser
+  version moves to `1.1.0`, so connector checkpoints re-read decks they
+  read before. A deck whose only content is a chart is no longer
+  `ocr_required`. The values are the chart's raw cached values: number
+  formats are not applied, so a date category reads as its serial number
+  and a `0%` value as `0.25`.
+
+### Changed
+
+- **Table rows are closed by a pipe at both ends** (#1117, ADR 0059). The
+  DOCX, PPTX and HTML connectors (Python and TypeScript) now write a
+  table row as `| a | b |` instead of `a | b`. Before, a table whose first
+  or last cell was empty lost that cell's separator when the paragraph's
+  edges were trimmed: a header row ` | B1` became `| B1`, one column short
+  of the rows under it. Charts use the same row format. The DOCX and HTML
+  connectors' parser versions move to `1.1.0` (PPTX's moves with the chart
+  change), so connector checkpoints re-read files they read before. The
+  pipes add a few bytes per row, so a table-heavy document just under the
+  passage cap can now be `content_too_large`.
+
+### Fixed
+
+- **The TypeScript DOCX and PPTX connectors keep numeric-looking text as
+  written.** The XML parser turned text such as `007` into `7` and
+  `1.0E+3` into `1000`, so these connectors' text differed from the
+  Python ones' for the same file. Both now keep the string. Connector
+  checkpoints re-read these files through the `1.1.0` parser versions
+  above.
+
 ## [0.11.2] - 2026-11-29
 
 A patch release. The LangChain ingesters (Python and TypeScript) now

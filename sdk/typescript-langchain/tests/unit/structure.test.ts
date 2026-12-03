@@ -11,8 +11,24 @@ import { describe, expect, it } from "vitest";
 
 import {
   DecompressedSizeExceededError,
+  sanitizeParagraphText,
+  tableRow,
   unzipWithinCap,
 } from "../../src/ingest-connectors/structure.js";
+
+describe("tableRow", () => {
+  it("closes both ends and marks empty cells", () => {
+    expect(tableRow(["a", "b"])).toBe("| a | b |");
+    expect(tableRow(["", "売上", "利益"])).toBe("| | 売上 | 利益 |");
+    expect(tableRow(["c", ""])).toBe("| c | |");
+    expect(tableRow(["only"])).toBe("| only |");
+  });
+
+  it("survives the paragraph edge trim", () => {
+    const text = [tableRow(["", "s"]), tableRow(["c", ""])].join("\n");
+    expect(sanitizeParagraphText(text)).toBe(text);
+  });
+});
 
 const deps = { Unzip, UnzipInflate };
 

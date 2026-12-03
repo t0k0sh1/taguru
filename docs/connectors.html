@@ -182,8 +182,22 @@ print(report.to_dict())  <span class="c"># one JSON object: counts, duration_ms,
         into group shapes. Every non-empty text-frame paragraph and every table carries a
         <code>slide</code> locator; a slide's speaker notes are read as their own paragraph(s)
         carrying <code>speaker_notes</code> instead. A slide's title becomes the paragraph-anchored
-        <code>section</code>. Charts, SmartArt, and embedded/linked OLE objects are named in a
-        single <code>partial_extraction</code> diagnostic. Only <code>.pptx</code> is read;
+        <code>section</code>. A table becomes one paragraph whose rows are written
+        <code>| a | b |</code>, a pipe at both ends, the same in every connector that reads
+        tables. A chart becomes one paragraph carrying the same <code>slide</code>
+        locator (<a href="https://github.com/t0k0sh1/taguru/blob/main/adr/0059-pptx-charts-become-table-paragraphs.md">ADR 0059</a>):
+        its title, its axis titles, then its data as table rows (<code>| | 売上 | 利益 |</code>) — a header row of
+        series names, then one row per category — with every value copied verbatim from the
+        chart's own cache (in a PPTX the source workbook is embedded, so these are the only
+        numbers a reader can reach). These are the cache's raw values: number formats are not
+        applied, so a date category reads as its serial number and a <code>0%</code> value as
+        <code>0.25</code>. A chart that cannot be read, holds no data, or whose rows pass
+        <code>max_chart_rows</code> (default 1000; <code>maxChartRows</code> in TypeScript), is
+        named in <code>partial_extraction</code>, as is a chart left out, largest first, to keep
+        the deck's text under the passage cap; <code>extract_charts=False</code>
+        (<code>extractCharts: false</code>) only names charts, as before. SmartArt and
+        embedded/linked OLE objects are named in a single <code>partial_extraction</code>
+        diagnostic. Only <code>.pptx</code> is read;
         <code>.ppt</code> and <code>.pptm</code> are both <code>unsupported_format</code>.</li>
       <li><b><code>S3Connector</code>/<code>sync_object_storage</code>.</b> Lists a bucket/prefix and
         dispatches each object to whichever connector above its extension (or, failing that, its

@@ -134,15 +134,53 @@ def add_notes(slide: Slide, paragraphs: Sequence[str]) -> None:
 
 def add_chart(slide: Slide) -> None:
     """A real chart — its own data lives in a separate ``chartN.xml`` part
-    ``PptxConnector`` never reads, so this exercises the ``chart`` case of
-    its ``partial_extraction`` marker scan without needing any hand-patched
-    XML at all."""
+    (ADR 0059's reader turns it into ``" | a | 1"``-shaped rows; with
+    ``extract_charts=False`` it exercises the ``chart`` case of the
+    ``partial_extraction`` marker scan instead)."""
+    add_category_chart(slide, ["a", "b"], [("Series 1", (1, 2))])
+
+
+def add_category_chart(
+    slide: Slide,
+    categories: Sequence[str],
+    series: Sequence[tuple[str, Sequence[float]]],
+    *,
+    title: str | None = None,
+    value_axis_title: str | None = None,
+    chart_type: XL_CHART_TYPE = XL_CHART_TYPE.COLUMN_CLUSTERED,
+) -> None:
+    """A category chart (column by default) with the given series, and
+    optionally a chart title and a value-axis title."""
     chart_data = CategoryChartData()
-    chart_data.categories = ["a", "b"]
-    chart_data.add_series("Series 1", (1, 2))
-    slide.shapes.add_chart(
-        XL_CHART_TYPE.COLUMN_CLUSTERED, Inches(0), Inches(0), Inches(2), Inches(2), chart_data
-    )
+    chart_data.categories = list(categories)
+    for name, values in series:
+        chart_data.add_series(name, values)
+    chart = slide.shapes.add_chart(
+        chart_type, Inches(0), Inches(0), Inches(2), Inches(2), chart_data
+    ).chart
+    if title is not None:
+        chart.has_title = True
+        chart.chart_title.text_frame.text = title
+    if value_axis_title is not None:
+        chart.value_axis.has_title = True
+        chart.value_axis.axis_title.text_frame.text = value_axis_title
+
+
+def replace_part(raw: bytes, name: str, data: bytes | None) -> bytes:
+    """``raw`` with one zip member's bytes replaced — or, with ``None``,
+    the member removed (a relationship left dangling)."""
+    with zipfile.ZipFile(io.BytesIO(raw)) as archive:
+        entries = {part: archive.read(part) for part in archive.namelist()}
+    assert name in entries, f"{name} not in the package"
+    if data is None:
+        del entries[name]
+    else:
+        entries[name] = data
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w") as archive:
+        for part, content in entries.items():
+            archive.writestr(part, content)
+    return buf.getvalue()
 
 
 def save_bytes(presentation: PresentationType) -> bytes:
@@ -223,6 +261,26 @@ def _inject_marker(raw: bytes, marker_xml: bytes, *, slide_number: int) -> bytes
         for part, data in entries.items():
             archive.writestr(part, data)
     return buf.getvalue()
+
+
+_ALTERNATE_CONTENT_CHART = (
+    b'<mc:AlternateContent xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006">'
+    b'<mc:Choice Requires="c14" '
+    b'xmlns:c14="http://schemas.microsoft.com/office/drawing/2007/8/2/chart">'
+    b'<p:graphicFrame><p:nvGraphicFramePr><p:cNvPr id="9003" name="Chart"/>'
+    b"<p:cNvGraphicFramePr/><p:nvPr/></p:nvGraphicFramePr>"
+    b'<p:xfrm><a:off x="0" y="0"/><a:ext cx="1" cy="1"/></p:xfrm>'
+    b'<a:graphic><a:graphicData uri="http://schemas.openxmlformats.org/drawingml/2006/chart">'
+    b'<c:chart xmlns:c="http://schemas.openxmlformats.org/drawingml/2006/chart" r:id="rId9003"/>'
+    b"</a:graphicData></a:graphic></p:graphicFrame></mc:Choice><mc:Fallback/>"
+    b"</mc:AlternateContent>"
+)
+
+
+def with_alternate_content_chart(raw: bytes, *, slide_number: int = 1) -> bytes:
+    """A chart graphicFrame wrapped in ``mc:AlternateContent``, which the
+    shape walk does not enter."""
+    return _inject_marker(raw, _ALTERNATE_CONTENT_CHART, slide_number=slide_number)
 
 
 def with_smartart(raw: bytes, *, slide_number: int = 1) -> bytes:

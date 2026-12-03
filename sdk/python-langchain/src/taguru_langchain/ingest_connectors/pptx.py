@@ -14,7 +14,7 @@ walk already takes), recursing into a group shape's own nested shapes. Each
 non-empty paragraph in a text-frame shape becomes its own paragraph in
 ``text`` — the same one-``<a:p>``-per-paragraph granularity ``docx.py``
 keeps for ``<w:p>`` — and a table becomes exactly ONE paragraph, its rows
-joined with ``\\n``, cells with ``" | "``, the same convention ``docx.py``
+joined with ``\\n``, each row ``| a | b |`` (``table_row``), the same convention ``docx.py``
 already uses for a ``<w:tbl>``.
 
 ADR 0007 §7.2 allows at most one locator per paragraph; this connector
@@ -47,11 +47,15 @@ OLE2/CFB container every other Office format does, recognized by its own
 magic bytes and reported `encrypted` before ever handing the bytes to
 ``python-pptx``, the same posture ``docx.py`` already takes.
 
-A chart's own data lives in a separate ``chartN.xml`` part, a SmartArt
-diagram's own text in a separate diagram data part, and an embedded/linked
-OLE object's content is opaque entirely — none of them reachable through
-this connector's own shape walk. A slide referencing any of them is named
-in a single `partial_extraction` diagnostic rather than silently
+A chart's own data lives in a separate ``chartN.xml`` part, which this
+connector opens and turns into one table-shaped paragraph carrying the
+slide's ``slide`` locator (ADR 0059, issue #1117; see :mod:`._chart`) — a
+chart that cannot be read, or whose rows pass ``max_chart_rows``, is named
+in `partial_extraction` instead of failing the deck. A SmartArt diagram's
+own text lives in a separate diagram data part, and an embedded/linked OLE
+object's content is opaque entirely — neither reachable through this
+connector's own shape walk. A slide referencing either is named in a
+single `partial_extraction` diagnostic rather than silently
 short-changed, the same "structurally present but not walked" posture
 ``docx.py`` already takes for footnote/endnote/comment/text-box content. A
 picture's own visual content (including any text baked into the image
@@ -69,6 +73,7 @@ from __future__ import annotations
 import hashlib
 import io
 import re
+import xml.etree.ElementTree as ET
 import zipfile
 from collections.abc import Callable
 from pathlib import Path
@@ -78,6 +83,7 @@ from taguru import Locator
 
 try:
     from pptx import Presentation as _Presentation
+    from pptx.exc import InvalidXmlError as _InvalidXmlError
     from pptx.presentation import Presentation as _PresentationType
     from pptx.shapes.group import GroupShape as _GroupShape
     from pptx.slide import Slide as _Slide
@@ -87,16 +93,22 @@ except ImportError as _python_pptx_import_error:  # pragma: no cover - exercised
     _PresentationType = None  # type: ignore[assignment, misc]
     _GroupShape = None  # type: ignore[assignment, misc]
     _Slide = None  # type: ignore[assignment, misc]
+
+    class _InvalidXmlError(Exception):  # type: ignore[no-redef]
+        pass
+
     _PYTHON_PPTX_IMPORT_ERROR: ImportError | None = _python_pptx_import_error
 else:
     _PYTHON_PPTX_IMPORT_ERROR = None
 
 from .._extract import MAX_PASSAGE_BYTES
+from ._chart import DEFAULT_MAX_CHART_ROWS, chart_text
 from ._structure import (
     byte_len,
     decompressed_size_within,
     read_member_within,
     sanitize_paragraph_text,
+    table_row,
 )
 from .document import (
     MAX_SECTION_BYTES,
@@ -112,9 +124,10 @@ from .document import (
 from .sources import check_source_id, file_source_id
 
 PARSER_NAME: Final = "taguru-pptx-connector"
-PARSER_VERSION: Final = "1.0.0"
+PARSER_VERSION: Final = "1.1.0"
 
 _SUPPORTED_SUFFIXES: Final = frozenset({".pptx"})
+_CHART_RELATIONSHIP_SUFFIX: Final = "/chart"
 _CONTENT_TYPE: Final = "application/vnd.openxmlformats-officedocument.presentationml.presentation"
 
 # The raw-file cap, checked before any parsing — same two-cap shape
@@ -152,13 +165,15 @@ _OLE2_MAGIC: Final = b"\xd0\xcf\x11\xe0\xa1\xb1\x1a\xe1"
 # diagram's own text lives in a separate diagram data part (`<dgm:relIds>`
 # is the reference PowerPoint itself leaves in the slide, pointing at it);
 # an embedded/linked OLE object's content is opaque to this connector
-# entirely.
+# entirely. With chart extraction on (ADR 0059), charts are read, so
+# `chart` is named only for references the shape walk never reached.
 _PARTIAL_CONTENT_MARKERS: Final = (
     (b"<c:chart", "chart"),
     (b"<dgm:relIds", "SmartArt diagram"),
     (b"<p:oleObj", "embedded object"),
 )
 
+_CHART_REFERENCE_RE: Final = re.compile(rb"<c:chart[\s/>]")
 _SLIDE_PART_RE: Final = re.compile(r"^ppt/slides/slide\d+\.xml$")
 
 _EMPTY_SHA256: Final = hashlib.sha256(b"").hexdigest()
@@ -170,13 +185,32 @@ class _BodyResult:
     `text` plus paragraph-indexed `locators`/`sections` together, so they
     can never drift out of sync with each other."""
 
-    __slots__ = ("paragraphs", "locators", "sections", "first_title")
+    __slots__ = (
+        "paragraphs",
+        "locators",
+        "sections",
+        "first_title",
+        "chart_issues",
+        "chart_paragraphs",
+        "charts_walked",
+    )
 
     def __init__(self) -> None:
         self.paragraphs: list[str] = []
         self.locators: list[LocatorEntry] = []
         self.sections: list[SectionEntry] = []
         self.first_title: str | None = None
+        # One `partial_extraction` part per chart that failed or was cut
+        # (ADR 0059 §2.6/§2.7), in walk order.
+        self.chart_issues: list[str] = []
+        # Each committed chart paragraph's index and diagnostic label, so a
+        # deck over the passage cap can leave charts out instead of failing
+        # (ADR 0059 §2.6).
+        self.chart_paragraphs: list[tuple[int, str]] = []
+        # How many chart shapes the walk reached, read or not, so the marker
+        # scan can still name a chart the walk never reaches (one inside
+        # `mc:AlternateContent`, say).
+        self.charts_walked = 0
 
 
 def _handle_table(shape: object, commit: Callable[[str], int | None]) -> None:
@@ -193,9 +227,46 @@ def _handle_table(shape: object, commit: Callable[[str], int | None]) -> None:
     for row in table.rows:
         cells = [cell.text for cell in row.cells]
         if any(cell.strip() for cell in cells):
-            rows_text.append(" | ".join(cells))
+            rows_text.append(table_row(cells))
     if rows_text:
         commit("\n".join(rows_text))
+
+
+def _handle_chart(
+    shape: object,
+    label: str,
+    max_chart_rows: int,
+    result: _BodyResult,
+    commit: Callable[[str], int | None],
+) -> None:
+    # `shape.chart_part`: the same duck-typed dispatch `_handle_table`'s
+    # own comment explains; `has_chart` is the caller's guard. A dangling
+    # relationship, a relationship that is not a chart relationship, or a
+    # part that is not a chart fails only this chart (ADR 0059 §2.7), never
+    # the deck. python-pptx follows the rId whatever the relationship's
+    # type, so the type is checked here, as the TypeScript twin does. A
+    # `c:chart` with no `r:id` raises python-pptx's `InvalidXmlError`.
+    try:
+        r_id = shape._element.chart_rId  # type: ignore[attr-defined]
+        if not shape.part.rels[r_id].reltype.endswith(_CHART_RELATIONSHIP_SUFFIX):  # type: ignore[attr-defined]
+            raise ValueError("not a chart relationship")
+        blob = shape.chart_part.blob  # type: ignore[attr-defined]
+        chart = chart_text(blob, max_rows=max_chart_rows)
+    except (KeyError, ValueError, ET.ParseError, _InvalidXmlError):
+        result.chart_issues.append(f"{label} could not be read")
+        return
+    index = commit(chart.text)
+    if index is None:
+        # A chart whose caches hold no text (a reference with no cached
+        # points, or no `c:chart` at all) would otherwise vanish: with
+        # chart extraction on, the marker scan no longer names charts.
+        result.chart_issues.append(f"{label} has no readable data")
+        return
+    result.chart_paragraphs.append((index, label))
+    if chart.truncated:
+        result.chart_issues.append(
+            f"{label} truncated to {chart.kept_rows} of {chart.total_rows} rows"
+        )
 
 
 def _build_slide(
@@ -206,6 +277,8 @@ def _build_slide(
     extract_titles: bool,
     extract_speaker_notes: bool,
     extract_tables: bool,
+    extract_charts: bool,
+    max_chart_rows: int,
 ) -> None:
     body_locator = Locator(kind="slide", value=str(slide_number))
 
@@ -235,15 +308,29 @@ def _build_slide(
 
     title_index: int | None = None
     title_label: str | None = None
+    # Charts counted in walk order, so a diagnostic names which chart on
+    # the slide failed or was cut (`chart 2 on slide 1`).
+    chart_count = 0
 
     def handle_shape(shape: object) -> None:
-        nonlocal title_index, title_label
+        nonlocal title_index, title_label, chart_count
         if isinstance(shape, _GroupShape):
             for child in shape.shapes:
                 handle_shape(child)
             return
         if extract_tables and getattr(shape, "has_table", False):
             _handle_table(shape, lambda text: commit(text, body_locator))
+            return
+        if extract_charts and getattr(shape, "has_chart", False):
+            chart_count += 1
+            result.charts_walked += 1
+            _handle_chart(
+                shape,
+                f"chart {chart_count} on slide {slide_number}",
+                max_chart_rows,
+                result,
+                lambda text: commit(text, body_locator),
+            )
             return
         if not getattr(shape, "has_text_frame", False):
             return
@@ -302,6 +389,8 @@ def _build_presentation(
     extract_titles: bool,
     extract_speaker_notes: bool,
     extract_tables: bool,
+    extract_charts: bool,
+    max_chart_rows: int,
 ) -> _BodyResult:
     result = _BodyResult()
     for index, slide in enumerate(presentation.slides):
@@ -312,11 +401,79 @@ def _build_presentation(
             extract_titles=extract_titles,
             extract_speaker_notes=extract_speaker_notes,
             extract_tables=extract_tables,
+            extract_charts=extract_charts,
+            max_chart_rows=max_chart_rows,
         )
     return result
 
 
-def _partial_extraction_message(raw: bytes, max_decompressed_bytes: int) -> str | None:
+def _leave_out_charts_over_the_passage_cap(body: _BodyResult) -> None:
+    """Leaves chart paragraphs out, largest first, until the deck's text fits
+    ``MAX_PASSAGE_BYTES`` (ADR 0059 §2.6). ``max_chart_rows`` bounds rows,
+    not series or bytes, so charts alone could push a deck that used to read
+    fine into ``content_too_large``. Each chart left out is named in
+    ``partial_extraction``; locators and sections are renumbered."""
+    sizes = [byte_len(p) for p in body.paragraphs]
+    count = len(sizes)
+    total = sum(sizes) + 2 * max(count - 1, 0)
+    if total <= MAX_PASSAGE_BYTES:
+        return
+    left_out: dict[int, str] = {}
+    for index, label in sorted(body.chart_paragraphs, key=lambda e: (-sizes[e[0]], e[0])):
+        if total <= MAX_PASSAGE_BYTES:
+            break
+        left_out[index] = label
+        total -= sizes[index] + (2 if count > 1 else 0)
+        count -= 1
+    if not left_out:
+        return
+    new_index: dict[int, int] = {}
+    paragraphs: list[str] = []
+    for index, paragraph in enumerate(body.paragraphs):
+        if index not in left_out:
+            new_index[index] = len(paragraphs)
+            paragraphs.append(paragraph)
+    body.paragraphs = paragraphs
+    body.locators = [
+        LocatorEntry(paragraph=new_index[e.paragraph], locator=e.locator)
+        for e in body.locators
+        if e.paragraph in new_index
+    ]
+    body.sections = [
+        SectionEntry(paragraph=new_index[e.paragraph], section=e.section)
+        for e in body.sections
+        if e.paragraph in new_index
+    ]
+    body.chart_paragraphs = [
+        (new_index[i], label) for i, label in body.chart_paragraphs if i in new_index
+    ]
+    body.chart_issues.extend(
+        f"{left_out[i]} left out: the deck's text is over the {MAX_PASSAGE_BYTES}-byte passage cap"
+        for i in sorted(left_out)
+    )
+
+
+def _partial_extraction_message(
+    raw: bytes,
+    max_decompressed_bytes: int,
+    *,
+    extract_charts: bool,
+    charts_walked: int,
+    chart_issues: list[str],
+) -> str | None:
+    parts: list[str] = []
+    marker_message = _marker_message(
+        raw, max_decompressed_bytes, extract_charts=extract_charts, charts_walked=charts_walked
+    )
+    if marker_message is not None:
+        parts.append(marker_message)
+    parts.extend(chart_issues)
+    return "; ".join(parts) if parts else None
+
+
+def _marker_message(
+    raw: bytes, max_decompressed_bytes: int, *, extract_charts: bool, charts_walked: int
+) -> str | None:
     try:
         with zipfile.ZipFile(io.BytesIO(raw)) as archive:
             slide_names = [
@@ -336,7 +493,18 @@ def _partial_extraction_message(raw: bytes, max_decompressed_bytes: int) -> str 
         if part is None:
             return None
         combined += part
-    kinds = [name for marker, name in _PARTIAL_CONTENT_MARKERS if marker in combined]
+    # With chart extraction on, `chart` is named only when the slides hold
+    # more chart references than the walk reached: a chart inside
+    # `mc:AlternateContent`, which the walk does not enter, still gets named.
+    kinds = [
+        name
+        for marker, name in _PARTIAL_CONTENT_MARKERS
+        if (
+            len(_CHART_REFERENCE_RE.findall(combined)) > charts_walked
+            if extract_charts and name == "chart"
+            else marker in combined
+        )
+    ]
     if not kinds:
         return None
     return f"{', '.join(kinds)} content is present but not extracted by this connector"
@@ -366,6 +534,11 @@ class PptxConnector:
     ``extract_tables`` (default ``True``) controls whether a table's row/
     cell text is extracted as its own paragraph; when ``False``, a table
     contributes nothing (never folded into a neighboring shape's text).
+    ``extract_charts`` (default ``True``) controls whether a chart becomes
+    its own table-shaped paragraph (ADR 0059); when ``False``, a chart is
+    only named in ``partial_extraction``, as before #1117.
+    ``max_chart_rows`` (default 1000) caps one chart's data rows; rows past
+    it are dropped and the cut is named in ``partial_extraction``.
     ``max_file_bytes`` (default 64 MiB) caps the raw (compressed) file size
     checked before any parsing. ``max_decompressed_bytes`` (default 8x
     ``max_file_bytes``) separately caps the SUM of every zip entry's own
@@ -380,6 +553,8 @@ class PptxConnector:
         extract_titles: bool = True,
         extract_speaker_notes: bool = True,
         extract_tables: bool = True,
+        extract_charts: bool = True,
+        max_chart_rows: int = DEFAULT_MAX_CHART_ROWS,
         max_file_bytes: int = _DEFAULT_MAX_FILE_BYTES,
         max_decompressed_bytes: int = _DEFAULT_MAX_DECOMPRESSED_BYTES,
     ) -> None:
@@ -391,6 +566,12 @@ class PptxConnector:
         self._extract_titles = extract_titles
         self._extract_speaker_notes = extract_speaker_notes
         self._extract_tables = extract_tables
+        self._extract_charts = extract_charts
+        if isinstance(max_chart_rows, bool) or not isinstance(max_chart_rows, int):
+            raise TypeError(f"max_chart_rows must be an int, not {type(max_chart_rows).__name__}")
+        if max_chart_rows < 0:
+            raise ValueError(f"max_chart_rows must not be negative, got {max_chart_rows}")
+        self._max_chart_rows = max_chart_rows
         self._max_file_bytes = max_file_bytes
         self._max_decompressed_bytes = max_decompressed_bytes
 
@@ -421,6 +602,8 @@ class PptxConnector:
                 "extract_titles": self._extract_titles,
                 "extract_speaker_notes": self._extract_speaker_notes,
                 "extract_tables": self._extract_tables,
+                "extract_charts": self._extract_charts,
+                "max_chart_rows": self._max_chart_rows,
                 "max_file_bytes": self._max_file_bytes,
                 "max_decompressed_bytes": self._max_decompressed_bytes,
             }
@@ -542,6 +725,8 @@ class PptxConnector:
                 extract_titles=self._extract_titles,
                 extract_speaker_notes=self._extract_speaker_notes,
                 extract_tables=self._extract_tables,
+                extract_charts=self._extract_charts,
+                max_chart_rows=self._max_chart_rows,
             )
         except Exception as error:  # noqa: BLE001 - python-pptx raises a
             # grab-bag of zipfile/lxml/KeyError/ValueError for a malformed
@@ -549,24 +734,50 @@ class PptxConnector:
             # still this document's own structure failing to parse.
             return failure("corrupt", str(error), raw_content_sha256)
 
+        oversized = byte_len("\n\n".join(body.paragraphs))
+        _leave_out_charts_over_the_passage_cap(body)
+        if not body.paragraphs and oversized > MAX_PASSAGE_BYTES:
+            # Only charts, and even one alone is over the cap.
+            return failure(
+                "content_too_large",
+                f"{oversized} bytes of extracted text exceeds the "
+                f"{MAX_PASSAGE_BYTES}-byte passage cap",
+                raw_content_sha256,
+            )
+
         if not body.paragraphs:
+            # A failure carries one diagnostic, so the charts that could not
+            # be read or held no data are named in its message.
             return failure(
                 "ocr_required",
-                "no extractable text (an image-only presentation, or a genuinely empty one)",
+                "; ".join(
+                    [
+                        "no extractable text (an image-only presentation, "
+                        "or a genuinely empty one)",
+                        *body.chart_issues,
+                    ]
+                ),
                 raw_content_sha256,
             )
 
         text = "\n\n".join(body.paragraphs)
         if byte_len(text) > MAX_PASSAGE_BYTES:
+            # The size before any chart was left out: the deck's real text.
             return failure(
                 "content_too_large",
-                f"{byte_len(text)} bytes of extracted text exceeds the "
+                f"{oversized} bytes of extracted text exceeds the "
                 f"{MAX_PASSAGE_BYTES}-byte passage cap",
                 raw_content_sha256,
             )
 
         diagnostics: list[Diagnostic] = []
-        partial_message = _partial_extraction_message(raw, self._max_decompressed_bytes)
+        partial_message = _partial_extraction_message(
+            raw,
+            self._max_decompressed_bytes,
+            extract_charts=self._extract_charts,
+            charts_walked=body.charts_walked,
+            chart_issues=body.chart_issues,
+        )
         if partial_message is not None:
             diagnostics.append(
                 Diagnostic(code="partial_extraction", message=partial_message, source=source)

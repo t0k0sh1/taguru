@@ -11,6 +11,7 @@ import io
 import re
 import zipfile
 import zlib
+from collections.abc import Sequence
 from typing import Final
 
 # Collapses an interior blank-line run to a single `\n` — mirrors exactly
@@ -30,6 +31,18 @@ def byte_len(text: str) -> int:
 
 def sanitize_paragraph_text(text: str) -> str:
     return _BLANK_RUN_RE.sub("\n", text).strip()
+
+
+def table_row(cells: Sequence[str]) -> str:
+    """One table row as text: each cell between ``|`` pipes, the row opened
+    and closed by a pipe too (``| | 売上 | 利益 |``). Closing both ends means
+    the paragraph-edge ``strip()`` in :func:`sanitize_paragraph_text` can
+    never eat an empty first or last cell's separator. A cell's own ``|``
+    or line break is written as is, so such a cell still reads as more
+    cells or rows (left to the Markdown table work, #1114). Shared by every
+    table- and chart-shaped paragraph (DOCX, PPTX, HTML tables; ADR 0059
+    charts)."""
+    return "|" + "".join(f" {cell} |" if cell else " |" for cell in cells)
 
 
 def fit_breadcrumb(crumbs: list[str], *, separator: str, max_bytes: int) -> str | None:

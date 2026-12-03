@@ -23,7 +23,7 @@
  * one-paragraph-per-`<a:p>` granularity `docx.ts` keeps for `<w:p>` — and
  * a table (a `p:graphicFrame` whose `a:graphicData/@uri` names the table
  * namespace) becomes exactly ONE paragraph, its rows joined with `\n`,
- * cells with `" | "`, the same convention `docx.ts` already uses for a
+ * each row `| a | b |` (`tableRow`), the same convention `docx.ts` already uses for a
  * `<w:tbl>`.
  *
  * ADR 0007 §7.2 allows at most one locator per paragraph; this connector
@@ -54,11 +54,15 @@
  * before ever handing the bytes to the zip/XML parsers, the same posture
  * `docx.ts` already takes.
  *
- * A chart's own data lives in a separate `chartN.xml` part, a SmartArt
- * diagram's own text in a separate diagram data part, and an embedded/
- * linked OLE object's content is opaque entirely — none of them reachable
- * through this connector's own shape walk. A slide referencing any of
- * them is named in a single `partial_extraction` diagnostic rather than
+ * A chart's own data lives in a separate `chartN.xml` part, which this
+ * connector opens and turns into one table-shaped paragraph carrying the
+ * slide's `slide` locator (ADR 0059, issue #1117; see `chart.ts`) — a
+ * chart that cannot be read, or whose rows pass `maxChartRows`, is named
+ * in `partial_extraction` instead of failing the deck. A SmartArt
+ * diagram's own text lives in a separate diagram data part, and an
+ * embedded/linked OLE object's content is opaque entirely — neither
+ * reachable through this connector's own shape walk. A slide referencing
+ * either is named in a single `partial_extraction` diagnostic rather than
  * silently short-changed, the same "structurally present but not walked"
  * posture `docx.ts` already takes for footnote/endnote/comment/text-box
  * content. A picture's own visual content is simply not text this
@@ -73,11 +77,17 @@
 import type { Locator } from "taguru";
 
 import { MAX_PASSAGE_BYTES } from "../extract.js";
+import {
+  CHART_GRAPHIC_DATA_URI,
+  chartText,
+  DEFAULT_MAX_CHART_ROWS,
+} from "./chart.js";
 import type { Connector } from "./protocol.js";
 import {
   byteLen,
   DecompressedSizeExceededError,
   sanitizeParagraphText,
+  tableRow,
   unzipWithinCap,
 } from "./structure.js";
 import { checkSourceId, fileSourceId } from "./sources.js";
@@ -94,7 +104,7 @@ import {
 } from "./document.js";
 
 export const PARSER_NAME = "taguru-pptx-connector";
-export const PARSER_VERSION = "1.0.0";
+export const PARSER_VERSION = "1.1.0";
 
 const SUPPORTED_SUFFIXES: ReadonlySet<string> = new Set([".pptx"]);
 const CONTENT_TYPE =
@@ -133,13 +143,16 @@ const OLE2_MAGIC = Uint8Array.from([
 // diagram's own text lives in a separate diagram data part (`<dgm:relIds>`
 // is the reference PowerPoint itself leaves in the slide, pointing at
 // it); an embedded/linked OLE object's content is opaque to this
-// connector entirely.
+// connector entirely. With chart extraction on (ADR 0059), charts are
+// read, so `chart` is named only for references the shape walk never
+// reached.
 const PARTIAL_CONTENT_MARKERS: ReadonlyArray<readonly [string, string]> = [
   ["<c:chart", "chart"],
   ["<dgm:relIds", "SmartArt diagram"],
   ["<p:oleObj", "embedded object"],
 ];
 
+const CHART_REFERENCE_RE = /<c:chart[\s/>]/g;
 const SLIDE_PART_RE = /^ppt\/slides\/slide\d+\.xml$/;
 
 // python-pptx's own `_shape_tags` (oxml/shapes/groupshape.py): the shape
@@ -158,6 +171,7 @@ const SHAPE_TAGS: ReadonlySet<string> = new Set([
 const TABLE_GRAPHIC_DATA_URI =
   "http://schemas.openxmlformats.org/drawingml/2006/table";
 const NOTES_SLIDE_RELATIONSHIP_SUFFIX = "/notesSlide";
+const CHART_RELATIONSHIP_SUFFIX = "/chart";
 
 // -- minimal preserveOrder XML node helpers (duplicated from docx.ts on --
 // -- purpose — see that module's own note on why) --------------------------
@@ -281,6 +295,9 @@ function newXmlParser(
     attributeNamePrefix: "@_",
     trimValues: false,
     ignoreDeclaration: true,
+    // Text stays the string the part holds: "007" and "1.0E+3" must not
+    // become 7 and 1000, or the text diverges from the Python twin.
+    parseTagValue: false,
   });
 }
 
@@ -294,6 +311,13 @@ function parseXmlPart(
     throw new Error(`malformed XML in ${partName}: ${validation.err.msg}`);
   }
   return newXmlParser(deps).parse(text) as XmlNode[];
+}
+
+/** The folder a part sits in (`ppt/slides` for `ppt/slides/slide1.xml`),
+ * which its relationships' relative targets resolve against. */
+function partDir(partName: string): string {
+  const slash = partName.lastIndexOf("/");
+  return slash < 0 ? "" : partName.slice(0, slash);
 }
 
 /** Resolves an OOXML relationship `Target` (as found in a `.rels` part)
@@ -507,6 +531,11 @@ function graphicFrameHasTable(graphicFrame: XmlNode): boolean {
   return data !== null && xmlAttrs(data)["@_uri"] === TABLE_GRAPHIC_DATA_URI;
 }
 
+function graphicFrameHasChart(graphicFrame: XmlNode): boolean {
+  const data = graphicDataNode(graphicFrame);
+  return data !== null && xmlAttrs(data)["@_uri"] === CHART_GRAPHIC_DATA_URI;
+}
+
 function cellText(cell: XmlNode): string {
   const txBody = xmlFirstChildNamed(cell, "a:txBody");
   if (!txBody) {
@@ -516,7 +545,7 @@ function cellText(cell: XmlNode): string {
 }
 
 /** A table (`p:graphicFrame` with a table `a:graphicData`) becomes one
- * paragraph, its rows joined with `\n`, cells with `" | "` — mirrors
+ * paragraph, its rows joined with `\n`, each row `| a | b |` — mirrors
  * `docx.ts`'s own `cellText`/table-row handling exactly, over `a:tbl`/
  * `a:tr`/`a:tc` in place of `w:tbl`/`w:tr`/`w:tc`. No `a:gridSpan`/
  * `a:hMerge`/`a:vMerge` resolution — same simplification, same "no test
@@ -534,7 +563,7 @@ function handleTable(
   for (const row of xmlChildrenNamed(tbl, "a:tr")) {
     const cells = xmlChildrenNamed(row, "a:tc").map(cellText);
     if (cells.some((cell) => cell.trim() !== "")) {
-      rowsText.push(cells.join(" | "));
+      rowsText.push(tableRow(cells));
     }
   }
   if (rowsText.length > 0) {
@@ -553,6 +582,79 @@ interface BodyResult {
   locators: LocatorEntry[];
   sections: SectionEntry[];
   firstTitle: string | null;
+  /** One `partial_extraction` part per chart that failed or was cut
+   * (ADR 0059 §2.6/§2.7), in walk order. */
+  chartIssues: string[];
+  /** Each committed chart paragraph's index and diagnostic label, so a
+   * deck over the passage cap can leave charts out instead of failing
+   * (ADR 0059 §2.6). */
+  chartParagraphs: [number, string][];
+  /** How many chart shapes the walk reached, read or not, so the marker
+   * scan can still name a chart the walk never reaches (one inside
+   * `mc:AlternateContent`, say). */
+  chartsWalked: number;
+}
+
+interface BuildOptions {
+  extractTitles: boolean;
+  extractSpeakerNotes: boolean;
+  extractTables: boolean;
+  extractCharts: boolean;
+  maxChartRows: number;
+}
+
+/** A chart (`p:graphicFrame` with a chart `a:graphicData`) becomes one
+ * paragraph (ADR 0059; see `chart.ts`). A dangling relationship, a missing
+ * part, or a part whose root is not `c:chartSpace` fails only this chart.
+ * A part that is not well-formed XML throws out of `parseXmlPart` and
+ * fails the deck as `corrupt` — the same rule `python-pptx`'s eager
+ * package load imposes on the Python twin (ADR 0059 §2.7). */
+function handleChart(
+  deps: OoxmlDeps,
+  entries: Record<string, Uint8Array>,
+  graphicFrame: XmlNode,
+  slideRels: () => ReadonlyMap<string, OoxmlRelationship>,
+  slideDir: string,
+  label: string,
+  maxChartRows: number,
+  result: BodyResult,
+  commit: (text: string) => number | null,
+): void {
+  const data = graphicDataNode(graphicFrame);
+  const chartRef = data ? xmlFirstChildNamed(data, "c:chart") : null;
+  const rId = chartRef ? xmlAttrs(chartRef)["@_r:id"] : undefined;
+  const rel = rId !== undefined ? slideRels().get(rId) : undefined;
+  const partName =
+    rel !== undefined && rel.type.endsWith(CHART_RELATIONSHIP_SUFFIX)
+      ? resolveOoxmlTarget(slideDir, rel.target)
+      : null;
+  const bytes = partName !== null ? entries[partName] : undefined;
+  if (partName === null || bytes === undefined) {
+    result.chartIssues.push(`${label} could not be read`);
+    return;
+  }
+  const root = parseXmlPart(deps, decodeUtf8(bytes), partName);
+  let chart;
+  try {
+    chart = chartText(root, maxChartRows);
+  } catch {
+    result.chartIssues.push(`${label} could not be read`);
+    return;
+  }
+  const index = commit(chart.text);
+  if (index === null) {
+    // A chart whose caches hold no text (a reference with no cached
+    // points, or no `c:chart` at all) would otherwise vanish: with chart
+    // extraction on, the marker scan no longer names charts.
+    result.chartIssues.push(`${label} has no readable data`);
+    return;
+  }
+  result.chartParagraphs.push([index, label]);
+  if (chart.keptRows < chart.totalRows) {
+    result.chartIssues.push(
+      `${label} truncated to ${chart.keptRows} of ${chart.totalRows} rows`,
+    );
+  }
 }
 
 function buildSlide(
@@ -561,11 +663,7 @@ function buildSlide(
   slidePartName: string,
   slideNumber: number,
   result: BodyResult,
-  options: {
-    extractTitles: boolean;
-    extractSpeakerNotes: boolean;
-    extractTables: boolean;
-  },
+  options: BuildOptions,
 ): void {
   const slideBytes = entries[slidePartName];
   if (!slideBytes) {
@@ -598,6 +696,22 @@ function buildSlide(
       : null;
   let titleIndex: number | null = null;
   let titleLabel: string | null = null;
+  // Charts counted in walk order, so a diagnostic names which chart on the
+  // slide failed or was cut (`chart 2 on slide 1`).
+  let chartCount = 0;
+  // The slide's relationships, read the first time a chart needs them. A
+  // malformed `.rels` part fails the deck as `corrupt`, as for notes below.
+  let slideRelsCache: ReadonlyMap<string, OoxmlRelationship> | null = null;
+  const slideRels = (): ReadonlyMap<string, OoxmlRelationship> => {
+    if (slideRelsCache === null) {
+      const relsName = partRelsName(slidePartName);
+      const relsBytes = entries[relsName];
+      slideRelsCache = relsBytes
+        ? parseRelationships(deps, decodeUtf8(relsBytes), relsName)
+        : new Map<string, OoxmlRelationship>();
+    }
+    return slideRelsCache;
+  };
 
   const handleShape = (shape: XmlNode): void => {
     const tag = xmlTagName(shape);
@@ -616,6 +730,26 @@ function buildSlide(
       graphicFrameHasTable(shape)
     ) {
       handleTable(shape, (text) => commit(text, bodyLocator));
+      return;
+    }
+    if (
+      options.extractCharts &&
+      tag === "p:graphicFrame" &&
+      graphicFrameHasChart(shape)
+    ) {
+      chartCount += 1;
+      result.chartsWalked += 1;
+      handleChart(
+        deps,
+        entries,
+        shape,
+        slideRels,
+        partDir(slidePartName),
+        `chart ${chartCount} on slide ${slideNumber}`,
+        options.maxChartRows,
+        result,
+        (text) => commit(text, bodyLocator),
+      );
       return;
     }
     if (tag !== "p:sp") {
@@ -688,7 +822,7 @@ function buildSlide(
   let notesTarget: string | null = null;
   for (const rel of rels.values()) {
     if (rel.type.endsWith(NOTES_SLIDE_RELATIONSHIP_SUFFIX)) {
-      notesTarget = resolveOoxmlTarget("ppt/slides", rel.target);
+      notesTarget = resolveOoxmlTarget(partDir(slidePartName), rel.target);
       break;
     }
   }
@@ -734,17 +868,16 @@ function buildSlide(
 function buildPresentation(
   deps: OoxmlDeps,
   entries: Record<string, Uint8Array>,
-  options: {
-    extractTitles: boolean;
-    extractSpeakerNotes: boolean;
-    extractTables: boolean;
-  },
+  options: BuildOptions,
 ): BodyResult {
   const result: BodyResult = {
     paragraphs: [],
     locators: [],
     sections: [],
     firstTitle: null,
+    chartIssues: [],
+    chartParagraphs: [],
+    chartsWalked: 0,
   };
   const order = slidePartOrder(deps, entries);
   order.forEach((slidePartName, index) => {
@@ -753,9 +886,94 @@ function buildPresentation(
   return result;
 }
 
+/** Leaves chart paragraphs out, largest first, until the deck's text fits
+ * `MAX_PASSAGE_BYTES` (ADR 0059 §2.6). `maxChartRows` bounds rows, not
+ * series or bytes, so charts alone could push a deck that used to read fine
+ * into `content_too_large`. Each chart left out is named in
+ * `partial_extraction`; locators and sections are renumbered. Mirrors the
+ * Python twin's `_leave_out_charts_over_the_passage_cap`. */
+function leaveOutChartsOverThePassageCap(body: BodyResult): void {
+  const sizes = body.paragraphs.map(byteLen);
+  let count = sizes.length;
+  let total = sizes.reduce((sum, size) => sum + size, 0) + 2 * Math.max(count - 1, 0);
+  if (total <= MAX_PASSAGE_BYTES) {
+    return;
+  }
+  const leftOut = new Map<number, string>();
+  const bySize = [...body.chartParagraphs].sort(
+    ([a], [b]) => sizes[b]! - sizes[a]! || a - b,
+  );
+  for (const [index, label] of bySize) {
+    if (total <= MAX_PASSAGE_BYTES) {
+      break;
+    }
+    leftOut.set(index, label);
+    total -= sizes[index]! + (count > 1 ? 2 : 0);
+    count -= 1;
+  }
+  if (leftOut.size === 0) {
+    return;
+  }
+  const newIndex = new Map<number, number>();
+  const paragraphs: string[] = [];
+  body.paragraphs.forEach((paragraph, index) => {
+    if (!leftOut.has(index)) {
+      newIndex.set(index, paragraphs.length);
+      paragraphs.push(paragraph);
+    }
+  });
+  body.paragraphs = paragraphs;
+  body.locators = body.locators
+    .filter((entry) => newIndex.has(entry.paragraph))
+    .map(
+      (entry) =>
+        new LocatorEntry({ paragraph: newIndex.get(entry.paragraph)!, locator: entry.locator }),
+    );
+  body.sections = body.sections
+    .filter((entry) => newIndex.has(entry.paragraph))
+    .map(
+      (entry) =>
+        new SectionEntry({ paragraph: newIndex.get(entry.paragraph)!, section: entry.section }),
+    );
+  body.chartParagraphs = body.chartParagraphs
+    .filter(([index]) => newIndex.has(index))
+    .map(([index, label]) => [newIndex.get(index)!, label]);
+  for (const index of [...leftOut.keys()].sort((a, b) => a - b)) {
+    body.chartIssues.push(
+      `${leftOut.get(index)!} left out: the deck's text is over the ${MAX_PASSAGE_BYTES}-byte passage cap`,
+    );
+  }
+}
+
 function partialExtractionMessage(
   entries: Record<string, Uint8Array>,
+  extractCharts: boolean,
+  chartsWalked: number,
+  chartIssues: readonly string[],
 ): string | null {
+  const parts: string[] = [];
+  const markerMessage = partialMarkerMessage(
+    entries,
+    extractCharts,
+    chartsWalked,
+  );
+  if (markerMessage !== null) {
+    parts.push(markerMessage);
+  }
+  parts.push(...chartIssues);
+  return parts.length > 0 ? parts.join("; ") : null;
+}
+
+function partialMarkerMessage(
+  entries: Record<string, Uint8Array>,
+  extractCharts: boolean,
+  chartsWalked: number,
+): string | null {
+  const markers = PARTIAL_CONTENT_MARKERS;
+  // With chart extraction on, `chart` is named only when the slides hold
+  // more chart references than the walk reached: a chart inside
+  // `mc:AlternateContent`, which the walk does not enter, still gets named.
+  let chartReferences = 0;
   // Scanned slide by slide, never decoded-and-joined into one string —
   // the joined XML of a well-compressed deck can run to hundreds of MiB,
   // and every marker found ends its own search early. `kinds` is rebuilt
@@ -766,17 +984,25 @@ function partialExtractionMessage(
     if (!SLIDE_PART_RE.test(name)) {
       continue;
     }
-    if (found.size === PARTIAL_CONTENT_MARKERS.length) {
+    if (found.size === markers.length) {
       break;
     }
     const slideText = decodeUtf8(entries[name]!);
-    for (const [marker, kind] of PARTIAL_CONTENT_MARKERS) {
-      if (!found.has(kind) && slideText.includes(marker)) {
+    for (const [marker, kind] of markers) {
+      if (found.has(kind)) {
+        continue;
+      }
+      if (extractCharts && kind === "chart") {
+        chartReferences += slideText.match(CHART_REFERENCE_RE)?.length ?? 0;
+        if (chartReferences > chartsWalked) {
+          found.add(kind);
+        }
+      } else if (slideText.includes(marker)) {
         found.add(kind);
       }
     }
   }
-  const kinds = PARTIAL_CONTENT_MARKERS.filter(([, kind]) => found.has(kind)).map(
+  const kinds = markers.filter(([, kind]) => found.has(kind)).map(
     ([, kind]) => kind,
   );
   if (kinds.length === 0) {
@@ -800,6 +1026,13 @@ export interface PptxConnectorOptions {
    * when `false`, a table contributes nothing (never folded into a
    * neighboring shape's text). Default `true`. */
   extractTables?: boolean;
+  /** Whether a chart becomes its own table-shaped paragraph (ADR 0059);
+   * when `false`, a chart is only named in `partial_extraction`, as before
+   * #1117. Default `true`. */
+  extractCharts?: boolean;
+  /** Caps one chart's data rows; rows past it are dropped and the cut is
+   * named in `partial_extraction`. Default 1000. */
+  maxChartRows?: number;
   /** Caps the raw file size checked before any parsing. Default 64 MiB. */
   maxFileBytes?: number;
 }
@@ -812,12 +1045,23 @@ export class PptxConnector implements Connector {
   private readonly extractTitles: boolean;
   private readonly extractSpeakerNotes: boolean;
   private readonly extractTables: boolean;
+  private readonly extractCharts: boolean;
+  private readonly maxChartRows: number;
   private readonly maxFileBytes: number;
 
   constructor(options: PptxConnectorOptions = {}) {
     this.extractTitles = options.extractTitles ?? true;
     this.extractSpeakerNotes = options.extractSpeakerNotes ?? true;
     this.extractTables = options.extractTables ?? true;
+    this.extractCharts = options.extractCharts ?? true;
+    const maxChartRows = options.maxChartRows ?? DEFAULT_MAX_CHART_ROWS;
+    if (!Number.isSafeInteger(maxChartRows)) {
+      throw new TypeError(`maxChartRows must be an integer, got ${String(maxChartRows)}`);
+    }
+    if (maxChartRows < 0) {
+      throw new RangeError(`maxChartRows must not be negative, got ${maxChartRows}`);
+    }
+    this.maxChartRows = maxChartRows;
     this.maxFileBytes = options.maxFileBytes ?? DEFAULT_MAX_FILE_BYTES;
   }
 
@@ -830,6 +1074,8 @@ export class PptxConnector implements Connector {
       extract_titles: this.extractTitles,
       extract_speaker_notes: this.extractSpeakerNotes,
       extract_tables: this.extractTables,
+      extract_charts: this.extractCharts,
+      max_chart_rows: this.maxChartRows,
       max_file_bytes: this.maxFileBytes,
     });
   }
@@ -963,6 +1209,8 @@ export class PptxConnector implements Connector {
         extractTitles: this.extractTitles,
         extractSpeakerNotes: this.extractSpeakerNotes,
         extractTables: this.extractTables,
+        extractCharts: this.extractCharts,
+        maxChartRows: this.maxChartRows,
       });
       coreTitle = readCoreTitle(deps, entries["docProps/core.xml"]);
     } catch (error) {
@@ -975,25 +1223,47 @@ export class PptxConnector implements Connector {
       return failure("corrupt", String(error), rawContentSha256);
     }
 
+    const oversized = byteLen(body.paragraphs.join("\n\n"));
+    leaveOutChartsOverThePassageCap(body);
+    if (body.paragraphs.length === 0 && oversized > MAX_PASSAGE_BYTES) {
+      // Only charts, and even one alone is over the cap.
+      return failure(
+        "content_too_large",
+        `${oversized} bytes of extracted text exceeds the ${MAX_PASSAGE_BYTES}-byte passage cap`,
+        rawContentSha256,
+      );
+    }
+
     if (body.paragraphs.length === 0) {
+      // A failure carries one diagnostic, so the charts that could not be
+      // read or held no data are named in its message.
       return failure(
         "ocr_required",
-        "no extractable text (an image-only presentation, or a genuinely empty one)",
+        [
+          "no extractable text (an image-only presentation, or a genuinely empty one)",
+          ...body.chartIssues,
+        ].join("; "),
         rawContentSha256,
       );
     }
 
     const text = body.paragraphs.join("\n\n");
     if (byteLen(text) > MAX_PASSAGE_BYTES) {
+      // The size before any chart was left out: the deck's real text.
       return failure(
         "content_too_large",
-        `${byteLen(text)} bytes of extracted text exceeds the ${MAX_PASSAGE_BYTES}-byte passage cap`,
+        `${oversized} bytes of extracted text exceeds the ${MAX_PASSAGE_BYTES}-byte passage cap`,
         rawContentSha256,
       );
     }
 
     const diagnostics: Diagnostic[] = [];
-    const partialMessage = partialExtractionMessage(entries);
+    const partialMessage = partialExtractionMessage(
+      entries,
+      this.extractCharts,
+      body.chartsWalked,
+      body.chartIssues,
+    );
     if (partialMessage !== null) {
       diagnostics.push(
         new Diagnostic({
