@@ -202,7 +202,7 @@ and tables interleaved, never `document.paragraphs`/`.tables` separately);
 a heading's breadcrumb becomes a `section`, the same `"Guide >
 Installation"` convention `HtmlConnector` uses. A table — top-level or
 nested inside another table's cell — becomes exactly one paragraph (rows
-joined with `\n`, cells with `" | "`) carrying a `{"kind": "table", "value":
+joined with `\n`, each row written `| a | b |`) carrying a `{"kind": "table", "value":
 ...}` locator (`"3"`, or `"3.1"` for a table nested inside table 3's own
 cell); an ordinary body paragraph never carries a locator, which is what
 makes "this paragraph has a locator" mean "this paragraph is a table" when
@@ -230,7 +230,7 @@ outcome = ingest_connector_document(ingester, document)
 default install per ADR 0007 §3/§4 for the same reason `DocxConnector`'s
 `python-docx` is. A slide's shapes are walked in document order, recursing
 into a group shape's own nested shapes; every non-empty text-frame
-paragraph and every table (rows joined with `\n`, cells with `" | "`, one
+paragraph and every table (rows joined with `\n`, each row written `| a | b |`, one
 paragraph per table) carries a `{"kind": "slide", "value": ...}` locator —
 unlike `DocxConnector` (whose one-locator-per-paragraph budget goes to
 tables, since a DOCX has no page-like structure of its own to spend it on
@@ -241,7 +241,14 @@ instead: a slide's notes are read as their own paragraph(s), each carrying
 other paragraph (same `slide` locator as its neighbors) and additionally
 becomes the paragraph-anchored `section`. No OCR engine, no rasterizer: a
 presentation left with no extractable text (an image-only deck) is
-`ocr_required` with empty `text`. A chart, a SmartArt diagram, and an
+`ocr_required` with empty `text`. A chart becomes one paragraph on the
+slide's `slide` locator (ADR 0059): its title, its axis titles, then table
+rows (`| | 売上 | 利益 |`) of series names, categories and the chart's cached
+values. Number formats are not applied, so a date category reads as its
+serial number and a `0%` value as `0.25`. `extract_charts=False` turns this
+off; `max_chart_rows` (default 1000) caps one chart's rows. A chart that
+cannot be read, holds no data, is cut, or is left out to keep the deck under
+the passage cap is named in `partial_extraction`. A SmartArt diagram and an
 embedded/linked OLE object are each unreachable through this connector's
 own shape walk — named in a single `partial_extraction` diagnostic rather
 than silently short-changed. Only `.pptx` is read; `.ppt` (legacy binary)

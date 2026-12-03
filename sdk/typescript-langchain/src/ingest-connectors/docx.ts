@@ -37,7 +37,7 @@
  * uses) becomes a {@link SectionEntry}.
  *
  * A table (top-level or nested) becomes exactly ONE paragraph — its rows
- * joined with `\n`, cells with `" | "` — carrying a
+ * joined with `\n`, each row `| a | b |` (`tableRow`) — carrying a
  * `{"kind": "table", "value": "N"}` locator, `N` the table's 1-based
  * position among its document-order siblings (a nested table gets a
  * dotted path, `"3.1"`, under its parent's own number). This is the
@@ -91,6 +91,7 @@ import {
   DecompressedSizeExceededError,
   fitBreadcrumb,
   sanitizeParagraphText,
+  tableRow,
   unzipWithinCap,
 } from "./structure.js";
 import { checkSourceId, fileSourceId } from "./sources.js";
@@ -107,7 +108,10 @@ import {
 } from "./document.js";
 
 export const PARSER_NAME = "taguru-docx-connector";
-export const PARSER_VERSION = "1.0.0";
+// 1.1.0: table rows are closed by a pipe at both ends (`| a | b |`), and
+// text is no longer coerced to numbers by the XML parser (`007` became `7`
+// before), so a checkpoint from 1.0.0 re-reads the file.
+export const PARSER_VERSION = "1.1.0";
 
 const SUPPORTED_SUFFIXES: ReadonlySet<string> = new Set([".docx"]);
 const CONTENT_TYPE =
@@ -304,6 +308,9 @@ function newXmlParser(
     attributeNamePrefix: "@_",
     trimValues: false,
     ignoreDeclaration: true,
+    // Text stays the string the part holds: "007" and "1.0E+3" must not
+    // become 7 and 1000, or the text diverges from the Python twin.
+    parseTagValue: false,
   });
 }
 
@@ -560,7 +567,7 @@ function buildBody(
     for (const row of rows) {
       const cells = xmlChildrenNamed(row, "w:tc").map(cellText);
       if (cells.some((cell) => cell.trim() !== "")) {
-        rowsText.push(cells.join(" | "));
+        rowsText.push(tableRow(cells));
       }
     }
     if (rowsText.length > 0) {

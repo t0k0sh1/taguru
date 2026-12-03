@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import io
+import zipfile
 from pathlib import Path
 
 import pytest
@@ -11,6 +13,7 @@ pytest.importorskip("pptx")
 
 from taguru_langchain._extract import MAX_PASSAGE_BYTES, split_paragraphs  # noqa: E402
 from taguru_langchain.ingest_connectors import PptxConnector  # noqa: E402
+from taguru_langchain.ingest_connectors import pptx as pptx_module  # noqa: E402
 from taguru_langchain.ingest_connectors.document import (  # noqa: E402
     MAX_SECTION_BYTES,
     LocatorEntry,
@@ -50,7 +53,7 @@ def test_table_becomes_one_paragraph_with_a_slide_locator(tmp_path: Path) -> Non
     document = PptxConnector().read(str(path))
 
     assert document.diagnostics == ()
-    assert document.text == "Intro\n\nA1 | B1\nA2 | B2"
+    assert document.text == "Intro\n\n| A1 | B1 |\n| A2 | B2 |"
     assert [entry.locator for entry in document.locators] == [
         Locator(kind="slide", value="1"),
         Locator(kind="slide", value="1"),
@@ -135,11 +138,14 @@ def test_built_text_resplits_into_exactly_the_paragraphs_the_locators_and_sectio
     _pptx.add_body(slide1, ["Body one.\nsecond line.", "Body two."])
     _pptx.add_table(slide1, [["A1", "B1"], ["A2", "B2"]])
     _pptx.add_notes(slide1, ["Notes."])
+    # A chart paragraph spans several lines and must stay one paragraph.
+    _pptx.add_category_chart(slide1, ["a", "b"], [("s", (1, 2))], title="Chart")
     slide2 = _pptx.add_title_slide(presentation, "Second Slide")
     _pptx.add_body(slide2, ["More body."])
     path = _write(tmp_path, "deck.pptx", _pptx.save_bytes(presentation))
     document = PptxConnector().read(str(path))
 
+    assert "Chart\n| | s |\n| a | 1 |\n| b | 2 |" in document.text
     resplit = split_paragraphs(document.text)
     assert "\n\n".join(resplit) == document.text
     for entry in document.locators:
@@ -181,13 +187,239 @@ def test_unreachable_shape_content_is_named_partial_extraction(
     assert expected_kind in document.diagnostics[0].message
 
 
-def test_chart_content_is_named_partial_extraction(tmp_path: Path) -> None:
+def test_chart_becomes_one_table_paragraph_with_the_slide_locator(tmp_path: Path) -> None:
+    """ADR 0059: a chart is read from its own chart part — title, axis
+    title, then `"| | |"` rows — and carries the slide's locator like every
+    other body paragraph on the slide."""
+    presentation = _pptx.blank_presentation()
+    slide = _pptx.add_title_slide(presentation, "業績")
+    _pptx.add_category_chart(
+        slide,
+        ["2024", "2025"],
+        [("売上", (1, 2)), ("利益", (3, 4.5))],
+        title="年度別売上",
+        value_axis_title="百万円",
+    )
+    path = _write(tmp_path, "deck.pptx", _pptx.save_bytes(presentation))
+    document = PptxConnector().read(str(path))
+
+    assert document.diagnostics == ()
+    assert document.text == (
+        "業績\n\n年度別売上\n百万円\n| | 売上 | 利益 |\n| 2024 | 1 | 3 |\n| 2025 | 2 | 4.5 |"
+    )
+    assert [entry.locator for entry in document.locators] == [
+        Locator(kind="slide", value="1"),
+        Locator(kind="slide", value="1"),
+    ]
+
+
+def test_chart_inside_a_group_is_read(tmp_path: Path) -> None:
+    presentation = _pptx.blank_presentation()
+    slide = _pptx.add_title_slide(presentation, None)
+    group = slide.shapes.add_group_shape()
+    _pptx.add_category_chart(group, ["a"], [("s", (1,))])  # type: ignore[arg-type]
+    path = _write(tmp_path, "deck.pptx", _pptx.save_bytes(presentation))
+
+    assert PptxConnector().read(str(path)).text == "| | s |\n| a | 1 |"
+
+
+def test_chart_only_deck_is_no_longer_ocr_required(tmp_path: Path) -> None:
+    presentation = _pptx.blank_presentation()
+    _pptx.add_chart(_pptx.add_title_slide(presentation, None))
+    path = _write(tmp_path, "deck.pptx", _pptx.save_bytes(presentation))
+    document = PptxConnector().read(str(path))
+
+    # A paragraph's leading space is stripped like any other paragraph's.
+    assert document.text == "| | Series 1 |\n| a | 1 |\n| b | 2 |"
+    assert document.diagnostics == ()
+
+
+def test_extract_charts_false_names_the_chart_as_before(tmp_path: Path) -> None:
     raw = _pptx.pptx_bytes(bodies=["Body."], chart=True)
+    path = _write(tmp_path, "deck.pptx", raw)
+
+    default_document = PptxConnector().read(str(path))
+    document = PptxConnector(extract_charts=False).read(str(path))
+
+    assert document.text == "Body."
+    assert [d.code for d in document.diagnostics] == ["partial_extraction"]
+    assert document.diagnostics[0].message == (
+        "chart content is present but not extracted by this connector"
+    )
+    assert (
+        document.fingerprint_inputs.parse_options_digest
+        != default_document.fingerprint_inputs.parse_options_digest
+    )
+
+
+def test_chart_rows_past_the_cap_are_dropped_and_named(tmp_path: Path) -> None:
+    presentation = _pptx.blank_presentation()
+    slide = _pptx.add_title_slide(presentation, None)
+    _pptx.add_category_chart(slide, ["a", "b", "c"], [("s", (1, 2, 3))])
+    _pptx.add_category_chart(slide, ["x"], [("t", (9,))])
+    path = _write(tmp_path, "deck.pptx", _pptx.save_bytes(presentation))
+
+    default_document = PptxConnector().read(str(path))
+    document = PptxConnector(max_chart_rows=2).read(str(path))
+
+    assert document.text == "| | s |\n| a | 1 |\n| b | 2 |\n\n| | t |\n| x | 9 |"
+    assert [(d.code, d.message) for d in document.diagnostics] == [
+        ("partial_extraction", "chart 1 on slide 1 truncated to 2 of 3 rows")
+    ]
+    assert (
+        document.fingerprint_inputs.parse_options_digest
+        != default_document.fingerprint_inputs.parse_options_digest
+    )
+
+
+@pytest.mark.parametrize(
+    "replacement",
+    [
+        None,  # the part is gone: the relationship dangles
+        b'<?xml version="1.0"?><x/>',  # well-formed, but not a chart part
+    ],
+)
+def test_an_unreadable_chart_is_named_and_the_rest_is_kept(
+    tmp_path: Path, replacement: bytes | None
+) -> None:
+    presentation = _pptx.blank_presentation()
+    slide = _pptx.add_title_slide(presentation, None)
+    _pptx.add_body(slide, ["Body."])
+    _pptx.add_chart(slide)
+    _pptx.add_chart(slide)
+    raw = _pptx.replace_part(_pptx.save_bytes(presentation), "ppt/charts/chart2.xml", replacement)
+    path = _write(tmp_path, "deck.pptx", _pptx.with_smartart(raw))
+    document = PptxConnector().read(str(path))
+
+    assert document.text == "Body.\n\n| | Series 1 |\n| a | 1 |\n| b | 2 |"
+    assert [(d.code, d.message) for d in document.diagnostics] == [
+        (
+            "partial_extraction",
+            "SmartArt diagram content is present but not extracted by this connector; "
+            "chart 2 on slide 1 could not be read",
+        )
+    ]
+
+
+def test_a_chart_with_no_readable_data_is_named(tmp_path: Path) -> None:
+    """With chart extraction on, the marker scan no longer names charts, so
+    a chart that yields no text must be named by the chart path itself."""
+    empty_chart = (
+        b'<?xml version="1.0"?>'
+        b'<c:chartSpace xmlns:c="http://schemas.openxmlformats.org/drawingml/2006/chart"/>'
+    )
+    raw = _pptx.replace_part(
+        _pptx.pptx_bytes(bodies=["Body."], chart=True), "ppt/charts/chart1.xml", empty_chart
+    )
     path = _write(tmp_path, "deck.pptx", raw)
     document = PptxConnector().read(str(path))
 
-    assert [d.code for d in document.diagnostics] == ["partial_extraction"]
-    assert "chart" in document.diagnostics[0].message
+    assert document.text == "Body."
+    assert [(d.code, d.message) for d in document.diagnostics] == [
+        ("partial_extraction", "chart 1 on slide 1 has no readable data")
+    ]
+
+
+def test_a_chart_whose_relationship_is_not_a_chart_relationship_could_not_be_read(
+    tmp_path: Path,
+) -> None:
+    """python-pptx follows the rId whatever its type; the connector checks
+    the type, as the TypeScript twin does, so both read the same text."""
+    raw = _pptx.pptx_bytes(bodies=["Body."], chart=True)
+    rels_name = "ppt/slides/_rels/slide1.xml.rels"
+    with zipfile.ZipFile(io.BytesIO(raw)) as archive:
+        rels = archive.read(rels_name)
+    chart_type = b"http://schemas.openxmlformats.org/officeDocument/2006/relationships/chart"
+    image_type = b"http://schemas.openxmlformats.org/officeDocument/2006/relationships/image"
+    assert chart_type in rels
+    raw = _pptx.replace_part(raw, rels_name, rels.replace(chart_type, image_type))
+    path = _write(tmp_path, "deck.pptx", raw)
+    document = PptxConnector().read(str(path))
+
+    assert document.text == "Body."
+    assert [(d.code, d.message) for d in document.diagnostics] == [
+        ("partial_extraction", "chart 1 on slide 1 could not be read")
+    ]
+
+
+def test_charts_over_the_passage_cap_are_left_out_largest_first(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """ADR 0059 §2.6: charts never push a deck that used to read into
+    content_too_large; the largest are left out and named instead."""
+    presentation = _pptx.blank_presentation()
+    first = _pptx.add_title_slide(presentation, "One")
+    _pptx.add_category_chart(first, ["a"], [("s", (1,))])
+    second = _pptx.add_title_slide(presentation, "Two")
+    _pptx.add_category_chart(second, ["a", "b", "c", "d"], [("big", (1, 2, 3, 4))])
+    _pptx.add_body(second, ["Body."])
+    path = _write(tmp_path, "deck.pptx", _pptx.save_bytes(presentation))
+    full = PptxConnector().read(str(path))
+    big = "| | big |\n| a | 1 |\n| b | 2 |\n| c | 3 |\n| d | 4 |"
+    assert big in full.text
+    monkeypatch.setattr(pptx_module, "MAX_PASSAGE_BYTES", len(full.text.encode()) - 1)
+
+    document = PptxConnector().read(str(path))
+
+    assert document.text == "One\n\n| | s |\n| a | 1 |\n\nTwo\n\nBody."
+    assert [(e.paragraph, e.locator.value) for e in document.locators] == [
+        (0, "1"),
+        (1, "1"),
+        (2, "2"),
+        (3, "2"),
+    ]
+    assert [(e.paragraph, e.section) for e in document.sections] == [(0, "One"), (2, "Two")]
+    cap = len(full.text.encode()) - 1
+    assert [(d.code, d.message) for d in document.diagnostics] == [
+        (
+            "partial_extraction",
+            f"chart 1 on slide 2 left out: the deck's text is over the {cap}-byte passage cap",
+        )
+    ]
+    paragraphs = split_paragraphs(document.text)
+    assert [paragraphs[e.paragraph] for e in document.sections] == ["One", "Two"]
+
+
+def test_a_deck_of_only_charts_over_the_cap_is_content_too_large(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    presentation = _pptx.blank_presentation()
+    _pptx.add_chart(_pptx.add_title_slide(presentation, None))
+    path = _write(tmp_path, "deck.pptx", _pptx.save_bytes(presentation))
+    monkeypatch.setattr(pptx_module, "MAX_PASSAGE_BYTES", 4)
+
+    document = PptxConnector().read(str(path))
+
+    assert document.text == ""
+    assert [d.code for d in document.diagnostics] == ["content_too_large"]
+
+
+@pytest.mark.parametrize("value", [2.5, True, "3"])
+def test_max_chart_rows_must_be_an_int(value: object) -> None:
+    with pytest.raises(TypeError):
+        PptxConnector(max_chart_rows=value)  # type: ignore[arg-type]
+
+
+def test_max_chart_rows_must_not_be_negative() -> None:
+    with pytest.raises(ValueError):
+        PptxConnector(max_chart_rows=-1)
+
+
+def test_a_malformed_chart_part_makes_the_deck_corrupt(tmp_path: Path) -> None:
+    """ADR 0059 §2.7: python-pptx parses every part when it opens the
+    package, so a chart part that is not well-formed XML fails the deck."""
+    raw = _pptx.replace_part(
+        _pptx.pptx_bytes(bodies=["Body."], chart=True), "ppt/charts/chart1.xml", b"<not-xml"
+    )
+    path = _write(tmp_path, "deck.pptx", raw)
+
+    assert [d.code for d in PptxConnector().read(str(path)).diagnostics] == ["corrupt"]
+
+
+def test_parser_version_moved_for_chart_extraction() -> None:
+    """ADR 0059 §2.9: a checkpoint recorded before charts were read must
+    not skip re-reading the deck."""
+    assert PptxConnector().parser_version == "1.1.0"
 
 
 def test_corrupt_pptx_variants_are_reported_as_corrupt(tmp_path: Path) -> None:
@@ -408,7 +640,7 @@ def test_extract_tables_false_drops_the_table_entirely(tmp_path: Path) -> None:
     default_document = PptxConnector().read(str(path))
     document = PptxConnector(extract_tables=False).read(str(path))
 
-    assert "A1 | B1" in default_document.text
+    assert "| A1 | B1 |" in default_document.text
     assert document.text == "Intro"
     assert (
         document.fingerprint_inputs.parse_options_digest

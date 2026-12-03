@@ -84,11 +84,11 @@ import {
   optionsDigest,
 } from "./document.js";
 import { canonicalizeUrl, checkSourceId, fileSourceId } from "./sources.js";
-import { byteLen, fitBreadcrumb, sanitizeParagraphText } from "./structure.js";
+import { byteLen, fitBreadcrumb, sanitizeParagraphText, tableRow } from "./structure.js";
 import { MAX_PASSAGE_BYTES } from "../extract.js";
 
 export const PARSER_NAME = "taguru-html-connector";
-export const PARSER_VERSION = "1.0.0";
+export const PARSER_VERSION = "1.1.0";
 
 const SUPPORTED_SUFFIXES: ReadonlySet<string> = new Set([".html", ".htm", ".xhtml"]);
 const SUPPORTED_URL_SCHEMES: ReadonlySet<string> = new Set(["http", "https"]);
@@ -1160,7 +1160,7 @@ class Extractor {
         )
         .map((cell) => elementText(cell, new Set(["table"])));
       if (cells.some((cell) => cell !== "")) {
-        rows.push(cells.join(" | "));
+        rows.push(tableRow(cells));
       }
     }
     if (rows.length > 0) {

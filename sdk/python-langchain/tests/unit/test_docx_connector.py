@@ -91,10 +91,20 @@ def test_table_becomes_one_paragraph_with_a_table_locator(tmp_path: Path) -> Non
     document = DocxConnector().read(str(path))
 
     assert document.diagnostics == ()
-    assert document.text == "Intro\n\nA1 | B1\nA2 | B2\n\nOutro"
+    assert document.text == "Intro\n\n| A1 | B1 |\n| A2 | B2 |\n\nOutro"
     assert [(entry.paragraph, entry.locator) for entry in document.locators] == [
         (1, Locator(kind="table", value="1"))
     ]
+
+
+def test_empty_edge_cells_keep_their_columns_at_the_paragraph_edges(tmp_path: Path) -> None:
+    """The paragraph's own edge strip used to eat an empty top-left cell's
+    separator (`" | B1"` became `"| B1"`, one cell short). Closing each row
+    with a pipe keeps every row's column count."""
+    path = _write(tmp_path, "doc.docx", docx_bytes(table([["", "B1"], ["A2", ""]])))
+    document = DocxConnector().read(str(path))
+
+    assert document.text == "| | B1 |\n| A2 | |"
 
 
 def test_nested_table_gets_its_own_paragraph_and_dotted_locator(tmp_path: Path) -> None:
@@ -191,7 +201,7 @@ def test_real_python_docx_writer_output_round_trips(tmp_path: Path) -> None:
     assert document.diagnostics == ()
     assert "Real Word Heading" in document.text
     assert "Real Word body paragraph." in document.text
-    assert "X1 | Y1" in document.text
+    assert "| X1 | Y1 |" in document.text
     assert [(e.paragraph, e.section) for e in document.sections] == [(0, "Real Word Heading")]
     assert [e.locator for e in document.locators] == [Locator(kind="table", value="1")]
 

@@ -100,7 +100,7 @@ test("table becomes one paragraph with a table locator", async () => {
   const document = await new DocxConnector().read(path);
 
   expect(document.diagnostics).toEqual([]);
-  expect(document.text).toBe("Intro\n\nA1 | B1\nA2 | B2\n\nOutro");
+  expect(document.text).toBe("Intro\n\n| A1 | B1 |\n| A2 | B2 |\n\nOutro");
   expect(
     document.locators.map((entry) => [entry.paragraph, entry.locator]),
   ).toEqual([[1, { kind: "table", value: "1" }]]);
@@ -219,7 +219,7 @@ test("real Word style naming convention (lowercase 'heading N') is recognized", 
   expect(document.diagnostics).toEqual([]);
   expect(document.text).toContain("Real Word Heading");
   expect(document.text).toContain("Real Word body paragraph.");
-  expect(document.text).toContain("X1 | Y1");
+  expect(document.text).toContain("| X1 | Y1 |");
   expect(
     document.sections.map((entry) => [entry.paragraph, entry.section]),
   ).toEqual([[0, "Real Word Heading"]]);
@@ -518,4 +518,33 @@ test("a real zip bomb is refused content_too_large by measured inflation (issue 
   expect(document.diagnostics.map((diagnostic) => diagnostic.code)).toEqual([
     "content_too_large",
   ]);
+});
+
+test("numeric-looking paragraph and table text is kept verbatim", async () => {
+  // fast-xml-parser turns "007" into 7 unless told not to; the Python
+  // twin keeps the string.
+  const path = await write(
+    "doc.docx",
+    docxBytes(para("007") + table([["1.0E+3", "0123"]])),
+  );
+
+  expect((await new DocxConnector().read(path)).text).toBe("007\n\n| 1.0E+3 | 0123 |");
+});
+
+test("the parser version moved when table rows and numeric text changed", () => {
+  // A checkpoint recorded under 1.0.0 holds the old row format and the
+  // coerced text, and must not skip re-reading the file.
+  expect(new DocxConnector().parserVersion).toBe("1.1.0");
+});
+
+test("empty edge cells keep their columns at the paragraph edges", async () => {
+  // The paragraph's own edge trim used to eat an empty top-left cell's
+  // separator (` | B1` became `| B1`, one cell short). Closing each row
+  // with a pipe keeps every row's column count.
+  const path = await write(
+    "doc.docx",
+    docxBytes(table([["", "B1"], ["A2", ""]])),
+  );
+
+  expect((await new DocxConnector().read(path)).text).toBe("| | B1 |\n| A2 | |");
 });

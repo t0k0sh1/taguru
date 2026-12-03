@@ -134,15 +134,53 @@ def add_notes(slide: Slide, paragraphs: Sequence[str]) -> None:
 
 def add_chart(slide: Slide) -> None:
     """A real chart — its own data lives in a separate ``chartN.xml`` part
-    ``PptxConnector`` never reads, so this exercises the ``chart`` case of
-    its ``partial_extraction`` marker scan without needing any hand-patched
-    XML at all."""
+    (ADR 0059's reader turns it into ``" | a | 1"``-shaped rows; with
+    ``extract_charts=False`` it exercises the ``chart`` case of the
+    ``partial_extraction`` marker scan instead)."""
+    add_category_chart(slide, ["a", "b"], [("Series 1", (1, 2))])
+
+
+def add_category_chart(
+    slide: Slide,
+    categories: Sequence[str],
+    series: Sequence[tuple[str, Sequence[float]]],
+    *,
+    title: str | None = None,
+    value_axis_title: str | None = None,
+    chart_type: XL_CHART_TYPE = XL_CHART_TYPE.COLUMN_CLUSTERED,
+) -> None:
+    """A category chart (column by default) with the given series, and
+    optionally a chart title and a value-axis title."""
     chart_data = CategoryChartData()
-    chart_data.categories = ["a", "b"]
-    chart_data.add_series("Series 1", (1, 2))
-    slide.shapes.add_chart(
-        XL_CHART_TYPE.COLUMN_CLUSTERED, Inches(0), Inches(0), Inches(2), Inches(2), chart_data
-    )
+    chart_data.categories = list(categories)
+    for name, values in series:
+        chart_data.add_series(name, values)
+    chart = slide.shapes.add_chart(
+        chart_type, Inches(0), Inches(0), Inches(2), Inches(2), chart_data
+    ).chart
+    if title is not None:
+        chart.has_title = True
+        chart.chart_title.text_frame.text = title
+    if value_axis_title is not None:
+        chart.value_axis.has_title = True
+        chart.value_axis.axis_title.text_frame.text = value_axis_title
+
+
+def replace_part(raw: bytes, name: str, data: bytes | None) -> bytes:
+    """``raw`` with one zip member's bytes replaced — or, with ``None``,
+    the member removed (a relationship left dangling)."""
+    with zipfile.ZipFile(io.BytesIO(raw)) as archive:
+        entries = {part: archive.read(part) for part in archive.namelist()}
+    assert name in entries, f"{name} not in the package"
+    if data is None:
+        del entries[name]
+    else:
+        entries[name] = data
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w") as archive:
+        for part, content in entries.items():
+            archive.writestr(part, content)
+    return buf.getvalue()
 
 
 def save_bytes(presentation: PresentationType) -> bytes:

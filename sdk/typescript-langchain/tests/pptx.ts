@@ -28,8 +28,9 @@
  * The public API mirrors the Python twin's own function names
  * (camelCased) — `blankPresentation`, `addTitleSlide`, `addBody`,
  * `addTable`, `addGroup`, `addNotes`, `addTitleAndContentSlide`,
- * `addChart`, `setCoreTitle`, `saveBytes`/`pptxBytes`, `withSmartart`,
- * `withOleObject`, `corruptPptx`, `encryptedPptx` — so
+ * `addChart`, `addCategoryChart`, `replacePart`, `setCoreTitle`,
+ * `saveBytes`/`pptxBytes`, `withSmartart`, `withOleObject`, `corruptPptx`,
+ * `encryptedPptx` — so
  * `pptx-connector.test.ts` reads as the same test suite as
  * `test_pptx_connector.py`, just assembling its fixtures a different way
  * underneath.
@@ -44,6 +45,7 @@ const R_NS =
 const RELS_NS = "http://schemas.openxmlformats.org/package/2006/relationships";
 const SLIDE_REL_TYPE = `${R_NS}/slide`;
 const NOTES_SLIDE_REL_TYPE = `${R_NS}/notesSlide`;
+const CHART_REL_TYPE = `${R_NS}/chart`;
 const TABLE_GRAPHIC_DATA_URI =
   "http://schemas.openxmlformats.org/drawingml/2006/table";
 const CHART_GRAPHIC_DATA_URI =
@@ -53,6 +55,9 @@ export interface SlideHandle {
   titleXml: string | null;
   shapesXml: string[];
   notesParagraphs: string[] | null;
+  /** Each chart's own `chartN.xml` body, in the order its graphic frame
+   * was added; `rIdChartK` (1-based within the slide) names the K-th. */
+  chartParts: string[];
 }
 
 export interface PresentationState {
@@ -113,6 +118,7 @@ export function addTitleSlide(
           `<p:txBody>${paragraphXml(title)}</p:txBody></p:sp>`,
     shapesXml: [],
     notesParagraphs: null,
+    chartParts: [],
   };
   presentation.slides.push(slide);
   return slide;
@@ -200,20 +206,113 @@ export function addNotes(
   slide.notesParagraphs = [...paragraphs];
 }
 
-/** A chart graphic frame — its own data lives in a separate `chartN.xml`
- * part `PptxConnector` never reads, so this exercises the `chart` case
- * of its `partial_extraction` marker scan; the `a:graphicData/@uri`
- * naming the chart namespace (not the table one) also means it correctly
- * contributes no table text of its own. */
+/** A real chart — its own data lives in a separate `chartN.xml` part
+ * (ADR 0059's reader turns it into `" | a | 1"`-shaped rows; with
+ * `extractCharts: false` it exercises the `chart` case of the
+ * `partial_extraction` marker scan instead). Mirrors the Python twin's
+ * `add_chart`. */
 export function addChart(slide: SlideHandle): void {
-  slide.shapesXml.push(
-    `<p:graphicFrame><p:nvGraphicFramePr><p:cNvPr id="${freshShapeId()}" name="Chart"/>` +
-      `<p:cNvGraphicFramePr/><p:nvPr/></p:nvGraphicFramePr>` +
-      `<p:xfrm><a:off x="0" y="0"/><a:ext cx="1" cy="1"/></p:xfrm>` +
-      `<a:graphic><a:graphicData uri="${CHART_GRAPHIC_DATA_URI}">` +
-      `<c:chart xmlns:c="${CHART_GRAPHIC_DATA_URI}" r:id="rIdChart"/>` +
-      `</a:graphicData></a:graphic></p:graphicFrame>`,
+  addCategoryChart(slide, ["a", "b"], [["Series 1", ["1", "2"]]]);
+}
+
+function richTitleXml(text: string): string {
+  return (
+    `<c:title><c:tx><c:rich><a:bodyPr/><a:lstStyle/>${paragraphXml(text)}` +
+    `</c:rich></c:tx><c:overlay val="0"/></c:title>`
   );
+}
+
+function strCacheXml(values: readonly string[]): string {
+  return (
+    `<c:ptCount val="${values.length}"/>` +
+    values
+      .map((v, i) => `<c:pt idx="${i}"><c:v>${escapeXml(v)}</c:v></c:pt>`)
+      .join("")
+  );
+}
+
+/** A clustered column chart's part, shaped like real `python-pptx`
+ * writer output (series name/category/value references with their
+ * caches), optionally with a chart title and a value-axis title. Values
+ * are written verbatim, as the strings a writer leaves in `c:v`. */
+export function chartPartXml(
+  categories: readonly string[],
+  series: readonly (readonly [string, readonly string[]])[],
+  options: { title?: string; valueAxisTitle?: string } = {},
+): string {
+  const seriesXml = series
+    .map(
+      ([name, values], index) =>
+        `<c:ser><c:idx val="${index}"/><c:order val="${index}"/>` +
+        `<c:tx><c:strRef><c:f>Sheet1!$B$1</c:f><c:strCache>${strCacheXml([name])}` +
+        `</c:strCache></c:strRef></c:tx>` +
+        `<c:cat><c:strRef><c:f>Sheet1!$A$2</c:f><c:strCache>${strCacheXml(categories)}` +
+        `</c:strCache></c:strRef></c:cat>` +
+        `<c:val><c:numRef><c:f>Sheet1!$B$2</c:f><c:numCache><c:formatCode>General</c:formatCode>` +
+        `${strCacheXml(values)}</c:numCache></c:numRef></c:val></c:ser>`,
+    )
+    .join("");
+  return (
+    `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>` +
+    `<c:chartSpace xmlns:c="${CHART_GRAPHIC_DATA_URI}" xmlns:a="${A_NS}" xmlns:r="${R_NS}">` +
+    `<c:chart>${options.title !== undefined ? richTitleXml(options.title) : ""}` +
+    `<c:autoTitleDeleted val="0"/><c:plotArea><c:barChart><c:barDir val="col"/>` +
+    `<c:grouping val="clustered"/>${seriesXml}<c:axId val="1"/><c:axId val="2"/></c:barChart>` +
+    `<c:catAx><c:axId val="1"/></c:catAx>` +
+    `<c:valAx><c:axId val="2"/>` +
+    `${options.valueAxisTitle !== undefined ? richTitleXml(options.valueAxisTitle) : ""}` +
+    `</c:valAx></c:plotArea></c:chart></c:chartSpace>`
+  );
+}
+
+function chartFrameXml(relId: string): string {
+  return (
+    `<p:graphicFrame><p:nvGraphicFramePr><p:cNvPr id="${freshShapeId()}" name="Chart"/>` +
+    `<p:cNvGraphicFramePr/><p:nvPr/></p:nvGraphicFramePr>` +
+    `<p:xfrm><a:off x="0" y="0"/><a:ext cx="1" cy="1"/></p:xfrm>` +
+    `<a:graphic><a:graphicData uri="${CHART_GRAPHIC_DATA_URI}">` +
+    `<c:chart xmlns:c="${CHART_GRAPHIC_DATA_URI}" r:id="${relId}"/>` +
+    `</a:graphicData></a:graphic></p:graphicFrame>`
+  );
+}
+
+/** A category chart with the given series (values as the verbatim
+ * strings the part holds), optionally titled, optionally inside a group
+ * shape. Mirrors the Python twin's `add_category_chart`. */
+export function addCategoryChart(
+  slide: SlideHandle,
+  categories: readonly string[],
+  series: readonly (readonly [string, readonly string[]])[],
+  options: { title?: string; valueAxisTitle?: string; inGroup?: boolean } = {},
+): void {
+  slide.chartParts.push(chartPartXml(categories, series, options));
+  const frame = chartFrameXml(`rIdChart${slide.chartParts.length}`);
+  slide.shapesXml.push(
+    options.inGroup
+      ? `<p:grpSp><p:nvGrpSpPr><p:cNvPr id="${freshShapeId()}" name="Group"/>` +
+          `<p:cNvGrpSpPr/><p:nvPr/></p:nvGrpSpPr><p:grpSpPr/>${frame}</p:grpSp>`
+      : frame,
+  );
+}
+
+/** `raw` with one zip member's bytes replaced — or, with `null`, the
+ * member removed (a relationship left dangling). Mirrors the Python
+ * twin's `replace_part`. */
+export function replacePart(
+  raw: Uint8Array,
+  name: string,
+  data: string | null,
+): Uint8Array {
+  const entries = unzipSync(raw);
+  if (!(name in entries)) {
+    throw new Error(`${name} not in the package`);
+  }
+  if (data === null) {
+    delete entries[name];
+  } else {
+    entries[name] = strToU8(data);
+  }
+  return zipSync(entries);
 }
 
 function slideXml(slide: SlideHandle): string {
@@ -295,18 +394,34 @@ export function saveBytes(presentation: PresentationState): Uint8Array {
       `<Relationships xmlns="${RELS_NS}">${presRelEntries}</Relationships>`,
   );
 
+  // Chart parts are numbered across the whole deck, as python-pptx
+  // numbers them (`chart1.xml`, `chart2.xml`, …).
+  let chartNumber = 0;
   presentation.slides.forEach((slide, index) => {
     const slideNumber = index + 1;
     files[`ppt/slides/slide${slideNumber}.xml`] = strToU8(slideXml(slide));
+    const rels: string[] = [];
     if (slide.notesParagraphs !== null) {
-      files[`ppt/slides/_rels/slide${slideNumber}.xml.rels`] = strToU8(
-        `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>` +
-          `<Relationships xmlns="${RELS_NS}">` +
-          `<Relationship Id="rId1" Type="${NOTES_SLIDE_REL_TYPE}" ` +
-          `Target="../notesSlides/notesSlide${slideNumber}.xml"/></Relationships>`,
+      rels.push(
+        `<Relationship Id="rId1" Type="${NOTES_SLIDE_REL_TYPE}" ` +
+          `Target="../notesSlides/notesSlide${slideNumber}.xml"/>`,
       );
       files[`ppt/notesSlides/notesSlide${slideNumber}.xml`] = strToU8(
         notesSlideXml(slide.notesParagraphs),
+      );
+    }
+    slide.chartParts.forEach((part, chartIndex) => {
+      chartNumber += 1;
+      rels.push(
+        `<Relationship Id="rIdChart${chartIndex + 1}" Type="${CHART_REL_TYPE}" ` +
+          `Target="../charts/chart${chartNumber}.xml"/>`,
+      );
+      files[`ppt/charts/chart${chartNumber}.xml`] = strToU8(part);
+    });
+    if (rels.length > 0) {
+      files[`ppt/slides/_rels/slide${slideNumber}.xml.rels`] = strToU8(
+        `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>` +
+          `<Relationships xmlns="${RELS_NS}">${rels.join("")}</Relationships>`,
       );
     }
   });

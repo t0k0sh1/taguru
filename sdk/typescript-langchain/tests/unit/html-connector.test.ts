@@ -169,7 +169,7 @@ test("table becomes one paragraph with rows and cells joined", async () => {
   );
   const document = await new HtmlConnector().read(path);
 
-  expect(document.text).toBe("Name | Value\na | 1");
+  expect(document.text).toBe("| Name | Value |\n| a | 1 |");
 });
 
 test("nested table content is dropped not glued into the outer cell", async () => {
@@ -184,7 +184,7 @@ test("nested table content is dropped not glued into the outer cell", async () =
   // Nested tables are unsupported: the inner table's cell never leaks
   // into the outer cell's own text, and is never independently emitted
   // either.
-  expect(document.text).toBe("outer");
+  expect(document.text).toBe("| outer |");
 });
 
 test("resplit invariant holds for a mixed document", async () => {

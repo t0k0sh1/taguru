@@ -24,7 +24,7 @@ since ``sections`` is flat — the same convention ``html.py`` already uses)
 becomes a :class:`~.document.SectionEntry`.
 
 A table (top-level or nested) becomes exactly ONE paragraph — its rows
-joined with ``\\n``, cells with ``" | "`` — carrying a
+joined with ``\\n``, each row ``| a | b |`` (``table_row``) — carrying a
 ``{"kind": "table", "value": "N"}`` locator, ``N`` the table's 1-based
 position among its document-order siblings (a nested table gets a dotted
 path, ``"3.1"``, under its parent's own number). This is the opposite
@@ -99,6 +99,7 @@ from ._structure import (
     fit_breadcrumb,
     read_member_within,
     sanitize_paragraph_text,
+    table_row,
 )
 from .document import (
     MAX_SECTION_BYTES,
@@ -114,7 +115,7 @@ from .document import (
 from .sources import check_source_id, file_source_id
 
 PARSER_NAME: Final = "taguru-docx-connector"
-PARSER_VERSION: Final = "1.0.0"
+PARSER_VERSION: Final = "1.1.0"
 
 _SUPPORTED_SUFFIXES: Final = frozenset({".docx"})
 _CONTENT_TYPE: Final = "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
@@ -264,7 +265,7 @@ def _build_body(
         for row in table.rows:
             cells = [cell.text for cell in row.cells]
             if any(cell.strip() for cell in cells):
-                rows_text.append(" | ".join(cells))
+                rows_text.append(table_row(cells))
         if rows_text:
             index = commit("\n".join(rows_text))
             if index is not None and extract_tables:

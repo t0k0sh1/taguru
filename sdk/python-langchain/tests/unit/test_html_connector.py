@@ -164,7 +164,7 @@ def test_table_becomes_one_paragraph_with_rows_and_cells_joined(tmp_path: Path) 
     )
     document = HtmlConnector().read(str(path))
 
-    assert document.text == "Name | Value\na | 1"
+    assert document.text == "| Name | Value |\n| a | 1 |"
 
 
 def test_nested_table_content_is_dropped_not_glued_into_the_outer_cell(tmp_path: Path) -> None:
@@ -179,7 +179,7 @@ def test_nested_table_content_is_dropped_not_glued_into_the_outer_cell(tmp_path:
 
     # Nested tables are unsupported: the inner table's cell never leaks into
     # the outer cell's own text, and is never independently emitted either.
-    assert document.text == "outer"
+    assert document.text == "| outer |"
 
 
 def test_resplit_invariant_holds_for_a_mixed_document(tmp_path: Path) -> None:
