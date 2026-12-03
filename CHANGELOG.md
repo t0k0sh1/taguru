@@ -55,7 +55,9 @@ Entries that change an on-disk format or a response shape say so.
   wrote with a default namespace or other prefixes read as empty or
   `corrupt`, while the Python connectors read it. Both now read such a
   file as Python does. A part that uses a prefix it never declares is
-  `corrupt`, as in Python. The TypeScript connectors' parser versions
+  `corrupt`, as in Python, and so is a DOCX with no WordprocessingML body
+  (such as an ISO Strict file, whose text TypeScript used to read)
+  or a package whose relationships part is in another namespace. The TypeScript connectors' parser versions
   move to `1.2.0`, so connector checkpoints re-read these files. The
   checks that name footnotes, comments, SmartArt and the like in
   `partial_extraction` still search for the usual prefixes, in both

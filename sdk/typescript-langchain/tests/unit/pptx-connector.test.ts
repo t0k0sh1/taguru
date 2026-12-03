@@ -601,6 +601,27 @@ describe("parts written with other namespace prefixes (issue #1119)", () => {
       ]);
     }
   });
+
+  test.each(["ppt/_rels/presentation.xml.rels", "ppt/slides/_rels/slide1.xml.rels"])(
+    "a relationships part in another namespace makes the deck corrupt (%s)",
+    async (relsName) => {
+      // python-pptx cannot load it, so the Python twin fails the deck the
+      // same way instead of reading it with no relationships.
+      const raw = pptxBytes({ title: "Title", notes: ["Note."] });
+      const xml = new TextDecoder().decode(unzipSync(raw)[relsName]);
+      const foreign = xml.replace(
+        "http://schemas.openxmlformats.org/package/2006/relationships",
+        "urn:x",
+      );
+      expect(foreign).not.toBe(xml);
+      const path = await write("deck.pptx", replacePart(raw, relsName, foreign));
+      const document = await new PptxConnector().read(path);
+
+      expect(
+        document.diagnostics.map((diagnostic) => [diagnostic.code, diagnostic.message]),
+      ).toEqual([["corrupt", `Error: ${relsName} has no Relationships root element`]]);
+    },
+  );
 });
 
 test("a malformed chart part makes the deck corrupt", async () => {

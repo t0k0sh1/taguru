@@ -105,6 +105,9 @@ import {
 import { canonicalNames } from "./xml-names.js";
 
 export const PARSER_NAME = "taguru-pptx-connector";
+// 1.1.0: charts become table-shaped paragraphs (ADR 0059).
+// 1.2.0: elements and prefixed attributes match by namespace, not by the
+// prefix a part is written with (issue #1119).
 export const PARSER_VERSION = "1.2.0";
 
 const SUPPORTED_SUFFIXES: ReadonlySet<string> = new Set([".pptx"]);
@@ -363,7 +366,9 @@ function parseRelationships(
   const root = parseXmlPart(deps, relsXmlText, partName);
   const relsNode = root.find((node) => xmlTagName(node) === "Relationships");
   if (!relsNode) {
-    return map;
+    // python-pptx cannot load such a part, so the Python twin fails the
+    // deck as corrupt rather than reading it with no relationships.
+    throw new Error(`${partName} has no Relationships root element`);
   }
   for (const rel of xmlChildrenNamed(relsNode, "Relationship")) {
     const attrs = xmlAttrs(rel);

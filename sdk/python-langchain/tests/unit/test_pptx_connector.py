@@ -571,6 +571,25 @@ def test_a_prefix_matches_by_its_namespace(
         assert error in document.diagnostics[0].message
 
 
+@pytest.mark.parametrize(
+    "rels_name", ["ppt/_rels/presentation.xml.rels", "ppt/slides/_rels/slide1.xml.rels"]
+)
+def test_a_relationships_part_in_another_namespace_makes_the_deck_corrupt(
+    tmp_path: Path, rels_name: str
+) -> None:
+    # python-pptx cannot load it; the TypeScript twin has the same cases.
+    raw = _pptx.pptx_bytes(title="Title", notes=["Note."])
+    with zipfile.ZipFile(io.BytesIO(raw)) as archive:
+        xml = archive.read(rels_name)
+    foreign = xml.replace(b"http://schemas.openxmlformats.org/package/2006/relationships", b"urn:x")
+    assert foreign != xml
+    path = _write(tmp_path, "deck.pptx", _pptx.replace_part(raw, rels_name, foreign))
+    document = PptxConnector().read(str(path))
+
+    assert document.text == ""
+    assert [diagnostic.code for diagnostic in document.diagnostics] == ["corrupt"]
+
+
 def test_corrupt_pptx_variants_are_reported_as_corrupt(tmp_path: Path) -> None:
     for kind in ("not_zip", "missing_part", "malformed_xml"):
         path = _write(tmp_path, f"broken-{kind}.pptx", _pptx.corrupt_pptx(kind))

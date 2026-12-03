@@ -105,6 +105,16 @@ test.each([
   expect(() => names(xml)).toThrow(/^namespace prefix "[a-z]+" is not bound$/);
 });
 
+test("one attribute given twice through two prefixes throws", () => {
+  // lxml refuses it too; keeping either value would silently pick one.
+  expect(() => names(`<pStyle xmlns:x="${W}" xmlns:y="${W}" x:val="a" y:val="b"/>`)).toThrow(
+    'attribute "val" is given twice in one namespace',
+  );
+  expect(shape(names(`<pStyle xmlns:x="${W}" xmlns:y="${A}" x:val="a" y:val="b"/>`))).toEqual([
+    "{}pStyle @_w:val @_a:val",
+  ]);
+});
+
 test("text and attribute values are kept", () => {
   const [root] = names(`<p xmlns="${A}" x="1"><r>t<!-- c --> u</r></p>`);
   expect(root).toEqual({

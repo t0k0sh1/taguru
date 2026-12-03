@@ -112,6 +112,8 @@ export const PARSER_NAME = "taguru-docx-connector";
 // 1.1.0: table rows are closed by a pipe at both ends (`| a | b |`), and
 // text is no longer coerced to numbers by the XML parser (`007` became `7`
 // before), so a checkpoint from 1.0.0 re-reads the file.
+// 1.2.0: elements and prefixed attributes match by namespace, not by the
+// prefix a part is written with (issue #1119).
 export const PARSER_VERSION = "1.2.0";
 
 const SUPPORTED_SUFFIXES: ReadonlySet<string> = new Set([".docx"]);
@@ -607,21 +609,25 @@ function buildBody(
   const bodyNode = documentNode
     ? xmlFirstChildNamed(documentNode, "w:body")
     : null;
+  if (bodyNode === null) {
+    // A part with no WordprocessingML `w:document`/`w:body` (an ISO
+    // Strict file, or another root) has no body python-docx can walk, so
+    // the Python twin fails it as corrupt rather than empty.
+    throw new Error("word/document.xml has no w:document/w:body root element");
+  }
   let tableCounter = 0;
-  if (bodyNode !== null) {
-    for (const item of xmlChildren(bodyNode)) {
-      const tag = xmlTagName(item);
-      if (tag === "w:p") {
-        const level = headingLevel(item, styleNames);
-        if (level !== null) {
-          handleHeading(item, level);
-        } else {
-          commit(paragraphText(item));
-        }
-      } else if (tag === "w:tbl") {
-        tableCounter += 1;
-        handleTable(item, [tableCounter]);
+  for (const item of xmlChildren(bodyNode)) {
+    const tag = xmlTagName(item);
+    if (tag === "w:p") {
+      const level = headingLevel(item, styleNames);
+      if (level !== null) {
+        handleHeading(item, level);
+      } else {
+        commit(paragraphText(item));
       }
+    } else if (tag === "w:tbl") {
+      tableCounter += 1;
+      handleTable(item, [tableCounter]);
     }
   }
 

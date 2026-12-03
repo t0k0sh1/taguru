@@ -307,6 +307,29 @@ describe("parts written with other namespace prefixes (issue #1119)", () => {
     expect(read.diagnostics.map((diagnostic) => diagnostic.code)).toEqual(["corrupt"]);
     expect(read.diagnostics[0]!.message).toContain('namespace prefix "w" is not bound');
   });
+
+  test.each([
+    [
+      "an ISO Strict namespace",
+      (xml: string) =>
+        xml.replace(
+          "http://schemas.openxmlformats.org/wordprocessingml/2006/main",
+          "http://purl.oclc.org/ooxml/wordprocessingml/main",
+        ),
+    ],
+    ["no body", (xml: string) => xml.replace("<w:body>", "").replace("</w:body>", "")],
+    ["another root", (xml: string) => xml.replaceAll("w:document", "w:documentX")],
+  ])("a document part with %s is corrupt, not empty", async (_label, change) => {
+    // python-docx finds no body to walk, so the Python twin fails it the
+    // same way.
+    const entries = unzipSync(docxBytes(para("hello")));
+    const xml = new TextDecoder().decode(entries["word/document.xml"]);
+    entries["word/document.xml"] = strToU8(change(xml));
+    const read = await new DocxConnector().read(await write("doc.docx", zipSync(entries)));
+
+    expect(read.diagnostics.map((diagnostic) => diagnostic.code)).toEqual(["corrupt"]);
+    expect(read.diagnostics[0]!.message).toContain("has no w:document/w:body root element");
+  });
 });
 
 test("corrupt docx variants are reported as corrupt", async () => {

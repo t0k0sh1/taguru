@@ -288,6 +288,42 @@ def test_an_unbound_prefix_makes_the_document_corrupt(tmp_path: Path) -> None:
     assert [diagnostic.code for diagnostic in document.diagnostics] == ["corrupt"]
 
 
+@pytest.mark.parametrize(
+    "changes",
+    [
+        [
+            (
+                b"http://schemas.openxmlformats.org/wordprocessingml/2006/main",
+                b"http://purl.oclc.org/ooxml/wordprocessingml/main",
+            )
+        ],
+        [(b"<w:body>", b""), (b"</w:body>", b"")],
+        [(b"w:document", b"w:documentX")],
+    ],
+    ids=["an ISO Strict namespace", "no body", "another root"],
+)
+def test_a_document_part_without_a_body_is_corrupt_not_empty(
+    tmp_path: Path, changes: list[tuple[bytes, bytes]]
+) -> None:
+    # python-docx finds no body to walk; the TypeScript twin has the same
+    # cases.
+    with zipfile.ZipFile(io.BytesIO(docx_bytes(para("hello")))) as archive:
+        entries = {part: archive.read(part) for part in archive.namelist()}
+    xml = entries["word/document.xml"]
+    for before, after in changes:
+        assert before in xml
+        xml = xml.replace(before, after)
+    entries["word/document.xml"] = xml
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w") as archive:
+        for part, data in entries.items():
+            archive.writestr(part, data)
+    document = DocxConnector().read(str(_write(tmp_path, "doc.docx", buf.getvalue())))
+
+    assert document.text == ""
+    assert [diagnostic.code for diagnostic in document.diagnostics] == ["corrupt"]
+
+
 def test_corrupt_docx_variants_are_reported_as_corrupt(tmp_path: Path) -> None:
     for kind in ("not_zip", "missing_part", "malformed_xml"):
         path = _write(tmp_path, f"broken-{kind}.docx", corrupt_docx(kind))

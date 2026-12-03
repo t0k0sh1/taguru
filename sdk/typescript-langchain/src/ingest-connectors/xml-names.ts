@@ -71,7 +71,9 @@ function resolve(scope: ReadonlyMap<string, string>, prefix: string): string {
  * `preserveOrder: true`) and every prefixed attribute by its namespace,
  * and returns `nodes`. An unprefixed attribute keeps its name: a default
  * namespace never applies to attributes. Namespace declarations are kept
- * as written. Throws when a prefix is not bound, as lxml does. Call it
+ * as written. Throws when a prefix is not bound, or when two prefixes
+ * bound to one namespace give an element the same attribute, as lxml
+ * does. Call it
  * once per parse: a renamed tree is not input for it again.
  */
 export function canonicalNames(nodes: XmlNode[]): XmlNode[] {
@@ -106,11 +108,16 @@ export function canonicalNames(nodes: XmlNode[]): XmlNode[] {
         const renamed: Record<string, unknown> = {};
         for (const [key, value] of Object.entries(attrs)) {
           const [prefix, name] = splitName(key.slice(ATTRIBUTE_PREFIX.length));
-          renamed[
+          const renamedKey =
             isNamespaceDeclaration(key) || prefix === ""
               ? key
-              : ATTRIBUTE_PREFIX + canonical(resolve(local, prefix), name)
-          ] = value;
+              : ATTRIBUTE_PREFIX + canonical(resolve(local, prefix), name);
+          if (Object.hasOwn(renamed, renamedKey)) {
+            // Two prefixes bound to one namespace name the same attribute
+            // twice, which lxml refuses as well.
+            throw new Error(`attribute "${name}" is given twice in one namespace`);
+          }
+          renamed[renamedKey] = value;
         }
         node[":@"] = renamed;
       }
