@@ -20,6 +20,7 @@ reads real Word output, not only this module's own dialect.
 from __future__ import annotations
 
 import io
+import re
 import struct
 import zipfile
 import zlib
@@ -296,3 +297,44 @@ def encrypted_docx() -> bytes:
     enough for ``DocxConnector``'s own magic-byte check, which never parses
     past this header."""
     return b"\xd0\xcf\x11\xe0\xa1\xb1\x1a\xe1" + b"\x00" * 504
+
+
+_W_NS = b"http://schemas.openxmlformats.org/wordprocessingml/2006/main"
+_RELS_NS = b"http://schemas.openxmlformats.org/package/2006/relationships"
+
+# (pattern, replacement) pairs `rewrite_prefixes` applies in order.
+_PREFIX_REWRITES: tuple[tuple[bytes, bytes], ...] = (
+    (rb"<(/?)w:", rb"<\1"),
+    (rb" w:([A-Za-z]+)=", rb" wx:\1="),
+    (b'xmlns:w="' + _W_NS + b'"', b'xmlns="' + _W_NS + b'" xmlns:wx="' + _W_NS + b'"'),
+    (rb"<(/?)cp:", rb"<\1prop:"),
+    (rb"xmlns:cp=", b"xmlns:prop="),
+    (rb"<(/?)dc:", rb"<\1d:"),
+    (rb"xmlns:dc=", b"xmlns:d="),
+    (rb"<(/?)Relationship", rb"<\1pr:Relationship"),
+)
+
+
+def rewrite_prefixes(xml: bytes) -> bytes:
+    """``xml`` with its namespaces bound another way: WordprocessingML as
+    the default namespace for elements and under the prefix ``wx`` for
+    attributes (a default namespace never applies to an attribute), and
+    core-property, Dublin Core and package-relationship names under other
+    prefixes. Mirrors the TypeScript twin's ``rewritePrefixes``."""
+    for pattern, replacement in _PREFIX_REWRITES:
+        xml = re.sub(pattern, replacement, xml)
+    return xml.replace(b'xmlns="' + _RELS_NS + b'"', b'xmlns:pr="' + _RELS_NS + b'"', 1)
+
+
+def with_rewritten_prefixes(raw: bytes) -> bytes:
+    """``raw`` with every XML part but ``[Content_Types].xml`` rewritten by
+    ``rewrite_prefixes``, as a tool other than Word may write them (issue
+    #1119). The text the connector reads is the same as ``raw``'s."""
+    with zipfile.ZipFile(io.BytesIO(raw)) as archive:
+        entries = {part: archive.read(part) for part in archive.namelist()}
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w") as archive:
+        for part, data in entries.items():
+            rewritten = part != "[Content_Types].xml" and part.endswith((".xml", ".rels"))
+            archive.writestr(part, rewrite_prefixes(data) if rewritten else data)
+    return buf.getvalue()

@@ -49,6 +49,19 @@ Entries that change an on-disk format or a response shape say so.
   Python ones' for the same file. Both now keep the string. Connector
   checkpoints re-read these files through the `1.1.0` parser versions
   above.
+- **The TypeScript DOCX and PPTX connectors match XML by namespace, not
+  by prefix** (#1119). They looked elements up by the prefix PowerPoint
+  and Word write (`p:sp`, `a:t`, `w:p`, `r:id`), so a file another tool
+  wrote with a default namespace or other prefixes read as empty or
+  `corrupt`, while the Python connectors read it. Both now read such a
+  file as Python does. A part that uses a prefix it never declares is
+  `corrupt`, as in Python, and so is a DOCX with no WordprocessingML body
+  (such as an ISO Strict file, whose text TypeScript used to read)
+  or a package whose relationships part is in another namespace. The TypeScript connectors' parser versions
+  move to `1.2.0`, so connector checkpoints re-read these files. The
+  checks that name footnotes, comments, SmartArt and the like in
+  `partial_extraction` still search for the usual prefixes, in both
+  languages (#1122).
 
 ## [0.11.2] - 2026-11-29
 

@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import io
+import zipfile
 from pathlib import Path
 
 import pytest
@@ -27,6 +29,7 @@ from .._docx import (  # noqa: E402
     table_with_nested_cell,
     table_with_nested_cells,
     textbox_para,
+    with_rewritten_prefixes,
     zip_bomb_docx,
 )
 
@@ -224,6 +227,101 @@ def test_unreachable_content_is_named_partial_extraction(
 
     assert [d.code for d in document.diagnostics] == ["partial_extraction"]
     assert expected_kind in document.diagnostics[0].message
+
+
+def _namespace_document() -> bytes:
+    return docx_bytes(
+        heading("Intro", 1)
+        + para("hello")
+        + outline_heading("Out", 2)
+        + para("styled", style="Heading2")
+        + table([["a", "b"], ["c", ""]])
+        + table_with_nested_cell([["x", "y"]], at=(0, 1), nested_rows=[["n1", "n2"]]),
+        title="Doc",
+    )
+
+
+def test_a_document_with_other_namespace_prefixes_reads_the_same(tmp_path: Path) -> None:
+    # Issue #1119: the TypeScript twin matches elements and attributes by
+    # namespace too, and its test pins the same text.
+    usual = DocxConnector().read(str(_write(tmp_path, "usual.docx", _namespace_document())))
+    document = DocxConnector().read(
+        str(_write(tmp_path, "rewritten.docx", with_rewritten_prefixes(_namespace_document())))
+    )
+
+    assert document.text == (
+        "Intro\n\nhello\n\nOut\n\nstyled\n\n| a | b |\n| c | |\n\n| x | |\n\n| n1 | n2 |"
+    )
+    assert document.metadata.title == "Doc"
+    assert [(entry.paragraph, entry.section) for entry in document.sections] == [
+        (0, "Intro"),
+        (2, "Intro > Out"),
+        (3, "Intro > styled"),
+    ]
+    assert [(entry.paragraph, entry.locator.value) for entry in document.locators] == [
+        (4, "1"),
+        (5, "2"),
+        (6, "2.1"),
+    ]
+    assert document.diagnostics == ()
+    assert document.text == usual.text
+    assert document.sections == usual.sections
+    assert document.locators == usual.locators
+
+
+def test_an_unbound_prefix_makes_the_document_corrupt(tmp_path: Path) -> None:
+    # lxml refuses such a part; the TypeScript twin fails it the same way.
+    with zipfile.ZipFile(io.BytesIO(docx_bytes(para("x")))) as archive:
+        entries = {part: archive.read(part) for part in archive.namelist()}
+    entries["word/document.xml"] = (
+        b'<?xml version="1.0"?><w:document><w:body><w:p><w:r><w:t>x</w:t>'
+        b"</w:r></w:p></w:body></w:document>"
+    )
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w") as archive:
+        for part, data in entries.items():
+            archive.writestr(part, data)
+    raw = buf.getvalue()
+    document = DocxConnector().read(str(_write(tmp_path, "unbound.docx", raw)))
+
+    assert document.text == ""
+    assert [diagnostic.code for diagnostic in document.diagnostics] == ["corrupt"]
+
+
+@pytest.mark.parametrize(
+    "changes",
+    [
+        [
+            (
+                b"http://schemas.openxmlformats.org/wordprocessingml/2006/main",
+                b"http://purl.oclc.org/ooxml/wordprocessingml/main",
+            )
+        ],
+        [(b"<w:body>", b""), (b"</w:body>", b"")],
+        [(b"w:document", b"w:documentX")],
+    ],
+    ids=["an ISO Strict namespace", "no body", "another root"],
+)
+def test_a_document_part_without_a_body_is_corrupt_not_empty(
+    tmp_path: Path, changes: list[tuple[bytes, bytes]]
+) -> None:
+    # python-docx finds no body to walk; the TypeScript twin has the same
+    # cases.
+    with zipfile.ZipFile(io.BytesIO(docx_bytes(para("hello")))) as archive:
+        entries = {part: archive.read(part) for part in archive.namelist()}
+    xml = entries["word/document.xml"]
+    for before, after in changes:
+        assert before in xml
+        xml = xml.replace(before, after)
+    entries["word/document.xml"] = xml
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w") as archive:
+        for part, data in entries.items():
+            archive.writestr(part, data)
+    document = DocxConnector().read(str(_write(tmp_path, "doc.docx", buf.getvalue())))
+
+    assert document.text == ""
+    assert [diagnostic.code for diagnostic in document.diagnostics] == ["corrupt"]
 
 
 def test_corrupt_docx_variants_are_reported_as_corrupt(tmp_path: Path) -> None:

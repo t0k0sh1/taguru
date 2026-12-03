@@ -585,3 +585,40 @@ export function encryptedPptx(): Uint8Array {
   padded.set(magic, 0);
   return padded;
 }
+
+/** `raw` with every part the connector reads rewritten to bind its
+ * namespaces another way, as a tool other than PowerPoint may write them
+ * (issue #1119): DrawingML (`a:`) as the default namespace, and
+ * PresentationML, chart, relationship-id, core-property, Dublin Core and
+ * package-relationship elements and attributes under other prefixes. The
+ * text the connector reads is the same as `raw`'s. Mirrors the Python
+ * twin's `with_rewritten_prefixes`. */
+export function withRewrittenPrefixes(raw: Uint8Array): Uint8Array {
+  const entries = unzipSync(raw);
+  for (const name of Object.keys(entries)) {
+    if (name === "[Content_Types].xml" || !/\.(xml|rels)$/.test(name)) {
+      continue;
+    }
+    const xml = new TextDecoder("utf-8").decode(entries[name]);
+    entries[name] = strToU8(rewritePrefixes(xml));
+  }
+  return zipSync(entries);
+}
+
+export function rewritePrefixes(xml: string): string {
+  return xml
+    .replace(/<(\/?)p:/g, "<$1pml:")
+    .replace(/xmlns:p=/g, "xmlns:pml=")
+    .replace(/<(\/?)a:/g, "<$1")
+    .replace(/xmlns:a=/g, "xmlns=")
+    .replace(/<(\/?)c:/g, "<$1ch:")
+    .replace(/xmlns:c=/g, "xmlns:ch=")
+    .replace(/ r:([A-Za-z]+)=/g, " rel:$1=")
+    .replace(/xmlns:r=/g, "xmlns:rel=")
+    .replace(/<(\/?)cp:/g, "<$1prop:")
+    .replace(/xmlns:cp=/g, "xmlns:prop=")
+    .replace(/<(\/?)dc:/g, "<$1d:")
+    .replace(/xmlns:dc=/g, "xmlns:d=")
+    .replace(/<(\/?)Relationship/g, "<$1pr:Relationship")
+    .replace(`xmlns="${RELS_NS}"`, `xmlns:pr="${RELS_NS}"`);
+}

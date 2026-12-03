@@ -503,6 +503,93 @@ def test_parser_version_moved_for_chart_extraction() -> None:
     assert PptxConnector().parser_version == "1.1.0"
 
 
+def _namespace_deck() -> bytes:
+    presentation = _pptx.blank_presentation()
+    _pptx.set_core_title(presentation, "Deck")
+    slide = _pptx.add_title_slide(presentation, "Title")
+    _pptx.add_body(slide, ["body one", "body two"])
+    _pptx.add_table(slide, [["h1", "h2"], ["x", ""]])
+    _pptx.add_group(slide, ["g1", "g2"])
+    _pptx.add_category_chart(
+        slide, ["2024", "2025"], [("売上", [1, 2])], title="T", value_axis_title="円"
+    )
+    _pptx.add_notes(slide, ["note"])
+    return _pptx.save_bytes(presentation)
+
+
+def test_a_deck_with_other_namespace_prefixes_reads_the_same(tmp_path: Path) -> None:
+    # Issue #1119: the TypeScript twin matches elements by namespace too,
+    # and its test pins the same text.
+    raw = _namespace_deck()
+    usual = PptxConnector().read(str(_write(tmp_path, "usual.pptx", raw)))
+    document = PptxConnector().read(
+        str(_write(tmp_path, "rewritten.pptx", _pptx.with_rewritten_prefixes(raw)))
+    )
+
+    assert document.text == (
+        "Title\n\nbody one\n\nbody two\n\n| h1 | h2 |\n| x | |\n\ng1\n\ng2\n\n"
+        "T\n円\n| | 売上 |\n| 2024 | 1 |\n| 2025 | 2 |\n\nnote"
+    )
+    assert document.metadata.title == "Deck"
+    assert document.diagnostics == ()
+    assert document.text == usual.text
+    assert document.sections == usual.sections
+    assert document.locators == usual.locators
+
+
+@pytest.mark.parametrize(
+    ("before", "after", "error"),
+    [
+        (b"<a:t>Title</a:t>", b'<a:t xmlns:a="urn:x">Other</a:t><a:t>Title</a:t>', None),
+        (b"<p:cSld>", b"<p:cSld><q:x/>", "Namespace prefix q on x is not defined"),
+        (b"<p:cSld>", b'<p:cSld q:x="1">', "Namespace prefix q for x on cSld is not defined"),
+    ],
+    ids=["another namespace's prefix", "an unbound element prefix", "an unbound attribute prefix"],
+)
+def test_a_prefix_matches_by_its_namespace(
+    tmp_path: Path, before: bytes, after: bytes, error: str | None
+) -> None:
+    # A prefix bound to another namespace never matches; an unbound one
+    # makes the deck corrupt (lxml refuses the part). The TypeScript twin
+    # has the same cases.
+    raw = _pptx.pptx_bytes(title="Title")
+    with zipfile.ZipFile(io.BytesIO(raw)) as archive:
+        xml = archive.read("ppt/slides/slide1.xml")
+    assert before in xml
+    path = _write(
+        tmp_path,
+        "deck.pptx",
+        _pptx.replace_part(raw, "ppt/slides/slide1.xml", xml.replace(before, after, 1)),
+    )
+    document = PptxConnector().read(str(path))
+
+    if error is None:
+        assert document.text == "Title"
+        assert document.diagnostics == ()
+    else:
+        assert [diagnostic.code for diagnostic in document.diagnostics] == ["corrupt"]
+        assert error in document.diagnostics[0].message
+
+
+@pytest.mark.parametrize(
+    "rels_name", ["ppt/_rels/presentation.xml.rels", "ppt/slides/_rels/slide1.xml.rels"]
+)
+def test_a_relationships_part_in_another_namespace_makes_the_deck_corrupt(
+    tmp_path: Path, rels_name: str
+) -> None:
+    # python-pptx cannot load it; the TypeScript twin has the same cases.
+    raw = _pptx.pptx_bytes(title="Title", notes=["Note."])
+    with zipfile.ZipFile(io.BytesIO(raw)) as archive:
+        xml = archive.read(rels_name)
+    foreign = xml.replace(b"http://schemas.openxmlformats.org/package/2006/relationships", b"urn:x")
+    assert foreign != xml
+    path = _write(tmp_path, "deck.pptx", _pptx.replace_part(raw, rels_name, foreign))
+    document = PptxConnector().read(str(path))
+
+    assert document.text == ""
+    assert [diagnostic.code for diagnostic in document.diagnostics] == ["corrupt"]
+
+
 def test_corrupt_pptx_variants_are_reported_as_corrupt(tmp_path: Path) -> None:
     for kind in ("not_zip", "missing_part", "malformed_xml"):
         path = _write(tmp_path, f"broken-{kind}.pptx", _pptx.corrupt_pptx(kind))

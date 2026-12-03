@@ -9,21 +9,23 @@ import { XMLParser } from "fast-xml-parser";
 import { describe, expect, test } from "vitest";
 
 import { chartText, type ChartText } from "../../src/ingest-connectors/chart.js";
+import { canonicalNames } from "../../src/ingest-connectors/xml-names.js";
 
 const NS =
   'xmlns:c="http://schemas.openxmlformats.org/drawingml/2006/chart" ' +
   'xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main"';
 
-// The options pptx.ts parses every part with.
+// The options pptx.ts parses every part with, then its renaming by
+// namespace.
 function parse(xml: string): Record<string, unknown>[] {
-  return new XMLParser({
+  return canonicalNames(new XMLParser({
     preserveOrder: true,
     ignoreAttributes: false,
     attributeNamePrefix: "@_",
     trimValues: false,
     ignoreDeclaration: true,
     parseTagValue: false,
-  }).parse(xml) as Record<string, unknown>[];
+  }).parse(xml) as Record<string, unknown>[]);
 }
 
 function read(chartBody: string, maxRows?: number): ChartText {

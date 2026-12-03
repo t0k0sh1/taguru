@@ -5,6 +5,7 @@ import { mkdtemp, open, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
+import { unzipSync } from "fflate";
 import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
 
 import { MAX_PASSAGE_BYTES, splitParagraphs } from "../../src/extract.js";
@@ -31,6 +32,7 @@ import {
   setCoreTitle,
   withAlternateContentChart,
   withOleObject,
+  withRewrittenPrefixes,
   withSmartart,
 } from "../pptx.js";
 
@@ -528,6 +530,100 @@ describe.each([
   });
 });
 
+describe("parts written with other namespace prefixes (issue #1119)", () => {
+  // Elements match by namespace, not by the prefix a part is written
+  // with, as the Python twin's python-pptx matches them.
+  function deck(): Uint8Array {
+    const presentation = blankPresentation();
+    setCoreTitle(presentation, "Deck");
+    const slide = addTitleSlide(presentation, "Title");
+    addBody(slide, ["body one", "body two"]);
+    addTable(slide, [
+      ["h1", "h2"],
+      ["x", ""],
+    ]);
+    addGroup(slide, ["g1", "g2"]);
+    addCategoryChart(slide, ["2024", "2025"], [["売上", ["1", "2"]]], {
+      title: "T",
+      valueAxisTitle: "円",
+      inGroup: true,
+    });
+    addNotes(slide, ["note"]);
+    return saveBytes(presentation);
+  }
+
+  test("a deck read the same as the one with the usual prefixes", async () => {
+    const usual = await new PptxConnector().read(await write("usual.pptx", deck()));
+    const document = await new PptxConnector().read(
+      await write("rewritten.pptx", withRewrittenPrefixes(deck())),
+    );
+
+    expect(document.text).toBe(
+      "Title\n\nbody one\n\nbody two\n\n| h1 | h2 |\n| x | |\n\ng1\n\ng2\n\n" +
+        "T\n円\n| | 売上 |\n| 2024 | 1 |\n| 2025 | 2 |\n\nnote",
+    );
+    expect(document.metadata.title).toBe("Deck");
+    expect(document.diagnostics).toEqual([]);
+    expect(document.text).toBe(usual.text);
+    expect(document.sections).toEqual(usual.sections);
+    expect(document.locators).toEqual(usual.locators);
+  });
+
+  test.each([
+    [
+      "another namespace's",
+      "<a:t>Title</a:t>",
+      '<a:t xmlns:a="urn:x">Other</a:t><a:t>Title</a:t>',
+      null,
+    ],
+    ["an unbound element", "<p:cSld>", "<p:cSld><q:x/>", 'namespace prefix "q" is not bound'],
+    ["an unbound attribute", "<p:cSld>", '<p:cSld q:x="1">', 'namespace prefix "q" is not bound'],
+  ])("%s prefix", async (_label, from, to, error) => {
+    // A prefix bound to another namespace never matches; an unbound one
+    // makes the deck corrupt, as lxml refuses the part in the Python twin.
+    const raw = pptxBytes({ title: "Title" });
+    const xml = new TextDecoder().decode(unzipSync(raw)["ppt/slides/slide1.xml"]);
+    expect(xml).toContain(from);
+    const path = await write(
+      "deck.pptx",
+      replacePart(raw, "ppt/slides/slide1.xml", xml.replace(from, to)),
+    );
+    const document = await new PptxConnector().read(path);
+
+    if (error === null) {
+      expect(document.text).toBe("Title");
+      expect(document.diagnostics).toEqual([]);
+    } else {
+      expect(
+        document.diagnostics.map((diagnostic) => [diagnostic.code, diagnostic.message]),
+      ).toEqual([
+        ["corrupt", `Error: malformed XML in ppt/slides/slide1.xml: ${error}`],
+      ]);
+    }
+  });
+
+  test.each(["ppt/_rels/presentation.xml.rels", "ppt/slides/_rels/slide1.xml.rels"])(
+    "a relationships part in another namespace makes the deck corrupt (%s)",
+    async (relsName) => {
+      // python-pptx cannot load it, so the Python twin fails the deck the
+      // same way instead of reading it with no relationships.
+      const raw = pptxBytes({ title: "Title", notes: ["Note."] });
+      const xml = new TextDecoder().decode(unzipSync(raw)[relsName]);
+      const foreign = xml.replace(
+        "http://schemas.openxmlformats.org/package/2006/relationships",
+        "urn:x",
+      );
+      expect(foreign).not.toBe(xml);
+      const path = await write("deck.pptx", replacePart(raw, relsName, foreign));
+      const document = await new PptxConnector().read(path);
+
+      expect(
+        document.diagnostics.map((diagnostic) => [diagnostic.code, diagnostic.message]),
+      ).toEqual([["corrupt", `Error: ${relsName} has no Relationships root element`]]);
+    },
+  );
+});
+
 test("a malformed chart part makes the deck corrupt", async () => {
   // ADR 0059 §2.7: the Python twin's python-pptx parses every part when
   // it opens the package; this port follows the same rule.
@@ -543,10 +639,11 @@ test("a malformed chart part makes the deck corrupt", async () => {
   ).toEqual(["corrupt"]);
 });
 
-test("the parser version moved for chart extraction", () => {
-  // ADR 0059 §2.9: a checkpoint recorded before charts were read must not
-  // skip re-reading the deck.
-  expect(new PptxConnector().parserVersion).toBe("1.1.0");
+test("the parser version moved when elements began to match by namespace", () => {
+  // 1.1.0 read charts (ADR 0059 §2.9); 1.2.0 reads a part written with
+  // another prefix (issue #1119). A checkpoint recorded under either must
+  // not skip re-reading the deck.
+  expect(new PptxConnector().parserVersion).toBe("1.2.0");
 });
 
 test("numeric-looking slide and table text is kept verbatim", async () => {

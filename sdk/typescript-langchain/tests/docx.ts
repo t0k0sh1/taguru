@@ -19,7 +19,7 @@
  * `python-docx` output (confirmed at TypeScript-port time, issue #415).
  */
 
-import { strToU8, zipSync } from "fflate";
+import { strToU8, unzipSync, zipSync } from "fflate";
 
 const CONTENT_TYPES = `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
 <Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">
@@ -304,4 +304,40 @@ export function encryptedDocx(): Uint8Array {
   const padded = new Uint8Array(magic.length + 504);
   padded.set(magic, 0);
   return padded;
+}
+
+const W_NS = "http://schemas.openxmlformats.org/wordprocessingml/2006/main";
+const RELS_NS = "http://schemas.openxmlformats.org/package/2006/relationships";
+
+/** `xml` with its namespaces bound another way: WordprocessingML as the
+ * default namespace for elements and under the prefix `wx` for attributes
+ * (a default namespace never applies to an attribute), and core-property,
+ * Dublin Core and package-relationship names under other prefixes.
+ * Mirrors the Python twin's `rewrite_prefixes`. */
+export function rewritePrefixes(xml: string): string {
+  return xml
+    .replace(/<(\/?)w:/g, "<$1")
+    .replace(/ w:([A-Za-z]+)=/g, " wx:$1=")
+    .replaceAll(`xmlns:w="${W_NS}"`, `xmlns="${W_NS}" xmlns:wx="${W_NS}"`)
+    .replace(/<(\/?)cp:/g, "<$1prop:")
+    .replace(/xmlns:cp=/g, "xmlns:prop=")
+    .replace(/<(\/?)dc:/g, "<$1d:")
+    .replace(/xmlns:dc=/g, "xmlns:d=")
+    .replace(/<(\/?)Relationship/g, "<$1pr:Relationship")
+    .replace(`xmlns="${RELS_NS}"`, `xmlns:pr="${RELS_NS}"`);
+}
+
+/** `raw` with every XML part but `[Content_Types].xml` rewritten by
+ * `rewritePrefixes`, as a tool other than Word may write them (issue
+ * #1119). The text the connector reads is the same as `raw`'s. Mirrors
+ * the Python twin's `with_rewritten_prefixes`. */
+export function withRewrittenPrefixes(raw: Uint8Array): Uint8Array {
+  const entries = unzipSync(raw);
+  for (const name of Object.keys(entries)) {
+    if (name === "[Content_Types].xml" || !/\.(xml|rels)$/.test(name)) {
+      continue;
+    }
+    entries[name] = strToU8(rewritePrefixes(new TextDecoder("utf-8").decode(entries[name])));
+  }
+  return zipSync(entries);
 }
