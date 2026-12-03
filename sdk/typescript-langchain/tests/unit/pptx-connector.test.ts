@@ -412,6 +412,30 @@ test("a chart reference with no r:id could not be read", async () => {
   ]);
 });
 
+test("a deck of only unreadable charts names them in ocr_required", async () => {
+  // With no paragraph left, the read fails `ocr_required`; the charts that
+  // could not be read are still named, in its message.
+  const presentation = blankPresentation();
+  addChart(addTitleSlide(presentation, null));
+  const raw = replacePart(
+    saveBytes(presentation),
+    "ppt/charts/chart1.xml",
+    '<?xml version="1.0"?><not-a-chart/>',
+  );
+  const path = await write("deck.pptx", raw);
+  const document = await new PptxConnector().read(path);
+
+  expect(
+    document.diagnostics.map((diagnostic) => [diagnostic.code, diagnostic.message]),
+  ).toEqual([
+    [
+      "ocr_required",
+      "no extractable text (an image-only presentation, or a genuinely empty one); " +
+        "chart 1 on slide 1 could not be read",
+    ],
+  ]);
+});
+
 test("a chart the walk never reaches is still named", async () => {
   // A chart inside `mc:AlternateContent` gets no paragraph; the marker
   // scan names it because the slides hold more chart references than the

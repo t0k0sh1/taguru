@@ -362,6 +362,28 @@ def test_a_chart_reference_with_no_r_id_could_not_be_read(tmp_path: Path) -> Non
     ]
 
 
+def test_a_deck_of_only_unreadable_charts_names_them_in_ocr_required(tmp_path: Path) -> None:
+    """With no paragraph left, the read fails `ocr_required`; the charts
+    that could not be read are still named, in its message."""
+    presentation = _pptx.blank_presentation()
+    _pptx.add_chart(_pptx.add_title_slide(presentation, None))
+    raw = _pptx.replace_part(
+        _pptx.save_bytes(presentation),
+        "ppt/charts/chart1.xml",
+        b'<?xml version="1.0"?><not-a-chart/>',
+    )
+    path = _write(tmp_path, "deck.pptx", raw)
+    document = PptxConnector().read(str(path))
+
+    assert [(d.code, d.message) for d in document.diagnostics] == [
+        (
+            "ocr_required",
+            "no extractable text (an image-only presentation, or a genuinely empty one); "
+            "chart 1 on slide 1 could not be read",
+        )
+    ]
+
+
 def test_a_chart_the_walk_never_reaches_is_still_named(tmp_path: Path) -> None:
     """A chart inside `mc:AlternateContent` gets no paragraph; the marker
     scan names it because the slides hold more chart references than the

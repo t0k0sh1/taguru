@@ -290,6 +290,33 @@ test("the c: prefix bound to another namespace is not a chart part", () => {
   expect(() => chartText(parse(xml))).toThrow(/not a chart part/);
 });
 
+test("a value past every category level still takes the outer label", () => {
+  // A value at an index no category level names keeps the outer label in
+  // force there; the innermost label is not carried (ADR 0059 §2.3).
+  const cat =
+    "<c:cat><c:multiLvlStrRef><c:multiLvlStrCache>" +
+    '<c:lvl><c:pt idx="0"><c:v>Q1</c:v></c:pt></c:lvl>' +
+    '<c:lvl><c:pt idx="0"><c:v>East</c:v></c:pt></c:lvl>' +
+    "</c:multiLvlStrCache></c:multiLvlStrRef></c:cat>";
+  const shared =
+    "<c:plotArea><c:barChart>" +
+    `<c:ser>${cat}<c:val><c:numLit>${strCache(["1", "2"])}</c:numLit></c:val></c:ser>` +
+    `<c:ser>${cat}<c:val><c:numLit>${strCache(["3"])}</c:numLit></c:val></c:ser>` +
+    "</c:barChart></c:plotArea>";
+
+  expect(read(shared).text).toBe("| | | |\n| East / Q1 | 1 | 3 |\n| East | 2 | |");
+
+  const split =
+    "<c:plotArea><c:barChart>" +
+    `<c:ser>${cat}<c:val><c:numLit>${strCache(["1", "2"])}</c:numLit></c:val></c:ser>` +
+    ser("t", ["x"], ["9"]) +
+    "</c:barChart></c:plotArea>";
+
+  expect(read(split).text).toBe(
+    "| | |\n| East / Q1 | 1 |\n| East | 2 |\n| | t |\n| x | 9 |",
+  );
+});
+
 test("multi-level without a point count skips bad indexes", () => {
   const cat =
     "<c:cat><c:multiLvlStrRef><c:multiLvlStrCache>" +

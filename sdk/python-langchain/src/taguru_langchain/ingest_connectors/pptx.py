@@ -746,9 +746,17 @@ class PptxConnector:
             )
 
         if not body.paragraphs:
+            # A failure carries one diagnostic, so the charts that could not
+            # be read or held no data are named in its message.
             return failure(
                 "ocr_required",
-                "no extractable text (an image-only presentation, or a genuinely empty one)",
+                "; ".join(
+                    [
+                        "no extractable text (an image-only presentation, "
+                        "or a genuinely empty one)",
+                        *body.chart_issues,
+                    ]
+                ),
                 raw_content_sha256,
             )
 

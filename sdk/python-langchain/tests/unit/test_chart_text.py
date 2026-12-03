@@ -275,6 +275,35 @@ def test_multi_level_innermost_label_is_never_carried_forward() -> None:
     assert chart_text(part).text == "| | |\n| East / Q1 | 1 |\n| East / Q2 | 2 |\n| West | 3 |"
 
 
+def test_a_value_past_every_category_level_still_takes_the_outer_label() -> None:
+    """A value at an index no category level names keeps the outer label in
+    force there; the innermost label is not carried (ADR 0059 §2.3)."""
+    cat = (
+        "<c:cat><c:multiLvlStrRef><c:multiLvlStrCache>"
+        '<c:lvl><c:pt idx="0"><c:v>Q1</c:v></c:pt></c:lvl>'
+        '<c:lvl><c:pt idx="0"><c:v>East</c:v></c:pt></c:lvl>'
+        "</c:multiLvlStrCache></c:multiLvlStrRef></c:cat>"
+    )
+    shared = _part(
+        "<c:plotArea><c:barChart>"
+        + f"<c:ser>{cat}<c:val><c:numLit>{_str_cache('1', '2')}</c:numLit></c:val></c:ser>"
+        + f"<c:ser>{cat}<c:val><c:numLit>{_str_cache('3')}</c:numLit></c:val></c:ser>"
+        + "</c:barChart></c:plotArea>"
+    )
+
+    assert chart_text(shared).text == "| | | |\n| East / Q1 | 1 | 3 |\n| East | 2 | |"
+
+    other = _ser("t", ["x"], ["9"])
+    split = _part(
+        "<c:plotArea><c:barChart>"
+        + f"<c:ser>{cat}<c:val><c:numLit>{_str_cache('1', '2')}</c:numLit></c:val></c:ser>"
+        + other
+        + "</c:barChart></c:plotArea>"
+    )
+
+    assert chart_text(split).text == ("| | |\n| East / Q1 | 1 |\n| East | 2 |\n| | t |\n| x | 9 |")
+
+
 def test_multi_level_without_point_count_skips_bad_indexes() -> None:
     cat = (
         "<c:cat><c:multiLvlStrRef><c:multiLvlStrCache>"

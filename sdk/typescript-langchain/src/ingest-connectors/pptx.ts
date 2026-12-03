@@ -1235,9 +1235,14 @@ export class PptxConnector implements Connector {
     }
 
     if (body.paragraphs.length === 0) {
+      // A failure carries one diagnostic, so the charts that could not be
+      // read or held no data are named in its message.
       return failure(
         "ocr_required",
-        "no extractable text (an image-only presentation, or a genuinely empty one)",
+        [
+          "no extractable text (an image-only presentation, or a genuinely empty one)",
+          ...body.chartIssues,
+        ].join("; "),
         rawContentSha256,
       );
     }

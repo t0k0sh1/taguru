@@ -21,6 +21,7 @@ from __future__ import annotations
 import re
 import xml.etree.ElementTree as ET
 from bisect import bisect_right
+from collections.abc import Iterable
 from dataclasses import dataclass
 from typing import Final
 
@@ -103,18 +104,20 @@ def _indexed_points(container: ET.Element) -> dict[int, str]:
     return indexed
 
 
-def _multi_level_points(cache: ET.Element) -> dict[int, str]:
+def _multi_level_points(cache: ET.Element, extra_indexes: Iterable[int] = ()) -> dict[int, str]:
     levels = [_indexed_points(level) for level in cache.findall(f"{_C}lvl")]
     if not levels:
         return {}
     # The first `c:lvl` is the innermost and is read at each index exactly.
     # An outer level holds a point only where its label starts, so each
     # outer label carries forward to the next index its level has a point
-    # at (ADR 0059 §2.3).
+    # at (ADR 0059 §2.3). `extra_indexes` are the indexes the chart's values
+    # hold a point at: a value whose index no level names still takes the
+    # outer labels in force there.
     innermost = levels[0]
     outer = [(sorted(level), level) for level in reversed(levels[1:])]
     labels: dict[int, str] = {}
-    for i in sorted(set().union(*levels)):
+    for i in sorted(set(extra_indexes).union(*levels)):
         parts = []
         for keys, level in outer:
             at = bisect_right(keys, i)
@@ -125,14 +128,17 @@ def _multi_level_points(cache: ET.Element) -> dict[int, str]:
     return labels
 
 
-def _point_list(element: ET.Element | None) -> dict[int, str] | None:
+def _point_list(
+    element: ET.Element | None, extra_indexes: Iterable[int] = ()
+) -> dict[int, str] | None:
     """The points an element (`c:cat`, `c:val`, `c:xVal`, `c:yVal`, `c:tx`)
-    holds, or ``None`` when it holds no recognized cache."""
+    holds, or ``None`` when it holds no recognized cache. ``extra_indexes``
+    matters only to a multi-level category (see `_multi_level_points`)."""
     if element is None:
         return None
     multi = element.find(f"{_C}multiLvlStrRef/{_C}multiLvlStrCache")
     if multi is not None:
-        return _multi_level_points(multi)
+        return _multi_level_points(multi, extra_indexes)
     for outer, inner in _POINT_CONTAINERS:
         found = element.find(outer)
         if found is None:
@@ -230,14 +236,16 @@ def chart_text(part_xml: bytes, *, max_rows: int = DEFAULT_MAX_CHART_ROWS) -> Ch
                 series_list.extend(child.findall(f"{_C}ser"))
 
     names = [_series_name(s) for s in series_list]
-    categories = [
-        _point_list(s.find(f"{_C}cat")) or _point_list(s.find(f"{_C}xVal")) or {}
-        for s in series_list
-    ]
     values = [
         _point_list(s.find(f"{_C}val")) or _point_list(s.find(f"{_C}yVal")) or {}
         for s in series_list
     ]
+    # Each series' category element: `c:cat`, or `c:xVal` when `c:cat`
+    # holds no point.
+    category_elements = [
+        cat if _point_list(cat := s.find(f"{_C}cat")) else s.find(f"{_C}xVal") for s in series_list
+    ]
+    categories = [_point_list(e) or {} for e in category_elements]
 
     blocks: list[list[list[str]]] = []
     if series_list:
@@ -245,13 +253,20 @@ def chart_text(part_xml: bytes, *, max_rows: int = DEFAULT_MAX_CHART_ROWS) -> Ch
         # sits under whichever labels the others share.
         # Two lists name the same categories when their non-empty labels
         # sit at the same indexes.
-        labelled = [c for c in categories if _labels(c)]
-        common = labelled[0] if labelled else {}
-        if all(_labels(c) == _labels(common) for c in labelled):
+        labelled = [i for i, c in enumerate(categories) if _labels(c)]
+        if all(_labels(categories[i]) == _labels(categories[labelled[0]]) for i in labelled):
+            # The labels are read again with the values' indexes, so a value
+            # at an index no category level names still takes the outer
+            # labels of a multi-level category (ADR 0059 §2.3).
+            common = (
+                _point_list(category_elements[labelled[0]], set().union(*values)) or {}
+                if labelled
+                else {}
+            )
             blocks.append(_rows(["", *names], common, values))
         else:
-            for name, cats, vals in zip(names, categories, values, strict=True):
-                blocks.append(_rows(["", name], cats, [vals]))
+            for name, element, vals in zip(names, category_elements, values, strict=True):
+                blocks.append(_rows(["", name], _point_list(element, vals) or {}, [vals]))
 
     total_rows = sum(len(block) - 1 for block in blocks)
     kept_rows = 0

@@ -76,7 +76,9 @@ ends.**
      read at each index exactly. An outer level holds a point only where its
      label starts, so each outer label carries forward to the next index its
      level has a point at. An index the innermost level has no point at has
-     no innermost label (`West`, not the previous row's `West / Q2`). A
+     no innermost label (`West`, not the previous row's `West / Q2`). The
+     carry-forward also reaches an index that only a value holds a point
+     at (`East` for a value past the last category). A
      category's label is its levels joined with ` / `, outermost first
      (`East / Q1`).
 4. **The data rows.** When every series has the same category labels (or
@@ -124,7 +126,8 @@ ends.**
    type, so the Python connector checks the type itself. A chart that
    reads but yields no text (references with no cached points) is named
    too, since the marker scan does not name a chart the walk reached
-   (item 8). A
+   (item 8). When the deck has no paragraph left and fails `ocr_required`,
+   these charts are named in that failure's message instead. A
    relationship target resolves against the slide part's own folder. A chart part that is not well-formed XML makes the deck `corrupt`:
    `python-pptx` parses every part when it opens the package, so the Python
    connector cannot get past it, and the TypeScript twin follows the same

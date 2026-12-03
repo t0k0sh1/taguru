@@ -214,7 +214,10 @@ function bisectRight(keys: readonly number[], value: number): number {
   return low;
 }
 
-function multiLevelPoints(cache: XmlNode): Map<number, string> {
+function multiLevelPoints(
+  cache: XmlNode,
+  extraIndexes: Iterable<number> = [],
+): Map<number, string> {
   const levels = childrenNamed(cache, "c:lvl").map(indexedPoints);
   const innermost = levels[0];
   if (innermost === undefined) {
@@ -223,12 +226,14 @@ function multiLevelPoints(cache: XmlNode): Map<number, string> {
   // The first `c:lvl` is the innermost and is read at each index exactly.
   // An outer level holds a point only where its label starts, so each
   // outer label carries forward to the next index its level has a point
-  // at (ADR 0059 §2.3).
+  // at (ADR 0059 §2.3). `extraIndexes` are the indexes the chart's values
+  // hold a point at: a value whose index no level names still takes the
+  // outer labels in force there.
   const outer = levels
     .slice(1)
     .reverse()
     .map((level) => [sortedKeys(level), level] as const);
-  const all = new Set<number>();
+  const all = new Set<number>(extraIndexes);
   for (const level of levels) {
     for (const key of level.keys()) {
       all.add(key);
@@ -250,8 +255,12 @@ function multiLevelPoints(cache: XmlNode): Map<number, string> {
 }
 
 /** The points an element (`c:cat`, `c:val`, `c:xVal`, `c:yVal`, `c:tx`)
- * holds, or `null` when it holds no recognized cache. */
-function pointList(element: XmlNode | null): Map<number, string> | null {
+ * holds, or `null` when it holds no recognized cache. `extraIndexes`
+ * matters only to a multi-level category (see `multiLevelPoints`). */
+function pointList(
+  element: XmlNode | null,
+  extraIndexes: Iterable<number> = [],
+): Map<number, string> | null {
   if (element === null) {
     return null;
   }
@@ -260,7 +269,7 @@ function pointList(element: XmlNode | null): Map<number, string> | null {
     "c:multiLvlStrCache",
   );
   if (multi !== null) {
-    return multiLevelPoints(multi);
+    return multiLevelPoints(multi, extraIndexes);
   }
   for (const [outer, inner] of POINT_CONTAINERS) {
     const found = firstChildNamed(element, outer);
@@ -427,12 +436,6 @@ export function chartText(
   }
 
   const names = seriesList.map(seriesName);
-  const categories = seriesList.map((s) =>
-    firstNonEmpty(
-      pointList(firstChildNamed(s, "c:cat")),
-      pointList(firstChildNamed(s, "c:xVal")),
-    ),
-  );
   const values = seriesList.map((s) =>
     firstNonEmpty(
       pointList(firstChildNamed(s, "c:val")),
@@ -440,17 +443,46 @@ export function chartText(
     ),
   );
 
+  // Each series' category element: `c:cat`, or `c:xVal` when `c:cat`
+  // holds no point.
+  const categoryElements = seriesList.map((s) => {
+    const cat = firstChildNamed(s, "c:cat");
+    return (pointList(cat)?.size ?? 0) > 0 ? cat : firstChildNamed(s, "c:xVal");
+  });
+  const categories = categoryElements.map(
+    (element) => pointList(element) ?? new Map<number, string>(),
+  );
+
   const blocks: string[][][] = [];
   if (seriesList.length > 0) {
     // A series with no categories never splits the table: it simply sits
     // under whichever labels the others share.
-    const labelled = categories.filter(hasLabels);
-    const common = labelled[0] ?? new Map<number, string>();
-    if (labelled.every((c) => sameLabels(c, common))) {
+    const labelled = categories
+      .map((c, i) => [c, i] as const)
+      .filter(([c]) => hasLabels(c));
+    const first = labelled[0];
+    if (first === undefined || labelled.every(([c]) => sameLabels(c, first[0]))) {
+      // The labels are read again with the values' indexes, so a value at
+      // an index no category level names still takes the outer labels of
+      // a multi-level category (ADR 0059 §2.3).
+      const valueIndexes = new Set<number>();
+      for (const v of values) {
+        for (const key of v.keys()) {
+          valueIndexes.add(key);
+        }
+      }
+      const common =
+        first === undefined
+          ? new Map<number, string>()
+          : (pointList(categoryElements[first[1]]!, valueIndexes) ??
+            new Map<number, string>());
       blocks.push(rows(["", ...names], common, values));
     } else {
       seriesList.forEach((_, i) => {
-        blocks.push(rows(["", names[i]!], categories[i]!, [values[i]!]));
+        const cats =
+          pointList(categoryElements[i]!, values[i]!.keys()) ??
+          new Map<number, string>();
+        blocks.push(rows(["", names[i]!], cats, [values[i]!]));
       });
     }
   }
