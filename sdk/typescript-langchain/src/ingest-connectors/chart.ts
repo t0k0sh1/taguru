@@ -7,8 +7,11 @@
  * built with `parseTagValue: false`).
  *
  * The caller resolves and parses the chart part (so a part that is not
- * well-formed XML fails wherever the caller's other parts fail) and passes
- * the parsed nodes here. The paragraph is, in order, with empty lines left
+ * well-formed XML fails wherever the caller's other parts fail), renames
+ * its elements by namespace with `canonicalNames` (`xml-names.ts`, so a
+ * part written with a default namespace or another prefix reads as the
+ * Python twin's namespace-aware ElementTree reads it), and passes the
+ * nodes here. The paragraph is, in order, with empty lines left
  * out: the chart title, each axis title, then the data rows, in the row
  * format PPTX, DOCX and HTML tables use (`tableRow`: `| a | b |`). When
  * every series has the same category labels, the series share one table (a
@@ -22,18 +25,6 @@ export const CHART_GRAPHIC_DATA_URI =
   "http://schemas.openxmlformats.org/drawingml/2006/chart";
 
 export const DEFAULT_MAX_CHART_ROWS = 1000;
-
-const MAIN_NAMESPACE = "http://schemas.openxmlformats.org/drawingml/2006/main";
-
-// The namespaces this module reads, by the prefix its own lookups use.
-// fast-xml-parser keeps each tag's prefix as written, so `canonicalNames`
-// renames every element by its namespace first: a part written with a
-// default namespace or another prefix (`cs:chartSpace`) then reads as the
-// Python twin's namespace-aware ElementTree reads it.
-const CANONICAL_PREFIXES: ReadonlyMap<string, string> = new Map([
-  [CHART_GRAPHIC_DATA_URI, "c"],
-  [MAIN_NAMESPACE, "a"],
-]);
 
 const AXIS_TAGS: ReadonlySet<string> = new Set([
   "c:catAx",
@@ -99,47 +90,6 @@ function firstChildNamed(node: XmlNode | null, tag: string): XmlNode | null {
     return null;
   }
   return children(node).find((child) => tagName(child) === tag) ?? null;
-}
-
-/** A copy of `nodes` with each element renamed by its namespace: `c:` or
- * `a:` for the two namespaces this module reads, `{uri}local` for any
- * other, so a prefix bound to another namespace never matches. */
-function canonicalNames(
-  nodes: readonly XmlNode[],
-  scope: ReadonlyMap<string, string> = new Map(),
-): XmlNode[] {
-  return nodes.map((node) => {
-    const tag = tagName(node);
-    if (tag === null || tag.startsWith("#") || tag.startsWith("?")) {
-      return node;
-    }
-    const attrs = node[":@"];
-    let local = scope;
-    if (isXmlRecord(attrs)) {
-      for (const [key, value] of Object.entries(attrs)) {
-        if (key === "@_xmlns" || key.startsWith("@_xmlns:")) {
-          if (local === scope) {
-            local = new Map(scope);
-          }
-          (local as Map<string, string>).set(
-            key === "@_xmlns" ? "" : key.slice("@_xmlns:".length),
-            String(value),
-          );
-        }
-      }
-    }
-    const colon = tag.indexOf(":");
-    const prefix = colon < 0 ? "" : tag.slice(0, colon);
-    const name = colon < 0 ? tag : tag.slice(colon + 1);
-    const uri = local.get(prefix);
-    const known = uri !== undefined ? CANONICAL_PREFIXES.get(uri) : undefined;
-    const canonical = known !== undefined ? `${known}:${name}` : `{${uri ?? ""}}${name}`;
-    const renamed: XmlNode = { [canonical]: canonicalNames(children(node), local) };
-    if (attrs !== undefined) {
-      renamed[":@"] = attrs;
-    }
-    return renamed;
-  });
 }
 
 function textOf(node: XmlNode): string {
@@ -392,14 +342,14 @@ function hasLabels(points: ReadonlyMap<number, string>): boolean {
 
 /**
  * The paragraph ADR 0059 §2 defines for one chart part, from its parsed
- * (`preserveOrder`) nodes. Throws when the root element is not
+ * (`preserveOrder`) nodes, already renamed by `canonicalNames`. Throws when the root element is not
  * `c:chartSpace`; the caller names that chart in `partial_extraction`.
  */
 export function chartText(
   root: XmlNode[],
   maxRows: number = DEFAULT_MAX_CHART_ROWS,
 ): ChartText {
-  const space = canonicalNames(root).find((node) => {
+  const space = root.find((node) => {
     const tag = tagName(node);
     return tag !== null && !tag.startsWith("#") && !tag.startsWith("?");
   });

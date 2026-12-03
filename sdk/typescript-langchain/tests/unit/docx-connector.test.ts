@@ -5,6 +5,7 @@ import { mkdtemp, open, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
+import { strToU8, unzipSync, zipSync } from "fflate";
 import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
 
 import { MAX_PASSAGE_BYTES, splitParagraphs } from "../../src/extract.js";
@@ -24,6 +25,7 @@ import {
   tableWithNestedCell,
   tableWithNestedCells,
   textboxPara,
+  withRewrittenPrefixes,
 } from "../docx.js";
 
 let dir: string;
@@ -246,6 +248,66 @@ test.each([
     expect(document.diagnostics[0]!.message).toContain(expectedKind);
   },
 );
+
+describe("parts written with other namespace prefixes (issue #1119)", () => {
+  // Elements and attributes match by namespace, not by the prefix a part
+  // is written with, as the Python twin's python-docx matches them.
+  function document(): Uint8Array {
+    return docxBytes(
+      heading("Intro", 1) +
+        para("hello") +
+        outlineHeading("Out", 2) +
+        para("styled", { style: "Heading2" }) +
+        table([
+          ["a", "b"],
+          ["c", ""],
+        ]) +
+        tableWithNestedCell([["x", "y"]], { at: [0, 1], nestedRows: [["n1", "n2"]] }),
+      { title: "Doc" },
+    );
+  }
+
+  test("a document reads the same as the one with the usual prefixes", async () => {
+    const usual = await new DocxConnector().read(await write("usual.docx", document()));
+    const read = await new DocxConnector().read(
+      await write("rewritten.docx", withRewrittenPrefixes(document())),
+    );
+
+    expect(read.text).toBe(
+      "Intro\n\nhello\n\nOut\n\nstyled\n\n| a | b |\n| c | |\n\n| x | |\n\n| n1 | n2 |",
+    );
+    expect(read.metadata.title).toBe("Doc");
+    expect(read.sections.map((entry) => [entry.paragraph, entry.section])).toEqual([
+      [0, "Intro"],
+      [2, "Intro > Out"],
+      [3, "Intro > styled"],
+    ]);
+    expect(read.locators.map((entry) => [entry.paragraph, entry.locator.value])).toEqual([
+      [4, "1"],
+      [5, "2"],
+      [6, "2.1"],
+    ]);
+    expect(read.diagnostics).toEqual([]);
+    expect(read.text).toBe(usual.text);
+    expect(read.sections).toEqual(usual.sections);
+    expect(read.locators).toEqual(usual.locators);
+  });
+
+  test("an unbound prefix makes the document corrupt", async () => {
+    // lxml refuses such a part, so the Python twin fails it the same way.
+    const entries = unzipSync(docxBytes(para("x")));
+    entries["word/document.xml"] = strToU8(
+      '<?xml version="1.0"?><w:document><w:body><w:p><w:r><w:t>x</w:t>' +
+        "</w:r></w:p></w:body></w:document>",
+    );
+    const path = await write("unbound.docx", zipSync(entries));
+    const read = await new DocxConnector().read(path);
+
+    expect(read.text).toBe("");
+    expect(read.diagnostics.map((diagnostic) => diagnostic.code)).toEqual(["corrupt"]);
+    expect(read.diagnostics[0]!.message).toContain('namespace prefix "w" is not bound');
+  });
+});
 
 test("corrupt docx variants are reported as corrupt", async () => {
   for (const kind of ["not_zip", "missing_part", "malformed_xml"] as const) {
@@ -531,10 +593,11 @@ test("numeric-looking paragraph and table text is kept verbatim", async () => {
   expect((await new DocxConnector().read(path)).text).toBe("007\n\n| 1.0E+3 | 0123 |");
 });
 
-test("the parser version moved when table rows and numeric text changed", () => {
-  // A checkpoint recorded under 1.0.0 holds the old row format and the
-  // coerced text, and must not skip re-reading the file.
-  expect(new DocxConnector().parserVersion).toBe("1.1.0");
+test("the parser version moved when elements began to match by namespace", () => {
+  // 1.1.0 changed the table row format and stopped coercing numeric text;
+  // 1.2.0 reads a part written with another prefix (issue #1119). A
+  // checkpoint recorded under either must not skip re-reading the file.
+  expect(new DocxConnector().parserVersion).toBe("1.2.0");
 });
 
 test("empty edge cells keep their columns at the paragraph edges", async () => {

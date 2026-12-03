@@ -102,9 +102,10 @@ import {
   optionsDigest,
   SectionEntry,
 } from "./document.js";
+import { canonicalNames } from "./xml-names.js";
 
 export const PARSER_NAME = "taguru-pptx-connector";
-export const PARSER_VERSION = "1.1.0";
+export const PARSER_VERSION = "1.2.0";
 
 const SUPPORTED_SUFFIXES: ReadonlySet<string> = new Set([".pptx"]);
 const CONTENT_TYPE =
@@ -310,7 +311,16 @@ function parseXmlPart(
   if (validation !== true) {
     throw new Error(`malformed XML in ${partName}: ${validation.err.msg}`);
   }
-  return newXmlParser(deps).parse(text) as XmlNode[];
+  const nodes = newXmlParser(deps).parse(text) as XmlNode[];
+  // Elements and prefixed attributes are renamed by namespace, so every
+  // prefixed lookup in this module (`p:sp`, `@_r:id`) matches a part
+  // written with a default namespace or another prefix, as the Python
+  // twin's namespace-aware parser does (issue #1119).
+  try {
+    return canonicalNames(nodes);
+  } catch (error) {
+    throw new Error(`malformed XML in ${partName}: ${(error as Error).message}`);
+  }
 }
 
 /** The folder a part sits in (`ppt/slides` for `ppt/slides/slide1.xml`),

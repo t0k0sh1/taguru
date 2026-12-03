@@ -106,12 +106,13 @@ import {
   optionsDigest,
   SectionEntry,
 } from "./document.js";
+import { canonicalNames } from "./xml-names.js";
 
 export const PARSER_NAME = "taguru-docx-connector";
 // 1.1.0: table rows are closed by a pipe at both ends (`| a | b |`), and
 // text is no longer coerced to numbers by the XML parser (`007` became `7`
 // before), so a checkpoint from 1.0.0 re-reads the file.
-export const PARSER_VERSION = "1.1.0";
+export const PARSER_VERSION = "1.2.0";
 
 const SUPPORTED_SUFFIXES: ReadonlySet<string> = new Set([".docx"]);
 const CONTENT_TYPE =
@@ -330,7 +331,16 @@ function parseXmlPart(
   if (validation !== true) {
     throw new Error(`malformed XML in ${partName}: ${validation.err.msg}`);
   }
-  return newXmlParser(deps).parse(text) as XmlNode[];
+  const nodes = newXmlParser(deps).parse(text) as XmlNode[];
+  // Elements and prefixed attributes are renamed by namespace, so every
+  // prefixed lookup in this module (`w:p`, `@_w:val`) matches a part
+  // written with a default namespace or another prefix, as the Python
+  // twin's namespace-aware parser does (issue #1119).
+  try {
+    return canonicalNames(nodes);
+  } catch (error) {
+    throw new Error(`malformed XML in ${partName}: ${(error as Error).message}`);
+  }
 }
 
 // -- run/paragraph text --------------------------------------------------
