@@ -52,6 +52,15 @@ function canonical(uri: string, local: string): string {
   return known === "" ? local : `${known}:${local}`;
 }
 
+/** A prefixed attribute's canonical form. Unlike an element's, it never
+ * drops its namespace: an unprefixed attribute is in no namespace whatever
+ * the default, so `pr:idx` and `idx` must stay two attributes even for the
+ * package-relationships namespace, whose elements take no prefix. */
+function canonicalAttribute(uri: string, local: string): string {
+  const known = CANONICAL_PREFIXES.get(uri);
+  return known === undefined || known === "" ? `{${uri}}${local}` : `${known}:${local}`;
+}
+
 function splitName(name: string): [string, string] {
   const colon = name.indexOf(":");
   return colon < 0 ? ["", name] : [name.slice(0, colon), name.slice(colon + 1)];
@@ -73,8 +82,7 @@ function resolve(scope: ReadonlyMap<string, string>, prefix: string): string {
  * namespace never applies to attributes. Namespace declarations are kept
  * as written. Throws when a prefix is not bound, or when two prefixes
  * bound to one namespace give an element the same attribute, as lxml
- * does. Call it
- * once per parse: a renamed tree is not input for it again.
+ * does. Call it once per parse: a renamed tree is not input for it again.
  */
 export function canonicalNames(nodes: XmlNode[]): XmlNode[] {
   const root: ReadonlyMap<string, string> = new Map([
@@ -111,7 +119,7 @@ export function canonicalNames(nodes: XmlNode[]): XmlNode[] {
           const renamedKey =
             isNamespaceDeclaration(key) || prefix === ""
               ? key
-              : ATTRIBUTE_PREFIX + canonical(resolve(local, prefix), name);
+              : ATTRIBUTE_PREFIX + canonicalAttribute(resolve(local, prefix), name);
           if (Object.hasOwn(renamed, renamedKey)) {
             // Two prefixes bound to one namespace name the same attribute
             // twice, which lxml refuses as well.

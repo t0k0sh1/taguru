@@ -71,6 +71,17 @@ test("an unprefixed attribute stays in no namespace under a default one", () => 
   ]);
 });
 
+test("a prefixed attribute keeps its namespace even where elements drop it", () => {
+  // `pr:idx` and `idx` are two attributes; the package-relationships
+  // namespace drops its prefix from element names only.
+  const [root] = names(`<pr:Relationship xmlns:pr="${RELS}" idx="0" pr:idx="1"/>`);
+  expect(root![":@"]).toEqual({
+    "@_xmlns:pr": RELS,
+    "@_idx": "0",
+    [`@_{${RELS}}idx`]: "1",
+  });
+});
+
 test("package relationships take no prefix", () => {
   expect(
     shape(names(`<pr:Relationships xmlns:pr="${RELS}"><pr:Relationship Id="1"/></pr:Relationships>`)),
