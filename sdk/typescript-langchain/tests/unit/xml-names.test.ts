@@ -6,7 +6,7 @@
 import { XMLParser } from "fast-xml-parser";
 import { expect, test } from "vitest";
 
-import { canonicalNames } from "../../src/ingest-connectors/xml-names.js";
+import { canonicalNames, countElements } from "../../src/ingest-connectors/xml-names.js";
 
 const P = "http://schemas.openxmlformats.org/presentationml/2006/main";
 const A = "http://schemas.openxmlformats.org/drawingml/2006/main";
@@ -149,4 +149,24 @@ test("a deeply nested part does not overflow the stack", () => {
     node = (node["w:p"] as XmlNode[])[0]!;
   }
   expect(Object.keys(node)).toEqual(["w:p"]);
+});
+
+test("countElements counts at any depth and adds to the counts it is given", () => {
+  const wanted = new Set(["p:oleObj", "a:t"]);
+  const counts = new Map<string, number>();
+  countElements(
+    names(`<p:sld xmlns:p="${P}" xmlns:a="${A}"><a:t>x</a:t><g><p:oleObj/><h><p:oleObj/></h></g></p:sld>`),
+    wanted,
+    counts,
+  );
+  expect(counts).toEqual(new Map([["a:t", 1], ["p:oleObj", 2]]));
+
+  // A second part adds to the same counts, as PPTX does slide by slide.
+  countElements(names(`<x:oleObj xmlns:x="${P}"/>`), wanted, counts);
+  expect(counts.get("p:oleObj")).toBe(3);
+
+  // Text alone, or a name not asked for, counts nothing.
+  const none = new Map<string, number>();
+  countElements(names(`<w:p xmlns:w="${W}">t</w:p>`), wanted, none);
+  expect(none).toEqual(new Map());
 });

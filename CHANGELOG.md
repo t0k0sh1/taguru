@@ -22,8 +22,8 @@ Entries that change an on-disk format or a response shape say so.
   the deck's text past the passage cap, the largest are left out and named
   instead. `extract_charts=False`
   (`extractCharts: false`) keeps the old behavior. The connector's parser
-  version moves to `1.1.0`, so connector checkpoints re-read decks they
-  read before. A deck whose only content is a chart is no longer
+  version moves up (see "Parser versions" below), so connector checkpoints
+  re-read decks they read before. A deck whose only content is a chart is no longer
   `ocr_required`. The values are the chart's raw cached values: number
   formats are not applied, so a date category reads as its serial number
   and a `0%` value as `0.25`.
@@ -36,10 +36,14 @@ Entries that change an on-disk format or a response shape say so.
   or last cell was empty lost that cell's separator when the paragraph's
   edges were trimmed: a header row ` | B1` became `| B1`, one column short
   of the rows under it. Charts use the same row format. The DOCX and HTML
-  connectors' parser versions move to `1.1.0` (PPTX's moves with the chart
+  connectors' parser versions move up (PPTX's moves with the chart
   change), so connector checkpoints re-read files they read before. The
   pipes add a few bytes per row, so a table-heavy document just under the
   passage cap can now be `content_too_large`.
+- **Parser versions.** With the changes in this release, the connectors
+  record these parser versions: PPTX and DOCX `1.3.0` in TypeScript and
+  `1.2.0` in Python, HTML `1.1.0` in both. A connector checkpoint written
+  by an earlier release re-reads every PPTX, DOCX and HTML file.
 
 ### Fixed
 
@@ -47,8 +51,7 @@ Entries that change an on-disk format or a response shape say so.
   written.** The XML parser turned text such as `007` into `7` and
   `1.0E+3` into `1000`, so these connectors' text differed from the
   Python ones' for the same file. Both now keep the string. Connector
-  checkpoints re-read these files through the `1.1.0` parser versions
-  above.
+  checkpoints re-read these files through the parser versions above.
 - **The TypeScript DOCX and PPTX connectors match XML by namespace, not
   by prefix** (#1119). They looked elements up by the prefix PowerPoint
   and Word write (`p:sp`, `a:t`, `w:p`, `r:id`), so a file another tool
@@ -57,11 +60,16 @@ Entries that change an on-disk format or a response shape say so.
   file as Python does. A part that uses a prefix it never declares is
   `corrupt`, as in Python, and so is a DOCX with no WordprocessingML body
   (such as an ISO Strict file, whose text TypeScript used to read)
-  or a package whose relationships part is in another namespace. The TypeScript connectors' parser versions
-  move to `1.2.0`, so connector checkpoints re-read these files. The
-  checks that name footnotes, comments, SmartArt and the like in
-  `partial_extraction` still search for the usual prefixes, in both
-  languages (#1122).
+  or a package whose relationships part is in another namespace.
+- **Footnotes, comments, SmartArt and the like are named under any
+  prefix** (#1122). The DOCX and PPTX connectors (Python and TypeScript)
+  found the content they do not read (footnotes, endnotes, comments, text
+  boxes, SmartArt, embedded objects, charts the shape walk never reaches)
+  by searching the XML for the usual prefixes, so a file written with
+  other prefixes lost its `partial_extraction` diagnostic. They now look
+  these elements up by namespace in the parts they already parsed. A PPTX
+  is now checked only in the slides the presentation lists, not in every
+  `ppt/slides/slideN.xml` part in the package.
 
 ## [0.11.2] - 2026-11-29
 

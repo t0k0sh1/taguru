@@ -370,6 +370,8 @@ _PREFIX_REWRITES: tuple[tuple[bytes, bytes], ...] = (
     (rb"xmlns:a=", b"xmlns="),
     (rb"<(/?)c:", rb"<\1ch:"),
     (rb"xmlns:c=", b"xmlns:ch="),
+    (rb"<(/?)dgm:", rb"<\1dg:"),
+    (rb"xmlns:dgm=", b"xmlns:dg="),
     (rb" r:([A-Za-z]+)=", rb" rel:\1="),
     (rb"xmlns:r=", b"xmlns:rel="),
     (rb"<(/?)cp:", rb"<\1prop:"),
@@ -382,7 +384,7 @@ _PREFIX_REWRITES: tuple[tuple[bytes, bytes], ...] = (
 
 def rewrite_prefixes(xml: bytes) -> bytes:
     """``xml`` with its namespaces bound another way: DrawingML (``a:``)
-    as the default namespace, and PresentationML, chart, relationship-id,
+    as the default namespace, and PresentationML, chart, diagram, relationship-id,
     core-property, Dublin Core and package-relationship names under other
     prefixes. Mirrors the TypeScript twin's ``rewritePrefixes``."""
     for pattern, replacement in _PREFIX_REWRITES:

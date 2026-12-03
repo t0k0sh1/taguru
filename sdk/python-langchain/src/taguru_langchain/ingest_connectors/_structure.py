@@ -79,45 +79,36 @@ def _member_data_offset(source: object, info: zipfile.ZipInfo) -> int | None:
     return info.header_offset + 30 + name_len + extra_len
 
 
-def _inflate_capped(
-    source: object, info: zipfile.ZipInfo, cap: int
-) -> tuple[bytearray | None, int]:
-    """Decompress one member, stopping once output exceeds ``cap``.
-
-    Returns ``(data, produced)``: ``data`` is the decompressed bytes when
-    they fit within ``cap`` (else ``None``, signalling "over cap"), and
-    ``produced`` is the byte count actually generated — enough for a
-    size-only caller even when ``data`` is dropped. Reads the compressed
-    input bounded by ``compress_size`` (the true on-disk length), the exact
-    bytes python-docx/-pptx would later feed their own parser, so the cost
-    measured here is the cost the real read would incur.
+def _inflated_size(source: object, info: zipfile.ZipInfo, cap: int) -> int:
+    """How many bytes one member decompresses to, stopping once that count
+    exceeds ``cap`` (so the result past ``cap`` is a lower bound). Reads the
+    compressed input bounded by ``compress_size`` (the true on-disk length),
+    the exact bytes python-docx/-pptx would later feed their own parser, so
+    the cost measured here is the cost the real read would incur. The
+    output itself is counted and dropped, never kept.
     """
     offset = _member_data_offset(source, info)
     if offset is None:
-        return None, 0
-    source.seek(offset)  # type: ignore[attr-defined]
+        return 0
     if info.compress_type == zipfile.ZIP_STORED:
-        if info.compress_size > cap:
-            return None, info.compress_size
-        return bytearray(source.read(info.compress_size)), info.compress_size  # type: ignore[attr-defined]
+        return info.compress_size
     if info.compress_type != zipfile.ZIP_DEFLATED:
         # An encoding this connector will not parse anyway — trust the
         # declared size rather than guess at its expansion.
-        return (None, info.file_size) if info.file_size > cap else (bytearray(), info.file_size)
+        return info.file_size
+    source.seek(offset)  # type: ignore[attr-defined]
     decompressor = zlib.decompressobj(-zlib.MAX_WBITS)
-    out = bytearray()
     produced = 0
     data = source.read(info.compress_size)  # type: ignore[attr-defined]
     while data:
         chunk = decompressor.decompress(data, _INFLATE_OUTPUT_CHUNK)
         produced += len(chunk)
         if produced > cap:
-            return None, produced
-        out += chunk
+            return produced
         data = decompressor.unconsumed_tail
         if not chunk and not data:
             break
-    return out, produced
+    return produced
 
 
 def decompressed_size_within(raw: bytes, cap: int) -> int | None:
@@ -137,28 +128,9 @@ def decompressed_size_within(raw: bytes, cap: int) -> int | None:
                 return None
             total = 0
             for info in archive.infolist():
-                _data, produced = _inflate_capped(source, info, cap - total)
-                total += produced
+                total += _inflated_size(source, info, cap - total)
                 if total > cap:
                     return total
             return total
     except (zipfile.BadZipFile, OSError, EOFError, zlib.error):
-        return None
-
-
-def read_member_within(raw: bytes, name: str, cap: int) -> bytes | None:
-    """Decompressed bytes of the single named member, or ``None`` if it is
-    absent, ``raw`` is not a zip, or it would decompress past ``cap`` —
-    bounded-memory, on the same no-trust-``file_size`` footing as
-    :func:`decompressed_size_within`.
-    """
-    try:
-        with zipfile.ZipFile(io.BytesIO(raw)) as archive:
-            source = archive.fp
-            if source is None:
-                return None
-            info = archive.getinfo(name)
-            data, _produced = _inflate_capped(source, info, cap)
-            return None if data is None else bytes(data)
-    except (KeyError, zipfile.BadZipFile, OSError, EOFError, zlib.error):
         return None

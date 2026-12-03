@@ -332,6 +332,28 @@ describe("parts written with other namespace prefixes (issue #1119)", () => {
   });
 });
 
+test("content the walk cannot reach is named under other prefixes too (issue #1122)", async () => {
+  // Markers are found by namespace, so a document written with other
+  // prefixes names the same content as one with the usual prefixes.
+  const raw = docxBytes(
+    footnoteReferencePara("a") +
+      endnoteReferencePara("b") +
+      commentReferencePara("c") +
+      textboxPara("d"),
+  );
+  const usual = await new DocxConnector().read(await write("usual.docx", raw));
+  const rewritten = await new DocxConnector().read(
+    await write("rewritten.docx", withRewrittenPrefixes(raw)),
+  );
+
+  expect(usual.diagnostics.map((diagnostic) => diagnostic.message)).toEqual([
+    "footnote, endnote, comment, text box content is present but not extracted by this connector",
+  ]);
+  expect(rewritten.diagnostics.map((diagnostic) => diagnostic.message)).toEqual(
+    usual.diagnostics.map((diagnostic) => diagnostic.message),
+  );
+});
+
 test("corrupt docx variants are reported as corrupt", async () => {
   for (const kind of ["not_zip", "missing_part", "malformed_xml"] as const) {
     const path = await write(`broken-${kind}.docx`, corruptDocx(kind));
@@ -616,11 +638,12 @@ test("numeric-looking paragraph and table text is kept verbatim", async () => {
   expect((await new DocxConnector().read(path)).text).toBe("007\n\n| 1.0E+3 | 0123 |");
 });
 
-test("the parser version moved when elements began to match by namespace", () => {
+test("the parser version moved when unread content began to be found by namespace", () => {
   // 1.1.0 changed the table row format and stopped coercing numeric text;
-  // 1.2.0 reads a part written with another prefix (issue #1119). A
-  // checkpoint recorded under either must not skip re-reading the file.
-  expect(new DocxConnector().parserVersion).toBe("1.2.0");
+  // 1.2.0 reads a part written with another prefix (issue #1119); 1.3.0
+  // names unread content under another prefix (issue #1122). A checkpoint
+  // recorded under any of them must not skip re-reading the file.
+  expect(new DocxConnector().parserVersion).toBe("1.3.0");
 });
 
 test("empty edge cells keep their columns at the paragraph edges", async () => {

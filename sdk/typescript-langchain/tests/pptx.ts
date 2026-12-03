@@ -589,7 +589,7 @@ export function encryptedPptx(): Uint8Array {
 /** `raw` with every part the connector reads rewritten to bind its
  * namespaces another way, as a tool other than PowerPoint may write them
  * (issue #1119): DrawingML (`a:`) as the default namespace, and
- * PresentationML, chart, relationship-id, core-property, Dublin Core and
+ * PresentationML, chart, diagram, relationship-id, core-property, Dublin Core and
  * package-relationship elements and attributes under other prefixes. The
  * text the connector reads is the same as `raw`'s. Mirrors the Python
  * twin's `with_rewritten_prefixes`. */
@@ -613,6 +613,8 @@ export function rewritePrefixes(xml: string): string {
     .replace(/xmlns:a=/g, "xmlns=")
     .replace(/<(\/?)c:/g, "<$1ch:")
     .replace(/xmlns:c=/g, "xmlns:ch=")
+    .replace(/<(\/?)dgm:/g, "<$1dg:")
+    .replace(/xmlns:dgm=/g, "xmlns:dg=")
     .replace(/ r:([A-Za-z]+)=/g, " rel:$1=")
     .replace(/xmlns:r=/g, "xmlns:rel=")
     .replace(/<(\/?)cp:/g, "<$1prop:")

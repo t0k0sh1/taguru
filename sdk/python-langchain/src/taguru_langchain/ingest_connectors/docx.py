@@ -97,7 +97,6 @@ from ._structure import (
     byte_len,
     decompressed_size_within,
     fit_breadcrumb,
-    read_member_within,
     sanitize_paragraph_text,
     table_row,
 )
@@ -115,7 +114,10 @@ from .document import (
 from .sources import check_source_id, file_source_id
 
 PARSER_NAME: Final = "taguru-docx-connector"
-PARSER_VERSION: Final = "1.1.0"
+# 1.1.0: table rows are closed by a pipe at both ends (ADR 0059).
+# 1.2.0: unread content (footnotes, endnotes, comments, text boxes) is
+# found by namespace, whatever prefix the part binds it to (issue #1122).
+PARSER_VERSION: Final = "1.2.0"
 
 _SUPPORTED_SUFFIXES: Final = frozenset({".docx"})
 _CONTENT_TYPE: Final = "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
@@ -129,8 +131,7 @@ _DEFAULT_MAX_FILE_BYTES: Final = 64 * 1024 * 1024
 
 # `max_file_bytes` bounds only the COMPRESSED size of the zip a .docx
 # actually is; a small, high-ratio zip can still decompress to something
-# large enough to exhaust memory in python-docx's own parsing (and in this
-# module's own `_partial_extraction_message` re-decompression). 8x the
+# large enough to exhaust memory in python-docx's own parsing. 8x the
 # default raw-file cap is generous enough for any legitimate document's own
 # XML/markup expansion ratio while still bounding the worst case a hostile
 # file could demand.
@@ -155,16 +156,18 @@ _HEADING_STYLE_RE: Final = re.compile(r"^heading\s*([1-9])$", re.IGNORECASE)
 
 # Content this connector's own paragraph walk cannot reach at all — named in
 # a single `partial_extraction` diagnostic rather than silently omitted.
-# Every marker is a literal tag search over `word/document.xml`'s raw bytes
-# (never a full second parse): a footnote/endnote/comment REFERENCE lives in
-# the body even though its own text lives in a separate part this connector
-# never reads, and a text box's content lives in a nested `w:txbxContent` a
-# paragraph's own `.text` never descends into.
+# Every marker is an element looked up by namespace in the document part
+# python-docx already parsed (issue #1122), whatever prefix the part binds
+# it to: a footnote/endnote/comment REFERENCE lives in the body even though
+# its own text lives in a separate part this connector never reads, and a
+# text box's content lives in a nested `w:txbxContent` a paragraph's own
+# `.text` never descends into.
+_W_NS: Final = "http://schemas.openxmlformats.org/wordprocessingml/2006/main"
 _PARTIAL_CONTENT_MARKERS: Final = (
-    (b"<w:footnoteReference", "footnote"),
-    (b"<w:endnoteReference", "endnote"),
-    (b"<w:commentReference", "comment"),
-    (b"<w:txbxContent", "text box"),
+    (f"{{{_W_NS}}}footnoteReference", "footnote"),
+    (f"{{{_W_NS}}}endnoteReference", "endnote"),
+    (f"{{{_W_NS}}}commentReference", "comment"),
+    (f"{{{_W_NS}}}txbxContent", "text box"),
 )
 
 _EMPTY_SHA256: Final = hashlib.sha256(b"").hexdigest()
@@ -320,13 +323,10 @@ def _build_body(
     return result
 
 
-def _partial_extraction_message(raw: bytes, max_decompressed_bytes: int) -> str | None:
-    # Bounded, no-trust-`file_size` read (see `_structure`): safe to call on
-    # its own, and never decompressing more than `read()`'s own cap allows.
-    body_xml = read_member_within(raw, "word/document.xml", max_decompressed_bytes)
-    if body_xml is None:
-        return None
-    kinds = [name for marker, name in _PARTIAL_CONTENT_MARKERS if marker in body_xml]
+def _partial_extraction_message(document: _DocxDocumentType) -> str | None:
+    tags = dict(_PARTIAL_CONTENT_MARKERS)
+    found = {tags[element.tag] for element in document.element.iter(*tags)}
+    kinds = [name for _, name in _PARTIAL_CONTENT_MARKERS if name in found]
     if not kinds:
         return None
     return f"{', '.join(kinds)} content is present but not extracted by this connector"
@@ -555,7 +555,7 @@ class DocxConnector:
             )
 
         diagnostics: list[Diagnostic] = []
-        partial_message = _partial_extraction_message(raw, self._max_decompressed_bytes)
+        partial_message = _partial_extraction_message(document)
         if partial_message is not None:
             diagnostics.append(
                 Diagnostic(code="partial_extraction", message=partial_message, source=source)
