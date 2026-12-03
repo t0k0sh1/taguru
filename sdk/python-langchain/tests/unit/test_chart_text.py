@@ -359,9 +359,7 @@ def test_row_cap_keeps_the_first_rows_across_tables_and_reports_the_cut() -> Non
 
     capped = chart_text(part, max_rows=2)
 
-    assert capped == ChartText(
-        text="| | p1 |\n| 1 | 2 |\n| 3 | 4 |\n| | p2 |", total_rows=3, kept_rows=2
-    )
+    assert capped == ChartText(text="| | p1 |\n| 1 | 2 |\n| 3 | 4 |", total_rows=3, kept_rows=2)
     assert capped.truncated
     assert not chart_text(part, max_rows=3).truncated
 
@@ -375,6 +373,45 @@ def test_row_cap_drops_an_unnamed_table_s_header_once_no_rows_fit() -> None:
     )
 
     assert chart_text(part, max_rows=1).text == "| | p1 |\n| 1 | 2 |"
+
+
+def test_row_cap_drops_every_table_it_leaves_no_row_of() -> None:
+    """Past the cap, a per-series table is dropped whole, so thousands of
+    series do not leave a run of header-only rows."""
+    part = _part(
+        "<c:plotArea><c:scatterChart>"
+        + "".join(_ser(f"p{i}", [str(i)], [str(i)], scatter=True) for i in range(1, 6))
+        + "</c:scatterChart></c:plotArea>"
+    )
+
+    assert chart_text(part, max_rows=1) == ChartText(
+        text="| | p1 |\n| 1 | 1 |", total_rows=5, kept_rows=1
+    )
+
+
+def test_a_named_series_with_no_points_still_shows_its_name() -> None:
+    part = _part("<c:plotArea><c:barChart>" + _ser("s", None, []) + "</c:barChart></c:plotArea>")
+
+    assert chart_text(part).text == "| | s |"
+
+
+@pytest.mark.parametrize(
+    ("cell", "kept"),
+    [
+        ("\u3000", False),
+        ("\u00a0 \t", False),
+        ("\u0085", True),
+        ("\ufeff", True),
+    ],
+)
+def test_blank_cells_use_one_whitespace_set_shared_with_typescript(cell: str, kept: bool) -> None:
+    """Python's strip() and JavaScript's trim() disagree on U+0085 and
+    U+FEFF; both twins use one fixed set instead."""
+    part = _part(
+        "<c:plotArea><c:barChart>" + _ser(None, [cell], [None]) + "</c:barChart></c:plotArea>"
+    )
+
+    assert chart_text(part).text == (f"| | |\n| {cell} | |" if kept else "")
 
 
 def test_a_chart_with_no_plot_area_or_no_chart_element_is_empty() -> None:

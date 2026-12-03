@@ -143,15 +143,16 @@ const OLE2_MAGIC = Uint8Array.from([
 // diagram's own text lives in a separate diagram data part (`<dgm:relIds>`
 // is the reference PowerPoint itself leaves in the slide, pointing at
 // it); an embedded/linked OLE object's content is opaque to this
-// connector entirely. With chart extraction on (ADR 0059), `chart` is left
-// out of the scan: charts are read, and only a chart that fails or is
-// truncated is named.
+// connector entirely. With chart extraction on (ADR 0059), charts are
+// read, so `chart` is named only for references the shape walk never
+// reached.
 const PARTIAL_CONTENT_MARKERS: ReadonlyArray<readonly [string, string]> = [
   ["<c:chart", "chart"],
   ["<dgm:relIds", "SmartArt diagram"],
   ["<p:oleObj", "embedded object"],
 ];
 
+const CHART_REFERENCE_RE = /<c:chart[\s/>]/g;
 const SLIDE_PART_RE = /^ppt\/slides\/slide\d+\.xml$/;
 
 // python-pptx's own `_shape_tags` (oxml/shapes/groupshape.py): the shape
@@ -312,10 +313,6 @@ function parseXmlPart(
   return newXmlParser(deps).parse(text) as XmlNode[];
 }
 
-/** Resolves an OOXML relationship `Target` (as found in a `.rels` part)
- * against the directory containing the part that declared it — e.g.
- * `resolveOoxmlTarget("ppt/slides", "../notesSlides/notesSlide1.xml")`
- * `=== "ppt/notesSlides/notesSlide1.xml"`. */
 /** The folder a part sits in (`ppt/slides` for `ppt/slides/slide1.xml`),
  * which its relationships' relative targets resolve against. */
 function partDir(partName: string): string {
@@ -323,6 +320,10 @@ function partDir(partName: string): string {
   return slash < 0 ? "" : partName.slice(0, slash);
 }
 
+/** Resolves an OOXML relationship `Target` (as found in a `.rels` part)
+ * against the directory containing the part that declared it — e.g.
+ * `resolveOoxmlTarget("ppt/slides", "../notesSlides/notesSlide1.xml")`
+ * `=== "ppt/notesSlides/notesSlide1.xml"`. */
 function resolveOoxmlTarget(basePartDir: string, target: string): string {
   if (target.startsWith("/")) {
     return target.slice(1);
@@ -588,6 +589,10 @@ interface BodyResult {
    * deck over the passage cap can leave charts out instead of failing
    * (ADR 0059 §2.6). */
   chartParagraphs: [number, string][];
+  /** How many chart shapes the walk reached, read or not, so the marker
+   * scan can still name a chart the walk never reaches (one inside
+   * `mc:AlternateContent`, say). */
+  chartsWalked: number;
 }
 
 interface BuildOptions {
@@ -733,6 +738,7 @@ function buildSlide(
       graphicFrameHasChart(shape)
     ) {
       chartCount += 1;
+      result.chartsWalked += 1;
       handleChart(
         deps,
         entries,
@@ -871,6 +877,7 @@ function buildPresentation(
     firstTitle: null,
     chartIssues: [],
     chartParagraphs: [],
+    chartsWalked: 0,
   };
   const order = slidePartOrder(deps, entries);
   order.forEach((slidePartName, index) => {
@@ -941,10 +948,15 @@ function leaveOutChartsOverThePassageCap(body: BodyResult): void {
 function partialExtractionMessage(
   entries: Record<string, Uint8Array>,
   extractCharts: boolean,
+  chartsWalked: number,
   chartIssues: readonly string[],
 ): string | null {
   const parts: string[] = [];
-  const markerMessage = partialMarkerMessage(entries, extractCharts);
+  const markerMessage = partialMarkerMessage(
+    entries,
+    extractCharts,
+    chartsWalked,
+  );
   if (markerMessage !== null) {
     parts.push(markerMessage);
   }
@@ -955,10 +967,13 @@ function partialExtractionMessage(
 function partialMarkerMessage(
   entries: Record<string, Uint8Array>,
   extractCharts: boolean,
+  chartsWalked: number,
 ): string | null {
-  const markers = PARTIAL_CONTENT_MARKERS.filter(
-    ([, kind]) => !(extractCharts && kind === "chart"),
-  );
+  const markers = PARTIAL_CONTENT_MARKERS;
+  // With chart extraction on, `chart` is named only when the slides hold
+  // more chart references than the walk reached: a chart inside
+  // `mc:AlternateContent`, which the walk does not enter, still gets named.
+  let chartReferences = 0;
   // Scanned slide by slide, never decoded-and-joined into one string —
   // the joined XML of a well-compressed deck can run to hundreds of MiB,
   // and every marker found ends its own search early. `kinds` is rebuilt
@@ -974,7 +989,15 @@ function partialMarkerMessage(
     }
     const slideText = decodeUtf8(entries[name]!);
     for (const [marker, kind] of markers) {
-      if (!found.has(kind) && slideText.includes(marker)) {
+      if (found.has(kind)) {
+        continue;
+      }
+      if (extractCharts && kind === "chart") {
+        chartReferences += slideText.match(CHART_REFERENCE_RE)?.length ?? 0;
+        if (chartReferences > chartsWalked) {
+          found.add(kind);
+        }
+      } else if (slideText.includes(marker)) {
         found.add(kind);
       }
     }
@@ -1221,9 +1244,10 @@ export class PptxConnector implements Connector {
 
     const text = body.paragraphs.join("\n\n");
     if (byteLen(text) > MAX_PASSAGE_BYTES) {
+      // The size before any chart was left out: the deck's real text.
       return failure(
         "content_too_large",
-        `${byteLen(text)} bytes of extracted text exceeds the ${MAX_PASSAGE_BYTES}-byte passage cap`,
+        `${oversized} bytes of extracted text exceeds the ${MAX_PASSAGE_BYTES}-byte passage cap`,
         rawContentSha256,
       );
     }
@@ -1232,6 +1256,7 @@ export class PptxConnector implements Connector {
     const partialMessage = partialExtractionMessage(
       entries,
       this.extractCharts,
+      body.chartsWalked,
       body.chartIssues,
     );
     if (partialMessage !== null) {

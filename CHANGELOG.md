@@ -37,7 +37,9 @@ Entries that change an on-disk format or a response shape say so.
   edges were trimmed: a header row ` | B1` became `| B1`, one column short
   of the rows under it. Charts use the same row format. The DOCX and HTML
   connectors' parser versions move to `1.1.0` (PPTX's moves with the chart
-  change), so connector checkpoints re-read files they read before.
+  change), so connector checkpoints re-read files they read before. The
+  pipes add a few bytes per row, so a table-heavy document just under the
+  passage cap can now be `content_too_large`.
 
 ### Fixed
 

@@ -29,6 +29,7 @@ import {
   replacePart,
   saveBytes,
   setCoreTitle,
+  withAlternateContentChart,
   withOleObject,
   withSmartart,
 } from "../pptx.js";
@@ -392,6 +393,41 @@ test("a chart frame without a chart reference could not be read", async () => {
   ]);
 });
 
+test("a chart reference with no r:id could not be read", async () => {
+  const presentation = blankPresentation();
+  const slide = addTitleSlide(presentation, null);
+  addBody(slide, ["Body."]);
+  addChart(slide);
+  const raw = saveBytes(presentation);
+  const slideName = "ppt/slides/slide1.xml";
+  const xml = new TextDecoder().decode((await import("fflate")).unzipSync(raw)[slideName]!);
+  const patched = xml.replace(/(<c:chart\b[^>]*?) r:id="[^"]*"/, "$1");
+  expect(patched).not.toBe(xml);
+  const path = await write("deck.pptx", replacePart(raw, slideName, patched));
+  const document = await new PptxConnector().read(path);
+
+  expect(document.text).toBe("Body.");
+  expect(document.diagnostics.map((diagnostic) => diagnostic.message)).toEqual([
+    "chart 1 on slide 1 could not be read",
+  ]);
+});
+
+test("a chart the walk never reaches is still named", async () => {
+  // A chart inside `mc:AlternateContent` gets no paragraph; the marker
+  // scan names it because the slides hold more chart references than the
+  // walk reached (ADR 0059 §2.8).
+  const raw = withAlternateContentChart(pptxBytes({ bodies: ["Body."], chart: true }));
+  const path = await write("deck.pptx", raw);
+  const document = await new PptxConnector().read(path);
+
+  expect(document.text).toContain("Body.");
+  expect(
+    document.diagnostics.map((diagnostic) => [diagnostic.code, diagnostic.message]),
+  ).toEqual([
+    ["partial_extraction", "chart content is present but not extracted by this connector"],
+  ]);
+});
+
 test("a chart frame on a slide without a relationships part could not be read", async () => {
   const presentation = blankPresentation();
   const slide = addTitleSlide(presentation, null);
@@ -408,8 +444,9 @@ test("a chart frame on a slide without a relationships part could not be read", 
 });
 
 test("a chart with no readable data is named", async () => {
-  // With chart extraction on, the marker scan no longer names charts, so a
-  // chart that yields no text must be named by the chart path itself.
+  // With chart extraction on, the marker scan does not name a chart the
+  // walk reached, so a chart that yields no text is named by the chart
+  // path itself.
   const raw = replacePart(
     pptxBytes({ bodies: ["Body."], chart: true }),
     "ppt/charts/chart1.xml",

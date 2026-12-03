@@ -238,8 +238,9 @@ never pays for a PDF parser:
   is set.
 - `DocxConnector` (issue #350; `npm install fflate fast-xml-parser`) —
   body walked in real document order; heading breadcrumbs become
-  `sections`; each table becomes exactly one paragraph carrying a
-  `{"kind": "table", "value": ...}` locator. Password-protected packages
+  `sections`; each table becomes exactly one paragraph (each row written
+  `| a | b |`) carrying a `{"kind": "table", "value": ...}` locator.
+  Password-protected packages
   are `encrypted`, unreachable footnote/comment/text-box content is one
   `partial_extraction` diagnostic, and `.doc`/`.docm` are
   `unsupported_format`.
@@ -247,7 +248,14 @@ never pays for a PDF parser:
   shapes walked in document order; every body paragraph carries a
   `{"kind": "slide", "value": ...}` locator, speaker notes carry
   `{"kind": "speaker_notes", ...}`, and slide titles double as
-  `sections`.
+  `sections`. A table becomes one paragraph, each row written `| a | b |`.
+  A chart becomes one paragraph on its slide (ADR 0059): its title, its
+  axis titles, then table rows (`| | 売上 | 利益 |`) of series names,
+  categories and the chart's cached values, with number formats not
+  applied. `extractCharts: false` turns this off; `maxChartRows`
+  (default 1000) caps one chart's rows. A chart that cannot be read,
+  holds no data, is cut, or is left out to keep the deck under the
+  passage cap is named in `partial_extraction`.
 
 No OCR engine ships in this package or any connector (ADR 0007 §10):
 `OcrAdapter` is the external boundary `PdfConnector` calls out to when one

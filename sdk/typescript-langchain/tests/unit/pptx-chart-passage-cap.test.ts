@@ -94,3 +94,21 @@ test("a deck of only charts over the cap is content_too_large", async () => {
   expect(document.text).toBe("");
   expect(document.diagnostics.map((d) => d.code)).toEqual(["content_too_large"]);
 });
+
+test("a deck over the cap without its charts reports its full size", async () => {
+  // When leaving every chart out still leaves the deck over the cap, the
+  // message gives the deck's text size before any chart was left out.
+  const presentation = blankPresentation();
+  const slide = addTitleSlide(presentation, "Deck");
+  addCategoryChart(slide, ["a"], [["s", ["1"]]]);
+  const path = await write("deck.pptx", saveBytes(presentation));
+  const full = await new PptxConnector().read(path);
+  cap.value = 2;
+
+  const document = await new PptxConnector().read(path);
+
+  const size = new TextEncoder().encode(full.text).length;
+  expect(document.diagnostics.map((d) => [d.code, d.message])).toEqual([
+    ["content_too_large", `${size} bytes of extracted text exceeds the 2-byte passage cap`],
+  ]);
+});

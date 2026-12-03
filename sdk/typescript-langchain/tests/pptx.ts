@@ -519,6 +519,27 @@ function injectMarker(
   return zipSync(entries);
 }
 
+// A chart graphicFrame wrapped in `mc:AlternateContent`, which the shape
+// walk does not enter.
+const ALTERNATE_CONTENT_CHART =
+  '<mc:AlternateContent xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006">' +
+  '<mc:Choice Requires="c14" ' +
+  'xmlns:c14="http://schemas.microsoft.com/office/drawing/2007/8/2/chart">' +
+  '<p:graphicFrame><p:nvGraphicFramePr><p:cNvPr id="9003" name="Chart"/>' +
+  "<p:cNvGraphicFramePr/><p:nvPr/></p:nvGraphicFramePr>" +
+  '<p:xfrm><a:off x="0" y="0"/><a:ext cx="1" cy="1"/></p:xfrm>' +
+  '<a:graphic><a:graphicData uri="http://schemas.openxmlformats.org/drawingml/2006/chart">' +
+  '<c:chart xmlns:c="http://schemas.openxmlformats.org/drawingml/2006/chart" r:id="rId9003"/>' +
+  "</a:graphicData></a:graphic></p:graphicFrame></mc:Choice><mc:Fallback/>" +
+  "</mc:AlternateContent>";
+
+export function withAlternateContentChart(
+  raw: Uint8Array,
+  slideNumber = 1,
+): Uint8Array {
+  return injectMarker(raw, ALTERNATE_CONTENT_CHART, slideNumber);
+}
+
 export function withSmartart(raw: Uint8Array, slideNumber = 1): Uint8Array {
   return injectMarker(raw, SMARTART_MARKER, slideNumber);
 }

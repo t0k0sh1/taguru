@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import io
+import re
 import zipfile
 from pathlib import Path
 
@@ -302,8 +303,9 @@ def test_an_unreadable_chart_is_named_and_the_rest_is_kept(
 
 
 def test_a_chart_with_no_readable_data_is_named(tmp_path: Path) -> None:
-    """With chart extraction on, the marker scan no longer names charts, so
-    a chart that yields no text must be named by the chart path itself."""
+    """With chart extraction on, the marker scan does not name a chart the
+    walk reached, so a chart that yields no text is named by the chart
+    path itself."""
     empty_chart = (
         b'<?xml version="1.0"?>'
         b'<c:chartSpace xmlns:c="http://schemas.openxmlformats.org/drawingml/2006/chart"/>'
@@ -339,6 +341,41 @@ def test_a_chart_whose_relationship_is_not_a_chart_relationship_could_not_be_rea
     assert document.text == "Body."
     assert [(d.code, d.message) for d in document.diagnostics] == [
         ("partial_extraction", "chart 1 on slide 1 could not be read")
+    ]
+
+
+def test_a_chart_reference_with_no_r_id_could_not_be_read(tmp_path: Path) -> None:
+    """python-pptx raises its own InvalidXmlError for a `c:chart` with no
+    `r:id`; that fails this chart only, not the deck (ADR 0059 §2.7)."""
+    raw = _pptx.pptx_bytes(bodies=["Body."], chart=True)
+    slide_name = "ppt/slides/slide1.xml"
+    with zipfile.ZipFile(io.BytesIO(raw)) as archive:
+        slide = archive.read(slide_name)
+    patched = re.sub(rb'(<c:chart\b[^>]*?) r:id="[^"]*"', rb"\1", slide)
+    assert patched != slide
+    path = _write(tmp_path, "deck.pptx", _pptx.replace_part(raw, slide_name, patched))
+    document = PptxConnector().read(str(path))
+
+    assert document.text == "Body."
+    assert [(d.code, d.message) for d in document.diagnostics] == [
+        ("partial_extraction", "chart 1 on slide 1 could not be read")
+    ]
+
+
+def test_a_chart_the_walk_never_reaches_is_still_named(tmp_path: Path) -> None:
+    """A chart inside `mc:AlternateContent` gets no paragraph; the marker
+    scan names it because the slides hold more chart references than the
+    walk reached (ADR 0059 §2.8)."""
+    raw = _pptx.pptx_bytes(bodies=["Body."], chart=True)
+    path = _write(tmp_path, "deck.pptx", _pptx.with_alternate_content_chart(raw))
+    document = PptxConnector().read(str(path))
+
+    assert "Body." in document.text
+    assert [(d.code, d.message) for d in document.diagnostics] == [
+        (
+            "partial_extraction",
+            "chart content is present but not extracted by this connector",
+        )
     ]
 
 
@@ -378,6 +415,28 @@ def test_charts_over_the_passage_cap_are_left_out_largest_first(
     ]
     paragraphs = split_paragraphs(document.text)
     assert [paragraphs[e.paragraph] for e in document.sections] == ["One", "Two"]
+
+
+def test_a_deck_over_the_cap_without_its_charts_reports_its_full_size(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """When leaving every chart out still leaves the deck over the cap, the
+    message gives the deck's text size before any chart was left out."""
+    presentation = _pptx.blank_presentation()
+    slide = _pptx.add_title_slide(presentation, "Deck")
+    _pptx.add_category_chart(slide, ["a"], [("s", (1,))])
+    path = _write(tmp_path, "deck.pptx", _pptx.save_bytes(presentation))
+    full = PptxConnector().read(str(path))
+    monkeypatch.setattr(pptx_module, "MAX_PASSAGE_BYTES", 2)
+
+    document = PptxConnector().read(str(path))
+
+    assert [(d.code, d.message) for d in document.diagnostics] == [
+        (
+            "content_too_large",
+            f"{len(full.text.encode())} bytes of extracted text exceeds the 2-byte passage cap",
+        )
+    ]
 
 
 def test_a_deck_of_only_charts_over_the_cap_is_content_too_large(

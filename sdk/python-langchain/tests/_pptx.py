@@ -263,6 +263,26 @@ def _inject_marker(raw: bytes, marker_xml: bytes, *, slide_number: int) -> bytes
     return buf.getvalue()
 
 
+_ALTERNATE_CONTENT_CHART = (
+    b'<mc:AlternateContent xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006">'
+    b'<mc:Choice Requires="c14" '
+    b'xmlns:c14="http://schemas.microsoft.com/office/drawing/2007/8/2/chart">'
+    b'<p:graphicFrame><p:nvGraphicFramePr><p:cNvPr id="9003" name="Chart"/>'
+    b"<p:cNvGraphicFramePr/><p:nvPr/></p:nvGraphicFramePr>"
+    b'<p:xfrm><a:off x="0" y="0"/><a:ext cx="1" cy="1"/></p:xfrm>'
+    b'<a:graphic><a:graphicData uri="http://schemas.openxmlformats.org/drawingml/2006/chart">'
+    b'<c:chart xmlns:c="http://schemas.openxmlformats.org/drawingml/2006/chart" r:id="rId9003"/>'
+    b"</a:graphicData></a:graphic></p:graphicFrame></mc:Choice><mc:Fallback/>"
+    b"</mc:AlternateContent>"
+)
+
+
+def with_alternate_content_chart(raw: bytes, *, slide_number: int = 1) -> bytes:
+    """A chart graphicFrame wrapped in ``mc:AlternateContent``, which the
+    shape walk does not enter."""
+    return _inject_marker(raw, _ALTERNATE_CONTENT_CHART, slide_number=slide_number)
+
+
 def with_smartart(raw: bytes, *, slide_number: int = 1) -> bytes:
     return _inject_marker(raw, _SMARTART_MARKER, slide_number=slide_number)
 

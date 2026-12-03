@@ -29,8 +29,9 @@ export function sanitizeParagraphText(text: string): string {
  * One table row as text: each cell between `|` pipes, the row opened and
  * closed by a pipe too (`| | 売上 | 利益 |`). Closing both ends means the
  * paragraph-edge `trim()` in `sanitizeParagraphText` can never eat an empty
- * first or last cell's separator, so every row keeps its column count.
- * Shared by every table- and chart-shaped paragraph (DOCX, PPTX, HTML
+ * first or last cell's separator. A cell's own `|` or line break is
+ * written as is, so such a cell still reads as more cells or rows (left
+ * to the Markdown table work, #1114). Shared by every table- and chart-shaped paragraph (DOCX, PPTX, HTML
  * tables; ADR 0059 charts). Mirrors Python's `_structure.table_row`.
  */
 export function tableRow(cells: readonly string[]): string {

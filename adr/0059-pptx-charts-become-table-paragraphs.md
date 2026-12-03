@@ -89,15 +89,21 @@ ends.**
    Otherwise each series gets its own table in turn (a header row `""` and its
    name, then category and value per index). Two series have the same
    category labels when their non-empty labels sit at the same indexes. A
-   row whose cells are all empty is left out. No fixed word is added; the
-   paragraph holds only text the chart part itself contains. The rows are
-   written in the table row format of item 10.
+   row whose cells are all empty is left out; a cell counts as empty
+   when it holds nothing but whitespace from one fixed set both languages
+   share (ASCII whitespace and the Unicode space separators, not U+0085
+   or U+FEFF), and the same test decides whether a title is empty. No
+   fixed word is added; the paragraph holds only text the chart part
+   itself contains. The rows are written in the table row format of
+   item 10.
 5. **Locator.** The paragraph carries `{"kind": "slide", "value": "N"}`, like
    every other body paragraph on the slide (ADR 0007 §7.2, the #352 ruling).
    No `chart` locator kind is introduced. What marks the paragraph as a chart
    is its shape, not its locator.
 6. **Bounds.** `max_chart_rows` (default 1000) caps one chart's data rows.
    Rows past it are dropped, and the drop is named in `partial_extraction`.
+   A per-series table the cap leaves no row of is dropped whole, header
+   included.
    `max_chart_rows` must be a non-negative integer; anything else is refused
    when the connector is built. The row cap bounds rows, not series or
    bytes, so the document's passage cap (`MAX_PASSAGE_BYTES`) is also
@@ -106,23 +112,27 @@ ends.**
    `partial_extraction`, and locators and sections are renumbered. Charts
    never turn a deck that read before this change into `content_too_large`.
    A deck whose text is still over the cap with every chart left out is
-   `content_too_large`, as before; so is a deck of nothing but charts that
+   `content_too_large`, as before, and its message gives the size before
+   any chart was left out; so is a deck of nothing but charts that
    are over the cap together.
 7. **Failure stays local, except malformed XML.** A chart whose
-   relationship dangles, whose relationship is not a chart relationship
+   `c:chart` has no `r:id`, whose relationship dangles, whose relationship is not a chart relationship
    (its type does not end in `/chart`), whose part is missing, or whose part
    is well-formed XML but not a chart (its root is not `c:chartSpace`)
    contributes no paragraph and is named in `partial_extraction`; the rest
    of the deck is read. `python-pptx` follows a relationship whatever its
    type, so the Python connector checks the type itself. A chart that
    reads but yields no text (references with no cached points) is named
-   too, since the marker scan no longer names charts (item 8). A
+   too, since the marker scan does not name a chart the walk reached
+   (item 8). A
    relationship target resolves against the slide part's own folder. A chart part that is not well-formed XML makes the deck `corrupt`:
    `python-pptx` parses every part when it opens the package, so the Python
    connector cannot get past it, and the TypeScript twin follows the same
    rule it already follows for a malformed `.rels` part.
-8. **Diagnostics.** With chart extraction on, the slide-XML marker scan no
-   longer lists `chart`. The single `partial_extraction` diagnostic joins its
+8. **Diagnostics.** With chart extraction on, the slide-XML marker scan
+   lists `chart` only when the slides hold more `c:chart` references than
+   the shape walk reached (a chart inside `mc:AlternateContent`, which the
+   walk does not enter). The single `partial_extraction` diagnostic joins its
    parts with `; `: the remaining marker kinds (SmartArt, embedded objects),
    then each chart that could not be read, held no data, or was cut, named
    by its position in the walk and its slide, in walk order
@@ -179,6 +189,10 @@ ends.**
 - A table passage ingested before this change reads `a | b`. It changes
   to `| a | b |` only when its file is read again; a checkpointed sync
   does that on its next run (item 10).
+- The closing pipes add a few bytes per table row, so a table-heavy
+  document that was just under the passage cap can now be
+  `content_too_large`. Item 6's leave-out covers charts only; tables are
+  not left out.
 - A cell whose own text holds ` | ` or a line break is still written as
   is, so such a row reads as more cells or more rows than it has. That is
   unchanged by this decision and left to the Markdown table work (#1114).

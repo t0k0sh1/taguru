@@ -171,6 +171,19 @@ def _series_name(series: ET.Element) -> str:
     return (v.text or "") if v is not None else ""
 
 
+# The whitespace both twins treat as blank: Python's `str.strip()` and
+# JavaScript's `trim()` disagree on U+0085, U+FEFF and U+001C-U+001F, so
+# neither is used for the blank checks below.
+_BLANK: Final = (
+    " \t\n\v\f\r\u00a0\u1680\u2000\u2001\u2002\u2003\u2004\u2005"
+    "\u2006\u2007\u2008\u2009\u200a\u2028\u2029\u202f\u205f\u3000"
+)
+
+
+def _is_blank(text: str) -> bool:
+    return not text.strip(_BLANK)
+
+
 def _labels(points: dict[int, str]) -> dict[int, str]:
     return {i: label for i, label in points.items() if label}
 
@@ -185,7 +198,7 @@ def _rows(
     for i in indexes:
         cells = [categories.get(i, "")]
         cells.extend(v.get(i, "") for v in values)
-        if any(cell.strip() for cell in cells):
+        if not all(_is_blank(cell) for cell in cells):
             rows.append(cells)
     return rows
 
@@ -202,7 +215,7 @@ def chart_text(part_xml: bytes, *, max_rows: int = DEFAULT_MAX_CHART_ROWS) -> Ch
     if chart is None:
         return ChartText(text="", total_rows=0, kept_rows=0)
     title = _title_text(chart.find(f"{_C}title"))
-    if title.strip():
+    if not _is_blank(title):
         lines.append(title)
     plot_area = chart.find(f"{_C}plotArea")
     series_list: list[ET.Element] = []
@@ -210,7 +223,7 @@ def chart_text(part_xml: bytes, *, max_rows: int = DEFAULT_MAX_CHART_ROWS) -> Ch
         for child in plot_area:
             if child.tag in _AXIS_TAGS:
                 axis_title = _title_text(child.find(f"{_C}title"))
-                if axis_title.strip():
+                if not _is_blank(axis_title):
                     lines.append(axis_title)
         for child in plot_area:
             if child.tag.startswith(_C) and child.tag.endswith("Chart"):
@@ -247,7 +260,9 @@ def chart_text(part_xml: bytes, *, max_rows: int = DEFAULT_MAX_CHART_ROWS) -> Ch
         room = max(0, max_rows - kept_rows)
         kept = data[:room]
         kept_rows += len(kept)
-        if any(cell.strip() for cell in header) or kept:
+        # A block the cap cut entirely is left out, header and all; a
+        # named series with no points still shows its name.
+        if kept or (not data and not all(_is_blank(cell) for cell in header)):
             lines.append(table_row(header))
             lines.extend(table_row(cells) for cells in kept)
     return ChartText(text="\n".join(lines), total_rows=total_rows, kept_rows=kept_rows)

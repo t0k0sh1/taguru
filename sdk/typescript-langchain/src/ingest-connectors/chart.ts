@@ -318,6 +318,16 @@ function seriesName(series: XmlNode): string {
   return v ? textOf(v) : "";
 }
 
+// The whitespace both twins treat as blank: Python's `str.strip()` and
+// JavaScript's `trim()` disagree on U+0085, U+FEFF and U+001C-U+001F, so
+// neither is used for the blank checks below.
+const BLANK_RE =
+  /^[ \t\n\v\f\r\u00a0\u1680\u2000-\u200a\u2028\u2029\u202f\u205f\u3000]*$/;
+
+function isBlank(text: string): boolean {
+  return BLANK_RE.test(text);
+}
+
 function rows(
   header: string[],
   categories: ReadonlyMap<number, string>,
@@ -337,7 +347,7 @@ function rows(
     for (const v of values) {
       cells.push(v.get(i) ?? "");
     }
-    if (cells.some((cell) => cell.trim() !== "")) {
+    if (!cells.every(isBlank)) {
       out.push(cells);
     }
   }
@@ -394,7 +404,7 @@ export function chartText(
   }
   const lines: string[] = [];
   const title = titleText(firstChildNamed(chart, "c:title"));
-  if (title.trim() !== "") {
+  if (!isBlank(title)) {
     lines.push(title);
   }
   const plotArea = firstChildNamed(chart, "c:plotArea");
@@ -403,7 +413,7 @@ export function chartText(
     for (const child of children(plotArea)) {
       if (AXIS_TAGS.has(tagName(child) ?? "")) {
         const axisTitle = titleText(firstChildNamed(child, "c:title"));
-        if (axisTitle.trim() !== "") {
+        if (!isBlank(axisTitle)) {
           lines.push(axisTitle);
         }
       }
@@ -452,7 +462,9 @@ export function chartText(
     const room = Math.max(0, maxRows - keptRows);
     const kept = block.slice(1, 1 + room);
     keptRows += kept.length;
-    if (header.some((cell) => cell.trim() !== "") || kept.length > 0) {
+    // A block the cap cut entirely is left out, header and all; a named
+    // series with no points still shows its name.
+    if (kept.length > 0 || (block.length === 1 && !header.every(isBlank))) {
       lines.push(tableRow(header), ...kept.map(tableRow));
     }
   }

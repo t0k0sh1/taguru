@@ -364,7 +364,7 @@ test("the row cap keeps the first rows across tables and reports the cut", () =>
     "</c:scatterChart></c:plotArea>";
 
   expect(read(part, 2)).toEqual({
-    text: "| | p1 |\n| 1 | 2 |\n| 3 | 4 |\n| | p2 |",
+    text: "| | p1 |\n| 1 | 2 |\n| 3 | 4 |",
     totalRows: 3,
     keptRows: 2,
   });
@@ -380,6 +380,37 @@ test("the row cap drops an unnamed table's header once no rows fit", () => {
     "</c:scatterChart></c:plotArea>";
 
   expect(read(part, 1).text).toBe("| | p1 |\n| 1 | 2 |");
+});
+
+test("the row cap drops every table it leaves no row of", () => {
+  // Past the cap, a per-series table is dropped whole, so thousands of
+  // series do not leave a run of header-only rows.
+  const part =
+    "<c:plotArea><c:scatterChart>" +
+    [1, 2, 3, 4, 5].map((i) => ser(`p${i}`, [String(i)], [String(i)], true)).join("") +
+    "</c:scatterChart></c:plotArea>";
+
+  expect(read(part, 1)).toEqual({ text: "| | p1 |\n| 1 | 1 |", totalRows: 5, keptRows: 1 });
+});
+
+test("a named series with no points still shows its name", () => {
+  const part = "<c:plotArea><c:barChart>" + ser("s", null, []) + "</c:barChart></c:plotArea>";
+
+  expect(read(part).text).toBe("| | s |");
+});
+
+test.each([
+  ["\u3000", false],
+  ["\u00a0 \t", false],
+  ["\u0085", true],
+  ["\ufeff", true],
+])("blank cells use one whitespace set shared with Python (%j)", (cell, kept) => {
+  // Python's strip() and JavaScript's trim() disagree on U+0085 and
+  // U+FEFF; both twins use one fixed set instead.
+  const part =
+    "<c:plotArea><c:barChart>" + ser(null, [cell], [null]) + "</c:barChart></c:plotArea>";
+
+  expect(read(part).text).toBe(kept ? `| | |\n| ${cell} | |` : "");
 });
 
 test("a chart with no plot area or no chart element is empty", () => {
