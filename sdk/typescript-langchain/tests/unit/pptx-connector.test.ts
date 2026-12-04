@@ -677,6 +677,56 @@ describe("content the walk cannot reach, under other prefixes (issue #1122)", ()
   });
 });
 
+test("a walked chart frame with no reference does not hide one the walk never reaches", async () => {
+  // Issue #1124: the walked frame keeps its chart URI but loses its
+  // `c:chart`, so it cannot be read; the chart inside `mc:AlternateContent`
+  // is still named, because a walked frame counts by the chart references
+  // it holds, not as one chart. The Python twin pins the same messages.
+  const raw = withAlternateContentChart(pptxBytes({ bodies: ["Body."], chart: true }));
+  const xml = new TextDecoder().decode(unzipSync(raw)["ppt/slides/slide1.xml"]);
+  const walked = /<c:chart\b[^>]*\/>/.exec(xml);
+  expect(walked).not.toBeNull();
+  expect(walked!.index).toBeLessThan(xml.indexOf("mc:AlternateContent"));
+  const stripped = xml.slice(0, walked!.index) + xml.slice(walked!.index + walked![0].length);
+  const document = await new PptxConnector().read(
+    await write("deck.pptx", replacePart(raw, "ppt/slides/slide1.xml", stripped)),
+  );
+
+  expect(
+    document.diagnostics.map((diagnostic) => `${diagnostic.code}: ${diagnostic.message}`),
+  ).toEqual([
+    "partial_extraction: chart content is present but not extracted by this connector; " +
+      "chart 1 on slide 1 could not be read",
+  ]);
+});
+
+test("a second reference inside a walked chart frame is still named", async () => {
+  // Issue #1124 review: the walked frame keeps its own `c:chart`, read as
+  // usual, and holds a second one inside `mc:AlternateContent`, which is
+  // never read. A walked frame counts only the reference it reads, so the
+  // second is named. The Python twin pins the same messages.
+  const raw = pptxBytes({ bodies: ["Body."], chart: true });
+  const xml = new TextDecoder().decode(unzipSync(raw)["ppt/slides/slide1.xml"]);
+  const walked = /<c:chart\b[^>]*\/>/.exec(xml);
+  expect(walked).not.toBeNull();
+  const end = walked!.index + walked![0].length;
+  const second =
+    '<mc:AlternateContent xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006">' +
+    '<mc:Choice Requires="c14"><c:chart ' +
+    'xmlns:c="http://schemas.openxmlformats.org/drawingml/2006/chart" r:id="rId9003"/>' +
+    "</mc:Choice><mc:Fallback/></mc:AlternateContent>";
+  const patched = xml.slice(0, end) + second + xml.slice(end);
+  const document = await new PptxConnector().read(
+    await write("deck.pptx", replacePart(raw, "ppt/slides/slide1.xml", patched)),
+  );
+  const plain = await new PptxConnector().read(await write("plain.pptx", raw));
+
+  expect(document.text).toBe(plain.text);
+  expect(
+    document.diagnostics.map((diagnostic) => `${diagnostic.code}: ${diagnostic.message}`),
+  ).toEqual(["partial_extraction: chart content is present but not extracted by this connector"]);
+});
+
 test("a malformed chart part makes the deck corrupt", async () => {
   // ADR 0059 §2.7: the Python twin's python-pptx parses every part when
   // it opens the package; this port follows the same rule.
@@ -692,12 +742,13 @@ test("a malformed chart part makes the deck corrupt", async () => {
   ).toEqual(["corrupt"]);
 });
 
-test("the parser version moved when unread content began to be found by namespace", () => {
+test("the parser version moved when walked charts began to count by reference", () => {
   // 1.1.0 read charts (ADR 0059 §2.9); 1.2.0 reads a part written with
   // another prefix (issue #1119); 1.3.0 names unread content under another
-  // prefix (issue #1122). A checkpoint recorded under any of them must not
-  // skip re-reading the deck.
-  expect(new PptxConnector().parserVersion).toBe("1.3.0");
+  // prefix (issue #1122); 1.4.0 counts a walked chart frame by the chart
+  // references it holds (issue #1124). A checkpoint recorded under any of
+  // them must not skip re-reading the deck.
+  expect(new PptxConnector().parserVersion).toBe("1.4.0");
 });
 
 test("numeric-looking slide and table text is kept verbatim", async () => {

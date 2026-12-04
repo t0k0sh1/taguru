@@ -497,11 +497,12 @@ def test_a_malformed_chart_part_makes_the_deck_corrupt(tmp_path: Path) -> None:
     assert [d.code for d in PptxConnector().read(str(path)).diagnostics] == ["corrupt"]
 
 
-def test_parser_version_moved_when_unread_content_began_to_be_found_by_namespace() -> None:
+def test_parser_version_moved_when_walked_charts_began_to_count_by_reference() -> None:
     """1.1.0 read charts (ADR 0059 §2.9); 1.2.0 names unread content under
-    another prefix (issue #1122). A checkpoint recorded under either must
-    not skip re-reading the deck."""
-    assert PptxConnector().parser_version == "1.2.0"
+    another prefix (issue #1122); 1.3.0 counts a walked chart frame by the
+    chart references it holds (issue #1124). A checkpoint recorded under
+    any of them must not skip re-reading the deck."""
+    assert PptxConnector().parser_version == "1.3.0"
 
 
 def _namespace_deck() -> bytes:
@@ -649,6 +650,55 @@ def test_a_chart_read_under_another_prefix_does_not_hide_one_never_reached(
     )
 
     assert _messages(tmp_path, _pptx.replace_part(raw, "ppt/slides/slide1.xml", mixed)) == [
+        "partial_extraction: chart content is present but not extracted by this connector"
+    ]
+
+
+def test_a_walked_chart_frame_with_no_reference_does_not_hide_one_never_reached(
+    tmp_path: Path,
+) -> None:
+    # Issue #1124: the walked frame keeps its chart URI but loses its
+    # `c:chart`, so it cannot be read; the chart inside
+    # `mc:AlternateContent` is still named, because a walked frame counts
+    # by the chart references it holds, not as one chart. The TypeScript
+    # twin pins the same messages.
+    raw = _pptx.with_alternate_content_chart(_pptx.pptx_bytes(bodies=["Body."], chart=True))
+    with zipfile.ZipFile(io.BytesIO(raw)) as archive:
+        xml = archive.read("ppt/slides/slide1.xml")
+    walked = re.search(rb"<c:chart\b[^>]*/>", xml)
+    assert walked is not None and walked.start() < xml.index(b"mc:AlternateContent")
+    stripped = xml[: walked.start()] + xml[walked.end() :]
+
+    assert _messages(tmp_path, _pptx.replace_part(raw, "ppt/slides/slide1.xml", stripped)) == [
+        "partial_extraction: chart content is present but not extracted by this connector; "
+        "chart 1 on slide 1 could not be read"
+    ]
+
+
+def test_a_second_reference_inside_a_walked_chart_frame_is_still_named(
+    tmp_path: Path,
+) -> None:
+    # Issue #1124 review: the walked frame keeps its own `c:chart`, read as
+    # usual, and holds a second one inside `mc:AlternateContent`, which is
+    # never read. A walked frame counts only the reference it reads, so the
+    # second is named. The TypeScript twin pins the same messages.
+    raw = _pptx.pptx_bytes(bodies=["Body."], chart=True)
+    with zipfile.ZipFile(io.BytesIO(raw)) as archive:
+        xml = archive.read("ppt/slides/slide1.xml")
+    walked = re.search(rb"<c:chart\b[^>]*/>", xml)
+    assert walked is not None
+    second = (
+        b'<mc:AlternateContent xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006">'
+        b'<mc:Choice Requires="c14"><c:chart '
+        b'xmlns:c="http://schemas.openxmlformats.org/drawingml/2006/chart" r:id="rId9003"/>'
+        b"</mc:Choice><mc:Fallback/></mc:AlternateContent>"
+    )
+    patched = xml[: walked.end()] + second + xml[walked.end() :]
+    path = _write(tmp_path, "deck.pptx", _pptx.replace_part(raw, "ppt/slides/slide1.xml", patched))
+    document = PptxConnector().read(str(path))
+
+    assert document.text == PptxConnector().read(str(_write(tmp_path, "plain.pptx", raw))).text
+    assert [f"{d.code}: {d.message}" for d in document.diagnostics] == [
         "partial_extraction: chart content is present but not extracted by this connector"
     ]
 

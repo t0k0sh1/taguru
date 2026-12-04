@@ -134,8 +134,11 @@ ends.**
    rule it already follows for a malformed `.rels` part.
 8. **Diagnostics.** With chart extraction on, the slide-XML marker scan
    lists `chart` only when the slides hold more `c:chart` references than
-   the shape walk reached (a chart inside `mc:AlternateContent`, which the
-   walk does not enter). The single `partial_extraction` diagnostic joins its
+   the shape walk tried to read (a chart inside `mc:AlternateContent`,
+   which the walk does not enter). A walked frame counts the one reference
+   it reads, the `c:chart` right under its `a:graphicData`, or none: a
+   frame with no reference cannot cancel out an unread one, and a second
+   reference inside a walked frame is still named (issue #1124). The single `partial_extraction` diagnostic joins its
    parts with `; `: the remaining marker kinds (SmartArt, embedded objects),
    then each chart that could not be read, held no data, or was cut, named
    by its position in the walk and its slide, in walk order
