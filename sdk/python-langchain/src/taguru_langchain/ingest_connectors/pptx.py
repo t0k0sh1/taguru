@@ -124,8 +124,8 @@ PARSER_NAME: Final = "taguru-pptx-connector"
 # 1.1.0: charts become table-shaped paragraphs (ADR 0059).
 # 1.2.0: unread content (charts not walked, SmartArt, embedded objects) is
 # found by namespace, whatever prefix a slide binds it to (issue #1122).
-# 1.3.0: a chart frame the walk reached counts by the chart references it
-# holds, not as one chart, so a frame with none no longer hides an unreached
+# 1.3.0: a chart frame the walk reached counts by the chart reference it
+# reads, not as one chart, so a frame with none no longer hides an unread
 # chart (issue #1124).
 PARSER_VERSION: Final = "1.3.0"
 
@@ -206,12 +206,13 @@ class _BodyResult:
         # deck over the passage cap can leave charts out instead of failing
         # (ADR 0059 §2.6).
         self.chart_paragraphs: list[tuple[int, str]] = []
-        # How many chart references (`c:chart` elements) sit in the chart
-        # frames the walk reached, read or not. The marker scan counts the
-        # same elements across the slides, so any excess is a chart the walk
-        # never reaches (one inside `mc:AlternateContent`, say). Counting
-        # frames instead would let a frame with no reference cancel out an
-        # unreached chart (issue #1124).
+        # How many chart references (`c:chart` elements) the walk reached
+        # and tried to read: the one right under each walked chart frame's
+        # `a:graphicData`, read or not. The marker scan counts every
+        # `c:chart` in the slides, so any excess is a reference never read
+        # (one inside `mc:AlternateContent`, say, inside a frame or not).
+        # Counting frames instead would let a frame with no reference cancel
+        # out an unread one (issue #1124).
         self.chart_refs_walked = 0
 
 
@@ -325,8 +326,11 @@ def _build_slide(
             return
         if extract_charts and getattr(shape, "has_chart", False):
             chart_count += 1
+            # The one reference `_handle_chart` reads (python-pptx's
+            # `chart_rId`, a `c:chart` right under `a:graphicData`), or none.
             element = shape.element  # type: ignore[attr-defined]
-            result.chart_refs_walked += len(list(element.iter(_CHART_REFERENCE_TAG)))
+            if element.xpath("./a:graphic/a:graphicData/c:chart"):
+                result.chart_refs_walked += 1
             _handle_chart(
                 shape,
                 f"chart {chart_count} on slide {slide_number}",

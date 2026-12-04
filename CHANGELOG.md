@@ -77,7 +77,8 @@ Entries that change an on-disk format or a response shape say so.
   and compared that with the `c:chart` references in the slides. A frame
   that declares a chart but holds no `c:chart` raised the first count
   alone, so a chart inside `mc:AlternateContent` on the same slide went
-  unnamed. A walked frame now counts by the `c:chart` references it holds.
+  unnamed. A walked frame now counts only the `c:chart` reference it
+  reads.
 
 ## [0.11.2] - 2026-11-29
 
