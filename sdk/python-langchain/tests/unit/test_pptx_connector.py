@@ -497,10 +497,11 @@ def test_a_malformed_chart_part_makes_the_deck_corrupt(tmp_path: Path) -> None:
     assert [d.code for d in PptxConnector().read(str(path)).diagnostics] == ["corrupt"]
 
 
-def test_parser_version_moved_for_chart_extraction() -> None:
-    """ADR 0059 §2.9: a checkpoint recorded before charts were read must
+def test_parser_version_moved_when_unread_content_began_to_be_found_by_namespace() -> None:
+    """1.1.0 read charts (ADR 0059 §2.9); 1.2.0 names unread content under
+    another prefix (issue #1122). A checkpoint recorded under either must
     not skip re-reading the deck."""
-    assert PptxConnector().parser_version == "1.1.0"
+    assert PptxConnector().parser_version == "1.2.0"
 
 
 def _namespace_deck() -> bytes:
@@ -588,6 +589,68 @@ def test_a_relationships_part_in_another_namespace_makes_the_deck_corrupt(
 
     assert document.text == ""
     assert [diagnostic.code for diagnostic in document.diagnostics] == ["corrupt"]
+
+
+def _messages(tmp_path: Path, raw: bytes) -> list[str]:
+    document = PptxConnector().read(str(_write(tmp_path, "deck.pptx", raw)))
+    return [f"{diagnostic.code}: {diagnostic.message}" for diagnostic in document.diagnostics]
+
+
+def test_content_the_walk_cannot_reach_is_named_under_other_prefixes(tmp_path: Path) -> None:
+    # Issue #1122: markers are found by namespace, so a deck written with
+    # other prefixes names the same content. The TypeScript twin pins the
+    # same message.
+    raw = _pptx.with_alternate_content_chart(
+        _pptx.with_ole_object(_pptx.with_smartart(_pptx.pptx_bytes(bodies=["Body."], chart=True)))
+    )
+
+    usual = _messages(tmp_path, raw)
+    assert usual == [
+        "partial_extraction: chart, SmartArt diagram, embedded object content is present "
+        "but not extracted by this connector"
+    ]
+    assert _messages(tmp_path, _pptx.with_rewritten_prefixes(raw)) == usual
+
+
+def test_only_the_slides_the_presentation_lists_are_checked(tmp_path: Path) -> None:
+    # A slide part no `p:sldIdLst` entry reaches is never read, so the
+    # embedded object on it is not named. The TypeScript twin has the same
+    # case.
+    raw = _pptx.pptx_bytes(bodies=["Body."])
+    with zipfile.ZipFile(io.BytesIO(_pptx.with_ole_object(raw))) as archive:
+        orphan = archive.read("ppt/slides/slide1.xml")
+    with zipfile.ZipFile(io.BytesIO(raw)) as archive:
+        entries = {part: archive.read(part) for part in archive.namelist()}
+    entries["ppt/slides/slide99.xml"] = orphan
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w") as archive:
+        for part, data in entries.items():
+            archive.writestr(part, data)
+
+    assert _messages(tmp_path, buf.getvalue()) == []
+    assert _messages(tmp_path, _pptx.with_ole_object(raw)) == [
+        "partial_extraction: embedded object content is present but not extracted by this connector"
+    ]
+
+
+def test_a_chart_read_under_another_prefix_does_not_hide_one_never_reached(
+    tmp_path: Path,
+) -> None:
+    # One walked chart is written `ch:chart`, the unwalked one (inside
+    # `mc:AlternateContent`) `c:chart`: counted by namespace, the slide
+    # holds two references against one walked chart.
+    raw = _pptx.with_alternate_content_chart(_pptx.pptx_bytes(bodies=["Body."], chart=True))
+    with zipfile.ZipFile(io.BytesIO(raw)) as archive:
+        xml = archive.read("ppt/slides/slide1.xml")
+    walked = b'<c:chart xmlns:c="http://schemas.openxmlformats.org/drawingml/2006/chart"'
+    assert -1 < xml.index(walked) < xml.index(b"mc:AlternateContent")
+    mixed = xml.replace(
+        walked, b'<ch:chart xmlns:ch="http://schemas.openxmlformats.org/drawingml/2006/chart"', 1
+    )
+
+    assert _messages(tmp_path, _pptx.replace_part(raw, "ppt/slides/slide1.xml", mixed)) == [
+        "partial_extraction: chart content is present but not extracted by this connector"
+    ]
 
 
 def test_corrupt_pptx_variants_are_reported_as_corrupt(tmp_path: Path) -> None:

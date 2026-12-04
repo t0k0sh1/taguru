@@ -102,13 +102,15 @@ import {
   optionsDigest,
   SectionEntry,
 } from "./document.js";
-import { canonicalNames } from "./xml-names.js";
+import { canonicalNames, countElements } from "./xml-names.js";
 
 export const PARSER_NAME = "taguru-pptx-connector";
 // 1.1.0: charts become table-shaped paragraphs (ADR 0059).
 // 1.2.0: elements and prefixed attributes match by namespace, not by the
 // prefix a part is written with (issue #1119).
-export const PARSER_VERSION = "1.2.0";
+// 1.3.0: unread content (charts not walked, SmartArt, embedded objects) is
+// found by namespace too (issue #1122).
+export const PARSER_VERSION = "1.3.0";
 
 const SUPPORTED_SUFFIXES: ReadonlySet<string> = new Set([".pptx"]);
 const CONTENT_TYPE =
@@ -140,24 +142,22 @@ const OLE2_MAGIC = Uint8Array.from([
 
 // Content this connector's own shape walk cannot reach at all — named in
 // a single `partial_extraction` diagnostic rather than silently omitted.
-// Every marker is a literal opening-tag search over each `ppt/slides/
-// slideN.xml` part's decoded text (never a full second parse, the same
-// convention docx.ts's own PARTIAL_CONTENT_MARKERS already uses): a
-// chart's own data lives in a separate `chartN.xml` part; a SmartArt
-// diagram's own text lives in a separate diagram data part (`<dgm:relIds>`
-// is the reference PowerPoint itself leaves in the slide, pointing at
-// it); an embedded/linked OLE object's content is opaque to this
-// connector entirely. With chart extraction on (ADR 0059), charts are
-// read, so `chart` is named only for references the shape walk never
-// reached.
+// Every marker is an element counted by namespace in the slides the walk
+// read (issue #1122), whatever prefix a slide binds it to: a chart's own
+// data lives in a separate `chartN.xml` part; a SmartArt diagram's own
+// text lives in a separate diagram data part (`dgm:relIds` is the
+// reference PowerPoint itself leaves in the slide, pointing at it); an
+// embedded/linked OLE object's content is opaque to this connector
+// entirely. With chart extraction on (ADR 0059), charts are read, so
+// `chart` is named only for references the shape walk never reached.
 const PARTIAL_CONTENT_MARKERS: ReadonlyArray<readonly [string, string]> = [
-  ["<c:chart", "chart"],
-  ["<dgm:relIds", "SmartArt diagram"],
-  ["<p:oleObj", "embedded object"],
+  ["c:chart", "chart"],
+  ["dgm:relIds", "SmartArt diagram"],
+  ["p:oleObj", "embedded object"],
 ];
-
-const CHART_REFERENCE_RE = /<c:chart[\s/>]/g;
-const SLIDE_PART_RE = /^ppt\/slides\/slide\d+\.xml$/;
+const MARKER_NAMES: ReadonlySet<string> = new Set(
+  PARTIAL_CONTENT_MARKERS.map(([name]) => name),
+);
 
 // python-pptx's own `_shape_tags` (oxml/shapes/groupshape.py): the shape
 // element tags recognized as children of a `p:spTree`/`p:grpSp` — used
@@ -608,6 +608,9 @@ interface BodyResult {
    * scan can still name a chart the walk never reaches (one inside
    * `mc:AlternateContent`, say). */
   chartsWalked: number;
+  /** How many of each `PARTIAL_CONTENT_MARKERS` element the read slides
+   * hold, by canonical name. */
+  markerCounts: Map<string, number>;
 }
 
 interface BuildOptions {
@@ -689,6 +692,7 @@ function buildSlide(
   if (!slideNode) {
     throw new Error(`${slidePartName} has no p:sld root element`);
   }
+  countElements(slideRoot, MARKER_NAMES, result.markerCounts);
   const cSld = xmlFirstChildNamed(slideNode, "p:cSld");
   const spTree = cSld ? xmlFirstChildNamed(cSld, "p:spTree") : null;
 
@@ -893,6 +897,7 @@ function buildPresentation(
     chartIssues: [],
     chartParagraphs: [],
     chartsWalked: 0,
+    markerCounts: new Map(),
   };
   const order = slidePartOrder(deps, entries);
   order.forEach((slidePartName, index) => {
@@ -961,14 +966,14 @@ function leaveOutChartsOverThePassageCap(body: BodyResult): void {
 }
 
 function partialExtractionMessage(
-  entries: Record<string, Uint8Array>,
+  markerCounts: ReadonlyMap<string, number>,
   extractCharts: boolean,
   chartsWalked: number,
   chartIssues: readonly string[],
 ): string | null {
   const parts: string[] = [];
   const markerMessage = partialMarkerMessage(
-    entries,
+    markerCounts,
     extractCharts,
     chartsWalked,
   );
@@ -980,46 +985,18 @@ function partialExtractionMessage(
 }
 
 function partialMarkerMessage(
-  entries: Record<string, Uint8Array>,
+  markerCounts: ReadonlyMap<string, number>,
   extractCharts: boolean,
   chartsWalked: number,
 ): string | null {
-  const markers = PARTIAL_CONTENT_MARKERS;
   // With chart extraction on, `chart` is named only when the slides hold
   // more chart references than the walk reached: a chart inside
   // `mc:AlternateContent`, which the walk does not enter, still gets named.
-  let chartReferences = 0;
-  // Scanned slide by slide, never decoded-and-joined into one string —
-  // the joined XML of a well-compressed deck can run to hundreds of MiB,
-  // and every marker found ends its own search early. `kinds` is rebuilt
-  // in PARTIAL_CONTENT_MARKERS declaration order so the message wording
-  // is independent of slide order.
-  const found = new Set<string>();
-  for (const name of Object.keys(entries)) {
-    if (!SLIDE_PART_RE.test(name)) {
-      continue;
-    }
-    if (found.size === markers.length) {
-      break;
-    }
-    const slideText = decodeUtf8(entries[name]!);
-    for (const [marker, kind] of markers) {
-      if (found.has(kind)) {
-        continue;
-      }
-      if (extractCharts && kind === "chart") {
-        chartReferences += slideText.match(CHART_REFERENCE_RE)?.length ?? 0;
-        if (chartReferences > chartsWalked) {
-          found.add(kind);
-        }
-      } else if (slideText.includes(marker)) {
-        found.add(kind);
-      }
-    }
-  }
-  const kinds = markers.filter(([, kind]) => found.has(kind)).map(
-    ([, kind]) => kind,
-  );
+  const kinds = PARTIAL_CONTENT_MARKERS.filter(
+    ([name, kind]) =>
+      (markerCounts.get(name) ?? 0) >
+      (extractCharts && kind === "chart" ? chartsWalked : 0),
+  ).map(([, kind]) => kind);
   if (kinds.length === 0) {
     return null;
   }
@@ -1274,7 +1251,7 @@ export class PptxConnector implements Connector {
 
     const diagnostics: Diagnostic[] = [];
     const partialMessage = partialExtractionMessage(
-      entries,
+      body.markerCounts,
       this.extractCharts,
       body.chartsWalked,
       body.chartIssues,

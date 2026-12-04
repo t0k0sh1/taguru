@@ -72,9 +72,7 @@ from __future__ import annotations
 
 import hashlib
 import io
-import re
 import xml.etree.ElementTree as ET
-import zipfile
 from collections.abc import Callable
 from pathlib import Path
 from typing import Final
@@ -106,7 +104,6 @@ from ._chart import DEFAULT_MAX_CHART_ROWS, chart_text
 from ._structure import (
     byte_len,
     decompressed_size_within,
-    read_member_within,
     sanitize_paragraph_text,
     table_row,
 )
@@ -124,7 +121,10 @@ from .document import (
 from .sources import check_source_id, file_source_id
 
 PARSER_NAME: Final = "taguru-pptx-connector"
-PARSER_VERSION: Final = "1.1.0"
+# 1.1.0: charts become table-shaped paragraphs (ADR 0059).
+# 1.2.0: unread content (charts not walked, SmartArt, embedded objects) is
+# found by namespace, whatever prefix a slide binds it to (issue #1122).
+PARSER_VERSION: Final = "1.2.0"
 
 _SUPPORTED_SUFFIXES: Final = frozenset({".pptx"})
 _CHART_RELATIONSHIP_SUFFIX: Final = "/chart"
@@ -139,8 +139,7 @@ _DEFAULT_MAX_FILE_BYTES: Final = 64 * 1024 * 1024
 
 # `max_file_bytes` bounds only the COMPRESSED size of the zip a .pptx
 # actually is; a small, high-ratio zip can still decompress to something
-# large enough to exhaust memory in python-pptx's own parsing (and in this
-# module's own `_partial_extraction_message` re-decompression). 8x the
+# large enough to exhaust memory in python-pptx's own parsing. 8x the
 # default raw-file cap — the same multiplier `docx.py` uses for the same
 # reason — is generous enough for any legitimate deck's own XML/markup
 # expansion ratio while still bounding the worst case a hostile file could
@@ -158,23 +157,19 @@ _OLE2_MAGIC: Final = b"\xd0\xcf\x11\xe0\xa1\xb1\x1a\xe1"
 
 # Content this connector's own shape walk cannot reach at all — named in a
 # single `partial_extraction` diagnostic rather than silently omitted.
-# Every marker is a literal opening-tag search over each `ppt/slides/
-# slideN.xml` part's raw bytes (never a full second parse, the same
-# convention `docx.py`'s own `_PARTIAL_CONTENT_MARKERS` already uses): a
-# chart's own data lives in a separate `chartN.xml` part; a SmartArt
-# diagram's own text lives in a separate diagram data part (`<dgm:relIds>`
-# is the reference PowerPoint itself leaves in the slide, pointing at it);
-# an embedded/linked OLE object's content is opaque to this connector
+# Every marker is an element looked up by namespace in the slides the walk
+# read (issue #1122), whatever prefix the slide binds it to: a chart's own
+# data lives in a separate `chartN.xml` part; a SmartArt diagram's own text
+# lives in a separate diagram data part (`dgm:relIds` is the reference
+# PowerPoint itself leaves in the slide, pointing at it); an
+# embedded/linked OLE object's content is opaque to this connector
 # entirely. With chart extraction on (ADR 0059), charts are read, so
 # `chart` is named only for references the shape walk never reached.
 _PARTIAL_CONTENT_MARKERS: Final = (
-    (b"<c:chart", "chart"),
-    (b"<dgm:relIds", "SmartArt diagram"),
-    (b"<p:oleObj", "embedded object"),
+    ("{http://schemas.openxmlformats.org/drawingml/2006/chart}chart", "chart"),
+    ("{http://schemas.openxmlformats.org/drawingml/2006/diagram}relIds", "SmartArt diagram"),
+    ("{http://schemas.openxmlformats.org/presentationml/2006/main}oleObj", "embedded object"),
 )
-
-_CHART_REFERENCE_RE: Final = re.compile(rb"<c:chart[\s/>]")
-_SLIDE_PART_RE: Final = re.compile(r"^ppt/slides/slide\d+\.xml$")
 
 _EMPTY_SHA256: Final = hashlib.sha256(b"").hexdigest()
 
@@ -454,8 +449,7 @@ def _leave_out_charts_over_the_passage_cap(body: _BodyResult) -> None:
 
 
 def _partial_extraction_message(
-    raw: bytes,
-    max_decompressed_bytes: int,
+    presentation: _PresentationType,
     *,
     extract_charts: bool,
     charts_walked: int,
@@ -463,7 +457,7 @@ def _partial_extraction_message(
 ) -> str | None:
     parts: list[str] = []
     marker_message = _marker_message(
-        raw, max_decompressed_bytes, extract_charts=extract_charts, charts_walked=charts_walked
+        presentation, extract_charts=extract_charts, charts_walked=charts_walked
     )
     if marker_message is not None:
         parts.append(marker_message)
@@ -472,38 +466,20 @@ def _partial_extraction_message(
 
 
 def _marker_message(
-    raw: bytes, max_decompressed_bytes: int, *, extract_charts: bool, charts_walked: int
+    presentation: _PresentationType, *, extract_charts: bool, charts_walked: int
 ) -> str | None:
-    try:
-        with zipfile.ZipFile(io.BytesIO(raw)) as archive:
-            slide_names = [
-                info.filename for info in archive.infolist() if _SLIDE_PART_RE.match(info.filename)
-            ]
-    except zipfile.BadZipFile:
-        return None
-    # Bounded, no-trust-`file_size` reads (see `_structure`): safe to call
-    # on its own, never decompressing more than `read()`'s own cap allows.
-    # The running budget bounds the combined slide XML, not each slide alone.
-    combined = bytearray()
-    for name in slide_names:
-        remaining = max_decompressed_bytes - len(combined)
-        if remaining <= 0:
-            break
-        part = read_member_within(raw, name, remaining)
-        if part is None:
-            return None
-        combined += part
+    tags = dict(_PARTIAL_CONTENT_MARKERS)
+    counts = dict.fromkeys(tags.values(), 0)
+    for slide in presentation.slides:
+        for element in slide.element.iter(*tags):
+            counts[tags[element.tag]] += 1
     # With chart extraction on, `chart` is named only when the slides hold
     # more chart references than the walk reached: a chart inside
     # `mc:AlternateContent`, which the walk does not enter, still gets named.
     kinds = [
         name
-        for marker, name in _PARTIAL_CONTENT_MARKERS
-        if (
-            len(_CHART_REFERENCE_RE.findall(combined)) > charts_walked
-            if extract_charts and name == "chart"
-            else marker in combined
-        )
+        for _, name in _PARTIAL_CONTENT_MARKERS
+        if counts[name] > (charts_walked if extract_charts and name == "chart" else 0)
     ]
     if not kinds:
         return None
@@ -772,8 +748,7 @@ class PptxConnector:
 
         diagnostics: list[Diagnostic] = []
         partial_message = _partial_extraction_message(
-            raw,
-            self._max_decompressed_bytes,
+            presentation,
             extract_charts=self._extract_charts,
             charts_walked=body.charts_walked,
             chart_issues=body.chart_issues,

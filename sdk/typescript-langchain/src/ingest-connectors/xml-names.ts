@@ -22,6 +22,7 @@ const CANONICAL_PREFIXES: ReadonlyMap<string, string> = new Map([
   ["http://schemas.openxmlformats.org/presentationml/2006/main", "p"],
   ["http://schemas.openxmlformats.org/drawingml/2006/main", "a"],
   ["http://schemas.openxmlformats.org/drawingml/2006/chart", "c"],
+  ["http://schemas.openxmlformats.org/drawingml/2006/diagram", "dgm"],
   ["http://schemas.openxmlformats.org/officeDocument/2006/relationships", "r"],
   ["http://schemas.openxmlformats.org/wordprocessingml/2006/main", "w"],
   ["http://schemas.openxmlformats.org/package/2006/metadata/core-properties", "cp"],
@@ -142,4 +143,29 @@ export function canonicalNames(nodes: XmlNode[]): XmlNode[] {
     }
   }
   return nodes;
+}
+
+/** Adds to `counts` how many elements in `nodes` (renamed by
+ * `canonicalNames`), at any depth, carry each name in `names`. */
+export function countElements(
+  nodes: readonly XmlNode[],
+  names: ReadonlySet<string>,
+  counts: Map<string, number>,
+): void {
+  const stack: XmlNode[][] = [nodes as XmlNode[]];
+  while (stack.length > 0) {
+    for (const node of stack.pop()!) {
+      const tag = Object.keys(node).find((key) => key !== ":@");
+      if (tag === undefined) {
+        continue;
+      }
+      if (names.has(tag)) {
+        counts.set(tag, (counts.get(tag) ?? 0) + 1);
+      }
+      const kids = node[tag];
+      if (Array.isArray(kids)) {
+        stack.push(kids as XmlNode[]);
+      }
+    }
+  }
 }

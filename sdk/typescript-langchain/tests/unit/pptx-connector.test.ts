@@ -5,7 +5,7 @@ import { mkdtemp, open, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
-import { unzipSync } from "fflate";
+import { unzipSync, zipSync } from "fflate";
 import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
 
 import { MAX_PASSAGE_BYTES, splitParagraphs } from "../../src/extract.js";
@@ -624,6 +624,59 @@ describe("parts written with other namespace prefixes (issue #1119)", () => {
   );
 });
 
+describe("content the walk cannot reach, under other prefixes (issue #1122)", () => {
+  // Markers are found by namespace, so a deck written with other
+  // prefixes names the same content as one with the usual prefixes.
+  async function messages(raw: Uint8Array): Promise<string[]> {
+    const document = await new PptxConnector().read(await write("deck.pptx", raw));
+    return document.diagnostics.map((diagnostic) => `${diagnostic.code}: ${diagnostic.message}`);
+  }
+
+  test("are named as under the usual prefixes", async () => {
+    const raw = withAlternateContentChart(
+      withOleObject(withSmartart(pptxBytes({ bodies: ["Body."], chart: true }))),
+    );
+
+    const usual = await messages(raw);
+    expect(usual).toEqual([
+      "partial_extraction: chart, SmartArt diagram, embedded object content is present " +
+        "but not extracted by this connector",
+    ]);
+    expect(await messages(withRewrittenPrefixes(raw))).toEqual(usual);
+  });
+
+  test("only the slides the presentation lists are checked", async () => {
+    // A slide part no `p:sldIdLst` entry reaches is never read, so the
+    // embedded object on it is not named.
+    const raw = pptxBytes({ bodies: ["Body."] });
+    const entries = unzipSync(raw);
+    entries["ppt/slides/slide99.xml"] = unzipSync(withOleObject(raw))["ppt/slides/slide1.xml"]!;
+
+    expect(await messages(zipSync(entries))).toEqual([]);
+    expect(await messages(withOleObject(raw))).toEqual([
+      "partial_extraction: embedded object content is present but not extracted by this connector",
+    ]);
+  });
+
+  test("a chart read under another prefix does not hide one the walk never reaches", async () => {
+    // One walked chart is written `ch:chart`, the unwalked one (inside
+    // `mc:AlternateContent`) `c:chart`: counted by namespace, the slide
+    // holds two references against one walked chart.
+    const raw = withAlternateContentChart(pptxBytes({ bodies: ["Body."], chart: true }));
+    const xml = new TextDecoder().decode(unzipSync(raw)["ppt/slides/slide1.xml"]);
+    const walked = '<c:chart xmlns:c="http://schemas.openxmlformats.org/drawingml/2006/chart"';
+    expect(xml.indexOf(walked)).toBeLessThan(xml.indexOf("mc:AlternateContent"));
+    const mixed = xml.replace(
+      walked,
+      '<ch:chart xmlns:ch="http://schemas.openxmlformats.org/drawingml/2006/chart"',
+    );
+
+    expect(await messages(replacePart(raw, "ppt/slides/slide1.xml", mixed))).toEqual([
+      "partial_extraction: chart content is present but not extracted by this connector",
+    ]);
+  });
+});
+
 test("a malformed chart part makes the deck corrupt", async () => {
   // ADR 0059 §2.7: the Python twin's python-pptx parses every part when
   // it opens the package; this port follows the same rule.
@@ -639,11 +692,12 @@ test("a malformed chart part makes the deck corrupt", async () => {
   ).toEqual(["corrupt"]);
 });
 
-test("the parser version moved when elements began to match by namespace", () => {
+test("the parser version moved when unread content began to be found by namespace", () => {
   // 1.1.0 read charts (ADR 0059 §2.9); 1.2.0 reads a part written with
-  // another prefix (issue #1119). A checkpoint recorded under either must
-  // not skip re-reading the deck.
-  expect(new PptxConnector().parserVersion).toBe("1.2.0");
+  // another prefix (issue #1119); 1.3.0 names unread content under another
+  // prefix (issue #1122). A checkpoint recorded under any of them must not
+  // skip re-reading the deck.
+  expect(new PptxConnector().parserVersion).toBe("1.3.0");
 });
 
 test("numeric-looking slide and table text is kept verbatim", async () => {

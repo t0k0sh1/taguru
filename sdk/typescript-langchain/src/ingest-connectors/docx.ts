@@ -106,7 +106,7 @@ import {
   optionsDigest,
   SectionEntry,
 } from "./document.js";
-import { canonicalNames } from "./xml-names.js";
+import { canonicalNames, countElements } from "./xml-names.js";
 
 export const PARSER_NAME = "taguru-docx-connector";
 // 1.1.0: table rows are closed by a pipe at both ends (`| a | b |`), and
@@ -114,7 +114,9 @@ export const PARSER_NAME = "taguru-docx-connector";
 // before), so a checkpoint from 1.0.0 re-reads the file.
 // 1.2.0: elements and prefixed attributes match by namespace, not by the
 // prefix a part is written with (issue #1119).
-export const PARSER_VERSION = "1.2.0";
+// 1.3.0: unread content (footnotes, endnotes, comments, text boxes) is
+// found by namespace too (issue #1122).
+export const PARSER_VERSION = "1.3.0";
 
 const SUPPORTED_SUFFIXES: ReadonlySet<string> = new Set([".docx"]);
 const CONTENT_TYPE =
@@ -161,18 +163,21 @@ const HEADING_STYLE_RE = /^heading\s*([1-9])$/i;
 
 // Content this connector's own paragraph walk cannot reach at all — named
 // in a single `partial_extraction` diagnostic rather than silently
-// omitted. Every marker is a literal tag search over `word/document.xml`'s
-// decoded text (never a full second parse): a footnote/endnote/comment
-// REFERENCE lives in the body even though its own text lives in a
-// separate part this connector never reads, and a text box's content
-// lives in a nested `w:txbxContent` a paragraph's own run walk never
-// descends into.
+// omitted. Every marker is an element counted by namespace in the parsed
+// `word/document.xml` (issue #1122), whatever prefix the part binds it to:
+// a footnote/endnote/comment REFERENCE lives in the body even though its
+// own text lives in a separate part this connector never reads, and a
+// text box's content lives in a nested `w:txbxContent` a paragraph's own
+// run walk never descends into.
 const PARTIAL_CONTENT_MARKERS: ReadonlyArray<readonly [string, string]> = [
-  ["<w:footnoteReference", "footnote"],
-  ["<w:endnoteReference", "endnote"],
-  ["<w:commentReference", "comment"],
-  ["<w:txbxContent", "text box"],
+  ["w:footnoteReference", "footnote"],
+  ["w:endnoteReference", "endnote"],
+  ["w:commentReference", "comment"],
+  ["w:txbxContent", "text box"],
 ];
+const MARKER_NAMES: ReadonlySet<string> = new Set(
+  PARTIAL_CONTENT_MARKERS.map(([name]) => name),
+);
 
 // -- minimal preserveOrder XML node helpers (shared shape with pptx.ts, --
 // -- duplicated rather than imported: docx.py/pptx.py duplicate their own
@@ -634,10 +639,12 @@ function buildBody(
   return result;
 }
 
-function partialExtractionMessage(documentXmlText: string): string | null {
-  const kinds = PARTIAL_CONTENT_MARKERS.filter(([marker]) =>
-    documentXmlText.includes(marker),
-  ).map(([, name]) => name);
+function partialExtractionMessage(
+  markerCounts: ReadonlyMap<string, number>,
+): string | null {
+  const kinds = PARTIAL_CONTENT_MARKERS.filter(
+    ([name]) => (markerCounts.get(name) ?? 0) > 0,
+  ).map(([, kind]) => kind);
   if (kinds.length === 0) {
     return null;
   }
@@ -820,7 +827,7 @@ export class DocxConnector implements Connector {
     }
 
     let body: BodyResult;
-    let documentXmlText: string;
+    const markerCounts = new Map<string, number>();
     let coreTitle: string | null;
     try {
       const entries = unzipBounded(deps, raw);
@@ -828,12 +835,12 @@ export class DocxConnector implements Connector {
       if (!documentXmlBytes) {
         throw new Error("missing required part word/document.xml");
       }
-      documentXmlText = decodeUtf8(documentXmlBytes);
       const documentRoot = parseXmlPart(
         deps,
-        documentXmlText,
+        decodeUtf8(documentXmlBytes),
         "word/document.xml",
       );
+      countElements(documentRoot, MARKER_NAMES, markerCounts);
 
       const stylesXmlBytes = entries["word/styles.xml"];
       const styleNames = stylesXmlBytes
@@ -874,7 +881,7 @@ export class DocxConnector implements Connector {
     }
 
     const diagnostics: Diagnostic[] = [];
-    const partialMessage = partialExtractionMessage(documentXmlText);
+    const partialMessage = partialExtractionMessage(markerCounts);
     if (partialMessage !== null) {
       diagnostics.push(
         new Diagnostic({

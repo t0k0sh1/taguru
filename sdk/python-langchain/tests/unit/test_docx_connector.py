@@ -324,6 +324,37 @@ def test_a_document_part_without_a_body_is_corrupt_not_empty(
     assert [diagnostic.code for diagnostic in document.diagnostics] == ["corrupt"]
 
 
+def test_content_the_walk_cannot_reach_is_named_under_other_prefixes(tmp_path: Path) -> None:
+    # Issue #1122: markers are found by namespace, so a document written
+    # with other prefixes names the same content. The TypeScript twin pins
+    # the same message.
+    raw = docx_bytes(
+        footnote_reference_para("a")
+        + endnote_reference_para("b")
+        + comment_reference_para("c")
+        + textbox_para("d")
+    )
+    usual = DocxConnector().read(str(_write(tmp_path, "usual.docx", raw)))
+    rewritten = DocxConnector().read(
+        str(_write(tmp_path, "rewritten.docx", with_rewritten_prefixes(raw)))
+    )
+
+    assert [diagnostic.message for diagnostic in usual.diagnostics] == [
+        "footnote, endnote, comment, text box content is present "
+        "but not extracted by this connector"
+    ]
+    assert [diagnostic.message for diagnostic in rewritten.diagnostics] == [
+        diagnostic.message for diagnostic in usual.diagnostics
+    ]
+
+
+def test_parser_version_moved_when_unread_content_began_to_be_found_by_namespace() -> None:
+    """1.1.0 changed the table row format; 1.2.0 names unread content under
+    another prefix (issue #1122). A checkpoint recorded under either must
+    not skip re-reading the file."""
+    assert DocxConnector().parser_version == "1.2.0"
+
+
 def test_corrupt_docx_variants_are_reported_as_corrupt(tmp_path: Path) -> None:
     for kind in ("not_zip", "missing_part", "malformed_xml"):
         path = _write(tmp_path, f"broken-{kind}.docx", corrupt_docx(kind))
