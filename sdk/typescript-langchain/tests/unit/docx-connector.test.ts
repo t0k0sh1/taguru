@@ -25,6 +25,7 @@ import {
   tableWithNestedCell,
   tableWithNestedCells,
   textboxPara,
+  withRelocatedParts,
   withRewrittenPrefixes,
 } from "../docx.js";
 
@@ -638,12 +639,51 @@ test("numeric-looking paragraph and table text is kept verbatim", async () => {
   expect((await new DocxConnector().read(path)).text).toBe("007\n\n| 1.0E+3 | 0123 |");
 });
 
-test("the parser version moved when unread content began to be found by namespace", () => {
+test("the parser version moved when parts began to be found through relationships", () => {
   // 1.1.0 changed the table row format and stopped coercing numeric text;
   // 1.2.0 reads a part written with another prefix (issue #1119); 1.3.0
-  // names unread content under another prefix (issue #1122). A checkpoint
-  // recorded under any of them must not skip re-reading the file.
-  expect(new DocxConnector().parserVersion).toBe("1.3.0");
+  // names unread content under another prefix (issue #1122); 1.4.0 finds
+  // the document, styles and core properties through the package's
+  // relationships (issue #1125). A checkpoint recorded under any of them
+  // must not skip re-reading the file.
+  expect(new DocxConnector().parserVersion).toBe("1.4.0");
+});
+
+describe("parts off the usual paths (issue #1125)", () => {
+  const deck = (): Uint8Array =>
+    docxBytes(heading("H", 1) + para("hello") + footnoteReferencePara("x"), { title: "T" });
+
+  test("are found through relationships, as python-docx finds them", async () => {
+    // The Python twin pins the same output.
+    const raw = deck();
+    const usual = await new DocxConnector().read(await write("usual.docx", raw));
+    const moved = await new DocxConnector().read(
+      await write("moved.docx", withRelocatedParts(raw)),
+    );
+
+    expect(moved.text).toBe("H\n\nhello\n\nx");
+    expect(moved.text).toBe(usual.text);
+    expect(moved.metadata.title).toBe("T");
+    expect(usual.metadata.title).toBe("T");
+    expect(moved.sections.map((s) => s.section)).toEqual(["H"]);
+    expect(usual.sections.map((s) => s.section)).toEqual(["H"]);
+    expect(moved.diagnostics.map((d) => [d.code, d.message])).toEqual([
+      ["partial_extraction", "footnote content is present but not extracted by this connector"],
+    ]);
+  });
+
+  test("a package with no document relationship is corrupt", async () => {
+    // The document part at `word/document.xml` is not read unless the
+    // package relates to it. The Python twin has the same case.
+    const entries = unzipSync(deck());
+    const rels = new TextDecoder().decode(entries["_rels/.rels"]);
+    const unrelated = rels.replace("relationships/officeDocument", "relationships/other");
+    expect(unrelated).not.toBe(rels);
+    entries["_rels/.rels"] = strToU8(unrelated);
+    const document = await new DocxConnector().read(await write("a.docx", zipSync(entries)));
+
+    expect(document.diagnostics.map((d) => d.code)).toEqual(["corrupt"]);
+  });
 });
 
 test("empty edge cells keep their columns at the paragraph edges", async () => {

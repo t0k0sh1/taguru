@@ -338,3 +338,35 @@ def with_rewritten_prefixes(raw: bytes) -> bytes:
             rewritten = part != "[Content_Types].xml" and part.endswith((".xml", ".rels"))
             archive.writestr(part, rewrite_prefixes(data) if rewritten else data)
     return buf.getvalue()
+
+
+def with_relocated_parts(raw: bytes) -> bytes:
+    """``raw`` with its document, styles and core-properties parts moved
+    off the paths Word uses, every reference to them moved too: the
+    package relationship to the document part made absolute
+    (``/content/main.xml``), its styles relationship relative across
+    folders (``../shared/look.xml``), the core properties at
+    ``meta/props.xml``. A package any tool may write (issue #1125).
+    Mirrors the TypeScript twin's ``withRelocatedParts``."""
+    with zipfile.ZipFile(io.BytesIO(raw)) as archive:
+        entries = {part: archive.read(part) for part in archive.namelist()}
+    moved = {
+        "[Content_Types].xml": entries["[Content_Types].xml"]
+        .replace(b"/word/document.xml", b"/content/main.xml")
+        .replace(b"/word/styles.xml", b"/shared/look.xml")
+        .replace(b"/docProps/core.xml", b"/meta/props.xml"),
+        "_rels/.rels": entries["_rels/.rels"]
+        .replace(b'Target="word/document.xml"', b'Target="/content/main.xml"')
+        .replace(b'Target="docProps/core.xml"', b'Target="meta/props.xml"'),
+        "content/main.xml": entries["word/document.xml"],
+        "content/_rels/main.xml.rels": entries["word/_rels/document.xml.rels"].replace(
+            b'Target="styles.xml"', b'Target="../shared/look.xml"'
+        ),
+        "shared/look.xml": entries["word/styles.xml"],
+        "meta/props.xml": entries["docProps/core.xml"],
+    }
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w") as archive:
+        for part, data in moved.items():
+            archive.writestr(part, data)
+    return buf.getvalue()

@@ -42,7 +42,7 @@ Entries that change an on-disk format or a response shape say so.
   passage cap can now be `content_too_large`.
 - **Parser versions.** With the changes in this release, the connectors
   record these parser versions: PPTX `1.4.0` in TypeScript and `1.3.0`
-  in Python, DOCX `1.3.0` in TypeScript and `1.2.0` in Python, HTML
+  in Python, DOCX `1.4.0` in TypeScript and `1.2.0` in Python, HTML
   `1.1.0` in both. A connector checkpoint written
   by an earlier release re-reads every PPTX, DOCX and HTML file.
 
@@ -71,6 +71,14 @@ Entries that change an on-disk format or a response shape say so.
   these elements up by namespace in the parts they already parsed. A PPTX
   is now checked only in the slides the presentation lists, not in every
   `ppt/slides/slideN.xml` part in the package.
+- **The TypeScript DOCX connector finds a document's parts through its
+  relationships** (#1125). It read the body from `word/document.xml`, the
+  styles from `word/styles.xml` and the title from `docProps/core.xml`,
+  the paths Word uses, so a DOCX another tool wrote with other part names
+  was `corrupt` (or lost its headings or title), while the Python
+  connector read it. It now follows the package's relationships, as
+  python-docx does. A package with no document relationship is `corrupt`
+  in both, even when `word/document.xml` is there.
 - **A PPTX chart the shape walk never reaches is named even next to a
   chart frame with no chart in it** (#1124). The PPTX connectors (Python
   and TypeScript) counted each chart frame the walk reached as one chart

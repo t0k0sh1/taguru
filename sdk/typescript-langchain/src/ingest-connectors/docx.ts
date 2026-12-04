@@ -7,7 +7,9 @@
  * The Python twin parses through `python-docx`'s object model
  * (`document.iter_inner_content()`, `paragraph.style`, `table.rows`, …).
  * Node has no equivalent OOXML library, so this port reads the same OOXML
- * parts DIRECTLY — `word/document.xml` and `word/styles.xml` — through two
+ * parts DIRECTLY — the document part and its styles part (found, as
+ * python-docx finds them, through the package's relationships; Word
+ * writes them at `word/document.xml` and `word/styles.xml`) — through two
  * optional dependencies loaded ONLY via dynamic `import()` inside `read()`
  * (never at module top level, so a caller who never ingests DOCX never
  * pays for them): `fflate` (streaming `Unzip`, the zip container) and
@@ -16,7 +18,7 @@
  * it, plus `XMLValidator` to reject malformed XML `XMLParser.parse` itself
  * would otherwise silently mis-parse rather than throw on).
  *
- * The document body is walked over `word/document.xml`'s own `w:body`
+ * The document body is walked over the document part's own `w:body`
  * children in document order — the same one traversal
  * `document.iter_inner_content()` gives the Python twin, since a `w:body`
  * child is always exactly one `w:p` or one `w:tbl` (`w:sectPr`, the body's
@@ -116,7 +118,9 @@ export const PARSER_NAME = "taguru-docx-connector";
 // prefix a part is written with (issue #1119).
 // 1.3.0: unread content (footnotes, endnotes, comments, text boxes) is
 // found by namespace too (issue #1122).
-export const PARSER_VERSION = "1.3.0";
+// 1.4.0: the document, styles and core-properties parts are found through
+// the package's relationships, not at fixed paths (issue #1125).
+export const PARSER_VERSION = "1.4.0";
 
 const SUPPORTED_SUFFIXES: ReadonlySet<string> = new Set([".docx"]);
 const CONTENT_TYPE =
@@ -164,7 +168,7 @@ const HEADING_STYLE_RE = /^heading\s*([1-9])$/i;
 // Content this connector's own paragraph walk cannot reach at all — named
 // in a single `partial_extraction` diagnostic rather than silently
 // omitted. Every marker is an element counted by namespace in the parsed
-// `word/document.xml` (issue #1122), whatever prefix the part binds it to:
+// document part (issue #1122), whatever prefix the part binds it to:
 // a footnote/endnote/comment REFERENCE lives in the body even though its
 // own text lives in a separate part this connector never reads, and a
 // text box's content lives in a nested `w:txbxContent` a paragraph's own
@@ -178,6 +182,19 @@ const PARTIAL_CONTENT_MARKERS: ReadonlyArray<readonly [string, string]> = [
 const MARKER_NAMES: ReadonlySet<string> = new Set(
   PARTIAL_CONTENT_MARKERS.map(([name]) => name),
 );
+
+// The relationship types python-docx follows to its parts (issue #1125):
+// the document part from the package's own `_rels/.rels`, its styles part
+// from the document part's `.rels`, and the core properties from the
+// package's. Compared whole, as python-docx does, so a Strict-namespace
+// type matches none of them.
+const OFFICE_DOCUMENT_RELATIONSHIP =
+  "http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument";
+const STYLES_RELATIONSHIP =
+  "http://schemas.openxmlformats.org/officeDocument/2006/relationships/styles";
+const CORE_PROPERTIES_RELATIONSHIP =
+  "http://schemas.openxmlformats.org/package/2006/relationships/metadata/core-properties";
+const PACKAGE_RELS = "_rels/.rels";
 
 // -- minimal preserveOrder XML node helpers (shared shape with pptx.ts, --
 // -- duplicated rather than imported: docx.py/pptx.py duplicate their own
@@ -350,6 +367,109 @@ function parseXmlPart(
   }
 }
 
+// -- package relationships (shared shape with pptx.ts, duplicated as the --
+// -- node helpers above are) ------------------------------------------------
+
+/** The folder a part sits in (`word` for `word/document.xml`), which its
+ * relationships' relative targets resolve against. */
+function partDir(partName: string): string {
+  const slash = partName.lastIndexOf("/");
+  return slash < 0 ? "" : partName.slice(0, slash);
+}
+
+/** Resolves a relationship `Target` against the folder of the part that
+ * declared it (`""` for the package itself): `resolveOoxmlTarget("word",
+ * "../media/a.png") === "media/a.png"`; a target starting with `/` is
+ * from the package root. */
+function resolveOoxmlTarget(basePartDir: string, target: string): string {
+  if (target.startsWith("/")) {
+    return target.slice(1);
+  }
+  const parts = basePartDir.split("/").filter((segment) => segment.length > 0);
+  for (const segment of target.split("/")) {
+    if (segment === "..") {
+      parts.pop();
+    } else if (segment !== "." && segment !== "") {
+      parts.push(segment);
+    }
+  }
+  return parts.join("/");
+}
+
+/** The `.rels` part holding `partName`'s own relationships. */
+function partRelsName(partName: string): string {
+  const dir = partDir(partName);
+  const file = partName.slice(partName.lastIndexOf("/") + 1);
+  return dir === "" ? `_rels/${file}.rels` : `${dir}/_rels/${file}.rels`;
+}
+
+/** The part names `relsName` relates to under `type`, resolved against
+ * `baseDir`, in document order. A missing `.rels` part relates nothing. */
+function relatedParts(
+  deps: OoxmlDeps,
+  entries: Record<string, Uint8Array>,
+  relsName: string,
+  baseDir: string,
+  type: string,
+): string[] {
+  const bytes = entries[relsName];
+  if (!bytes) {
+    return [];
+  }
+  const root = parseXmlPart(deps, decodeUtf8(bytes), relsName);
+  const relsNode = root.find((node) => xmlTagName(node) === "Relationships");
+  if (!relsNode) {
+    // python-docx cannot load such a part, so the Python twin fails the
+    // document as corrupt rather than reading it with no relationships.
+    throw new Error(`${relsName} has no Relationships root element`);
+  }
+  const targets: string[] = [];
+  for (const rel of xmlChildrenNamed(relsNode, "Relationship")) {
+    const attrs = xmlAttrs(rel);
+    if (attrs["@_Type"] === type && attrs["@_Target"]) {
+      targets.push(resolveOoxmlTarget(baseDir, attrs["@_Target"]));
+    }
+  }
+  return targets;
+}
+
+/** The document part: the one target of the package's officeDocument
+ * relationship. None, or more than one, is corrupt, as python-docx
+ * refuses both. */
+function documentPartName(
+  deps: OoxmlDeps,
+  entries: Record<string, Uint8Array>,
+): string {
+  const targets = relatedParts(
+    deps,
+    entries,
+    PACKAGE_RELS,
+    "",
+    OFFICE_DOCUMENT_RELATIONSHIP,
+  );
+  if (targets.length !== 1) {
+    throw new Error(
+      `${PACKAGE_RELS} has ${targets.length} officeDocument relationships, not 1`,
+    );
+  }
+  return targets[0]!;
+}
+
+/** The one target `relsName` relates to under `type`, or `null` when there
+ * is none or more than one: python-docx falls back to defaults for a
+ * missing styles or core-properties part, and the Python twin degrades a
+ * lookup that raises to "no headings" / "no title". */
+function soleRelatedPart(
+  deps: OoxmlDeps,
+  entries: Record<string, Uint8Array>,
+  relsName: string,
+  baseDir: string,
+  type: string,
+): string | null {
+  const targets = relatedParts(deps, entries, relsName, baseDir, type);
+  return targets.length === 1 ? targets[0]! : null;
+}
+
 // -- run/paragraph text --------------------------------------------------
 
 /** A `w:r` node's own text: `w:t` verbatim, `w:tab` as `"\t"`, `w:br`/
@@ -441,15 +561,16 @@ function headingLevel(
   return null;
 }
 
-/** `word/styles.xml`'s paragraph styles, keyed by `w:styleId` to
+/** The styles part's paragraph styles, keyed by `w:styleId` to
  * `w:name/@w:val` — the lookup `headingLevel` uses in place of
  * `python-docx`'s `paragraph.style.name`. */
 function parseStyleNames(
   deps: OoxmlDeps,
   stylesXmlText: string,
+  partName: string,
 ): ReadonlyMap<string, string> {
   const map = new Map<string, string>();
-  const root = parseXmlPart(deps, stylesXmlText, "word/styles.xml");
+  const root = parseXmlPart(deps, stylesXmlText, partName);
   const stylesNode = root.find((node) => xmlTagName(node) === "w:styles");
   if (!stylesNode) {
     return map;
@@ -467,16 +588,20 @@ function parseStyleNames(
 
 function readCoreTitle(
   deps: OoxmlDeps,
-  coreXmlBytes: Uint8Array | undefined,
+  entries: Record<string, Uint8Array>,
 ): string | null {
+  const partName = soleRelatedPart(
+    deps,
+    entries,
+    PACKAGE_RELS,
+    "",
+    CORE_PROPERTIES_RELATIONSHIP,
+  );
+  const coreXmlBytes = partName !== null ? entries[partName] : undefined;
   if (!coreXmlBytes) {
     return null;
   }
-  const root = parseXmlPart(
-    deps,
-    decodeUtf8(coreXmlBytes),
-    "docProps/core.xml",
-  );
+  const root = parseXmlPart(deps, decodeUtf8(coreXmlBytes), partName!);
   const coreNode = root.find(
     (node) => xmlTagName(node) === "cp:coreProperties",
   );
@@ -493,7 +618,7 @@ function readCoreTitle(
 
 // -- body walk -------------------------------------------------------------
 
-/** The one pass over `word/document.xml`'s `w:body` builds all three at
+/** The one pass over the document part's `w:body` builds all three at
  * once — mirrors `docx.py`'s own `_BodyResult`, one paragraph-indexed pass
  * producing `paragraphs` plus paragraph-indexed `locators`/`sections`
  * together, so they can never drift out of sync with each other. */
@@ -510,6 +635,7 @@ function cellText(cell: XmlNode): string {
 
 function buildBody(
   documentRoot: readonly XmlNode[],
+  documentPart: string,
   styleNames: ReadonlyMap<string, string>,
   options: {
     extractHeadings: boolean;
@@ -618,7 +744,7 @@ function buildBody(
     // A part with no WordprocessingML `w:document`/`w:body` (an ISO
     // Strict file, or another root) has no body python-docx can walk, so
     // the Python twin fails it as corrupt rather than empty.
-    throw new Error("word/document.xml has no w:document/w:body root element");
+    throw new Error(`${documentPart} has no w:document/w:body root element`);
   }
   let tableCounter = 0;
   for (const item of xmlChildren(bodyNode)) {
@@ -831,28 +957,39 @@ export class DocxConnector implements Connector {
     let coreTitle: string | null;
     try {
       const entries = unzipBounded(deps, raw);
-      const documentXmlBytes = entries["word/document.xml"];
+      // Every part is found as python-docx finds it, through the
+      // package's relationships, never at the path Word happens to use
+      // (issue #1125).
+      const documentPart = documentPartName(deps, entries);
+      const documentXmlBytes = entries[documentPart];
       if (!documentXmlBytes) {
-        throw new Error("missing required part word/document.xml");
+        throw new Error(`missing required part ${documentPart}`);
       }
       const documentRoot = parseXmlPart(
         deps,
         decodeUtf8(documentXmlBytes),
-        "word/document.xml",
+        documentPart,
       );
       countElements(documentRoot, MARKER_NAMES, markerCounts);
 
-      const stylesXmlBytes = entries["word/styles.xml"];
+      const stylesPart = soleRelatedPart(
+        deps,
+        entries,
+        partRelsName(documentPart),
+        partDir(documentPart),
+        STYLES_RELATIONSHIP,
+      );
+      const stylesXmlBytes = stylesPart !== null ? entries[stylesPart] : undefined;
       const styleNames = stylesXmlBytes
-        ? parseStyleNames(deps, decodeUtf8(stylesXmlBytes))
+        ? parseStyleNames(deps, decodeUtf8(stylesXmlBytes), stylesPart!)
         : new Map<string, string>();
 
-      body = buildBody(documentRoot, styleNames, {
+      body = buildBody(documentRoot, documentPart, styleNames, {
         extractHeadings: this.extractHeadings,
         headingSeparator: this.headingSeparator,
         extractTables: this.extractTables,
       });
-      coreTitle = readCoreTitle(deps, entries["docProps/core.xml"]);
+      coreTitle = readCoreTitle(deps, entries);
     } catch (error) {
       if (error instanceof DecompressedSizeExceededError) {
         return failure("content_too_large", error.message, rawContentSha256);
