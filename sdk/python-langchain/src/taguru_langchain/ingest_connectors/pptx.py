@@ -124,7 +124,10 @@ PARSER_NAME: Final = "taguru-pptx-connector"
 # 1.1.0: charts become table-shaped paragraphs (ADR 0059).
 # 1.2.0: unread content (charts not walked, SmartArt, embedded objects) is
 # found by namespace, whatever prefix a slide binds it to (issue #1122).
-PARSER_VERSION: Final = "1.2.0"
+# 1.3.0: a chart frame the walk reached counts by the chart references it
+# holds, not as one chart, so a frame with none no longer hides an unreached
+# chart (issue #1124).
+PARSER_VERSION: Final = "1.3.0"
 
 _SUPPORTED_SUFFIXES: Final = frozenset({".pptx"})
 _CHART_RELATIONSHIP_SUFFIX: Final = "/chart"
@@ -165,8 +168,9 @@ _OLE2_MAGIC: Final = b"\xd0\xcf\x11\xe0\xa1\xb1\x1a\xe1"
 # embedded/linked OLE object's content is opaque to this connector
 # entirely. With chart extraction on (ADR 0059), charts are read, so
 # `chart` is named only for references the shape walk never reached.
+_CHART_REFERENCE_TAG: Final = "{http://schemas.openxmlformats.org/drawingml/2006/chart}chart"
 _PARTIAL_CONTENT_MARKERS: Final = (
-    ("{http://schemas.openxmlformats.org/drawingml/2006/chart}chart", "chart"),
+    (_CHART_REFERENCE_TAG, "chart"),
     ("{http://schemas.openxmlformats.org/drawingml/2006/diagram}relIds", "SmartArt diagram"),
     ("{http://schemas.openxmlformats.org/presentationml/2006/main}oleObj", "embedded object"),
 )
@@ -187,7 +191,7 @@ class _BodyResult:
         "first_title",
         "chart_issues",
         "chart_paragraphs",
-        "charts_walked",
+        "chart_refs_walked",
     )
 
     def __init__(self) -> None:
@@ -202,10 +206,13 @@ class _BodyResult:
         # deck over the passage cap can leave charts out instead of failing
         # (ADR 0059 §2.6).
         self.chart_paragraphs: list[tuple[int, str]] = []
-        # How many chart shapes the walk reached, read or not, so the marker
-        # scan can still name a chart the walk never reaches (one inside
-        # `mc:AlternateContent`, say).
-        self.charts_walked = 0
+        # How many chart references (`c:chart` elements) sit in the chart
+        # frames the walk reached, read or not. The marker scan counts the
+        # same elements across the slides, so any excess is a chart the walk
+        # never reaches (one inside `mc:AlternateContent`, say). Counting
+        # frames instead would let a frame with no reference cancel out an
+        # unreached chart (issue #1124).
+        self.chart_refs_walked = 0
 
 
 def _handle_table(shape: object, commit: Callable[[str], int | None]) -> None:
@@ -318,7 +325,8 @@ def _build_slide(
             return
         if extract_charts and getattr(shape, "has_chart", False):
             chart_count += 1
-            result.charts_walked += 1
+            element = shape.element  # type: ignore[attr-defined]
+            result.chart_refs_walked += len(list(element.iter(_CHART_REFERENCE_TAG)))
             _handle_chart(
                 shape,
                 f"chart {chart_count} on slide {slide_number}",
@@ -452,12 +460,12 @@ def _partial_extraction_message(
     presentation: _PresentationType,
     *,
     extract_charts: bool,
-    charts_walked: int,
+    chart_refs_walked: int,
     chart_issues: list[str],
 ) -> str | None:
     parts: list[str] = []
     marker_message = _marker_message(
-        presentation, extract_charts=extract_charts, charts_walked=charts_walked
+        presentation, extract_charts=extract_charts, chart_refs_walked=chart_refs_walked
     )
     if marker_message is not None:
         parts.append(marker_message)
@@ -466,7 +474,7 @@ def _partial_extraction_message(
 
 
 def _marker_message(
-    presentation: _PresentationType, *, extract_charts: bool, charts_walked: int
+    presentation: _PresentationType, *, extract_charts: bool, chart_refs_walked: int
 ) -> str | None:
     tags = dict(_PARTIAL_CONTENT_MARKERS)
     counts = dict.fromkeys(tags.values(), 0)
@@ -474,12 +482,12 @@ def _marker_message(
         for element in slide.element.iter(*tags):
             counts[tags[element.tag]] += 1
     # With chart extraction on, `chart` is named only when the slides hold
-    # more chart references than the walk reached: a chart inside
+    # more chart references than the walked chart frames do: a chart inside
     # `mc:AlternateContent`, which the walk does not enter, still gets named.
     kinds = [
         name
         for _, name in _PARTIAL_CONTENT_MARKERS
-        if counts[name] > (charts_walked if extract_charts and name == "chart" else 0)
+        if counts[name] > (chart_refs_walked if extract_charts and name == "chart" else 0)
     ]
     if not kinds:
         return None
@@ -750,7 +758,7 @@ class PptxConnector:
         partial_message = _partial_extraction_message(
             presentation,
             extract_charts=self._extract_charts,
-            charts_walked=body.charts_walked,
+            chart_refs_walked=body.chart_refs_walked,
             chart_issues=body.chart_issues,
         )
         if partial_message is not None:

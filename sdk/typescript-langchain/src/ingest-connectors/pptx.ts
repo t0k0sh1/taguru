@@ -110,7 +110,10 @@ export const PARSER_NAME = "taguru-pptx-connector";
 // prefix a part is written with (issue #1119).
 // 1.3.0: unread content (charts not walked, SmartArt, embedded objects) is
 // found by namespace too (issue #1122).
-export const PARSER_VERSION = "1.3.0";
+// 1.4.0: a chart frame the walk reached counts by the chart references it
+// holds, not as one chart, so a frame with none no longer hides an unreached
+// chart (issue #1124).
+export const PARSER_VERSION = "1.4.0";
 
 const SUPPORTED_SUFFIXES: ReadonlySet<string> = new Set([".pptx"]);
 const CONTENT_TYPE =
@@ -155,6 +158,7 @@ const PARTIAL_CONTENT_MARKERS: ReadonlyArray<readonly [string, string]> = [
   ["dgm:relIds", "SmartArt diagram"],
   ["p:oleObj", "embedded object"],
 ];
+const CHART_REFERENCE: ReadonlySet<string> = new Set(["c:chart"]);
 const MARKER_NAMES: ReadonlySet<string> = new Set(
   PARTIAL_CONTENT_MARKERS.map(([name]) => name),
 );
@@ -604,10 +608,13 @@ interface BodyResult {
    * deck over the passage cap can leave charts out instead of failing
    * (ADR 0059 §2.6). */
   chartParagraphs: [number, string][];
-  /** How many chart shapes the walk reached, read or not, so the marker
-   * scan can still name a chart the walk never reaches (one inside
-   * `mc:AlternateContent`, say). */
-  chartsWalked: number;
+  /** How many chart references (`c:chart` elements) sit in the chart
+   * frames the walk reached, read or not. The marker scan counts the same
+   * elements across the slides, so any excess is a chart the walk never
+   * reaches (one inside `mc:AlternateContent`, say). Counting frames
+   * instead would let a frame with no reference cancel out an unreached
+   * chart (issue #1124). */
+  chartRefsWalked: number;
   /** How many of each `PARTIAL_CONTENT_MARKERS` element the read slides
    * hold, by canonical name. */
   markerCounts: Map<string, number>;
@@ -757,7 +764,9 @@ function buildSlide(
       graphicFrameHasChart(shape)
     ) {
       chartCount += 1;
-      result.chartsWalked += 1;
+      const refs = new Map<string, number>();
+      countElements([shape], CHART_REFERENCE, refs);
+      result.chartRefsWalked += refs.get("c:chart") ?? 0;
       handleChart(
         deps,
         entries,
@@ -896,7 +905,7 @@ function buildPresentation(
     firstTitle: null,
     chartIssues: [],
     chartParagraphs: [],
-    chartsWalked: 0,
+    chartRefsWalked: 0,
     markerCounts: new Map(),
   };
   const order = slidePartOrder(deps, entries);
@@ -968,14 +977,14 @@ function leaveOutChartsOverThePassageCap(body: BodyResult): void {
 function partialExtractionMessage(
   markerCounts: ReadonlyMap<string, number>,
   extractCharts: boolean,
-  chartsWalked: number,
+  chartRefsWalked: number,
   chartIssues: readonly string[],
 ): string | null {
   const parts: string[] = [];
   const markerMessage = partialMarkerMessage(
     markerCounts,
     extractCharts,
-    chartsWalked,
+    chartRefsWalked,
   );
   if (markerMessage !== null) {
     parts.push(markerMessage);
@@ -987,15 +996,15 @@ function partialExtractionMessage(
 function partialMarkerMessage(
   markerCounts: ReadonlyMap<string, number>,
   extractCharts: boolean,
-  chartsWalked: number,
+  chartRefsWalked: number,
 ): string | null {
   // With chart extraction on, `chart` is named only when the slides hold
-  // more chart references than the walk reached: a chart inside
+  // more chart references than the walked chart frames do: a chart inside
   // `mc:AlternateContent`, which the walk does not enter, still gets named.
   const kinds = PARTIAL_CONTENT_MARKERS.filter(
     ([name, kind]) =>
       (markerCounts.get(name) ?? 0) >
-      (extractCharts && kind === "chart" ? chartsWalked : 0),
+      (extractCharts && kind === "chart" ? chartRefsWalked : 0),
   ).map(([, kind]) => kind);
   if (kinds.length === 0) {
     return null;
@@ -1253,7 +1262,7 @@ export class PptxConnector implements Connector {
     const partialMessage = partialExtractionMessage(
       body.markerCounts,
       this.extractCharts,
-      body.chartsWalked,
+      body.chartRefsWalked,
       body.chartIssues,
     );
     if (partialMessage !== null) {

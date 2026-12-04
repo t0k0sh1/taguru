@@ -41,8 +41,9 @@ Entries that change an on-disk format or a response shape say so.
   pipes add a few bytes per row, so a table-heavy document just under the
   passage cap can now be `content_too_large`.
 - **Parser versions.** With the changes in this release, the connectors
-  record these parser versions: PPTX and DOCX `1.3.0` in TypeScript and
-  `1.2.0` in Python, HTML `1.1.0` in both. A connector checkpoint written
+  record these parser versions: PPTX `1.4.0` in TypeScript and `1.3.0`
+  in Python, DOCX `1.3.0` in TypeScript and `1.2.0` in Python, HTML
+  `1.1.0` in both. A connector checkpoint written
   by an earlier release re-reads every PPTX, DOCX and HTML file.
 
 ### Fixed
@@ -70,6 +71,13 @@ Entries that change an on-disk format or a response shape say so.
   these elements up by namespace in the parts they already parsed. A PPTX
   is now checked only in the slides the presentation lists, not in every
   `ppt/slides/slideN.xml` part in the package.
+- **A PPTX chart the shape walk never reaches is named even next to a
+  chart frame with no chart in it** (#1124). The PPTX connectors (Python
+  and TypeScript) counted each chart frame the walk reached as one chart
+  and compared that with the `c:chart` references in the slides. A frame
+  that declares a chart but holds no `c:chart` raised the first count
+  alone, so a chart inside `mc:AlternateContent` on the same slide went
+  unnamed. A walked frame now counts by the `c:chart` references it holds.
 
 ## [0.11.2] - 2026-11-29
 
