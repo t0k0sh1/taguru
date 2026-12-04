@@ -341,3 +341,37 @@ export function withRewrittenPrefixes(raw: Uint8Array): Uint8Array {
   }
   return zipSync(entries);
 }
+
+/** `raw` with its document, styles and core-properties parts moved off
+ * the paths Word uses, every reference to them moved too: the package
+ * relationship to the document part made absolute (`/content/main.xml`),
+ * its styles relationship relative across folders
+ * (`../shared/look.xml`), the core properties at `meta/props.xml`. A
+ * package any tool may write (issue #1125). Mirrors the Python twin's
+ * `with_relocated_parts`. */
+export function withRelocatedParts(raw: Uint8Array): Uint8Array {
+  const entries = unzipSync(raw);
+  const text = (name: string): string => new TextDecoder("utf-8").decode(entries[name]);
+  return zipSync({
+    "[Content_Types].xml": strToU8(
+      text("[Content_Types].xml")
+        .replace("/word/document.xml", "/content/main.xml")
+        .replace("/word/styles.xml", "/shared/look.xml")
+        .replace("/docProps/core.xml", "/meta/props.xml"),
+    ),
+    "_rels/.rels": strToU8(
+      text("_rels/.rels")
+        .replace('Target="word/document.xml"', 'Target="/content/main.xml"')
+        .replace('Target="docProps/core.xml"', 'Target="meta/props.xml"'),
+    ),
+    "content/main.xml": entries["word/document.xml"]!,
+    "content/_rels/main.xml.rels": strToU8(
+      text("word/_rels/document.xml.rels").replace(
+        'Target="styles.xml"',
+        'Target="../shared/look.xml"',
+      ),
+    ),
+    "shared/look.xml": entries["word/styles.xml"]!,
+    "meta/props.xml": entries["docProps/core.xml"]!,
+  });
+}

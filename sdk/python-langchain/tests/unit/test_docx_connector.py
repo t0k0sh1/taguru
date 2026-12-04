@@ -29,6 +29,7 @@ from .._docx import (  # noqa: E402
     table_with_nested_cell,
     table_with_nested_cells,
     textbox_para,
+    with_relocated_parts,
     with_rewritten_prefixes,
     zip_bomb_docx,
 )
@@ -353,6 +354,45 @@ def test_parser_version_moved_when_unread_content_began_to_be_found_by_namespace
     another prefix (issue #1122). A checkpoint recorded under either must
     not skip re-reading the file."""
     assert DocxConnector().parser_version == "1.2.0"
+
+
+def _relocation_deck() -> bytes:
+    return docx_bytes(heading("H", 1) + para("hello") + footnote_reference_para("x"), title="T")
+
+
+def test_parts_off_the_usual_paths_are_found_through_relationships(tmp_path: Path) -> None:
+    # Issue #1125: python-docx finds the document, styles and core
+    # properties through the package's relationships, wherever they sit.
+    # The TypeScript twin pins the same output.
+    raw = _relocation_deck()
+    usual = DocxConnector().read(str(_write(tmp_path, "usual.docx", raw)))
+    moved = DocxConnector().read(str(_write(tmp_path, "moved.docx", with_relocated_parts(raw))))
+
+    assert moved.text == usual.text == "H\n\nhello\n\nx"
+    assert moved.metadata.title == usual.metadata.title == "T"
+    assert [s.section for s in moved.sections] == [s.section for s in usual.sections] == ["H"]
+    assert [(d.code, d.message) for d in moved.diagnostics] == [
+        ("partial_extraction", "footnote content is present but not extracted by this connector")
+    ]
+
+
+def test_a_package_with_no_document_relationship_is_corrupt(tmp_path: Path) -> None:
+    # Issue #1125: the document part at `word/document.xml` is not read
+    # unless the package relates to it. The TypeScript twin has the same
+    # case.
+    raw = _relocation_deck()
+    with zipfile.ZipFile(io.BytesIO(raw)) as archive:
+        entries = {part: archive.read(part) for part in archive.namelist()}
+    rels = entries["_rels/.rels"]
+    entries["_rels/.rels"] = rels.replace(b"relationships/officeDocument", b"relationships/other")
+    assert entries["_rels/.rels"] != rels
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w") as archive:
+        for part, data in entries.items():
+            archive.writestr(part, data)
+    path = _write(tmp_path, "a.docx", buf.getvalue())
+
+    assert [d.code for d in DocxConnector().read(str(path)).diagnostics] == ["corrupt"]
 
 
 def test_corrupt_docx_variants_are_reported_as_corrupt(tmp_path: Path) -> None:
