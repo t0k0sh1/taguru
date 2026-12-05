@@ -703,6 +703,38 @@ def test_a_second_reference_inside_a_walked_chart_frame_is_still_named(
     ]
 
 
+def test_parts_off_the_usual_paths_are_found_through_relationships(tmp_path: Path) -> None:
+    # Issue #1128: python-pptx finds the presentation and core properties
+    # through the package's relationships, wherever they sit. The
+    # TypeScript twin pins the same output.
+    raw = _namespace_deck()
+    usual = PptxConnector().read(str(_write(tmp_path, "usual.pptx", raw)))
+    moved = PptxConnector().read(
+        str(_write(tmp_path, "moved.pptx", _pptx.with_relocated_presentation(raw)))
+    )
+
+    assert moved.text == usual.text
+    assert "body one" in moved.text
+    assert moved.metadata.title == usual.metadata.title == "Deck"
+    assert moved.sections == usual.sections
+    assert moved.locators == usual.locators
+    assert moved.diagnostics == usual.diagnostics == ()
+
+
+def test_a_package_with_no_presentation_relationship_is_corrupt(tmp_path: Path) -> None:
+    # Issue #1128: the presentation part at `ppt/presentation.xml` is not
+    # read unless the package relates to it. The TypeScript twin has the
+    # same case.
+    raw = _pptx.pptx_bytes(bodies=["Body."])
+    with zipfile.ZipFile(io.BytesIO(raw)) as archive:
+        rels = archive.read("_rels/.rels")
+    unrelated = rels.replace(b"relationships/officeDocument", b"relationships/other")
+    assert unrelated != rels
+    path = _write(tmp_path, "a.pptx", _pptx.replace_part(raw, "_rels/.rels", unrelated))
+
+    assert [d.code for d in PptxConnector().read(str(path)).diagnostics] == ["corrupt"]
+
+
 def test_corrupt_pptx_variants_are_reported_as_corrupt(tmp_path: Path) -> None:
     for kind in ("not_zip", "missing_part", "malformed_xml"):
         path = _write(tmp_path, f"broken-{kind}.pptx", _pptx.corrupt_pptx(kind))

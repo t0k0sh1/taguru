@@ -5,7 +5,7 @@ import { mkdtemp, open, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
-import { unzipSync, zipSync } from "fflate";
+import { strToU8, unzipSync, zipSync } from "fflate";
 import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
 
 import { MAX_PASSAGE_BYTES, splitParagraphs } from "../../src/extract.js";
@@ -31,6 +31,7 @@ import {
   saveBytes,
   setCoreTitle,
   withAlternateContentChart,
+  withRelocatedPresentation,
   withOleObject,
   withRewrittenPrefixes,
   withSmartart,
@@ -569,6 +570,37 @@ describe("parts written with other namespace prefixes (issue #1119)", () => {
     expect(document.locators).toEqual(usual.locators);
   });
 
+  test("parts off the usual paths are found through relationships (issue #1128)", async () => {
+    // python-pptx finds the presentation and core properties through the
+    // package's relationships, wherever they sit. The Python twin pins the
+    // same output.
+    const usual = await new PptxConnector().read(await write("usual.pptx", deck()));
+    const moved = await new PptxConnector().read(
+      await write("moved.pptx", withRelocatedPresentation(deck())),
+    );
+
+    expect(moved.text).toBe(usual.text);
+    expect(moved.text).toContain("body one");
+    expect(moved.metadata.title).toBe("Deck");
+    expect(usual.metadata.title).toBe("Deck");
+    expect(moved.sections).toEqual(usual.sections);
+    expect(moved.locators).toEqual(usual.locators);
+    expect(moved.diagnostics).toEqual([]);
+  });
+
+  test("a package with no presentation relationship is corrupt (issue #1128)", async () => {
+    // The presentation part at `ppt/presentation.xml` is not read unless
+    // the package relates to it. The Python twin has the same case.
+    const entries = unzipSync(pptxBytes({ bodies: ["Body."] }));
+    const rels = new TextDecoder().decode(entries["_rels/.rels"]);
+    const unrelated = rels.replace("relationships/officeDocument", "relationships/other");
+    expect(unrelated).not.toBe(rels);
+    entries["_rels/.rels"] = strToU8(unrelated);
+    const document = await new PptxConnector().read(await write("a.pptx", zipSync(entries)));
+
+    expect(document.diagnostics.map((d) => d.code)).toEqual(["corrupt"]);
+  });
+
   test.each([
     [
       "another namespace's",
@@ -742,13 +774,15 @@ test("a malformed chart part makes the deck corrupt", async () => {
   ).toEqual(["corrupt"]);
 });
 
-test("the parser version moved when walked charts began to count by reference", () => {
+test("the parser version moved when parts began to be found through relationships", () => {
   // 1.1.0 read charts (ADR 0059 §2.9); 1.2.0 reads a part written with
   // another prefix (issue #1119); 1.3.0 names unread content under another
   // prefix (issue #1122); 1.4.0 counts a walked chart frame by the chart
-  // references it holds (issue #1124). A checkpoint recorded under any of
-  // them must not skip re-reading the deck.
-  expect(new PptxConnector().parserVersion).toBe("1.4.0");
+  // references it holds (issue #1124); 1.5.0 finds the presentation and
+  // core properties through the package's relationships (issue #1128). A
+  // checkpoint recorded under any of them must not skip re-reading the
+  // deck.
+  expect(new PptxConnector().parserVersion).toBe("1.5.0");
 });
 
 test("numeric-looking slide and table text is kept verbatim", async () => {

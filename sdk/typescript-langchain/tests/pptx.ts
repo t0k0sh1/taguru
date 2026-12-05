@@ -624,3 +624,42 @@ export function rewritePrefixes(xml: string): string {
     .replace(/<(\/?)Relationship/g, "<$1pr:Relationship")
     .replace(`xmlns="${RELS_NS}"`, `xmlns:pr="${RELS_NS}"`);
 }
+
+/** `raw` with its presentation and core-properties parts moved off the
+ * paths PowerPoint uses, every reference to them moved too: the package
+ * relationship to the presentation part made absolute (`/deck/main.xml`),
+ * the presentation's own relationships reaching back across folders
+ * (`../ppt/slides/slide1.xml`), the core properties at `meta/props.xml`.
+ * A package any tool may write (issue #1128). Mirrors the Python twin's
+ * `with_relocated_presentation`. */
+export function withRelocatedPresentation(raw: Uint8Array): Uint8Array {
+  const entries = unzipSync(raw);
+  const text = (data: Uint8Array): string => new TextDecoder("utf-8").decode(data);
+  const moved: Record<string, Uint8Array> = {};
+  for (const [part, data] of Object.entries(entries)) {
+    if (part === "ppt/presentation.xml") {
+      moved["deck/main.xml"] = data;
+    } else if (part === "ppt/_rels/presentation.xml.rels") {
+      moved["deck/_rels/main.xml.rels"] = strToU8(
+        text(data).replace(/Target="(?!\/)/g, 'Target="../ppt/'),
+      );
+    } else if (part === "docProps/core.xml") {
+      moved["meta/props.xml"] = data;
+    } else if (part === "_rels/.rels") {
+      moved[part] = strToU8(
+        text(data)
+          .replace('Target="ppt/presentation.xml"', 'Target="/deck/main.xml"')
+          .replace('Target="docProps/core.xml"', 'Target="meta/props.xml"'),
+      );
+    } else if (part === "[Content_Types].xml") {
+      moved[part] = strToU8(
+        text(data)
+          .replace("/ppt/presentation.xml", "/deck/main.xml")
+          .replace("/docProps/core.xml", "/meta/props.xml"),
+      );
+    } else {
+      moved[part] = data;
+    }
+  }
+  return zipSync(moved);
+}
