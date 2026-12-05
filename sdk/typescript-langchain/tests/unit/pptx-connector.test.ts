@@ -1048,6 +1048,40 @@ describe("parts the connector never reads (issue #1141)", () => {
       expect(document.text).toBe("Body.");
     }
   });
+
+  // python-pptx requires a relationship's Id, Type and Target, and follows
+  // every Relationship element, even two that share an Id.
+  const REL = "http://schemas.openxmlformats.org/officeDocument/2006/relationships";
+  test.each<[string, string, string[]]>([
+    ["no Type", '<Relationship Id="rIdX" Target="../slideLayouts/slideLayout1.xml"/>', ["corrupt"]],
+    ["no Id", `<Relationship Type="${REL}/slideLayout" Target="../slideLayouts/slideLayout1.xml"/>`, ["corrupt"]],
+    ["no Target", `<Relationship Id="rIdX" Type="${REL}/slideLayout"/>`, ["corrupt"]],
+    [
+      "an Id shared with another, whose target is broken",
+      `<Relationship Id="rIdLayout" Type="${REL}/slideMaster" Target="../slideMasters/slideMaster2.xml"/>`,
+      ["corrupt"],
+    ],
+  ])("a relationship with %s", async (_label, rel, codes) => {
+    const entries = unzipSync(withLayout());
+    // First in the list, so a reader that keeps only the last of two
+    // relationships sharing an Id would miss it.
+    const slideRels = "ppt/slides/_rels/slide1.xml.rels";
+    entries[slideRels] = strToU8(
+      new TextDecoder().decode(entries[slideRels]).replace(/(<Relationships[^>]*>)/, `$1${rel}`),
+    );
+    entries["ppt/slideMasters/slideMaster2.xml"] = strToU8("<");
+    entries["[Content_Types].xml"] = strToU8(
+      new TextDecoder()
+        .decode(entries["[Content_Types].xml"])
+        .replace(
+          "</Types>",
+          '<Override PartName="/ppt/slideMasters/slideMaster2.xml" ContentType="application/vnd.openxmlformats-officedocument.presentationml.slideMaster+xml"/></Types>',
+        ),
+    );
+    const document = await new PptxConnector().read(await write("a.pptx", zipSync(entries)));
+
+    expect(document.diagnostics.map((d) => d.code)).toEqual(codes);
+  });
 });
 
 test("the parser version moved when the other parts' content types began to be checked", () => {

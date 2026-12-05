@@ -1080,6 +1080,54 @@ def test_a_part_the_connector_never_reads_is_checked_as_python_pptx_loads_it(
         assert document.text == "Body."
 
 
+_REL = "http://schemas.openxmlformats.org/officeDocument/2006/relationships"
+_MASTER_TYPE = "application/vnd.openxmlformats-officedocument.presentationml.slideMaster+xml"
+
+
+@pytest.mark.parametrize(
+    "rel",
+    [
+        pytest.param(
+            '<Relationship Id="rIdX" Target="../slideMasters/slideMaster1.xml"/>', id="no Type"
+        ),
+        pytest.param(
+            f'<Relationship Type="{_REL}/slideMaster" Target="../slideMasters/slideMaster1.xml"/>',
+            id="no Id",
+        ),
+        pytest.param(f'<Relationship Id="rIdX" Type="{_REL}/slideMaster"/>', id="no Target"),
+        pytest.param(
+            f'<Relationship Id="rId1" Type="{_REL}/slideMaster"'
+            ' Target="../slideMasters/slideMaster2.xml"/>',
+            id="an Id shared with another, whose target is broken",
+        ),
+    ],
+)
+def test_a_relationship_python_pptx_refuses_is_corrupt(tmp_path: Path, rel: str) -> None:
+    # Issue #1141: python-pptx requires a relationship's Id, Type and
+    # Target, and follows every Relationship element, even two that share
+    # an Id. The TypeScript twin pins the same cases.
+    raw = _pptx.pptx_bytes(bodies=["Body."])
+    with zipfile.ZipFile(io.BytesIO(raw)) as archive:
+        entries = {part: archive.read(part) for part in archive.namelist()}
+    name = "ppt/slideLayouts/_rels/slideLayout1.xml.rels"
+    entries[name] = re.sub(
+        rb"(<Relationships[^>]*>)", lambda m: m.group(1) + rel.encode(), entries[name], count=1
+    )
+    entries["ppt/slideMasters/slideMaster2.xml"] = b"<"
+    entries["[Content_Types].xml"] = entries["[Content_Types].xml"].replace(
+        b"</Types>",
+        f'<Override PartName="/ppt/slideMasters/slideMaster2.xml" ContentType="{_MASTER_TYPE}"/>'
+        "</Types>".encode(),
+    )
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w") as archive:
+        for part, data in entries.items():
+            archive.writestr(part, data)
+    document = PptxConnector().read(str(_write(tmp_path, "a.pptx", buf.getvalue())))
+
+    assert [d.code for d in document.diagnostics] == ["corrupt"]
+
+
 def test_corrupt_pptx_variants_are_reported_as_corrupt(tmp_path: Path) -> None:
     for kind in ("not_zip", "missing_part", "malformed_xml"):
         path = _write(tmp_path, f"broken-{kind}.pptx", _pptx.corrupt_pptx(kind))

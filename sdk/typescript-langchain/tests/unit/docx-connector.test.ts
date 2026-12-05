@@ -769,6 +769,80 @@ describe("parts the connector never reads (issue #1141)", () => {
 
     expect(document.diagnostics.map((d) => d.code)).toEqual(codes);
   });
+
+  // The document's relationships carry `rels`; `parts` are added to the
+  // package, typed by `types` (part name to content type).
+  function withRels(
+    rels: string,
+    parts: Record<string, Uint8Array>,
+    types: Record<string, string>,
+  ): Uint8Array {
+    const entries = unzipSync(docxBytes(para("hello")));
+    const text = (name: string): string => new TextDecoder().decode(entries[name]);
+    entries["word/_rels/document.xml.rels"] = strToU8(
+      text("word/_rels/document.xml.rels").replace("</Relationships>", `${rels}</Relationships>`),
+    );
+    const overrides = Object.entries(types)
+      .map(([name, type]) => `<Override PartName="/${name}" ContentType="${type}"/>`)
+      .join("");
+    entries["[Content_Types].xml"] = strToU8(
+      text("[Content_Types].xml").replace("</Types>", `${overrides}</Types>`),
+    );
+    Object.assign(entries, parts);
+    return zipSync(entries);
+  }
+  const REL = "http://schemas.openxmlformats.org/officeDocument/2006/relationships";
+  const FOOTER = "application/vnd.openxmlformats-officedocument.wordprocessingml.footer+xml";
+  async function codes(raw: Uint8Array): Promise<string[]> {
+    const document = await new DocxConnector().read(await write("a.docx", raw));
+    return document.diagnostics.map((d) => d.code);
+  }
+
+  test("a relationship with no Type is still followed, as python-docx follows it", async () => {
+    const rel = '<Relationship Id="rId9" Target="header1.xml"/>';
+    const types = { "word/header1.xml": HEADER };
+
+    expect(await codes(withRels(rel, { "word/header1.xml": strToU8(HEADER_XML) }, types))).toEqual([]);
+    expect(await codes(withRels(rel, { "word/header1.xml": strToU8("<") }, types))).toEqual(["corrupt"]);
+  });
+
+  test("a relationship with no Target is corrupt", async () => {
+    expect(await codes(withRels(`<Relationship Id="rId9" Type="${REL}/header"/>`, {}, {}))).toEqual([
+      "corrupt",
+    ]);
+  });
+
+  test("a part is checked under the first relationship that reaches it, depth first", async () => {
+    // python-docx follows the header's own image relationship to
+    // media/x.xml before the document's footer relationship to it, so the
+    // broken part loads as an image and is never parsed.
+    const raw = withRels(
+      `<Relationship Id="rId8" Type="${REL}/header" Target="header1.xml"/>` +
+        `<Relationship Id="rId9" Type="${REL}/footer" Target="media/x.xml"/>`,
+      {
+        "word/header1.xml": strToU8(HEADER_XML),
+        "word/media/x.xml": strToU8("<"),
+        "word/_rels/header1.xml.rels": strToU8(
+          '<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">' +
+            `<Relationship Id="rId1" Type="${REL}/image" Target="media/x.xml"/></Relationships>`,
+        ),
+      },
+      { "word/header1.xml": HEADER, "word/media/x.xml": FOOTER },
+    );
+
+    expect(await codes(raw)).toEqual([]);
+  });
+
+  test("a UTF-16 part with a byte order mark reads, as lxml reads it", async () => {
+    const utf16 = new Uint8Array([0xff, 0xfe, ...new Uint8Array(new Uint16Array([...HEADER_XML].map((c) => c.charCodeAt(0))).buffer)]);
+    const raw = withRels(
+      `<Relationship Id="rId9" Type="${REL}/header" Target="header1.xml"/>`,
+      { "word/header1.xml": utf16 },
+      { "word/header1.xml": HEADER },
+    );
+
+    expect(await codes(raw)).toEqual([]);
+  });
 });
 
 test("the parser version moved when the other parts' content types began to be checked", () => {

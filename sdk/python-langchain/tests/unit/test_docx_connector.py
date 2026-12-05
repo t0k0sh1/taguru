@@ -656,6 +656,85 @@ def test_a_part_the_connector_never_reads_is_checked_as_python_docx_loads_it(
     assert [d.code for d in document.diagnostics] == codes
 
 
+_REL = "http://schemas.openxmlformats.org/officeDocument/2006/relationships"
+_FOOTER_TYPE = "application/vnd.openxmlformats-officedocument.wordprocessingml.footer+xml"
+
+
+def _with_rels(rels: str, parts: dict[str, bytes], types: dict[str, str]) -> bytes:
+    """The fixture document with ``rels`` added to its relationships and
+    ``parts`` to the package, typed by ``types``."""
+    with zipfile.ZipFile(io.BytesIO(docx_bytes(para("hello")))) as archive:
+        entries = {part: archive.read(part) for part in archive.namelist()}
+    name = "word/_rels/document.xml.rels"
+    entries[name] = entries[name].replace(b"</Relationships>", rels.encode() + b"</Relationships>")
+    overrides = "".join(
+        f'<Override PartName="/{part}" ContentType="{ct}"/>' for part, ct in types.items()
+    )
+    entries["[Content_Types].xml"] = (
+        entries["[Content_Types].xml"].decode().replace("</Types>", overrides + "</Types>").encode()
+    )
+    entries.update(parts)
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w") as archive:
+        for part, data in entries.items():
+            archive.writestr(part, data)
+    return buf.getvalue()
+
+
+def _codes(tmp_path: Path, raw: bytes) -> list[str]:
+    return [d.code for d in DocxConnector().read(str(_write(tmp_path, "a.docx", raw))).diagnostics]
+
+
+def test_a_relationship_with_no_type_is_still_followed(tmp_path: Path) -> None:
+    # Issue #1141: python-docx follows a relationship with no Type and
+    # checks its target. The TypeScript twin pins the same.
+    rel = '<Relationship Id="rId9" Target="header1.xml"/>'
+    types = {"word/header1.xml": _HEADER_TYPE}
+
+    assert (
+        _codes(tmp_path, _with_rels(rel, {"word/header1.xml": _HEADER_XML.encode()}, types)) == []
+    )
+    assert _codes(tmp_path, _with_rels(rel, {"word/header1.xml": b"<"}, types)) == ["corrupt"]
+
+
+def test_a_relationship_with_no_target_is_corrupt(tmp_path: Path) -> None:
+    rel = f'<Relationship Id="rId9" Type="{_REL}/header"/>'
+
+    assert _codes(tmp_path, _with_rels(rel, {}, {})) == ["corrupt"]
+
+
+def test_a_part_is_checked_under_the_first_relationship_that_reaches_it(tmp_path: Path) -> None:
+    # python-docx follows the header's own image relationship to
+    # media/x.xml before the document's footer relationship to it, so the
+    # broken part loads as an image and is never parsed.
+    raw = _with_rels(
+        f'<Relationship Id="rId8" Type="{_REL}/header" Target="header1.xml"/>'
+        f'<Relationship Id="rId9" Type="{_REL}/footer" Target="media/x.xml"/>',
+        {
+            "word/header1.xml": _HEADER_XML.encode(),
+            "word/media/x.xml": b"<",
+            "word/_rels/header1.xml.rels": (
+                '<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">'
+                f'<Relationship Id="rId1" Type="{_REL}/image" Target="media/x.xml"/>'
+                "</Relationships>"
+            ).encode(),
+        },
+        {"word/header1.xml": _HEADER_TYPE, "word/media/x.xml": _FOOTER_TYPE},
+    )
+
+    assert _codes(tmp_path, raw) == []
+
+
+def test_a_utf16_part_with_a_byte_order_mark_reads(tmp_path: Path) -> None:
+    raw = _with_rels(
+        f'<Relationship Id="rId9" Type="{_REL}/header" Target="header1.xml"/>',
+        {"word/header1.xml": "﻿".encode("utf-16-le") + _HEADER_XML.encode("utf-16-le")},
+        {"word/header1.xml": _HEADER_TYPE},
+    )
+
+    assert _codes(tmp_path, raw) == []
+
+
 def test_corrupt_docx_variants_are_reported_as_corrupt(tmp_path: Path) -> None:
     for kind in ("not_zip", "missing_part", "malformed_xml"):
         path = _write(tmp_path, f"broken-{kind}.docx", corrupt_docx(kind))
