@@ -763,6 +763,38 @@ def test_a_relationship_to_a_missing_part_is_skipped(tmp_path: Path) -> None:
     assert document.diagnostics == ()
 
 
+def _with_external_package_relationship(raw: bytes, target: bytes) -> bytes:
+    with zipfile.ZipFile(io.BytesIO(raw)) as archive:
+        rels = archive.read("_rels/.rels")
+    marked = rels.replace(
+        b'Target="' + target + b'"', b'Target="' + target + b'" TargetMode="External"'
+    )
+    assert marked != rels
+    return _pptx.replace_part(raw, "_rels/.rels", marked)
+
+
+def test_an_external_presentation_relationship_is_corrupt(tmp_path: Path) -> None:
+    # Issue #1128 review: python-pptx keeps an external relationship but
+    # cannot open its target as a part, so the deck is corrupt even though
+    # the zip holds a part at that path. The TypeScript twin has the same
+    # case.
+    raw = _pptx.with_relocated_presentation(_namespace_deck())
+    path = _write(tmp_path, "a.pptx", _with_external_package_relationship(raw, b"/deck/main.xml"))
+
+    assert [d.code for d in PptxConnector().read(str(path)).diagnostics] == ["corrupt"]
+
+
+def test_an_external_core_properties_relationship_gives_no_core_title(tmp_path: Path) -> None:
+    # Issue #1128 review: python-pptx raises looking the external part up,
+    # which reads as "no core title", so the first slide's title is used.
+    # The TypeScript twin has the same case.
+    raw = _with_external_package_relationship(_namespace_deck(), b"docProps/core.xml")
+    document = PptxConnector().read(str(_write(tmp_path, "a.pptx", raw)))
+
+    assert document.metadata.title == "Title"
+    assert "body one" in document.text
+
+
 def test_corrupt_pptx_variants_are_reported_as_corrupt(tmp_path: Path) -> None:
     for kind in ("not_zip", "missing_part", "malformed_xml"):
         path = _write(tmp_path, f"broken-{kind}.pptx", _pptx.corrupt_pptx(kind))

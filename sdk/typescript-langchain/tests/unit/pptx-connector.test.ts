@@ -626,6 +626,39 @@ describe("parts written with other namespace prefixes (issue #1119)", () => {
     expect(document.diagnostics).toEqual([]);
   });
 
+  function withExternalPackageRelationship(raw: Uint8Array, target: string): Uint8Array {
+    const entries = unzipSync(raw);
+    const rels = new TextDecoder().decode(entries["_rels/.rels"]);
+    const marked = rels.replace(`Target="${target}"`, `Target="${target}" TargetMode="External"`);
+    expect(marked).not.toBe(rels);
+    entries["_rels/.rels"] = strToU8(marked);
+    return zipSync(entries);
+  }
+
+  test("an external presentation relationship is corrupt (issue #1128)", async () => {
+    // python-pptx keeps an external relationship but cannot open its
+    // target as a part, so the deck is corrupt even though the zip holds a
+    // part at that path. The Python twin has the same case.
+    const raw = withExternalPackageRelationship(
+      withRelocatedPresentation(deck()),
+      "/deck/main.xml",
+    );
+    const document = await new PptxConnector().read(await write("a.pptx", raw));
+
+    expect(document.diagnostics.map((d) => d.code)).toEqual(["corrupt"]);
+  });
+
+  test("an external core-properties relationship gives no core title (issue #1128)", async () => {
+    // python-pptx raises looking the external part up, which reads as "no
+    // core title", so the first slide's title is used. The Python twin has
+    // the same case.
+    const raw = withExternalPackageRelationship(deck(), "docProps/core.xml");
+    const document = await new PptxConnector().read(await write("a.pptx", raw));
+
+    expect(document.metadata.title).toBe("Title");
+    expect(document.text).toContain("body one");
+  });
+
   test.each([
     [
       "another namespace's",

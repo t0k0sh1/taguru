@@ -409,30 +409,41 @@ const CORE_PROPERTIES_RELATIONSHIP =
 const PACKAGE_RELS = "_rels/.rels";
 
 /** The part names the package's own `_rels/.rels` relates to under
- * `type`, in document order. An internal relationship whose target part
- * is not in the package is skipped, as python-pptx skips it when it loads
- * the package (a plugin "removes" one by pointing it at `/ppt/NULL`); an
- * external one is kept. A package with no `_rels/.rels` relates
- * nothing. */
+ * `type`, in document order, with `null` for an external relationship
+ * (its target is a URI, not a part). An internal relationship whose
+ * target part is not in the package is skipped, as python-pptx skips it
+ * when it loads the package (a plugin "removes" one by pointing it at
+ * `/ppt/NULL`); an external one is kept, and counts. A package with no
+ * `_rels/.rels` relates nothing. */
 function packageRelatedParts(
   deps: OoxmlDeps,
   entries: Record<string, Uint8Array>,
   type: string,
-): string[] {
+): (string | null)[] {
   const bytes = entries[PACKAGE_RELS];
   if (!bytes) {
     return [];
   }
-  return [...parseRelationships(deps, decodeUtf8(bytes), PACKAGE_RELS).values()]
-    .filter((rel) => rel.type === type)
-    .map((rel) => ({ rel, part: resolveOoxmlTarget("", rel.target) }))
-    .filter(({ rel, part }) => rel.external || entries[part] !== undefined)
-    .map(({ part }) => part);
+  const targets: (string | null)[] = [];
+  for (const rel of parseRelationships(deps, decodeUtf8(bytes), PACKAGE_RELS).values()) {
+    if (rel.type !== type) {
+      continue;
+    }
+    if (rel.external) {
+      targets.push(null);
+      continue;
+    }
+    const part = resolveOoxmlTarget("", rel.target);
+    if (entries[part] !== undefined) {
+      targets.push(part);
+    }
+  }
+  return targets;
 }
 
 /** The presentation part: the one target of the package's officeDocument
- * relationship. None, or more than one, is corrupt, as python-pptx
- * refuses both. */
+ * relationship. None, more than one, or an external one is corrupt, as
+ * python-pptx refuses all three. */
 function presentationPartName(
   deps: OoxmlDeps,
   entries: Record<string, Uint8Array>,
@@ -446,7 +457,11 @@ function presentationPartName(
       `${PACKAGE_RELS} has ${targets.length} officeDocument relationships, not 1`,
     );
   }
-  return targets[0]!;
+  const part = targets[0]!;
+  if (part === null) {
+    throw new Error(`${PACKAGE_RELS} has an external officeDocument relationship`);
+  }
+  return part;
 }
 
 // -- run/paragraph text --------------------------------------------------
@@ -471,8 +486,9 @@ function paragraphText(paragraph: XmlNode): string {
 }
 
 /** The title in the core-properties part the package relates to, or
- * `null` when there is no such part or more than one. With more than one
- * the Python twin degrades python-pptx's error to "no title" too. With
+ * `null` when there is no such part, more than one, or an external one.
+ * In the last two cases python-pptx raises, and the Python twin degrades
+ * that error to "no title" too. With
  * none, python-pptx makes a default part titled "PowerPoint Presentation"
  * and the Python twin returns that title; this port does not copy it. */
 function readCoreTitle(
@@ -480,7 +496,7 @@ function readCoreTitle(
   entries: Record<string, Uint8Array>,
 ): string | null {
   const targets = packageRelatedParts(deps, entries, CORE_PROPERTIES_RELATIONSHIP);
-  const partName = targets.length === 1 ? targets[0]! : null;
+  const partName = targets.length === 1 ? targets[0]! : null; // null: external
   const coreXmlBytes = partName !== null ? entries[partName] : undefined;
   if (!coreXmlBytes) {
     return null;
