@@ -96,15 +96,22 @@ header. Passage-search hits return the paragraph's section and locator.**
    nothing to locate into.
 6. **The header repeated in later pieces.** This changes prompt input
    only; the stored passage is never cut. When a paragraph larger than one
-   piece is cut at line breaks (`labeled_segment` and
-   `split_labeled_piece` in `taguru extract`, `_split_oversized` and
-   `splitOversized` in the SDKs), each piece after the first starts with
-   the paragraph's header, after the `[N] ` label:
+   piece is cut at line breaks — or inside a line longer than the room,
+   as any oversized paragraph is (`labeled_segment` and
+   `split_labeled_piece` in `taguru extract`, `labeled_document` /
+   `labeledDocument` in the SDKs) — each piece after the first starts
+   with the paragraph's header, after the `[N] ` label. The header is
+   read from the paragraph's own shape, never from the fence or file
+   type item 2 looks at, so a table-shaped paragraph inside a fenced code
+   block repeats its header too:
    1. A paragraph whose first two lines are a header and a delimiter
       (item 2.2) repeats those two lines.
-   2. Otherwise, a paragraph whose every line starts and ends with `|`
+   2. Otherwise, a paragraph whose first line starts and ends with `|`
       (the rows `DocxConnector`, `PptxConnector` and `HtmlConnector`
-      write, which have no delimiter line) repeats its first line.
+      write, which have no delimiter line) repeats that line. Only the
+      first line is read, so a piece whose last row was cut mid-line,
+      or a row whose cell holds a line break, still names its header
+      when the ladder cuts it again.
    3. Any other paragraph repeats nothing.
    4. Each piece's room is reduced by the header's length, so a piece
       with its label and header still fits the chunk. If the header takes

@@ -4105,6 +4105,28 @@ fn split_labeled_piece_halves_blocks_with_their_labels_repeated() {
     assert_eq!(split_labeled_piece("[0] tiny", 256).len(), 1);
 }
 
+/// A connector row longer than the cap is cut mid-line at build time;
+/// the ladder's re-split of such a piece must still find the header on
+/// its first line and keep it on every sub-piece (CodeRabbit on #1148).
+#[test]
+fn a_row_cut_mid_line_keeps_its_header_through_the_ladder_re_split() {
+    let text = format!("| k | v |\n| {} |", "a".repeat(1000));
+    let labeled = labeled_segment(&text, 512);
+    let pieces: Vec<&str> = labeled.split("\n\n").collect();
+    assert!(pieces.len() > 1, "{labeled}");
+    for piece in &pieces {
+        assert!(piece.starts_with("[0] | k | v |\n"), "{piece}");
+        let sub_pieces = split_labeled_piece(piece, 256);
+        if piece.len() > 256 {
+            assert!(sub_pieces.len() > 1, "{sub_pieces:?}");
+        }
+        for sub in &sub_pieces {
+            assert!(sub.starts_with("[0] | k | v |\n"), "{sub}");
+            assert!(sub.len() <= 256, "{}", sub.len());
+        }
+    }
+}
+
 #[test]
 fn split_labeled_piece_repeats_a_tables_header_on_every_piece() {
     // ADR 0060 §2.6: the ladder's split rung keeps a table's header on

@@ -24,10 +24,10 @@
     "labeled": "[0] | long header col |\n| - |\n\n[0] | a |\n| b |"
   },
   {
-    "name": "one_line_not_closed_by_pipes_repeats_nothing",
+    "name": "a_pipe_closed_first_line_is_repeated_whatever_follows",
     "text": "| k |\n| a |\nplain line here\n| b |",
     "cap": 20,
-    "labeled": "[0] | k |\n| a |\n\n[0] plain line here\n\n[0] | b |"
+    "labeled": "[0] | k |\n| a |\n\n[0] | k |\nplain line\n\n[0] | k |\n here\n\n[0] | k |\n| b |"
   },
   {
     "name": "a_multibyte_table_after_prose",
@@ -48,9 +48,21 @@
     "labeled": "[0] | k | v |\n| a | 1 |\n\n[0] | b | 2 |"
   },
   {
-    "name": "a_line_opened_but_not_closed_by_a_pipe_repeats_nothing",
+    "name": "a_row_cut_short_keeps_the_header",
     "text": "| k |\n| a |\n| b\n| c |",
     "cap": 20,
-    "labeled": "[0] | k |\n| a |\n| b\n\n[0] | c |"
+    "labeled": "[0] | k |\n| a |\n| b\n\n[0] | k |\n| c |"
+  },
+  {
+    "name": "a_first_line_not_closed_by_a_pipe_repeats_nothing",
+    "text": "| k\n| a |\n| b |",
+    "cap": 16,
+    "labeled": "[0] | k\n| a |\n\n[0] | b |"
+  },
+  {
+    "name": "a_first_line_not_opened_by_a_pipe_repeats_nothing",
+    "text": "k |\n| a |\n| b |",
+    "cap": 16,
+    "labeled": "[0] k |\n| a |\n\n[0] | b |"
   }
 ]

@@ -82,9 +82,12 @@ pub(crate) fn table_paragraphs(text: &str) -> Vec<u32> {
 /// The lines a paragraph repeats at the head of every later piece when
 /// it is cut (ADR 0060 §2.6), terminators included: its header and
 /// delimiter lines when it opens with a Markdown table, its first line
-/// when every line starts and ends with `|` (the rows the SDK's DOCX,
+/// when that line starts and ends with `|` (the rows the SDK's DOCX,
 /// PPTX and HTML connectors write, with no delimiter line), and `None`
-/// for any other paragraph.
+/// for any other paragraph. Only the first line is read for the second
+/// shape, so a piece whose last row was cut mid-line — or a row whose
+/// cell holds a line break — still names its header when the ladder
+/// cuts it again.
 pub(super) fn table_header(paragraph: &str) -> Option<&str> {
     let lines = lines(paragraph);
     let first = lines.first()?;
@@ -94,9 +97,7 @@ pub(super) fn table_header(paragraph: &str) -> Option<&str> {
     {
         return Some(&paragraph[..first_length + second.content.len() + second.terminator.len()]);
     }
-    lines
-        .iter()
-        .all(|line| line.content.starts_with('|') && line.content.ends_with('|'))
+    (first.content.starts_with('|') && first.content.ends_with('|'))
         .then(|| &paragraph[..first_length])
 }
 

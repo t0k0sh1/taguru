@@ -56,16 +56,18 @@ def table_paragraphs(text: str) -> list[int]:
 def table_header(paragraph: str) -> str | None:
     """The lines a paragraph repeats at the head of every later piece when it
     is cut (ADR 0060 §2.6), terminators included: its header and delimiter
-    lines when it opens with a Markdown table, its first line when every line
+    lines when it opens with a Markdown table, its first line when that line
     starts and ends with ``|`` (the rows the DOCX, PPTX and HTML connectors
-    write, with no delimiter line), and ``None`` for any other paragraph."""
+    write, with no delimiter line), and ``None`` for any other paragraph. Only
+    the first line is read for the second shape, so a row cut mid-line or a
+    cell holding a line break keeps the header."""
     lines = _lines(paragraph)
     if not lines:
         return None
     first_length = len(lines[0][0]) + len(lines[0][1])
     if len(lines) > 1 and _starts_table(lines[0][0], lines[1][0]):
         return paragraph[: first_length + len(lines[1][0]) + len(lines[1][1])]
-    if all(content.startswith("|") and content.endswith("|") for content, _ in lines):
+    if lines[0][0].startswith("|") and lines[0][0].endswith("|"):
         return paragraph[:first_length]
     return None
 
