@@ -125,7 +125,10 @@ export const PARSER_NAME = "taguru-docx-connector";
 // 1.6.0: a styles or core-properties part of another content type gives
 // no style names or no core title, as python-docx loads it as a plain
 // part (issue #1140).
-export const PARSER_VERSION = "1.6.0";
+// 1.7.0: the whole package is checked as python-docx checks it on opening
+// it, so an untyped, missing or broken XML part, or a broken `.rels`, in a
+// part this connector never reads is corrupt too (issue #1141).
+export const PARSER_VERSION = "1.7.0";
 
 const SUPPORTED_SUFFIXES: ReadonlySet<string> = new Set([".docx"]);
 const CONTENT_TYPE =
@@ -266,7 +269,7 @@ function contentTypesOf(
   if (!bytes) {
     throw new Error(`missing required part ${CONTENT_TYPES_PART}`);
   }
-  const root = parseXmlPart(deps, decodeUtf8(bytes), CONTENT_TYPES_PART);
+  const root = parseXmlPart(deps, decodeXml(bytes), CONTENT_TYPES_PART);
   const types = root.find((node) => xmlTagName(node) === `${CONTENT_TYPES_NS}Types`);
   if (!types) {
     throw new Error(`${CONTENT_TYPES_PART} has no Types root element`);
@@ -356,7 +359,15 @@ function xmlTextOf(node: XmlNode): string {
   return textNode ? String((textNode as Record<string, unknown>)["#text"]) : "";
 }
 
-function decodeUtf8(bytes: Uint8Array): string {
+/** A part's XML text: UTF-16 when it opens with a UTF-16 byte order mark,
+ * as lxml (under python-docx) reads it, and UTF-8 otherwise. */
+function decodeXml(bytes: Uint8Array): string {
+  if (bytes[0] === 0xff && bytes[1] === 0xfe) {
+    return new TextDecoder("utf-16le").decode(bytes);
+  }
+  if (bytes[0] === 0xfe && bytes[1] === 0xff) {
+    return new TextDecoder("utf-16be").decode(bytes);
+  }
   return new TextDecoder("utf-8").decode(bytes);
 }
 
@@ -511,6 +522,50 @@ function partRelsName(partName: string): string {
   return dir === "" ? `_rels/${file}.rels` : `${dir}/_rels/${file}.rels`;
 }
 
+interface PackageRelationship {
+  /** Absent when the element has no `Type`: python-docx still follows it. */
+  type: string | undefined;
+  target: string;
+  /** `TargetMode="External"`: the target is a URI, not a part. */
+  external: boolean;
+}
+
+/** The relationships in the `.rels` part `relsName`, in document order. A
+ * missing `.rels` part holds none. One with no `Target` is corrupt, as
+ * python-docx cannot resolve it; one with no `Type` or `Id` is kept, as
+ * python-docx keeps it. */
+function readRelationships(
+  deps: OoxmlDeps,
+  entries: Record<string, Uint8Array>,
+  relsName: string,
+): PackageRelationship[] {
+  const bytes = entries[relsName];
+  if (!bytes) {
+    return [];
+  }
+  const root = parseXmlPart(deps, decodeXml(bytes), relsName);
+  const relsNode = root.find((node) => xmlTagName(node) === "Relationships");
+  if (!relsNode) {
+    // python-docx cannot load such a part, so the Python twin fails the
+    // document as corrupt rather than reading it with no relationships.
+    throw new Error(`${relsName} has no Relationships root element`);
+  }
+  const rels: PackageRelationship[] = [];
+  for (const rel of xmlChildrenNamed(relsNode, "Relationship")) {
+    const attrs = xmlAttrs(rel);
+    const target = attrs["@_Target"];
+    if (target === undefined) {
+      throw new Error(`${relsName} has a Relationship with no Target`);
+    }
+    rels.push({
+      type: attrs["@_Type"],
+      target,
+      external: attrs["@_TargetMode"] === "External",
+    });
+  }
+  return rels;
+}
+
 /** The part names `relsName` relates to under `type`, resolved against
  * `baseDir`, in document order. A missing `.rels` part relates nothing. */
 function relatedParts(
@@ -520,25 +575,64 @@ function relatedParts(
   baseDir: string,
   type: string,
 ): string[] {
-  const bytes = entries[relsName];
-  if (!bytes) {
-    return [];
-  }
-  const root = parseXmlPart(deps, decodeUtf8(bytes), relsName);
-  const relsNode = root.find((node) => xmlTagName(node) === "Relationships");
-  if (!relsNode) {
-    // python-docx cannot load such a part, so the Python twin fails the
-    // document as corrupt rather than reading it with no relationships.
-    throw new Error(`${relsName} has no Relationships root element`);
-  }
-  const targets: string[] = [];
-  for (const rel of xmlChildrenNamed(relsNode, "Relationship")) {
-    const attrs = xmlAttrs(rel);
-    if (attrs["@_Type"] === type && attrs["@_Target"]) {
-      targets.push(resolveOoxmlTarget(baseDir, attrs["@_Target"]));
+  return readRelationships(deps, entries, relsName)
+    .filter((rel) => rel.type === type && rel.target !== "")
+    .map((rel) => resolveOoxmlTarget(baseDir, rel.target));
+}
+
+// python-docx loads the target of an image relationship as an image part
+// whatever its content type, never parsing it.
+const IMAGE_RELATIONSHIP =
+  "http://schemas.openxmlformats.org/officeDocument/2006/relationships/image";
+
+/** Checks the package as python-docx checks it on opening it (issue
+ * #1141), so a file it refuses is corrupt here too, even where the fault
+ * lies in a part this connector never reads (a header, a footer,
+ * numbering, settings). From the package's own relationships it follows
+ * every internal relationship, part by part, reading each part's `.rels`;
+ * each part it reaches must be in the package and have a content type,
+ * and one of a type python-docx loads as XML must be well-formed. Each
+ * part is checked once, under the first relationship that reaches it in
+ * python-docx's own order: depth first, a part's relationships followed
+ * before its siblings', which decides whether a part shared with an image
+ * relationship is parsed. */
+function checkPackageAsLoaded(
+  deps: OoxmlDeps,
+  entries: Record<string, Uint8Array>,
+  contentTypeOf: ContentTypeOf,
+): void {
+  const visited = new Set<string>();
+  // One frame per part whose relationships are being followed: "" is the
+  // package itself. An explicit stack, so a deep chain cannot overflow.
+  const stack: { source: string; relsName: string; rels: PackageRelationship[]; next: number }[] =
+    [{ source: "", relsName: PACKAGE_RELS, rels: readRelationships(deps, entries, PACKAGE_RELS), next: 0 }];
+  while (stack.length > 0) {
+    const frame = stack[stack.length - 1]!;
+    if (frame.next >= frame.rels.length) {
+      stack.pop();
+      continue;
     }
+    const rel = frame.rels[frame.next]!;
+    frame.next += 1;
+    if (rel.external) {
+      continue;
+    }
+    const target = resolveOoxmlTarget(partDir(frame.source), rel.target);
+    if (visited.has(target)) {
+      continue;
+    }
+    visited.add(target);
+    const bytes = entries[target];
+    if (!bytes) {
+      throw new Error(`${frame.relsName} relates to ${target}, a part the package does not hold`);
+    }
+    const contentType = contentTypeOf(target);
+    if (rel.type !== IMAGE_RELATIONSHIP && XML_PART_CONTENT_TYPES.has(contentType)) {
+      parseXmlPart(deps, decodeXml(bytes), target);
+    }
+    const relsName = partRelsName(target);
+    stack.push({ source: target, relsName, rels: readRelationships(deps, entries, relsName), next: 0 });
   }
-  return targets;
 }
 
 /** The document part: the one target of the package's officeDocument
@@ -710,7 +804,7 @@ function isPartOfType(
     return true;
   }
   if (XML_PART_CONTENT_TYPES.has(contentType)) {
-    parseXmlPart(deps, decodeUtf8(bytes), partName);
+    parseXmlPart(deps, decodeXml(bytes), partName);
   }
   return false;
 }
@@ -738,7 +832,7 @@ function readCoreTitle(
   ) {
     return null;
   }
-  const root = parseXmlPart(deps, decodeUtf8(coreXmlBytes), partName!);
+  const root = parseXmlPart(deps, decodeXml(coreXmlBytes), partName!);
   const coreNode = root.find(
     (node) => xmlTagName(node) === "cp:coreProperties",
   );
@@ -1105,13 +1199,12 @@ export class DocxConnector implements Connector {
           `${documentPart} is not a Word document: its content type is ${documentType}`,
         );
       }
-      const documentXmlBytes = entries[documentPart];
-      if (!documentXmlBytes) {
-        throw new Error(`missing required part ${documentPart}`);
-      }
+      // The package check has refused a document part the package lacks.
+      checkPackageAsLoaded(deps, entries, contentTypeOf);
+      const documentXmlBytes = entries[documentPart]!;
       const documentRoot = parseXmlPart(
         deps,
-        decodeUtf8(documentXmlBytes),
+        decodeXml(documentXmlBytes),
         documentPart,
       );
       countElements(documentRoot, MARKER_NAMES, markerCounts);
@@ -1130,7 +1223,7 @@ export class DocxConnector implements Connector {
       const styleNames =
         stylesXmlBytes &&
         isPartOfType(deps, stylesXmlBytes, stylesPart!, contentTypeOf, STYLES_CONTENT_TYPE)
-          ? parseStyleNames(deps, decodeUtf8(stylesXmlBytes), stylesPart!)
+          ? parseStyleNames(deps, decodeXml(stylesXmlBytes), stylesPart!)
           : new Map<string, string>();
 
       body = buildBody(documentRoot, documentPart, styleNames, {

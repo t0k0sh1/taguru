@@ -122,7 +122,10 @@ export const PARSER_NAME = "taguru-pptx-connector";
 // 1.7.0: a slide part of another content type is corrupt, and a notes or
 // core-properties part of another type gives no notes or no core title,
 // as python-pptx loads it as a plain part (issue #1140).
-export const PARSER_VERSION = "1.7.0";
+// 1.8.0: the whole package is checked as python-pptx checks it on opening
+// it, so an untyped part, a broken XML part or a broken `.rels` in a part
+// this connector never reads is corrupt too (issue #1141).
+export const PARSER_VERSION = "1.8.0";
 
 const SUPPORTED_SUFFIXES: ReadonlySet<string> = new Set([".pptx"]);
 const CONTENT_TYPE =
@@ -234,7 +237,15 @@ function xmlTextOf(node: XmlNode): string {
   return textNode ? String((textNode as Record<string, unknown>)["#text"]) : "";
 }
 
-function decodeUtf8(bytes: Uint8Array): string {
+/** A part's XML text: UTF-16 when it opens with a UTF-16 byte order mark,
+ * as lxml (under python-pptx) reads it, and UTF-8 otherwise. */
+function decodeXml(bytes: Uint8Array): string {
+  if (bytes[0] === 0xff && bytes[1] === 0xfe) {
+    return new TextDecoder("utf-16le").decode(bytes);
+  }
+  if (bytes[0] === 0xfe && bytes[1] === 0xff) {
+    return new TextDecoder("utf-16be").decode(bytes);
+  }
   return new TextDecoder("utf-8").decode(bytes);
 }
 
@@ -482,7 +493,7 @@ function contentTypesOf(
   if (!bytes) {
     throw new Error(`missing required part ${CONTENT_TYPES_PART}`);
   }
-  const root = parseXmlPart(deps, decodeUtf8(bytes), CONTENT_TYPES_PART);
+  const root = parseXmlPart(deps, decodeXml(bytes), CONTENT_TYPES_PART);
   const types = root.find((node) => xmlTagName(node) === `${CONTENT_TYPES_NS}Types`);
   if (!types) {
     throw new Error(`${CONTENT_TYPES_PART} has no Types root element`);
@@ -533,7 +544,7 @@ function packageRelatedParts(
     return [];
   }
   const targets: (string | null)[] = [];
-  for (const rel of parseRelationships(deps, decodeUtf8(bytes), PACKAGE_RELS).values()) {
+  for (const rel of parseRelationships(deps, decodeXml(bytes), PACKAGE_RELS).values()) {
     if (rel.type !== type) {
       continue;
     }
@@ -547,6 +558,62 @@ function packageRelatedParts(
     }
   }
   return targets;
+}
+
+/** Checks the package as python-pptx checks it on opening it (issue
+ * #1141), so a file it refuses is corrupt here too, even where the fault
+ * lies in a part this connector never reads (a slide layout or master).
+ * From the package's own relationships it follows every internal
+ * relationship, part by part, reading each part's `.rels`; each part it
+ * reaches that the package holds must have a content type, and one of a
+ * type python-pptx loads as XML must be well-formed. A target the package
+ * does not hold is passed over, as python-pptx passes it over. Each part
+ * is checked once. Every `Relationship` element is followed, even one
+ * whose `Id` repeats another's, and one missing its `Id`, `Type` or
+ * `Target` is corrupt, as python-pptx requires all three. */
+function checkPackageAsLoaded(
+  deps: OoxmlDeps,
+  entries: Record<string, Uint8Array>,
+  contentTypeOf: ContentTypeOf,
+): void {
+  const visited = new Set<string>();
+  const pending: string[] = [""]; // "" is the package itself
+  while (pending.length > 0) {
+    const source = pending.pop()!;
+    const relsName = source === "" ? PACKAGE_RELS : partRelsName(source);
+    const relsBytes = entries[relsName];
+    if (!relsBytes) {
+      continue;
+    }
+    const relsRoot = parseXmlPart(deps, decodeXml(relsBytes), relsName);
+    const relsNode = relsRoot.find((node) => xmlTagName(node) === "Relationships");
+    if (!relsNode) {
+      throw new Error(`${relsName} has no Relationships root element`);
+    }
+    for (const element of xmlChildrenNamed(relsNode, "Relationship")) {
+      const attrs = xmlAttrs(element);
+      const relTarget = attrs["@_Target"];
+      if (attrs["@_Id"] === undefined || attrs["@_Type"] === undefined || relTarget === undefined) {
+        throw new Error(`${relsName} has a Relationship missing its Id, Type or Target`);
+      }
+      if (attrs["@_TargetMode"] === "External") {
+        continue;
+      }
+      const target = resolveOoxmlTarget(partDir(source), relTarget);
+      if (visited.has(target)) {
+        continue;
+      }
+      visited.add(target);
+      const bytes = entries[target];
+      if (bytes) {
+        if (XML_PART_CONTENT_TYPES.has(contentTypeOf(target))) {
+          parseXmlPart(deps, decodeXml(bytes), target);
+        }
+      }
+      // python-pptx reads the `.rels` of a target it does not hold too.
+      pending.push(target);
+    }
+  }
 }
 
 /** The presentation part: the one target of the package's officeDocument
@@ -609,7 +676,7 @@ function isPartOfType(
     return true;
   }
   if (XML_PART_CONTENT_TYPES.has(contentType)) {
-    parseXmlPart(deps, decodeUtf8(bytes), partName);
+    parseXmlPart(deps, decodeXml(bytes), partName);
   }
   return false;
 }
@@ -635,7 +702,7 @@ function readCoreTitle(
   ) {
     return null;
   }
-  const root = parseXmlPart(deps, decodeUtf8(coreXmlBytes), partName!);
+  const root = parseXmlPart(deps, decodeXml(coreXmlBytes), partName!);
   const coreNode = root.find(
     (node) => xmlTagName(node) === "cp:coreProperties",
   );
@@ -678,7 +745,7 @@ function slidePartOrder(
   }
   const presRoot = parseXmlPart(
     deps,
-    decodeUtf8(presentationBytes),
+    decodeXml(presentationBytes),
     presentationPart,
   );
   const presentationNode = presRoot.find(
@@ -690,7 +757,7 @@ function slidePartOrder(
   const relsName = partRelsName(presentationPart);
   const relsBytes = entries[relsName];
   const rels = relsBytes
-    ? parseRelationships(deps, decodeUtf8(relsBytes), relsName)
+    ? parseRelationships(deps, decodeXml(relsBytes), relsName)
     : new Map<string, OoxmlRelationship>();
 
   const sldIdLst = xmlFirstChildNamed(presentationNode, "p:sldIdLst");
@@ -876,7 +943,7 @@ function handleChart(
     result.chartIssues.push(`${label} could not be read`);
     return;
   }
-  const root = parseXmlPart(deps, decodeUtf8(bytes), partName);
+  const root = parseXmlPart(deps, decodeXml(bytes), partName);
   let chart;
   try {
     chart = chartText(root, maxChartRows);
@@ -913,7 +980,7 @@ function buildSlide(
   if (!slideBytes) {
     throw new Error(`missing required part ${slidePartName}`);
   }
-  const slideRoot = parseXmlPart(deps, decodeUtf8(slideBytes), slidePartName);
+  const slideRoot = parseXmlPart(deps, decodeXml(slideBytes), slidePartName);
   const slideNode = slideRoot.find((node) => xmlTagName(node) === "p:sld");
   if (!slideNode) {
     throw new Error(`${slidePartName} has no p:sld root element`);
@@ -952,7 +1019,7 @@ function buildSlide(
       const relsName = partRelsName(slidePartName);
       const relsBytes = entries[relsName];
       slideRelsCache = relsBytes
-        ? parseRelationships(deps, decodeUtf8(relsBytes), relsName)
+        ? parseRelationships(deps, decodeXml(relsBytes), relsName)
         : new Map<string, OoxmlRelationship>();
     }
     return slideRelsCache;
@@ -1068,7 +1135,7 @@ function buildSlide(
   }
   const rels = parseRelationships(
     deps,
-    decodeUtf8(relsBytes),
+    decodeXml(relsBytes),
     partRelsName(slidePartName),
   );
   let notesTarget: string | null = null;
@@ -1097,7 +1164,7 @@ function buildSlide(
 
   let notesTxBody: XmlNode | null = null;
   try {
-    const notesRoot = parseXmlPart(deps, decodeUtf8(notesBytes), notesTarget);
+    const notesRoot = parseXmlPart(deps, decodeXml(notesBytes), notesTarget);
     const notesNode = notesRoot.find((node) => xmlTagName(node) === "p:notes");
     const notesCSld = notesNode
       ? xmlFirstChildNamed(notesNode, "p:cSld")
@@ -1457,6 +1524,7 @@ export class PptxConnector implements Connector {
         maxChartRows: this.maxChartRows,
       });
       coreTitle = readCoreTitle(deps, entries, contentTypeOf);
+      checkPackageAsLoaded(deps, entries, contentTypeOf);
     } catch (error) {
       if (error instanceof DecompressedSizeExceededError) {
         return failure("content_too_large", error.message, rawContentSha256);

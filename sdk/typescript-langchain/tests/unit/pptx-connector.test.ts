@@ -988,6 +988,102 @@ describe("a part other than the presentation of another content type (issue #114
   );
 });
 
+describe("parts the connector never reads (issue #1141)", () => {
+  // python-pptx loads every part it can reach through relationships when
+  // it opens the package, so a slide layout it never reads still makes the
+  // deck corrupt when it is untyped or broken; a target the package lacks
+  // is passed over. The Python twin pins the same cases.
+  const LAYOUT = "application/vnd.openxmlformats-officedocument.presentationml.slideLayout+xml";
+  const LAYOUT_XML =
+    '<p:sldLayout xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main">' +
+    "<p:cSld><p:spTree/></p:cSld></p:sldLayout>";
+  function withLayout({
+    contentType = LAYOUT as string | null,
+    xml = LAYOUT_XML as string | null,
+    rels = null as string | null,
+    xmlDefault = true,
+  } = {}): Uint8Array {
+    const entries = unzipSync(pptxBytes({ bodies: ["Body."] }));
+    const text = (name: string): string => new TextDecoder().decode(entries[name]);
+    const slideRels = "ppt/slides/_rels/slide1.xml.rels";
+    const rel =
+      '<Relationship Id="rIdLayout" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/slideLayout" Target="../slideLayouts/slideLayout1.xml"/>';
+    entries[slideRels] = strToU8(
+      entries[slideRels]
+        ? text(slideRels).replace("</Relationships>", `${rel}</Relationships>`)
+        : `<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">${rel}</Relationships>`,
+    );
+    let types = text("[Content_Types].xml");
+    if (contentType !== null) {
+      types = types.replace(
+        "</Types>",
+        `<Override PartName="/ppt/slideLayouts/slideLayout1.xml" ContentType="${contentType}"/></Types>`,
+      );
+    }
+    if (!xmlDefault) {
+      types = types.replace('<Default Extension="xml" ContentType="application/xml"/>', "");
+    }
+    entries["[Content_Types].xml"] = strToU8(types);
+    if (xml !== null) {
+      entries["ppt/slideLayouts/slideLayout1.xml"] = strToU8(xml);
+    }
+    if (rels !== null) {
+      entries["ppt/slideLayouts/_rels/slideLayout1.xml.rels"] = strToU8(rels);
+    }
+    return zipSync(entries);
+  }
+
+  test.each<[string, Parameters<typeof withLayout>[0], string[]]>([
+    ["a well-formed, typed layout reads", {}, []],
+    ["an untyped layout is corrupt", { contentType: null, xmlDefault: false }, ["corrupt"]],
+    ["a broken layout is corrupt", { xml: "<" }, ["corrupt"]],
+    ["a broken part of a type python-pptx never parses reads", { contentType: "application/vnd.openxmlformats-officedocument.theme+xml", xml: "<" }, []],
+    ["a broken .rels of the layout is corrupt", { rels: "<" }, ["corrupt"]],
+    ["a relationship to a layout the package lacks is passed over", { xml: null }, []],
+  ])("%s", async (_label, options, codes) => {
+    const document = await new PptxConnector().read(await write("a.pptx", withLayout(options)));
+
+    expect(document.diagnostics.map((d) => d.code)).toEqual(codes);
+    if (codes.length === 0) {
+      expect(document.text).toBe("Body.");
+    }
+  });
+
+  // python-pptx requires a relationship's Id, Type and Target, and follows
+  // every Relationship element, even two that share an Id.
+  const REL = "http://schemas.openxmlformats.org/officeDocument/2006/relationships";
+  test.each<[string, string, string[]]>([
+    ["no Type", '<Relationship Id="rIdX" Target="../slideLayouts/slideLayout1.xml"/>', ["corrupt"]],
+    ["no Id", `<Relationship Type="${REL}/slideLayout" Target="../slideLayouts/slideLayout1.xml"/>`, ["corrupt"]],
+    ["no Target", `<Relationship Id="rIdX" Type="${REL}/slideLayout"/>`, ["corrupt"]],
+    [
+      "an Id shared with another, whose target is broken",
+      `<Relationship Id="rIdLayout" Type="${REL}/slideMaster" Target="../slideMasters/slideMaster2.xml"/>`,
+      ["corrupt"],
+    ],
+  ])("a relationship with %s", async (_label, rel, codes) => {
+    const entries = unzipSync(withLayout());
+    // First in the list, so a reader that keeps only the last of two
+    // relationships sharing an Id would miss it.
+    const slideRels = "ppt/slides/_rels/slide1.xml.rels";
+    entries[slideRels] = strToU8(
+      new TextDecoder().decode(entries[slideRels]).replace(/(<Relationships[^>]*>)/, `$1${rel}`),
+    );
+    entries["ppt/slideMasters/slideMaster2.xml"] = strToU8("<");
+    entries["[Content_Types].xml"] = strToU8(
+      new TextDecoder()
+        .decode(entries["[Content_Types].xml"])
+        .replace(
+          "</Types>",
+          '<Override PartName="/ppt/slideMasters/slideMaster2.xml" ContentType="application/vnd.openxmlformats-officedocument.presentationml.slideMaster+xml"/></Types>',
+        ),
+    );
+    const document = await new PptxConnector().read(await write("a.pptx", zipSync(entries)));
+
+    expect(document.diagnostics.map((d) => d.code)).toEqual(codes);
+  });
+});
+
 test("the parser version moved when the other parts' content types began to be checked", () => {
   // 1.1.0 read charts (ADR 0059 §2.9); 1.2.0 reads a part written with
   // another prefix (issue #1119); 1.3.0 names unread content under another
@@ -996,9 +1092,11 @@ test("the parser version moved when the other parts' content types began to be c
   // core properties through the package's relationships (issue #1128);
   // 1.6.0 refuses a presentation part whose content type is not a
   // presentation's (issue #1129); 1.7.0 reads no slide, notes or core
-  // properties from a part of another type (issue #1140). A checkpoint
-  // recorded under any of them must not skip re-reading the deck.
-  expect(new PptxConnector().parserVersion).toBe("1.7.0");
+  // properties from a part of another type (issue #1140); 1.8.0 checks the
+  // whole package as python-pptx does on opening it (issue #1141). A
+  // checkpoint recorded under any of them must not skip re-reading the
+  // deck.
+  expect(new PptxConnector().parserVersion).toBe("1.8.0");
 });
 
 test("numeric-looking slide and table text is kept verbatim", async () => {
