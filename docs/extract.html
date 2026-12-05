@@ -1070,6 +1070,17 @@ taguru extract --context cef2e28b-43f0-4b6c-8201-abab0785399f --out sources/ --r
       nothing to locate into.
     </p>
     <p>
+      A table paragraph larger than one chunk is cut like any other oversized paragraph — at
+      line breaks, and inside a row longer than the room — but every piece of it opens with
+      the table's header: its header and delimiter lines, or, for rows with no delimiter line,
+      its first line when that line starts and ends with <code>|</code>. A row cut off from
+      the top of its table still reads under its column names. When the header takes half
+      the room or more, it is not repeated and later pieces carry no header. The header is
+      read from the paragraph's own shape, not from the fence and file-type rule below, so a
+      table-shaped paragraph inside a fenced code block repeats its header too. This changes
+      the prompt only; the passage is never cut.
+    </p>
+    <p>
       A table is a header line directly followed by a delimiter line (<code>|---|:-:|</code>),
       both holding an unescaped <code>|</code>, with the same number of cells; it goes on over
       each next non-blank line that holds an unescaped <code>|</code>. A line with no pipe ends

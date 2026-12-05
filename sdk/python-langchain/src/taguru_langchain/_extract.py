@@ -47,12 +47,14 @@ from ._unicode_tables import ALPHABETIC_RANGES, ALPHANUMERIC_RANGES, LOWERCASE
 # split). 7 (#851/#1057): the user turn's "part K of N" is now "chunk K
 # of N". 8 (#851): extract.rs's chunk-briefing block (formerly "Chunk
 # context") opens with "Chunk briefing (" — this port has no such block,
-# so its own wording is unchanged; the number tracks extract.rs. A schema
+# so its own wording is unchanged; the number tracks extract.rs. 9 (#1114,
+# ADR 0060): a table cut into pieces repeats its header on each
+# (labeled_document). A schema
 # DOCUMENT's own content changing without a prompt
 # revision is instead covered by the checkpoint's schema digest
 # (checkpoints.py) — the same division --fact-budget (a computation input)
 # and PROMPT_VERSION (the prompt's wording) already draw.
-PROMPT_VERSION = 8
+PROMPT_VERSION = 9
 # The file-format revision every record this module writes is stamped
 # with (taguru ADR 0042; src/format.rs FORMAT_VERSION): a date, in the
 # record's ``version`` column beside its ``type``.
@@ -261,7 +263,8 @@ def labeled_document(text: str, cap: int) -> str:
     pre-split into pieces that EACH repeat the number — otherwise the byte
     split in ``chunk()`` would carry a paragraph's continuation to the model
     as unlabeled text, and any ``paragraph`` reference the model drew from it
-    would be a guess."""
+    would be a guess. A table's later pieces repeat its header too (taguru
+    ADR 0060 §2.6)."""
     blocks: list[str] = []
     for index, paragraph in enumerate(split_paragraphs(text)):
         label = f"[{index}] "
@@ -270,8 +273,8 @@ def labeled_document(text: str, cap: int) -> str:
         # chunk()'s own oversize split with nothing left to cut (and so no
         # piece to strip the label from).
         piece_cap = max(cap - _byte_len(label), 1)
-        for piece in _split_oversized(paragraph, piece_cap):
-            # _split_oversized cuts just after a newline, so an interior
+        for piece in _split_oversized_with_header(paragraph, piece_cap):
+            # Pieces are cut just after a newline, so an interior
             # piece ends in one; trim it, or joining blocks with "\n\n"
             # would blur the paragraph boundary into a triple break.
             blocks.append(f"{label}{piece.rstrip(chr(10))}")
@@ -300,6 +303,24 @@ def chunk(text: str, cap: int) -> list[str]:
             current += piece
     chunks.append(current)
     return [entry for entry in chunks if entry.strip()]
+
+
+def _split_oversized_with_header(paragraph: str, cap: int) -> list[str]:
+    """``_split_oversized`` for a paragraph that may be a table (mirrors
+    render.rs split_oversized_with_header, ADR 0060 §2.6): when its header
+    takes less than half of ``cap``, the body is cut at ``cap`` less the
+    header and every piece opens with the header. Any other paragraph is cut
+    exactly as ``_split_oversized`` cuts it."""
+    # Imported here: _markdown_tables reads this module's whitespace rule.
+    from ._markdown_tables import table_header
+
+    header = table_header(paragraph)
+    # A paragraph that fits needs no check of its own: its body fits the room
+    # the header leaves, so it comes back as one piece, itself.
+    if header is None or 2 * _byte_len(header) >= cap:
+        return _split_oversized(paragraph, cap)
+    body = paragraph[len(header) :]
+    return [header + piece for piece in _split_oversized(body, cap - _byte_len(header))]
 
 
 def _split_oversized(paragraph: str, cap: int) -> list[str]:
