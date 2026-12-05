@@ -9,7 +9,7 @@ import { fileURLToPath } from "node:url";
 
 import { describe, expect, it } from "vitest";
 
-import { isBlankLine, splitParagraphs } from "../../src/extract.js";
+import { isBlankLine, labeledDocument, splitParagraphs } from "../../src/extract.js";
 import { separateTables, tableParagraphs } from "../../src/markdown-tables.js";
 
 interface Case {
@@ -39,6 +39,30 @@ describe("markdown tables", () => {
       expect(separated).toBe(testCase.separated);
       expect(separateTables(separated)).toBe(separated);
       expect(tableParagraphs(separated)).toEqual(testCase.table_paragraphs);
+    },
+  );
+});
+
+interface HeaderCase {
+  name: string;
+  text: string;
+  cap: number;
+  labeled: string;
+}
+
+describe("the repeated table header", () => {
+  const cases = JSON.parse(
+    readFileSync(join(dirname(CASES), "header_repeat.json"), "utf-8"),
+  ) as HeaderCase[];
+
+  it("the fixture file keeps its cases", () => {
+    expect(cases.length).toBeGreaterThanOrEqual(7);
+  });
+
+  it.each(cases.map((testCase) => [testCase.name, testCase] as const))(
+    "%s labels as written",
+    (_name, testCase) => {
+      expect(labeledDocument(testCase.text, testCase.cap)).toBe(testCase.labeled);
     },
   );
 });

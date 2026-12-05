@@ -42,8 +42,7 @@ table point at a different paragraph, with no version stamp to detect it.
 a table is missing when they read a `.md` file, so a table becomes its own
 paragraph in newly ingested text and carries a `table` locator. When a
 table paragraph is cut into chunk pieces, every later piece repeats its
-header. The prompt asks for cell values in the document's own words or
-symbols. Passage-search hits return the paragraph's section and locator.**
+header. Passage-search hits return the paragraph's section and locator.**
 
 1. **Where blank lines are inserted.** `taguru extract`'s
    `read_segment` (which `taguru benchmark` shares) and the SDK's
@@ -113,13 +112,17 @@ symbols. Passage-search hits return the paragraph's section and locator.**
       progress and stays as it is today.
    5. The extraction prompt revision (`PROMPT_VERSION`) goes from 8 to 9,
       in all three producers at once.
-7. **Symbol cells.** The prompt's discipline gains one rule: a table
-   cell's value is written as the document writes it, symbols included
-   (`○`, `×`, `△`); a legend the document gives explains a symbol, it does
-   not replace it. The occurrence check needs no change: a name found
-   verbatim in the segment passes, whatever its length (ADR 0013). The
-   effect is measured by extracting the trial documents again, before and
-   after, more than once and with more than one model.
+7. **Symbol cells.** No prompt rule is added for now. A rule asking for
+   a cell's value as the document writes it (`○`, `×`, `△`) was measured
+   on the trial's support matrix (15 cells, two models; each setting gave
+   the same output on every run). Without the rule, one model got 0 cells
+   right and the other 11. With the rule, the first rose to 9 and the
+   second fell to 1: it kept the symbol but dropped the column (the
+   version) the cell belongs to. A second wording, asking for both the
+   row and the column, did not bring the second model back. The rule is
+   reworked in #1147. The occurrence check needs no change either way: a
+   name found verbatim in the segment passes, whatever its length (ADR
+   0013).
 8. **Search hits.** A passage-search hit (`PassageHit`) gains `section`
    and `locator`, resolved for the hit's paragraph exactly as
    `attributions[]` resolves them. Each is left out when the paragraph has
@@ -157,7 +160,7 @@ Three pull requests, in this order:
 
 1. Items 1–5: blank lines and the `table` locator, in `taguru extract` and
    both `TextFileConnector`s.
-2. Items 6–7: the repeated header and the prompt rule, in all three
-   producers, then the measurement.
+2. Items 6–7: the repeated header in all three producers, and the
+   measurement that kept the prompt rule out.
 3. Item 8: the wire change to `PassageHit`, its SDK types and fixtures,
    and the retrievers.

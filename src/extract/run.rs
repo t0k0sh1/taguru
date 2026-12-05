@@ -1899,8 +1899,9 @@ impl Run {
 /// single `cap`-byte chunk is pre-split into pieces that EACH repeat the
 /// number — otherwise the byte split in [`chunk`] would carry a
 /// paragraph's continuation to the model as unlabeled text, and any
-/// `paragraph` reference the model drew from it would be a guess. Prompt
-/// input only — the passage stays the verbatim segment.
+/// `paragraph` reference the model drew from it would be a guess. A
+/// table's later pieces repeat its header too (ADR 0060 §2.6). Prompt
+/// input only — the passage stays the segment as read.
 pub(super) fn labeled_segment(text: &str, cap: usize) -> String {
     let mut blocks = Vec::new();
     for span in crate::paragraph::split(text) {
@@ -1911,8 +1912,8 @@ pub(super) fn labeled_segment(text: &str, cap: usize) -> String {
         // chunk()'s own oversize split with nothing left to cut (and so
         // no piece to strip the label from).
         let piece_cap = cap.saturating_sub(label.len()).max(1);
-        for piece in split_oversized(content, piece_cap) {
-            // split_oversized cuts just after a newline, so an interior
+        for piece in split_oversized_with_header(content, piece_cap) {
+            // Pieces are cut just after a newline, so an interior
             // piece ends in one; trim it, or joining blocks with "\n\n"
             // would blur the paragraph boundary into a triple break. A
             // whole (non-oversized) paragraph's span carries no trailing

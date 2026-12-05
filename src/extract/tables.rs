@@ -79,6 +79,27 @@ pub(crate) fn table_paragraphs(text: &str) -> Vec<u32> {
         .collect()
 }
 
+/// The lines a paragraph repeats at the head of every later piece when
+/// it is cut (ADR 0060 §2.6), terminators included: its header and
+/// delimiter lines when it opens with a Markdown table, its first line
+/// when every line starts and ends with `|` (the rows the SDK's DOCX,
+/// PPTX and HTML connectors write, with no delimiter line), and `None`
+/// for any other paragraph.
+pub(super) fn table_header(paragraph: &str) -> Option<&str> {
+    let lines = lines(paragraph);
+    let first = lines.first()?;
+    let first_length = first.content.len() + first.terminator.len();
+    if let Some(second) = lines.get(1)
+        && starts_table(first.content, second.content)
+    {
+        return Some(&paragraph[..first_length + second.content.len() + second.terminator.len()]);
+    }
+    lines
+        .iter()
+        .all(|line| line.content.starts_with('|') && line.content.ends_with('|'))
+        .then(|| &paragraph[..first_length])
+}
+
 /// One line of the text: its content, and the terminator after it
 /// (`"\r\n"`, `"\n"`, or `""` for a last line with no newline).
 struct Line<'a> {
@@ -292,6 +313,35 @@ mod tests {
                 table_paragraphs(&separated),
                 case.table_paragraphs,
                 "{}: table paragraphs",
+                case.name
+            );
+        }
+    }
+
+    /// One case of the shared header-repeat fixture (ADR 0060 §2.6),
+    /// read through the labeled rendering every implementation has.
+    #[derive(serde::Deserialize)]
+    struct HeaderCase {
+        name: String,
+        text: String,
+        cap: usize,
+        labeled: String,
+    }
+
+    #[test]
+    fn the_shared_header_repeat_cases_label_as_written() {
+        let path = concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/tests/fixtures/markdown_tables/header_repeat.json"
+        );
+        let cases: Vec<HeaderCase> =
+            serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap();
+        assert!(cases.len() >= 7, "the fixture file lost its cases");
+        for case in cases {
+            assert_eq!(
+                super::super::run::labeled_segment(&case.text, case.cap),
+                case.labeled,
+                "{}",
                 case.name
             );
         }

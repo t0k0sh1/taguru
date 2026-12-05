@@ -1297,6 +1297,34 @@ fn mechanical_pass_keeps_a_two_character_label() {
     assert_eq!(evaluation.output.associations.len(), 1);
 }
 
+/// ADR 0060 §2.7: a table's symbol cell copied as written survives the
+/// mechanical pass — the occurrence check finds the one-character
+/// object verbatim — while the same cell reworded as `yes` is removed.
+#[test]
+fn mechanical_pass_keeps_a_symbol_cell_as_written_and_removes_its_rewording() {
+    let rules = ItemRules {
+        paragraph_count: 1,
+        questions_requested: false,
+    };
+    let answer = serde_json::json!({
+        "associations": [
+            {"subject": "OS 4.2", "label": "スナップショット", "object": "○"},
+            {"subject": "OS 4.2", "label": "スナップショット", "object": "yes"}
+        ],
+        "aliases": []
+    });
+    let segment = "| 機能 | OS 4.2 |\n|---|---|\n| スナップショット | ○ |";
+    let evaluation = mechanical_interpret(&answer, &rules, segment, &HashSet::new());
+    assert!(evaluation.issues.is_empty());
+    assert_eq!(evaluation.output.associations.len(), 1);
+    assert_eq!(
+        evaluation.output.associations[0].object.as_deref(),
+        Some("○")
+    );
+    assert_eq!(evaluation.removed.len(), 1);
+    assert_eq!(evaluation.removed[0].path, "associations[1]");
+}
+
 fn foreign_rules() -> ItemRules {
     ItemRules {
         paragraph_count: 1,
@@ -4075,6 +4103,27 @@ fn split_labeled_piece_halves_blocks_with_their_labels_repeated() {
     // A piece already under the cap does not split at all — the
     // ladder reads that as "minimum unit".
     assert_eq!(split_labeled_piece("[0] tiny", 256).len(), 1);
+}
+
+#[test]
+fn split_labeled_piece_repeats_a_tables_header_on_every_piece() {
+    // ADR 0060 §2.6: the ladder's split rung keeps a table's header on
+    // each piece it cuts, as labeled_segment does at build time.
+    let piece = "[3] | k | v |\n| a | 1 |\n| b | 2 |\n| c | 3 |";
+    assert_eq!(
+        split_labeled_piece(piece, 30),
+        vec![
+            "[3] | k | v |\n| a | 1 |",
+            "[3] | k | v |\n| b | 2 |",
+            "[3] | k | v |\n| c | 3 |",
+        ]
+    );
+}
+
+#[test]
+fn the_prompt_version_is_the_table_header_revision() {
+    // #1114 (ADR 0060 §2.6): a table cut into pieces repeats its header.
+    assert_eq!(PROMPT_VERSION, 9);
 }
 
 #[test]
