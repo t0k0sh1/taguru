@@ -99,7 +99,9 @@ Entries that change an on-disk format or a response shape say so.
   gives no core title, so the first heading or slide title is used; and a
   mislabeled DOCX styles part gives no style names, so only a paragraph's
   own outline level makes it a heading. One of these parts with no content
-  type at all is `corrupt`, as in Python.
+  type at all is `corrupt`, as in Python, and so is a mislabeled one that
+  is not well-formed XML when its type is one that python-docx or
+  python-pptx parses as XML.
 - **The TypeScript PPTX connector finds the presentation through the
   package's relationships** (#1128). It read `ppt/presentation.xml` and
   `docProps/core.xml`, the paths PowerPoint uses, so a PPTX another tool

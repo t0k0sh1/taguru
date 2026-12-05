@@ -207,12 +207,27 @@ const PACKAGE_RELS = "_rels/.rels";
 const WORD_DOCUMENT_CONTENT_TYPE =
   "application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml";
 // python-docx picks each part's class by its exact content type (issue
-// #1140); a part of any other type loads as a plain `Part`, which has no
-// styles or core properties to give.
+// #1140); a part of any other type has no styles or core properties to
+// give.
 const STYLES_CONTENT_TYPE =
   "application/vnd.openxmlformats-officedocument.wordprocessingml.styles+xml";
 const CORE_PROPERTIES_CONTENT_TYPE =
   "application/vnd.openxmlformats-package.core-properties+xml";
+// The content types python-docx loads as XML parts (its `PartFactory`
+// map, every class an `XmlPart`). It parses such a part when it opens the
+// package, so one that is not well-formed is corrupt whichever of these
+// types it carries; a part of any other type loads as a plain `Part`,
+// never parsed.
+const XML_PART_CONTENT_TYPES: ReadonlySet<string> = new Set([
+  CORE_PROPERTIES_CONTENT_TYPE,
+  "application/vnd.openxmlformats-officedocument.wordprocessingml.comments+xml",
+  WORD_DOCUMENT_CONTENT_TYPE,
+  "application/vnd.openxmlformats-officedocument.wordprocessingml.footer+xml",
+  "application/vnd.openxmlformats-officedocument.wordprocessingml.header+xml",
+  "application/vnd.openxmlformats-officedocument.wordprocessingml.numbering+xml",
+  "application/vnd.openxmlformats-officedocument.wordprocessingml.settings+xml",
+  STYLES_CONTENT_TYPE,
+]);
 
 // -- content types ([Content_Types].xml) ------------------------------------
 
@@ -679,10 +694,31 @@ function parseStyleNames(
   return map;
 }
 
+/** Whether `partName`, related to the reader as the part of `wantedType`,
+ * is of that type. If it is of another type python-docx loads as XML, its
+ * XML is still checked, as python-docx parses it on opening the package:
+ * a part that is not well-formed is corrupt either way (issue #1140). */
+function isPartOfType(
+  deps: OoxmlDeps,
+  bytes: Uint8Array,
+  partName: string,
+  contentTypeOf: ContentTypeOf,
+  wantedType: string,
+): boolean {
+  const contentType = contentTypeOf(partName);
+  if (contentType === wantedType) {
+    return true;
+  }
+  if (XML_PART_CONTENT_TYPES.has(contentType)) {
+    parseXmlPart(deps, decodeUtf8(bytes), partName);
+  }
+  return false;
+}
+
 /** The title in the core-properties part the package relates to, or
- * `null`. A part of another content type loads in python-docx as a plain
- * `Part` with no core properties, and the Python twin degrades that to
- * "no title" (issue #1140). */
+ * `null`. A part of another content type has no core properties for
+ * python-docx to give, and the Python twin degrades that to "no title"
+ * (issue #1140). */
 function readCoreTitle(
   deps: OoxmlDeps,
   entries: Record<string, Uint8Array>,
@@ -696,7 +732,10 @@ function readCoreTitle(
     CORE_PROPERTIES_RELATIONSHIP,
   );
   const coreXmlBytes = partName !== null ? entries[partName] : undefined;
-  if (!coreXmlBytes || contentTypeOf(partName!) !== CORE_PROPERTIES_CONTENT_TYPE) {
+  if (
+    !coreXmlBytes ||
+    !isPartOfType(deps, coreXmlBytes, partName!, contentTypeOf, CORE_PROPERTIES_CONTENT_TYPE)
+  ) {
     return null;
   }
   const root = parseXmlPart(deps, decodeUtf8(coreXmlBytes), partName!);
@@ -1085,12 +1124,12 @@ export class DocxConnector implements Connector {
         STYLES_RELATIONSHIP,
       );
       const stylesXmlBytes = stylesPart !== null ? entries[stylesPart] : undefined;
-      // A styles part of another content type loads in python-docx as a
-      // plain `Part` with no styles, so no paragraph gets a style name and
-      // only a paragraph's own outline level can make it a heading (issue
-      // #1140).
+      // A styles part of another content type has no styles for
+      // python-docx to give, so no paragraph gets a style name and only a
+      // paragraph's own outline level can make it a heading (issue #1140).
       const styleNames =
-        stylesXmlBytes && contentTypeOf(stylesPart!) === STYLES_CONTENT_TYPE
+        stylesXmlBytes &&
+        isPartOfType(deps, stylesXmlBytes, stylesPart!, contentTypeOf, STYLES_CONTENT_TYPE)
           ? parseStyleNames(deps, decodeUtf8(stylesXmlBytes), stylesPart!)
           : new Map<string, string>();
 

@@ -644,13 +644,22 @@ describe("a part other than the document of another content type (issue #1140)",
   // part, with no styles or core properties to give. The Python twin pins
   // the same cases.
   // Retypes one part's Override, as a tool that mislabels it would.
-  function retype(raw: Uint8Array, partName: string): Uint8Array {
+  // `newType` defaults to one no part class claims; `broken` also makes
+  // the part itself not well-formed.
+  function retype(
+    raw: Uint8Array,
+    partName: string,
+    { newType = "application/xml", broken = false }: { newType?: string; broken?: boolean } = {},
+  ): Uint8Array {
     const entries = unzipSync(raw);
     const types = new TextDecoder().decode(entries["[Content_Types].xml"]);
     const name = partName.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
     const pattern = new RegExp(`(<Override\\s+PartName="${name}"\\s+ContentType=)\\s*"[^"]*"`);
     expect(types).toMatch(pattern);
-    entries["[Content_Types].xml"] = strToU8(types.replace(pattern, '$1"application/xml"'));
+    entries["[Content_Types].xml"] = strToU8(types.replace(pattern, `$1"${newType}"`));
+    if (broken) {
+      entries[partName.slice(1)] = strToU8("<");
+    }
     return zipSync(entries);
   }
   const deck = (): Uint8Array =>
@@ -673,6 +682,20 @@ describe("a part other than the document of another content type (issue #1140)",
 
     expect(document.metadata.title).toBe("H");
     expect(document.sections.map((s) => s.section)).toEqual(["H", "H > O"]);
+  });
+
+  // python-docx parses a part of any type it registers as XML, so a
+  // broken one is corrupt even under the wrong one of those types, and
+  // read past under a type it does not register.
+  test.each<[string, string, string[]]>([
+    ["core properties'", "application/vnd.openxmlformats-package.core-properties+xml", ["corrupt"]],
+    ["an unregistered", "application/xml", []],
+  ])("a broken styles part under %s type", async (_label, newType, codes) => {
+    const document = await new DocxConnector().read(
+      await write("a.docx", retype(deck(), "/word/styles.xml", { newType, broken: true })),
+    );
+
+    expect(document.diagnostics.map((d) => d.code)).toEqual(codes);
   });
 
   test("a styles part with no content type at all is corrupt", async () => {

@@ -905,15 +905,22 @@ def test_a_presentation_part_of_a_presentation_content_type_reads(
     assert document.diagnostics == ()
 
 
-def _retype(raw: bytes, part_name: str) -> bytes:
-    """``raw`` with one part's Override retyped to ``application/xml``, as a
-    tool that mislabels it would (issue #1140)."""
+def _retype(
+    raw: bytes, part_name: str, *, new_type: str = "application/xml", broken: bool = False
+) -> bytes:
+    """``raw`` with one part's Override retyped, as a tool that mislabels it
+    would (issue #1140): by default to a type no part class claims.
+    ``broken`` also makes the part itself not well-formed."""
     with zipfile.ZipFile(io.BytesIO(raw)) as archive:
         entries = {part: archive.read(part) for part in archive.namelist()}
     pattern = r'(<Override\s+PartName="' + re.escape(part_name) + r'"\s+ContentType=)\s*"[^"]*"'
-    types, count = re.subn(pattern, r'\1"application/xml"', entries["[Content_Types].xml"].decode())
+    types, count = re.subn(
+        pattern, r'\1"' + new_type + '"', entries["[Content_Types].xml"].decode()
+    )
     assert count == 1
     entries["[Content_Types].xml"] = types.encode()
+    if broken:
+        entries[part_name.lstrip("/")] = b"<"
     buf = io.BytesIO()
     with zipfile.ZipFile(buf, "w") as archive:
         for part, data in entries.items():
@@ -943,6 +950,30 @@ def test_a_slide_part_of_another_type_makes_the_deck_corrupt(
     assert [
         d.code for d in PptxConnector().read(str(_write(tmp_path, "a.pptx", raw))).diagnostics
     ] == ["corrupt"]
+
+
+_SLIDE_TYPE = "application/vnd.openxmlformats-officedocument.presentationml.slide+xml"
+
+
+@pytest.mark.parametrize(
+    ("part_name", "new_type", "codes"),
+    [
+        ("/ppt/notesSlides/notesSlide1.xml", _SLIDE_TYPE, ["corrupt"]),
+        ("/docProps/core.xml", _SLIDE_TYPE, ["corrupt"]),
+        ("/ppt/notesSlides/notesSlide1.xml", "application/xml", []),
+        ("/docProps/core.xml", "application/xml", []),
+    ],
+)
+def test_a_broken_part_is_corrupt_only_under_a_registered_type(
+    tmp_path: Path, part_name: str, new_type: str, codes: list[str]
+) -> None:
+    # python-pptx parses a part of any type it registers as XML, so a broken
+    # one is corrupt even under the wrong one of those types, and read past
+    # under a type it does not register. The TypeScript twin pins the same.
+    raw = _retype(_part_type_deck(), part_name, new_type=new_type, broken=True)
+    document = PptxConnector().read(str(_write(tmp_path, "a.pptx", raw)))
+
+    assert [d.code for d in document.diagnostics] == codes
 
 
 def test_a_notes_part_of_another_type_gives_no_notes(tmp_path: Path) -> None:

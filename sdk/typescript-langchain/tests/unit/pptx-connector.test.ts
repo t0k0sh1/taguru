@@ -899,13 +899,22 @@ describe("a part other than the presentation of another content type (issue #114
   // part, with no slide, notes or core properties to give. The Python twin
   // pins the same cases.
   // Retypes one part's Override, as a tool that mislabels it would.
-  function retype(raw: Uint8Array, partName: string): Uint8Array {
+  // `newType` defaults to one no part class claims; `broken` also makes
+  // the part itself not well-formed.
+  function retype(
+    raw: Uint8Array,
+    partName: string,
+    { newType = "application/xml", broken = false }: { newType?: string; broken?: boolean } = {},
+  ): Uint8Array {
     const entries = unzipSync(raw);
     const types = new TextDecoder().decode(entries["[Content_Types].xml"]);
     const name = partName.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
     const pattern = new RegExp(`(<Override\\s+PartName="${name}"\\s+ContentType=)\\s*"[^"]*"`);
     expect(types).toMatch(pattern);
-    entries["[Content_Types].xml"] = strToU8(types.replace(pattern, '$1"application/xml"'));
+    entries["[Content_Types].xml"] = strToU8(types.replace(pattern, `$1"${newType}"`));
+    if (broken) {
+      entries[partName.slice(1)] = strToU8("<");
+    }
     return zipSync(entries);
   }
   function deck(): Uint8Array {
@@ -929,6 +938,20 @@ describe("a part other than the presentation of another content type (issue #114
       expect(document.diagnostics.map((d) => d.code)).toEqual(["corrupt"]);
     },
   );
+
+  // python-pptx parses a part of any type it registers as XML, so a
+  // broken one is corrupt even under the wrong one of those types, and
+  // read past under a type it does not register.
+  test.each<[string, string, string, string[]]>([
+    ["notes part", "/ppt/notesSlides/notesSlide1.xml", "application/vnd.openxmlformats-officedocument.presentationml.slide+xml", ["corrupt"]],
+    ["core-properties part", "/docProps/core.xml", "application/vnd.openxmlformats-officedocument.presentationml.slide+xml", ["corrupt"]],
+    ["notes part", "/ppt/notesSlides/notesSlide1.xml", "application/xml", []],
+    ["core-properties part", "/docProps/core.xml", "application/xml", []],
+  ])("a broken %s (%s) under type %s", async (_label, partName, newType, codes) => {
+    const document = await read(retype(deck(), partName, { newType, broken: true }));
+
+    expect(document.diagnostics.map((d) => d.code)).toEqual(codes);
+  });
 
   test("a notes part gives no notes", async () => {
     const document = await read(retype(deck(), "/ppt/notesSlides/notesSlide1.xml"));

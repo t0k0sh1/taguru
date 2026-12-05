@@ -421,14 +421,31 @@ const PRESENTATION_CONTENT_TYPES: ReadonlySet<string> = new Set([
   "application/vnd.ms-powerpoint.presentation.macroEnabled.main+xml",
 ]);
 // python-pptx picks each part's class by its exact content type (issue
-// #1140); a part of any other type loads as a plain `Part`, which has no
-// slide, notes or core properties to give.
+// #1140); a part of any other type has no slide, notes or core properties
+// to give.
 const SLIDE_CONTENT_TYPE =
   "application/vnd.openxmlformats-officedocument.presentationml.slide+xml";
 const NOTES_SLIDE_CONTENT_TYPE =
   "application/vnd.openxmlformats-officedocument.presentationml.notesSlide+xml";
 const CORE_PROPERTIES_CONTENT_TYPE =
   "application/vnd.openxmlformats-package.core-properties+xml";
+// The content types python-pptx loads as XML parts (the `XmlPart` classes
+// in its `PartFactory` map; images and media are loaded as bytes). It
+// parses such a part when it opens the package, so one that is not
+// well-formed is corrupt whichever of these types it carries; a part of
+// an unlisted type loads as a plain `Part`, never parsed.
+const XML_PART_CONTENT_TYPES: ReadonlySet<string> = new Set([
+  ...PRESENTATION_CONTENT_TYPES,
+  "application/vnd.openxmlformats-officedocument.presentationml.template.main+xml",
+  "application/vnd.openxmlformats-officedocument.presentationml.slideshow.main+xml",
+  CORE_PROPERTIES_CONTENT_TYPE,
+  "application/vnd.openxmlformats-officedocument.presentationml.notesMaster+xml",
+  NOTES_SLIDE_CONTENT_TYPE,
+  SLIDE_CONTENT_TYPE,
+  "application/vnd.openxmlformats-officedocument.presentationml.slideLayout+xml",
+  "application/vnd.openxmlformats-officedocument.presentationml.slideMaster+xml",
+  "application/vnd.openxmlformats-officedocument.drawingml.chart+xml",
+]);
 
 // -- content types ([Content_Types].xml) ------------------------------------
 
@@ -576,13 +593,34 @@ function paragraphText(paragraph: XmlNode): string {
   return text;
 }
 
+/** Whether `partName`, related to the reader as the part of `wantedType`,
+ * is of that type. If it is of another type python-pptx loads as XML, its
+ * XML is still checked, as python-pptx parses it on opening the package:
+ * a part that is not well-formed is corrupt either way (issue #1140). */
+function isPartOfType(
+  deps: OoxmlDeps,
+  bytes: Uint8Array,
+  partName: string,
+  contentTypeOf: ContentTypeOf,
+  wantedType: string,
+): boolean {
+  const contentType = contentTypeOf(partName);
+  if (contentType === wantedType) {
+    return true;
+  }
+  if (XML_PART_CONTENT_TYPES.has(contentType)) {
+    parseXmlPart(deps, decodeUtf8(bytes), partName);
+  }
+  return false;
+}
+
 /** The title in the core-properties part the package relates to, or
  * `null` when there is no such part, more than one, an external one, or
  * one whose content type is not core properties'. In the last three cases
- * python-pptx raises (it loads a part of another type as a plain `Part`),
- * and the Python twin degrades that error to "no title" too. With none,
- * python-pptx makes a default part titled "PowerPoint Presentation" and
- * the Python twin returns that title; this port does not copy it. */
+ * python-pptx raises (a part of another type has no core properties to
+ * give), and the Python twin degrades that error to "no title" too. With
+ * none, python-pptx makes a default part titled "PowerPoint Presentation"
+ * and the Python twin returns that title; this port does not copy it. */
 function readCoreTitle(
   deps: OoxmlDeps,
   entries: Record<string, Uint8Array>,
@@ -591,7 +629,10 @@ function readCoreTitle(
   const targets = packageRelatedParts(deps, entries, CORE_PROPERTIES_RELATIONSHIP);
   const partName = targets.length === 1 ? targets[0]! : null; // null: external
   const coreXmlBytes = partName !== null ? entries[partName] : undefined;
-  if (!coreXmlBytes || contentTypeOf(partName!) !== CORE_PROPERTIES_CONTENT_TYPE) {
+  if (
+    !coreXmlBytes ||
+    !isPartOfType(deps, coreXmlBytes, partName!, contentTypeOf, CORE_PROPERTIES_CONTENT_TYPE)
+  ) {
     return null;
   }
   const root = parseXmlPart(deps, decodeUtf8(coreXmlBytes), partName!);
@@ -1044,11 +1085,10 @@ function buildSlide(
   if (!notesBytes) {
     return; // a dangling relationship degrades to "no notes"
   }
-  // A notes part of another content type loads in python-pptx as a plain
-  // `Part` with no notes to give, so the slide reads as having none (issue
-  // #1140). One with no content type at all is corrupt, as python-pptx
-  // refuses to load it.
-  if (contentTypeOf(notesTarget) !== NOTES_SLIDE_CONTENT_TYPE) {
+  // A notes part of another content type has no notes for python-pptx to
+  // give, so the slide reads as having none (issue #1140). One with no
+  // content type at all is corrupt, as python-pptx refuses to load it.
+  if (!isPartOfType(deps, notesBytes, notesTarget, contentTypeOf, NOTES_SLIDE_CONTENT_TYPE)) {
     return;
   }
   if (!options.extractSpeakerNotes) {
