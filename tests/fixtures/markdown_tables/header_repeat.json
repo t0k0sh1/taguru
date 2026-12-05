@@ -1,0 +1,68 @@
+[
+  {
+    "name": "a_markdown_table_repeats_its_header_and_delimiter",
+    "text": "| h1 | h2 |\n|---|---|\n| a1 | b1 |\n| a2 | b2 |\n| a3 | b3 |",
+    "cap": 60,
+    "labeled": "[0] | h1 | h2 |\n|---|---|\n| a1 | b1 |\n| a2 | b2 |\n\n[0] | h1 | h2 |\n|---|---|\n| a3 | b3 |"
+  },
+  {
+    "name": "a_connector_table_repeats_its_first_row",
+    "text": "| k | v |\n| a | 1 |\n| b | 2 |\n| c | 3 |",
+    "cap": 40,
+    "labeled": "[0] | k | v |\n| a | 1 |\n| b | 2 |\n\n[0] | k | v |\n| c | 3 |"
+  },
+  {
+    "name": "prose_repeats_nothing",
+    "text": "line one is here\nline two is here",
+    "cap": 30,
+    "labeled": "[0] line one is here\n\n[0] line two is here"
+  },
+  {
+    "name": "a_header_taking_half_the_room_is_not_repeated",
+    "text": "| long header col |\n| - |\n| a |\n| b |",
+    "cap": 30,
+    "labeled": "[0] | long header col |\n| - |\n\n[0] | a |\n| b |"
+  },
+  {
+    "name": "a_pipe_closed_first_line_is_repeated_whatever_follows",
+    "text": "| k |\n| a |\nplain line here\n| b |",
+    "cap": 20,
+    "labeled": "[0] | k |\n| a |\n\n[0] | k |\nplain line\n\n[0] | k |\n here\n\n[0] | k |\n| b |"
+  },
+  {
+    "name": "a_multibyte_table_after_prose",
+    "text": "前文\n\n| 機能 | 対応 |\n|---|---|\n| 甲 | ○ |\n| 乙 | × |\n| 丙 | △ |",
+    "cap": 70,
+    "labeled": "[0] 前文\n\n[1] | 機能 | 対応 |\n|---|---|\n| 甲 | ○ |\n| 乙 | × |\n\n[1] | 機能 | 対応 |\n|---|---|\n| 丙 | △ |"
+  },
+  {
+    "name": "a_table_that_fits_is_not_touched",
+    "text": "| k | v |\n| a | 1 |",
+    "cap": 40,
+    "labeled": "[0] | k | v |\n| a | 1 |"
+  },
+  {
+    "name": "a_header_taking_exactly_half_the_room_is_not_repeated",
+    "text": "| k | v |\n| a | 1 |\n| b | 2 |",
+    "cap": 24,
+    "labeled": "[0] | k | v |\n| a | 1 |\n\n[0] | b | 2 |"
+  },
+  {
+    "name": "a_row_cut_short_keeps_the_header",
+    "text": "| k |\n| a |\n| b\n| c |",
+    "cap": 20,
+    "labeled": "[0] | k |\n| a |\n| b\n\n[0] | k |\n| c |"
+  },
+  {
+    "name": "a_first_line_not_closed_by_a_pipe_repeats_nothing",
+    "text": "| k\n| a |\n| b |",
+    "cap": 16,
+    "labeled": "[0] | k\n| a |\n\n[0] | b |"
+  },
+  {
+    "name": "a_first_line_not_opened_by_a_pipe_repeats_nothing",
+    "text": "k |\n| a |\n| b |",
+    "cap": 16,
+    "labeled": "[0] k |\n| a |\n\n[0] | b |"
+  }
+]

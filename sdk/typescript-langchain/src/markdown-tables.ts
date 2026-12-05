@@ -64,6 +64,32 @@ export function tableParagraphs(text: string): number[] {
     .filter((paragraph): paragraph is number => paragraph !== undefined);
 }
 
+/**
+ * The lines a paragraph repeats at the head of every later piece when it is
+ * cut (ADR 0060 §2.6), terminators included: its header and delimiter lines
+ * when it opens with a Markdown table, its first line when that line starts
+ * and ends with `|` (the rows the DOCX, PPTX and HTML connectors write, with
+ * no delimiter line), and `null` for any other paragraph. Only the first line
+ * is read for the second shape, so a row cut mid-line or a cell holding a line
+ * break keeps the header.
+ */
+export function tableHeader(paragraph: string): string | null {
+  const lines = splitLines(paragraph);
+  const first = lines[0];
+  if (first === undefined) {
+    return null;
+  }
+  const firstLength = first.content.length + first.terminator.length;
+  const second = lines[1];
+  if (second !== undefined && startsTable(first.content, second.content)) {
+    return paragraph.slice(0, firstLength + second.content.length + second.terminator.length);
+  }
+  if (first.content.startsWith("|") && first.content.endsWith("|")) {
+    return paragraph.slice(0, firstLength);
+  }
+  return null;
+}
+
 /** Each line's content and terminator, read the way `splitParagraphs` reads
  * lines: the `\n`, and a `\r` before it, are the terminator (a last line
  * with no `\n` sheds a final `\r` too). */

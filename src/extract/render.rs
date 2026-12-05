@@ -2,6 +2,7 @@
 //! chunking helpers `render_batch`'s callers share.
 
 use super::*;
+use std::borrow::Cow;
 
 /// What the passage line and the lines tied to it carry: the segment's
 /// text, the runbook's source metadata (ADR 0017), and the paragraphs
@@ -137,8 +138,9 @@ pub(super) fn chunk_preferring(
 /// ladder's split rung. [`chunk`] alone would carry an oversized
 /// block's continuation to the model unlabeled — exactly what
 /// [`labeled_segment`] exists to prevent — so oversized blocks are
-/// pre-split here with their `[N] ` label repeated on every piece:
-/// the same discipline, at a smaller cap.
+/// pre-split here with their `[N] ` label — and a table's header (ADR
+/// 0060 §2.6) — repeated on every piece: the same discipline, at a
+/// smaller cap.
 pub(super) fn split_labeled_piece(piece: &str, cap: usize) -> Vec<String> {
     let mut blocks = Vec::new();
     for block in piece.split("\n\n") {
@@ -153,11 +155,34 @@ pub(super) fn split_labeled_piece(piece: &str, cap: usize) -> Vec<String> {
             .unwrap_or(0);
         let (label, content) = block.split_at(label_length);
         let piece_cap = cap.saturating_sub(label.len()).max(1);
-        for sub in split_oversized(content, piece_cap) {
+        for sub in split_oversized_with_header(content, piece_cap) {
             blocks.push(format!("{label}{}", sub.trim_end_matches('\n')));
         }
     }
     chunk(&blocks.join("\n\n"), cap)
+}
+
+/// [`split_oversized`] for a paragraph that may be a table: when
+/// [`super::tables::table_header`] names its header and the header takes
+/// less than half of `cap`, the paragraph's body is cut at `cap` less the
+/// header, and every piece — the first included — opens with the header
+/// (ADR 0060 §2.6), so a row cut off from the top of its table still
+/// reads under its column names. Any other paragraph is cut exactly as
+/// [`split_oversized`] cuts it. Prompt input only.
+pub(super) fn split_oversized_with_header(paragraph: &str, cap: usize) -> Vec<Cow<'_, str>> {
+    // A paragraph that fits needs no check of its own: its body fits
+    // the room the header leaves, so it comes back as one piece, itself.
+    let header = super::tables::table_header(paragraph).filter(|header| header.len() * 2 < cap);
+    match header {
+        Some(header) => split_oversized(&paragraph[header.len()..], cap - header.len())
+            .into_iter()
+            .map(|piece| Cow::Owned(format!("{header}{piece}")))
+            .collect(),
+        None => split_oversized(paragraph, cap)
+            .into_iter()
+            .map(Cow::Borrowed)
+            .collect(),
+    }
 }
 
 pub(super) fn split_oversized(paragraph: &str, cap: usize) -> Vec<&str> {

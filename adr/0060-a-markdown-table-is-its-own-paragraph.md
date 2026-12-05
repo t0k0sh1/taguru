@@ -42,8 +42,7 @@ table point at a different paragraph, with no version stamp to detect it.
 a table is missing when they read a `.md` file, so a table becomes its own
 paragraph in newly ingested text and carries a `table` locator. When a
 table paragraph is cut into chunk pieces, every later piece repeats its
-header. The prompt asks for cell values in the document's own words or
-symbols. Passage-search hits return the paragraph's section and locator.**
+header. Passage-search hits return the paragraph's section and locator.**
 
 1. **Where blank lines are inserted.** `taguru extract`'s
    `read_segment` (which `taguru benchmark` shares) and the SDK's
@@ -97,15 +96,22 @@ symbols. Passage-search hits return the paragraph's section and locator.**
    nothing to locate into.
 6. **The header repeated in later pieces.** This changes prompt input
    only; the stored passage is never cut. When a paragraph larger than one
-   piece is cut at line breaks (`labeled_segment` and
-   `split_labeled_piece` in `taguru extract`, `_split_oversized` and
-   `splitOversized` in the SDKs), each piece after the first starts with
-   the paragraph's header, after the `[N] ` label:
+   piece is cut at line breaks — or inside a line longer than the room,
+   as any oversized paragraph is (`labeled_segment` and
+   `split_labeled_piece` in `taguru extract`, `labeled_document` /
+   `labeledDocument` in the SDKs) — each piece after the first starts
+   with the paragraph's header, after the `[N] ` label. The header is
+   read from the paragraph's own shape, never from the fence or file
+   type item 2 looks at, so a table-shaped paragraph inside a fenced code
+   block repeats its header too:
    1. A paragraph whose first two lines are a header and a delimiter
       (item 2.2) repeats those two lines.
-   2. Otherwise, a paragraph whose every line starts and ends with `|`
+   2. Otherwise, a paragraph whose first line starts and ends with `|`
       (the rows `DocxConnector`, `PptxConnector` and `HtmlConnector`
-      write, which have no delimiter line) repeats its first line.
+      write, which have no delimiter line) repeats that line. Only the
+      first line is read, so a piece whose last row was cut mid-line,
+      or a row whose cell holds a line break, still names its header
+      when the ladder cuts it again.
    3. Any other paragraph repeats nothing.
    4. Each piece's room is reduced by the header's length, so a piece
       with its label and header still fits the chunk. If the header takes
@@ -113,13 +119,17 @@ symbols. Passage-search hits return the paragraph's section and locator.**
       progress and stays as it is today.
    5. The extraction prompt revision (`PROMPT_VERSION`) goes from 8 to 9,
       in all three producers at once.
-7. **Symbol cells.** The prompt's discipline gains one rule: a table
-   cell's value is written as the document writes it, symbols included
-   (`○`, `×`, `△`); a legend the document gives explains a symbol, it does
-   not replace it. The occurrence check needs no change: a name found
-   verbatim in the segment passes, whatever its length (ADR 0013). The
-   effect is measured by extracting the trial documents again, before and
-   after, more than once and with more than one model.
+7. **Symbol cells.** No prompt rule is added for now. A rule asking for
+   a cell's value as the document writes it (`○`, `×`, `△`) was measured
+   on the trial's support matrix (15 cells, two models; each setting gave
+   the same output on every run). Without the rule, one model got 0 cells
+   right and the other 11. With the rule, the first rose to 9 and the
+   second fell to 1: it kept the symbol but dropped the column (the
+   version) the cell belongs to. A second wording, asking for both the
+   row and the column, did not bring the second model back. The rule is
+   reworked in #1147. The occurrence check needs no change either way: a
+   name found verbatim in the segment passes, whatever its length (ADR
+   0013).
 8. **Search hits.** A passage-search hit (`PassageHit`) gains `section`
    and `locator`, resolved for the hit's paragraph exactly as
    `attributions[]` resolves them. Each is left out when the paragraph has
@@ -158,7 +168,7 @@ Three pull requests, in this order:
 
 1. Items 1–5: blank lines and the `table` locator, in `taguru extract` and
    both `TextFileConnector`s.
-2. Items 6–7: the repeated header and the prompt rule, in all three
-   producers, then the measurement.
+2. Items 6–7: the repeated header in all three producers, and the
+   measurement that kept the prompt rule out.
 3. Item 8: the wire change to `PassageHit`, its SDK types and fixtures,
    and the retrievers.

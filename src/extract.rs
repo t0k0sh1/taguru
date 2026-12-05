@@ -212,7 +212,7 @@ use prompt::{
 use render::chunk;
 use render::{
     PassageLine, chunk_preferring, floor_char_boundary, render_batch, split_labeled_piece,
-    split_oversized,
+    split_oversized_with_header,
 };
 #[cfg(test)]
 use replay::parse_settings_record;
@@ -554,7 +554,11 @@ Contract and discipline: docs/extract.html.
 /// block on sees different wording, but the version is one number for
 /// every mode, so an answer cached under 7 is not silently reused.
 ///
-pub(crate) const PROMPT_VERSION: u32 = 8;
+/// 9 (#1114, ADR 0060 §2.6): a table paragraph cut into pieces repeats
+/// its header at the top of each — what the model reads changed, so an
+/// answer cached under 8 is not reused.
+///
+pub(crate) const PROMPT_VERSION: u32 = 9;
 
 /// #851: extract variables renamed so `context` names only the Taguru
 /// `context`, as `(retired, current)` — refused at startup if set.

@@ -41,6 +41,17 @@ Entries that change an on-disk format or a response shape say so.
 
 ### Changed
 
+- **Breaking (re-extraction) — a table cut into chunk pieces keeps its
+  header** (#1114, ADR 0060). When a table paragraph is larger than one
+  chunk, every piece of it now opens with the table's header (the header
+  and delimiter lines of a Markdown table; the first line of a paragraph
+  whose first line starts and ends with `|`, as connector-written tables
+  do), in `taguru extract` (including the ladder's split rung) and both
+  LangChain SDKs. Before, only the first piece carried the column names.
+  A header taking half a piece's room or more is not repeated, and those
+  pieces carry no header.
+  `PROMPT_VERSION` 8 → 9, so every already-extracted segment
+  re-extracts on its next run.
 - **Table rows are closed by a pipe at both ends** (#1117, ADR 0059). The
   DOCX, PPTX and HTML connectors (Python and TypeScript) now write a
   table row as `| a | b |` instead of `a | b`. Before, a table whose first

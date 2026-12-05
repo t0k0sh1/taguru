@@ -23,6 +23,7 @@
 import type { LocatorSpec, SchemaDocument, SectionSpec, TypeDef } from "taguru";
 
 import { JIS_X0208_IDEOGRAPHS } from "./jis-x0208.js";
+import { tableHeader } from "./markdown-tables.js";
 import { ALPHABETIC_RANGES, ALPHANUMERIC_RANGES, LOWERCASE } from "./unicode-tables.js";
 
 // Kept equal to src/extract.rs's PROMPT_VERSION. 3 (ADR 0009 §11.1):
@@ -36,11 +37,12 @@ import { ALPHABETIC_RANGES, ALPHANUMERIC_RANGES, LOWERCASE } from "./unicode-tab
 // now "chunk K of N". 8 (#851): extract.rs's chunk-briefing block
 // (formerly "Chunk context") opens with "Chunk briefing (" — this port has
 // no such block, so its own wording is unchanged; the number tracks
-// extract.rs. A schema DOCUMENT's own content changing without a
+// extract.rs. 9 (#1114, ADR 0060): a table cut into pieces repeats its
+// header on each (labeledDocument). A schema DOCUMENT's own content changing without a
 // prompt revision is instead covered by the checkpoint's schema digest
 // (checkpoints.ts) — the same division fact_budget (a computation input)
 // and PROMPT_VERSION (the prompt's wording) already draw.
-export const PROMPT_VERSION = 8;
+export const PROMPT_VERSION = 9;
 // The file-format revision every record this module writes is stamped
 // with (taguru ADR 0042; src/format.rs FORMAT_VERSION): a date, in the
 // record's `version` column beside its `type`.
@@ -255,7 +257,8 @@ export function splitParagraphs(text: string): string[] {
  * is pre-split into pieces that EACH repeat the number — otherwise the byte
  * split in `chunk()` would carry a paragraph's continuation to the model as
  * unlabeled text, and any `paragraph` reference the model drew from it would
- * be a guess.
+ * be a guess. A table's later pieces repeat its header too (taguru ADR 0060
+ * §2.6).
  */
 export function labeledDocument(text: string, cap: number): string {
   const blocks: string[] = [];
@@ -266,8 +269,8 @@ export function labeledDocument(text: string, cap: number): string {
     // oversize split with nothing left to cut (and so no piece to strip
     // the label from).
     const pieceCap = Math.max(cap - byteLen(label), 1);
-    for (const piece of splitOversized(paragraph, pieceCap)) {
-      // splitOversized cuts just after a newline, so an interior piece ends
+    for (const piece of splitOversizedWithHeader(paragraph, pieceCap)) {
+      // Pieces are cut just after a newline, so an interior piece ends
       // in one; trim it, or joining blocks with "\n\n" would blur the
       // paragraph boundary into a triple break.
       blocks.push(`${label}${piece.replace(/\n+$/, "")}`);
@@ -298,6 +301,24 @@ export function chunk(text: string, cap: number): string[] {
   }
   chunks.push(current);
   return chunks.filter((entry) => entry.trim() !== "");
+}
+
+/**
+ * `splitOversized` for a paragraph that may be a table (mirrors render.rs
+ * split_oversized_with_header, ADR 0060 §2.6): when its header takes less
+ * than half of `cap`, the body is cut at
+ * `cap` less the header and every piece opens with the header. Any other
+ * paragraph is cut exactly as `splitOversized` cuts it.
+ */
+function splitOversizedWithHeader(paragraph: string, cap: number): string[] {
+  const header = tableHeader(paragraph);
+  // A paragraph that fits needs no check of its own: its body fits the room
+  // the header leaves, so it comes back as one piece, itself.
+  if (header === null || 2 * byteLen(header) >= cap) {
+    return splitOversized(paragraph, cap);
+  }
+  const body = paragraph.slice(header.length);
+  return splitOversized(body, cap - byteLen(header)).map((piece) => header + piece);
 }
 
 function splitOversized(paragraph: string, cap: number): string[] {
