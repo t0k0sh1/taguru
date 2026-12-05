@@ -404,3 +404,38 @@ def with_rewritten_prefixes(raw: bytes) -> bytes:
             rewritten = part != "[Content_Types].xml" and part.endswith((".xml", ".rels"))
             archive.writestr(part, rewrite_prefixes(data) if rewritten else data)
     return buf.getvalue()
+
+
+def with_relocated_presentation(raw: bytes) -> bytes:
+    """``raw`` with its presentation and core-properties parts moved off
+    the paths PowerPoint uses, every reference to them moved too: the
+    package relationship to the presentation part made absolute
+    (``/deck/main.xml``), the presentation's own relationships reaching
+    back across folders (``../ppt/slides/slide1.xml``), the core
+    properties at ``meta/props.xml``. A package any tool may write (issue
+    #1128). Mirrors the TypeScript twin's ``withRelocatedPresentation``."""
+    with zipfile.ZipFile(io.BytesIO(raw)) as archive:
+        entries = {part: archive.read(part) for part in archive.namelist()}
+    moved: dict[str, bytes] = {}
+    for part, data in entries.items():
+        if part == "ppt/presentation.xml":
+            moved["deck/main.xml"] = data
+        elif part == "ppt/_rels/presentation.xml.rels":
+            moved["deck/_rels/main.xml.rels"] = re.sub(rb'Target="(?!/)', b'Target="../ppt/', data)
+        elif part == "docProps/core.xml":
+            moved["meta/props.xml"] = data
+        elif part == "_rels/.rels":
+            moved[part] = data.replace(
+                b'Target="ppt/presentation.xml"', b'Target="/deck/main.xml"'
+            ).replace(b'Target="docProps/core.xml"', b'Target="meta/props.xml"')
+        elif part == "[Content_Types].xml":
+            moved[part] = data.replace(b"/ppt/presentation.xml", b"/deck/main.xml").replace(
+                b"/docProps/core.xml", b"/meta/props.xml"
+            )
+        else:
+            moved[part] = data
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w") as archive:
+        for part, data in moved.items():
+            archive.writestr(part, data)
+    return buf.getvalue()

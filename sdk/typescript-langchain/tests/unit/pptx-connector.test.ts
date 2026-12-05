@@ -5,7 +5,7 @@ import { mkdtemp, open, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
-import { unzipSync, zipSync } from "fflate";
+import { strToU8, unzipSync, zipSync } from "fflate";
 import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
 
 import { MAX_PASSAGE_BYTES, splitParagraphs } from "../../src/extract.js";
@@ -31,6 +31,7 @@ import {
   saveBytes,
   setCoreTitle,
   withAlternateContentChart,
+  withRelocatedPresentation,
   withOleObject,
   withRewrittenPrefixes,
   withSmartart,
@@ -569,6 +570,95 @@ describe("parts written with other namespace prefixes (issue #1119)", () => {
     expect(document.locators).toEqual(usual.locators);
   });
 
+  test("parts off the usual paths are found through relationships (issue #1128)", async () => {
+    // python-pptx finds the presentation and core properties through the
+    // package's relationships, wherever they sit. The Python twin pins the
+    // same output.
+    const usual = await new PptxConnector().read(await write("usual.pptx", deck()));
+    const moved = await new PptxConnector().read(
+      await write("moved.pptx", withRelocatedPresentation(deck())),
+    );
+
+    expect(moved.text).toBe(usual.text);
+    expect(moved.text).toContain("body one");
+    expect(moved.metadata.title).toBe("Deck");
+    expect(usual.metadata.title).toBe("Deck");
+    expect(moved.sections).toEqual(usual.sections);
+    expect(moved.locators).toEqual(usual.locators);
+    expect(moved.diagnostics).toEqual([]);
+  });
+
+  test("a package with no presentation relationship is corrupt (issue #1128)", async () => {
+    // The presentation part at `ppt/presentation.xml` is not read unless
+    // the package relates to it. The Python twin has the same case.
+    const entries = unzipSync(pptxBytes({ bodies: ["Body."] }));
+    const rels = new TextDecoder().decode(entries["_rels/.rels"]);
+    const unrelated = rels.replace("relationships/officeDocument", "relationships/other");
+    expect(unrelated).not.toBe(rels);
+    entries["_rels/.rels"] = strToU8(unrelated);
+    const document = await new PptxConnector().read(await write("a.pptx", zipSync(entries)));
+
+    expect(document.diagnostics.map((d) => d.code)).toEqual(["corrupt"]);
+  });
+
+  test("a relationship to a missing part is skipped (issue #1128)", async () => {
+    // python-pptx skips an internal relationship whose target part is not
+    // in the package (a plugin "removes" one by pointing it at
+    // `/ppt/NULL`), so a second, voided officeDocument or core-properties
+    // relationship changes nothing. The Python twin has the same case.
+    const entries = unzipSync(deck());
+    const rels = new TextDecoder().decode(entries["_rels/.rels"]);
+    const voided = rels.replace(
+      "</Relationships>",
+      '<Relationship Id="rId90" Type="http://schemas.openxmlformats.org/officeDocument/' +
+        '2006/relationships/officeDocument" Target="/ppt/NULL"/>' +
+        '<Relationship Id="rId91" Type="http://schemas.openxmlformats.org/package/2006/' +
+        'relationships/metadata/core-properties" Target="/docProps/NULL"/>' +
+        "</Relationships>",
+    );
+    expect(voided).not.toBe(rels);
+    const usual = await new PptxConnector().read(await write("usual.pptx", deck()));
+    entries["_rels/.rels"] = strToU8(voided);
+    const document = await new PptxConnector().read(await write("a.pptx", zipSync(entries)));
+
+    expect(document.text).toBe(usual.text);
+    expect(document.metadata.title).toBe("Deck");
+    expect(document.diagnostics).toEqual([]);
+  });
+
+  function withExternalPackageRelationship(raw: Uint8Array, target: string): Uint8Array {
+    const entries = unzipSync(raw);
+    const rels = new TextDecoder().decode(entries["_rels/.rels"]);
+    const marked = rels.replace(`Target="${target}"`, `Target="${target}" TargetMode="External"`);
+    expect(marked).not.toBe(rels);
+    entries["_rels/.rels"] = strToU8(marked);
+    return zipSync(entries);
+  }
+
+  test("an external presentation relationship is corrupt (issue #1128)", async () => {
+    // python-pptx keeps an external relationship but cannot open its
+    // target as a part, so the deck is corrupt even though the zip holds a
+    // part at that path. The Python twin has the same case.
+    const raw = withExternalPackageRelationship(
+      withRelocatedPresentation(deck()),
+      "/deck/main.xml",
+    );
+    const document = await new PptxConnector().read(await write("a.pptx", raw));
+
+    expect(document.diagnostics.map((d) => d.code)).toEqual(["corrupt"]);
+  });
+
+  test("an external core-properties relationship gives no core title (issue #1128)", async () => {
+    // python-pptx raises looking the external part up, which reads as "no
+    // core title", so the first slide's title is used. The Python twin has
+    // the same case.
+    const raw = withExternalPackageRelationship(deck(), "docProps/core.xml");
+    const document = await new PptxConnector().read(await write("a.pptx", raw));
+
+    expect(document.metadata.title).toBe("Title");
+    expect(document.text).toContain("body one");
+  });
+
   test.each([
     [
       "another namespace's",
@@ -742,13 +832,15 @@ test("a malformed chart part makes the deck corrupt", async () => {
   ).toEqual(["corrupt"]);
 });
 
-test("the parser version moved when walked charts began to count by reference", () => {
+test("the parser version moved when parts began to be found through relationships", () => {
   // 1.1.0 read charts (ADR 0059 §2.9); 1.2.0 reads a part written with
   // another prefix (issue #1119); 1.3.0 names unread content under another
   // prefix (issue #1122); 1.4.0 counts a walked chart frame by the chart
-  // references it holds (issue #1124). A checkpoint recorded under any of
-  // them must not skip re-reading the deck.
-  expect(new PptxConnector().parserVersion).toBe("1.4.0");
+  // references it holds (issue #1124); 1.5.0 finds the presentation and
+  // core properties through the package's relationships (issue #1128). A
+  // checkpoint recorded under any of them must not skip re-reading the
+  // deck.
+  expect(new PptxConnector().parserVersion).toBe("1.5.0");
 });
 
 test("numeric-looking slide and table text is kept verbatim", async () => {

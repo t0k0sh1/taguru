@@ -41,7 +41,7 @@ Entries that change an on-disk format or a response shape say so.
   pipes add a few bytes per row, so a table-heavy document just under the
   passage cap can now be `content_too_large`.
 - **Parser versions.** With the changes in this release, the connectors
-  record these parser versions: PPTX `1.4.0` in TypeScript and `1.3.0`
+  record these parser versions: PPTX `1.5.0` in TypeScript and `1.3.0`
   in Python, DOCX `1.4.0` in TypeScript and `1.2.0` in Python, HTML
   `1.1.0` in both. A connector checkpoint written
   by an earlier release re-reads every PPTX, DOCX and HTML file.
@@ -79,6 +79,14 @@ Entries that change an on-disk format or a response shape say so.
   connector read it. It now follows the package's relationships, as
   python-docx does. A package with no document relationship is `corrupt`
   in both, even when `word/document.xml` is there.
+- **The TypeScript PPTX connector finds the presentation through the
+  package's relationships** (#1128). It read `ppt/presentation.xml` and
+  `docProps/core.xml`, the paths PowerPoint uses, so a PPTX another tool
+  wrote with other part names was `corrupt` (or lost its title), while
+  the Python connector read it. It now follows the package's
+  relationships, as python-pptx does. A package with no presentation
+  relationship is `corrupt` in both, even when `ppt/presentation.xml` is
+  there.
 - **A PPTX chart the shape walk never reaches is named even next to a
   chart frame with no chart in it** (#1124). The PPTX connectors (Python
   and TypeScript) counted each chart frame the walk reached as one chart

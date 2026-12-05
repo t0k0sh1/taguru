@@ -7,8 +7,10 @@
  * The Python twin parses through `python-pptx`'s object model
  * (`presentation.slides`, `slide.shapes`, `shape.text_frame`, …). As with
  * `docx.ts`, Node has no equivalent OOXML library, so this port reads the
- * same OOXML parts directly — `ppt/presentation.xml` (+ its own
- * `.rels`, for slide order), each `ppt/slides/slideN.xml` (+ its own
+ * same OOXML parts directly — the presentation part (found, as
+ * python-pptx finds it, through the package's relationships; PowerPoint
+ * writes it at `ppt/presentation.xml`) (+ its own `.rels`, for slide
+ * order), each `ppt/slides/slideN.xml` (+ its own
  * `.rels`, for a speaker-notes relationship), and each referenced
  * `ppt/notesSlides/notesSlideN.xml` — through the same two dynamically
  * `import()`-ed optional deps `docx.ts` uses (`fflate`'s streaming `Unzip`,
@@ -113,7 +115,9 @@ export const PARSER_NAME = "taguru-pptx-connector";
 // 1.4.0: a chart frame the walk reached counts by the chart reference it
 // reads, not as one chart, so a frame with none no longer hides an unread
 // chart (issue #1124).
-export const PARSER_VERSION = "1.4.0";
+// 1.5.0: the presentation and core-properties parts are found through the
+// package's relationships, not at fixed paths (issue #1128).
+export const PARSER_VERSION = "1.5.0";
 
 const SUPPORTED_SUFFIXES: ReadonlySet<string> = new Set([".pptx"]);
 const CONTENT_TYPE =
@@ -358,6 +362,8 @@ function resolveOoxmlTarget(basePartDir: string, target: string): string {
 interface OoxmlRelationship {
   type: string;
   target: string;
+  /** `TargetMode="External"`: the target is a URI, not a part. */
+  external: boolean;
 }
 
 function parseRelationships(
@@ -379,17 +385,83 @@ function parseRelationships(
     const type = attrs["@_Type"];
     const target = attrs["@_Target"];
     if (id && type && target) {
-      map.set(id, { type, target });
+      map.set(id, { type, target, external: attrs["@_TargetMode"] === "External" });
     }
   }
   return map;
 }
 
+/** The `.rels` part holding `partName`'s own relationships. */
 function partRelsName(partName: string): string {
-  const lastSlash = partName.lastIndexOf("/");
-  const dir = partName.slice(0, lastSlash);
-  const file = partName.slice(lastSlash + 1);
-  return `${dir}/_rels/${file}.rels`;
+  const dir = partDir(partName);
+  const file = partName.slice(partName.lastIndexOf("/") + 1);
+  return dir === "" ? `_rels/${file}.rels` : `${dir}/_rels/${file}.rels`;
+}
+
+// The relationship types python-pptx follows from the package itself
+// (issue #1128): to the presentation part and to the core properties.
+// Compared whole, as python-pptx does, so a Strict-namespace type matches
+// neither.
+const OFFICE_DOCUMENT_RELATIONSHIP =
+  "http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument";
+const CORE_PROPERTIES_RELATIONSHIP =
+  "http://schemas.openxmlformats.org/package/2006/relationships/metadata/core-properties";
+const PACKAGE_RELS = "_rels/.rels";
+
+/** The part names the package's own `_rels/.rels` relates to under
+ * `type`, in document order, with `null` for an external relationship
+ * (its target is a URI, not a part). An internal relationship whose
+ * target part is not in the package is skipped, as python-pptx skips it
+ * when it loads the package (a plugin "removes" one by pointing it at
+ * `/ppt/NULL`); an external one is kept, and counts. A package with no
+ * `_rels/.rels` relates nothing. */
+function packageRelatedParts(
+  deps: OoxmlDeps,
+  entries: Record<string, Uint8Array>,
+  type: string,
+): (string | null)[] {
+  const bytes = entries[PACKAGE_RELS];
+  if (!bytes) {
+    return [];
+  }
+  const targets: (string | null)[] = [];
+  for (const rel of parseRelationships(deps, decodeUtf8(bytes), PACKAGE_RELS).values()) {
+    if (rel.type !== type) {
+      continue;
+    }
+    if (rel.external) {
+      targets.push(null);
+      continue;
+    }
+    const part = resolveOoxmlTarget("", rel.target);
+    if (entries[part] !== undefined) {
+      targets.push(part);
+    }
+  }
+  return targets;
+}
+
+/** The presentation part: the one target of the package's officeDocument
+ * relationship. None, more than one, or an external one is corrupt, as
+ * python-pptx refuses all three. */
+function presentationPartName(
+  deps: OoxmlDeps,
+  entries: Record<string, Uint8Array>,
+): string {
+  if (entries[PACKAGE_RELS] === undefined) {
+    throw new Error(`missing required part ${PACKAGE_RELS}`);
+  }
+  const targets = packageRelatedParts(deps, entries, OFFICE_DOCUMENT_RELATIONSHIP);
+  if (targets.length !== 1) {
+    throw new Error(
+      `${PACKAGE_RELS} has ${targets.length} officeDocument relationships, not 1`,
+    );
+  }
+  const part = targets[0]!;
+  if (part === null) {
+    throw new Error(`${PACKAGE_RELS} has an external officeDocument relationship`);
+  }
+  return part;
 }
 
 // -- run/paragraph text --------------------------------------------------
@@ -413,18 +485,23 @@ function paragraphText(paragraph: XmlNode): string {
   return text;
 }
 
+/** The title in the core-properties part the package relates to, or
+ * `null` when there is no such part, more than one, or an external one.
+ * In the last two cases python-pptx raises, and the Python twin degrades
+ * that error to "no title" too. With
+ * none, python-pptx makes a default part titled "PowerPoint Presentation"
+ * and the Python twin returns that title; this port does not copy it. */
 function readCoreTitle(
   deps: OoxmlDeps,
-  coreXmlBytes: Uint8Array | undefined,
+  entries: Record<string, Uint8Array>,
 ): string | null {
+  const targets = packageRelatedParts(deps, entries, CORE_PROPERTIES_RELATIONSHIP);
+  const partName = targets.length === 1 ? targets[0]! : null; // null: external
+  const coreXmlBytes = partName !== null ? entries[partName] : undefined;
   if (!coreXmlBytes) {
     return null;
   }
-  const root = parseXmlPart(
-    deps,
-    decodeUtf8(coreXmlBytes),
-    "docProps/core.xml",
-  );
+  const root = parseXmlPart(deps, decodeUtf8(coreXmlBytes), partName!);
   const coreNode = root.find(
     (node) => xmlTagName(node) === "cp:coreProperties",
   );
@@ -439,11 +516,13 @@ function readCoreTitle(
   return title ? title : null;
 }
 
-// -- slide order (ppt/presentation.xml + its own .rels) --------------------
+// -- slide order (the presentation part + its own .rels) -------------------
 
 /** The ordered list of `ppt/slides/slideN.xml`-shaped part names, in the
- * order `p:sldIdLst/p:sldId` gives them (resolved through
- * `ppt/_rels/presentation.xml.rels`) — mirrors what `python-pptx`'s own
+ * order `p:sldIdLst/p:sldId` gives them (resolved through the
+ * presentation part's own `.rels`; the presentation part itself is found,
+ * as python-pptx finds it, through the package's relationships, and
+ * PowerPoint writes it at `ppt/presentation.xml`) — mirrors what `python-pptx`'s own
  * `presentation.slides` iterates, NOT simply the numeric order of
  * `slideN.xml` file names (which happen to coincide in every fixture this
  * port's own tests build, but are not guaranteed to in general). */
@@ -451,28 +530,26 @@ function slidePartOrder(
   deps: OoxmlDeps,
   entries: Record<string, Uint8Array>,
 ): string[] {
-  const presentationBytes = entries["ppt/presentation.xml"];
+  const presentationPart = presentationPartName(deps, entries);
+  const presentationBytes = entries[presentationPart];
   if (!presentationBytes) {
-    throw new Error("missing required part ppt/presentation.xml");
+    throw new Error(`missing required part ${presentationPart}`);
   }
   const presRoot = parseXmlPart(
     deps,
     decodeUtf8(presentationBytes),
-    "ppt/presentation.xml",
+    presentationPart,
   );
   const presentationNode = presRoot.find(
     (node) => xmlTagName(node) === "p:presentation",
   );
   if (!presentationNode) {
-    throw new Error("ppt/presentation.xml has no p:presentation root element");
+    throw new Error(`${presentationPart} has no p:presentation root element`);
   }
-  const relsBytes = entries["ppt/_rels/presentation.xml.rels"];
+  const relsName = partRelsName(presentationPart);
+  const relsBytes = entries[relsName];
   const rels = relsBytes
-    ? parseRelationships(
-        deps,
-        decodeUtf8(relsBytes),
-        "ppt/_rels/presentation.xml.rels",
-      )
+    ? parseRelationships(deps, decodeUtf8(relsBytes), relsName)
     : new Map<string, OoxmlRelationship>();
 
   const sldIdLst = xmlFirstChildNamed(presentationNode, "p:sldIdLst");
@@ -482,7 +559,7 @@ function slidePartOrder(
       const rId = xmlAttrs(sldId)["@_r:id"];
       const rel = rId !== undefined ? rels.get(rId) : undefined;
       if (rel) {
-        order.push(resolveOoxmlTarget("ppt", rel.target));
+        order.push(resolveOoxmlTarget(partDir(presentationPart), rel.target));
       }
     }
   }
@@ -1216,7 +1293,7 @@ export class PptxConnector implements Connector {
         extractCharts: this.extractCharts,
         maxChartRows: this.maxChartRows,
       });
-      coreTitle = readCoreTitle(deps, entries["docProps/core.xml"]);
+      coreTitle = readCoreTitle(deps, entries);
     } catch (error) {
       if (error instanceof DecompressedSizeExceededError) {
         return failure("content_too_large", error.message, rawContentSha256);
