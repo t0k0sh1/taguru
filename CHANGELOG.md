@@ -84,10 +84,12 @@ Entries that change an on-disk format or a response shape say so.
   relationship pointed at, so a file whose `[Content_Types].xml` declared
   that part as something else (a presentation inside a `.docx`, a Word
   template, a PowerPoint slide show) was read in TypeScript while Python
-  reported it `corrupt`. Both now accept only what python-docx and
-  python-pptx open: a Word document; a presentation or a macro-enabled
-  one. Anything else, or a part with no content type at all, is
-  `corrupt`.
+  reported it `corrupt`. Both now accept as the document or presentation
+  part only what python-docx and python-pptx open: a Word document; a
+  presentation or a macro-enabled one. Any other type for that part, no
+  content type for it, or a `[Content_Types].xml` entry missing a
+  required attribute, is `corrupt`. The content types of the other parts
+  are not checked yet.
 - **The TypeScript PPTX connector finds the presentation through the
   package's relationships** (#1128). It read `ppt/presentation.xml` and
   `docProps/core.xml`, the paths PowerPoint uses, so a PPTX another tool

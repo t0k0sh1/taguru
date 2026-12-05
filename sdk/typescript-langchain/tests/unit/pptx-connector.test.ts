@@ -838,44 +838,49 @@ describe("the presentation part's content type (issue #1129)", () => {
   // The Python twin pins the same cases.
   const PRESENTATION =
     "application/vnd.openxmlformats-officedocument.presentationml.presentation.main+xml";
-  function withContentTypes(raw: Uint8Array, from: string, to: string): Uint8Array {
-    const entries = unzipSync(raw);
-    const types = new TextDecoder().decode(entries["[Content_Types].xml"]);
-    expect(types).toContain(from);
-    entries["[Content_Types].xml"] = strToU8(types.replace(from, to));
-    return zipSync(entries);
-  }
-  async function codes(raw: Uint8Array): Promise<string[]> {
-    const document = await new PptxConnector().read(await write("a.pptx", raw));
-    return document.diagnostics.map((d) => d.code);
+  const NO_OVERRIDE: [string, string] = [
+    'PartName="/ppt/presentation.xml"',
+    'PartName="/ppt/other.xml"',
+  ];
+  const XML_DEFAULT = '<Default Extension="xml" ContentType="application/xml"/>';
+  async function read(replacements: [string, string][]) {
+    const entries = unzipSync(pptxBytes({ bodies: ["Body."] }));
+    let types = new TextDecoder().decode(entries["[Content_Types].xml"]);
+    for (const [from, to] of replacements) {
+      expect(types).toContain(from);
+      types = types.replace(from, to);
+    }
+    entries["[Content_Types].xml"] = strToU8(types);
+    return new PptxConnector().read(await write("a.pptx", zipSync(entries)));
   }
 
-  test.each([
-    ["a Word document's", "application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"],
-    ["a template's", "application/vnd.openxmlformats-officedocument.presentationml.template.main+xml"],
-    ["a slide show's", "application/vnd.openxmlformats-officedocument.presentationml.slideshow.main+xml"],
-  ])("%s content type is corrupt", async (_label, to) => {
-    expect(await codes(withContentTypes(pptxBytes({ bodies: ["Body."] }), PRESENTATION, to))).toEqual([
-      "corrupt",
-    ]);
+  test.each<[string, [string, string][]]>([
+    ["a Word document's", [[PRESENTATION, "application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"]]],
+    ["a template's", [[PRESENTATION, "application/vnd.openxmlformats-officedocument.presentationml.template.main+xml"]]],
+    ["a slide show's", [[PRESENTATION, "application/vnd.openxmlformats-officedocument.presentationml.slideshow.main+xml"]]],
+    ["no", [NO_OVERRIDE, ['Extension="xml"', 'Extension="xmlx"']]],
+    ["an Override with no PartName beside the", [["</Types>", '<Override ContentType="a/b"/></Types>']]],
+    ["an Override with no ContentType beside the", [["</Types>", '<Override PartName="/x/y.xml"/></Types>']]],
+    ["a Default with no Extension beside the", [["</Types>", '<Default ContentType="a/b"/></Types>']]],
+  ])("%s content type is corrupt", async (_label, replacements) => {
+    const document = await read(replacements);
+
+    expect(document.diagnostics.map((d) => d.code)).toEqual(["corrupt"]);
   });
 
-  test("a macro-enabled presentation reads", async () => {
-    const raw = withContentTypes(
-      pptxBytes({ bodies: ["Body."] }),
-      PRESENTATION,
-      "application/vnd.ms-powerpoint.presentation.macroEnabled.main+xml",
-    );
-    expect(await codes(raw)).toEqual([]);
-  });
-
-  test("a part name in another case still matches its override", async () => {
-    const raw = withContentTypes(
-      pptxBytes({ bodies: ["Body."] }),
-      'PartName="/ppt/presentation.xml"',
-      'PartName="/PPT/Presentation.XML"',
-    );
-    const document = await new PptxConnector().read(await write("a.pptx", raw));
+  test.each<[string, [string, string][]]>([
+    ["a macro-enabled presentation reads", [
+      [PRESENTATION, "application/vnd.ms-powerpoint.presentation.macroEnabled.main+xml"],
+    ]],
+    ["a part name in another case still matches its Override", [
+      ['PartName="/ppt/presentation.xml"', 'PartName="/PPT/Presentation.XML"'],
+    ]],
+    ["the extension's Default types a part with no Override", [
+      NO_OVERRIDE,
+      [XML_DEFAULT, `<Default Extension="xml" ContentType="${PRESENTATION}"/>`],
+    ]],
+  ])("%s", async (_label, replacements) => {
+    const document = await read(replacements);
 
     expect(document.text).toBe("Body.");
     expect(document.diagnostics).toEqual([]);

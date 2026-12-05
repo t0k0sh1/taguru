@@ -437,8 +437,10 @@ function partExtension(partName: string): string {
 /** `partName`'s content type, looked up as python-docx/-pptx look it up:
  * an `Override` for the part name first, then a `Default` for its
  * extension, both matched without regard to case, the last entry winning
- * a repeat. A package with no `[Content_Types].xml`, or one that gives the
- * part no content type, is corrupt, as both libraries refuse to load it. */
+ * a repeat. A package with no `[Content_Types].xml`, one that gives the
+ * part no content type, or one with an `Override` or `Default` missing a
+ * required attribute (`PartName`/`Extension`, `ContentType`), is
+ * corrupt, as python-pptx refuses to load it. */
 function partContentType(
   deps: OoxmlDeps,
   entries: Record<string, Uint8Array>,
@@ -459,20 +461,21 @@ function partContentType(
   let byExtension: string | undefined;
   for (const node of xmlChildren(types)) {
     const tag = xmlTagName(node);
-    const attrs = xmlAttrs(node);
-    const contentType = attrs["@_ContentType"];
-    if (contentType === undefined) {
+    const isOverride = tag === `${CONTENT_TYPES_NS}Override`;
+    if (!isOverride && tag !== `${CONTENT_TYPES_NS}Default`) {
       continue;
     }
-    if (
-      tag === `${CONTENT_TYPES_NS}Override` &&
-      attrs["@_PartName"]?.toLowerCase() === wantedName
-    ) {
+    const attrs = xmlAttrs(node);
+    const key = attrs[isOverride ? "@_PartName" : "@_Extension"];
+    const contentType = attrs["@_ContentType"];
+    if (key === undefined || contentType === undefined) {
+      throw new Error(
+        `${CONTENT_TYPES_PART} has ${isOverride ? "an Override" : "a Default"} missing a required attribute`,
+      );
+    }
+    if (isOverride && key.toLowerCase() === wantedName) {
       override = contentType;
-    } else if (
-      tag === `${CONTENT_TYPES_NS}Default` &&
-      attrs["@_Extension"]?.toLowerCase() === wantedExtension
-    ) {
+    } else if (!isOverride && key.toLowerCase() === wantedExtension) {
       byExtension = contentType;
     }
   }

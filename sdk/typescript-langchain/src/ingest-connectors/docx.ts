@@ -223,8 +223,11 @@ function partExtension(partName: string): string {
 /** `partName`'s content type, looked up as python-docx/-pptx look it up:
  * an `Override` for the part name first, then a `Default` for its
  * extension, both matched without regard to case, the last entry winning
- * a repeat. A package with no `[Content_Types].xml`, or one that gives the
- * part no content type, is corrupt, as both libraries refuse to load it. */
+ * a repeat. A package with no `[Content_Types].xml`, one that gives the
+ * part no content type, or one with an `Override` that has no `PartName`
+ * or a `Default` that has no `Extension`, is corrupt, as python-docx
+ * refuses to load it. An entry with no `ContentType` is kept as
+ * python-docx keeps it: as no type at all, which no check accepts. */
 function partContentType(
   deps: OoxmlDeps,
   entries: Record<string, Uint8Array>,
@@ -246,20 +249,25 @@ function partContentType(
   for (const node of xmlChildren(types)) {
     const tag = xmlTagName(node);
     const attrs = xmlAttrs(node);
-    const contentType = attrs["@_ContentType"];
-    if (contentType === undefined) {
-      continue;
-    }
-    if (
-      tag === `${CONTENT_TYPES_NS}Override` &&
-      attrs["@_PartName"]?.toLowerCase() === wantedName
-    ) {
-      override = contentType;
-    } else if (
-      tag === `${CONTENT_TYPES_NS}Default` &&
-      attrs["@_Extension"]?.toLowerCase() === wantedExtension
-    ) {
-      byExtension = contentType;
+    // A missing `ContentType` is "" here: python-docx keeps it as None,
+    // which matches no accepted type.
+    const contentType = attrs["@_ContentType"] ?? "";
+    if (tag === `${CONTENT_TYPES_NS}Override`) {
+      const name = attrs["@_PartName"];
+      if (name === undefined) {
+        throw new Error(`${CONTENT_TYPES_PART} has an Override with no PartName`);
+      }
+      if (name.toLowerCase() === wantedName) {
+        override = contentType;
+      }
+    } else if (tag === `${CONTENT_TYPES_NS}Default`) {
+      const extension = attrs["@_Extension"];
+      if (extension === undefined) {
+        throw new Error(`${CONTENT_TYPES_PART} has a Default with no Extension`);
+      }
+      if (extension.toLowerCase() === wantedExtension) {
+        byExtension = contentType;
+      }
     }
   }
   const contentType = override ?? byExtension;

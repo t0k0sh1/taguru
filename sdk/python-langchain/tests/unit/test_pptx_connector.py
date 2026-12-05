@@ -800,53 +800,106 @@ _PRESENTATION_MAIN = (
 )
 
 
-def _with_content_types(raw: bytes, old: str, new: str) -> bytes:
+_NO_PRESENTATION_OVERRIDE = ('PartName="/ppt/presentation.xml"', 'PartName="/ppt/other.xml"')
+_XML_DEFAULT = '<Default Extension="xml" ContentType="application/xml"/>'
+
+
+def _read_with_content_types(tmp_path: Path, replacements: list[tuple[str, str]]):
+    raw = _pptx.pptx_bytes(bodies=["Body."])
     with zipfile.ZipFile(io.BytesIO(raw)) as archive:
         types = archive.read("[Content_Types].xml").decode()
-    assert old in types
-    return _pptx.replace_part(raw, "[Content_Types].xml", types.replace(old, new, 1).encode())
+    for old, new in replacements:
+        assert old in types
+        types = types.replace(old, new, 1)
+    raw = _pptx.replace_part(raw, "[Content_Types].xml", types.encode())
+    return PptxConnector().read(str(_write(tmp_path, "a.pptx", raw)))
 
 
 @pytest.mark.parametrize(
-    "content_type",
+    "replacements",
     [
-        "application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml",
-        "application/vnd.openxmlformats-officedocument.presentationml.template.main+xml",
-        "application/vnd.openxmlformats-officedocument.presentationml.slideshow.main+xml",
+        pytest.param(
+            [
+                (
+                    _PRESENTATION_MAIN,
+                    "application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml",
+                )
+            ],
+            id="a Word document's",
+        ),
+        pytest.param(
+            [
+                (
+                    _PRESENTATION_MAIN,
+                    "application/vnd.openxmlformats-officedocument.presentationml.template.main+xml",
+                )
+            ],
+            id="a template's",
+        ),
+        pytest.param(
+            [
+                (
+                    _PRESENTATION_MAIN,
+                    "application/vnd.openxmlformats-officedocument.presentationml.slideshow.main+xml",
+                )
+            ],
+            id="a slide show's",
+        ),
+        pytest.param([_NO_PRESENTATION_OVERRIDE, ('Extension="xml"', 'Extension="xmlx"')], id="no"),
+        pytest.param(
+            [("</Types>", '<Override ContentType="a/b"/></Types>')],
+            id="an Override with no PartName beside the",
+        ),
+        pytest.param(
+            [("</Types>", '<Override PartName="/x/y.xml"/></Types>')],
+            id="an Override with no ContentType beside the",
+        ),
+        pytest.param(
+            [("</Types>", '<Default ContentType="a/b"/></Types>')],
+            id="a Default with no Extension beside the",
+        ),
     ],
 )
 def test_a_presentation_part_of_another_content_type_is_corrupt(
-    tmp_path: Path, content_type: str
+    tmp_path: Path, replacements: list[tuple[str, str]]
 ) -> None:
     # Issue #1129: python-pptx opens only a part whose content type is a
     # presentation's or a macro-enabled one's. The TypeScript twin pins the
     # same cases.
-    raw = _with_content_types(_pptx.pptx_bytes(bodies=["Body."]), _PRESENTATION_MAIN, content_type)
+    document = _read_with_content_types(tmp_path, replacements)
 
-    assert [
-        d.code for d in PptxConnector().read(str(_write(tmp_path, "a.pptx", raw))).diagnostics
-    ] == ["corrupt"]
+    assert [d.code for d in document.diagnostics] == ["corrupt"]
 
 
-def test_a_macro_enabled_presentation_reads(tmp_path: Path) -> None:
-    raw = _with_content_types(
-        _pptx.pptx_bytes(bodies=["Body."]),
-        _PRESENTATION_MAIN,
-        "application/vnd.ms-powerpoint.presentation.macroEnabled.main+xml",
-    )
-
-    assert PptxConnector().read(str(_write(tmp_path, "a.pptx", raw))).diagnostics == ()
-
-
-def test_a_presentation_part_name_in_another_case_still_matches_its_override(
-    tmp_path: Path,
+@pytest.mark.parametrize(
+    "replacements",
+    [
+        pytest.param(
+            [
+                (
+                    _PRESENTATION_MAIN,
+                    "application/vnd.ms-powerpoint.presentation.macroEnabled.main+xml",
+                )
+            ],
+            id="a macro-enabled presentation reads",
+        ),
+        pytest.param(
+            [('PartName="/ppt/presentation.xml"', 'PartName="/PPT/Presentation.XML"')],
+            id="a part name in another case still matches its Override",
+        ),
+        pytest.param(
+            [
+                _NO_PRESENTATION_OVERRIDE,
+                (_XML_DEFAULT, f'<Default Extension="xml" ContentType="{_PRESENTATION_MAIN}"/>'),
+            ],
+            id="the extension's Default types a part with no Override",
+        ),
+    ],
+)
+def test_a_presentation_part_of_a_presentation_content_type_reads(
+    tmp_path: Path, replacements: list[tuple[str, str]]
 ) -> None:
-    raw = _with_content_types(
-        _pptx.pptx_bytes(bodies=["Body."]),
-        'PartName="/ppt/presentation.xml"',
-        'PartName="/PPT/Presentation.XML"',
-    )
-    document = PptxConnector().read(str(_write(tmp_path, "a.pptx", raw)))
+    document = _read_with_content_types(tmp_path, replacements)
 
     assert document.text == "Body."
     assert document.diagnostics == ()

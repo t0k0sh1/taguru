@@ -692,36 +692,49 @@ describe("the document part's content type (issue #1129)", () => {
   // `[Content_Types].xml`, is WordprocessingML's document main type. The
   // Python twin pins the same cases.
   const WORD = "application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml";
-  function withContentTypes(raw: Uint8Array, from: string, to: string): Uint8Array {
+  const NO_OVERRIDE: [string, string] = ['PartName="/word/document.xml"', 'PartName="/word/other.xml"'];
+  const XML_DEFAULT = '<Default Extension="xml" ContentType="application/xml"/>';
+  function withContentTypes(raw: Uint8Array, replacements: [string, string][]): Uint8Array {
     const entries = unzipSync(raw);
-    const types = new TextDecoder().decode(entries["[Content_Types].xml"]);
-    expect(types).toContain(from);
-    entries["[Content_Types].xml"] = strToU8(types.replace(from, to));
+    let types = new TextDecoder().decode(entries["[Content_Types].xml"]);
+    for (const [from, to] of replacements) {
+      expect(types).toContain(from);
+      types = types.replace(from, to);
+    }
+    entries["[Content_Types].xml"] = strToU8(types);
     return zipSync(entries);
   }
+  async function read(replacements: [string, string][]) {
+    const raw = withContentTypes(docxBytes(para("hello")), replacements);
+    return new DocxConnector().read(await write("a.docx", raw));
+  }
 
-  test.each([
-    ["a presentation's", WORD, "application/vnd.openxmlformats-officedocument.presentationml.presentation.main+xml"],
-    ["a macro-enabled document's", WORD, "application/vnd.ms-word.document.macroEnabled.main+xml"],
-    ["a template's", WORD, "application/vnd.openxmlformats-officedocument.wordprocessingml.template.main+xml"],
-    ["none at all", 'PartName="/word/document.xml"', 'PartName="/word/other.xml"'],
-  ])("%s content type is corrupt", async (_label, from, to) => {
-    let raw = withContentTypes(docxBytes(para("hello")), from, to);
-    if (to.includes("other.xml")) {
-      raw = withContentTypes(raw, 'Extension="xml"', 'Extension="xmlx"');
-    }
-    const document = await new DocxConnector().read(await write("a.docx", raw));
+  test.each<[string, [string, string][]]>([
+    ["a presentation's", [[WORD, "application/vnd.openxmlformats-officedocument.presentationml.presentation.main+xml"]]],
+    ["a macro-enabled document's", [[WORD, "application/vnd.ms-word.document.macroEnabled.main+xml"]]],
+    ["a template's", [[WORD, "application/vnd.openxmlformats-officedocument.wordprocessingml.template.main+xml"]]],
+    ["no", [NO_OVERRIDE, ['Extension="xml"', 'Extension="xmlx"']]],
+    ["an Override with no PartName beside the", [["</Types>", '<Override ContentType="a/b"/></Types>']]],
+    ["a Default with no Extension beside the", [["</Types>", '<Default ContentType="a/b"/></Types>']]],
+  ])("%s content type is corrupt", async (_label, replacements) => {
+    const document = await read(replacements);
 
     expect(document.diagnostics.map((d) => d.code)).toEqual(["corrupt"]);
   });
 
-  test("a part name in another case still matches its override", async () => {
-    const raw = withContentTypes(
-      docxBytes(para("hello")),
-      'PartName="/word/document.xml"',
-      'PartName="/WORD/Document.XML"',
-    );
-    const document = await new DocxConnector().read(await write("a.docx", raw));
+  test.each<[string, [string, string][]]>([
+    ["a part name in another case still matches its Override", [
+      ['PartName="/word/document.xml"', 'PartName="/WORD/Document.XML"'],
+    ]],
+    ["the extension's Default types a part with no Override", [
+      NO_OVERRIDE,
+      [XML_DEFAULT, `<Default Extension="xml" ContentType="${WORD}"/>`],
+    ]],
+    ["another part's Override with no ContentType is let be", [
+      ["</Types>", '<Override PartName="/x/y.xml"/></Types>'],
+    ]],
+  ])("%s", async (_label, replacements) => {
+    const document = await read(replacements);
 
     expect(document.text).toBe("hello");
     expect(document.diagnostics).toEqual([]);

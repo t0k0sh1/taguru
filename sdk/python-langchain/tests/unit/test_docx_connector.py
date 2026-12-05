@@ -396,6 +396,8 @@ def test_a_package_with_no_document_relationship_is_corrupt(tmp_path: Path) -> N
 
 
 _WORD_MAIN = "application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"
+_NO_DOCUMENT_OVERRIDE = ('PartName="/word/document.xml"', 'PartName="/word/other.xml"')
+_XML_DEFAULT = '<Default Extension="xml" ContentType="application/xml"/>'
 
 
 def _with_content_types(raw: bytes, *replacements: tuple[str, str]) -> bytes:
@@ -439,11 +441,16 @@ def _with_content_types(raw: bytes, *replacements: tuple[str, str]) -> bytes:
             id="a template's",
         ),
         pytest.param(
-            [
-                ('PartName="/word/document.xml"', 'PartName="/word/other.xml"'),
-                ('Extension="xml"', 'Extension="xmlx"'),
-            ],
-            id="none at all",
+            [_NO_DOCUMENT_OVERRIDE, ('Extension="xml"', 'Extension="xmlx"')],
+            id="no",
+        ),
+        pytest.param(
+            [("</Types>", '<Override ContentType="a/b"/></Types>')],
+            id="an Override with no PartName beside the",
+        ),
+        pytest.param(
+            [("</Types>", '<Default ContentType="a/b"/></Types>')],
+            id="a Default with no Extension beside the",
         ),
     ],
 )
@@ -460,11 +467,30 @@ def test_a_document_part_of_another_content_type_is_corrupt(
     ] == ["corrupt"]
 
 
-def test_a_document_part_name_in_another_case_still_matches_its_override(tmp_path: Path) -> None:
-    raw = _with_content_types(
-        docx_bytes(para("hello")),
-        ('PartName="/word/document.xml"', 'PartName="/WORD/Document.XML"'),
-    )
+@pytest.mark.parametrize(
+    "replacements",
+    [
+        pytest.param(
+            [('PartName="/word/document.xml"', 'PartName="/WORD/Document.XML"')],
+            id="a part name in another case still matches its Override",
+        ),
+        pytest.param(
+            [
+                _NO_DOCUMENT_OVERRIDE,
+                (_XML_DEFAULT, f'<Default Extension="xml" ContentType="{_WORD_MAIN}"/>'),
+            ],
+            id="the extension's Default types a part with no Override",
+        ),
+        pytest.param(
+            [("</Types>", '<Override PartName="/x/y.xml"/></Types>')],
+            id="another part's Override with no ContentType is let be",
+        ),
+    ],
+)
+def test_a_document_part_of_the_word_content_type_reads(
+    tmp_path: Path, replacements: list[tuple[str, str]]
+) -> None:
+    raw = _with_content_types(docx_bytes(para("hello")), *replacements)
     document = DocxConnector().read(str(_write(tmp_path, "a.docx", raw)))
 
     assert document.text == "hello"
