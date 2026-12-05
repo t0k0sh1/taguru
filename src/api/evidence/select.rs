@@ -956,6 +956,8 @@ mod tests {
             paragraph,
             score: 1.0,
             text: text.to_string(),
+            section: None,
+            locator: None,
             lanes: PassageLanes {
                 bm25: Some(LaneEvidence {
                     rank: 1,
@@ -1158,6 +1160,8 @@ mod tests {
             paragraph: 0,
             score: 0.86304635,
             text: "hit".to_string(),
+            section: None,
+            locator: None,
             lanes: PassageLanes {
                 bm25: Some(LaneEvidence {
                     rank: 1,

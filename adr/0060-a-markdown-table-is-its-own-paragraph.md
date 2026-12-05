@@ -123,8 +123,9 @@ symbols. Passage-search hits return the paragraph's section and locator.**
 8. **Search hits.** A passage-search hit (`PassageHit`) gains `section`
    and `locator`, resolved for the hit's paragraph exactly as
    `attributions[]` resolves them. Each is left out when the paragraph has
-   none. The SDK retrievers put both on the text-lane documents they
-   return.
+   none. The SDK retrievers put both on the documents they return
+   (`metadata["section"]`, and `metadata["locator"]` as
+   `{"kind", "value"}`), text lane and graph lane alike.
 
 ## 3. Consequences
 

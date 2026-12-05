@@ -12,6 +12,8 @@ fn hit(source: &str, paragraph: u32, text: &str) -> PassageHit {
         paragraph,
         score: 1.0,
         text: text.to_string(),
+        section: None,
+        locator: None,
         lanes: PassageLanes {
             bm25: None,
             vector: None,

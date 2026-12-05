@@ -12,13 +12,18 @@
           "lanes": {
             "bm25": {
               "rank": 1,
-              "score": 0.28768212
+              "score": 0.561814
             }
           },
-          "paragraph": 0,
-          "score": 0.28768212,
+          "locator": {
+            "kind": "table",
+            "value": "1"
+          },
+          "paragraph": 1,
+          "score": 0.561814,
+          "section": "蔵元一覧",
           "source_id": "doc.md",
-          "text": "青嶺酒造は雲居県霧沢町の蔵元である。"
+          "text": "| 蔵元 | 所在地 |\n|---|---|\n| 青嶺酒造 | 雲居県霧沢町 |"
         }
       ],
       "plan": {

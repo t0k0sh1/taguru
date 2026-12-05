@@ -44,6 +44,7 @@ def test_both_lanes_merge_and_dedup(sync_client: Taguru, async_client: AsyncTagu
     assert top.metadata["source"] == "docs/aomine.md"
     assert top.metadata["paragraph"] == 1
     assert top.metadata["section"] == "人物"  # graph lane brought the citation's section
+    assert top.metadata["locator"] == {"kind": "page", "value": "3"}  # ... and its locator
     assert top.metadata["associations"][0]["label"] == "杜氏"
     assert top.metadata["lanes"]["bm25"]["rank"] == 0
     # Dual-lane evidence outranks everything single-lane.
@@ -59,6 +60,11 @@ def test_both_lanes_merge_and_dedup(sync_client: Taguru, async_client: AsyncTagu
     # The text-only hit is present and tagged.
     text_only = [d for d in documents if d.metadata.get("lane") == "text"]
     assert [d.metadata["source"] for d in text_only] == ["docs/other.md"]
+    # ADR 0060 §2.8: a text-lane hit carries its own section and locator.
+    assert text_only[0].metadata["section"] == "比較表"
+    assert text_only[0].metadata["locator"] == {"kind": "table", "value": "2"}
+    assert facts[0].metadata["section"] is None
+    assert facts[0].metadata["locator"] is None
 
 
 async def test_async_lane_matches_sync(sync_client: Taguru, async_client: AsyncTaguru) -> None:

@@ -26,6 +26,7 @@ import {
   type Activation,
   type Citation,
   type GroupEntry,
+  type Locator,
   type PassageHit,
 } from "taguru";
 
@@ -490,6 +491,7 @@ function graphDocuments(
               source,
               paragraph,
               section: citation.section,
+              locator: locatorMeta(citation.locator),
               lane: "graph",
               associations: [associationMeta(activation)],
             },
@@ -513,6 +515,7 @@ function graphDocuments(
             source: bestSource,
             paragraph: null,
             section: null,
+            locator: null,
             lane: "graph",
             associations: [associationMeta(activation)],
           },
@@ -550,6 +553,13 @@ function hitContext(hit: PassageHit, fallback: string | undefined): string | und
   return tagged ?? fallback;
 }
 
+/** A typed locator (taguru ADR 0007 §7) as plain metadata — `kind` and
+ * `value` — so a vector store can keep it; `null` when absent. A `table`
+ * locator means the paragraph is a table's rows (ADR 0060). */
+function locatorMeta(locator: Locator | null | undefined): { kind: string; value: string } | null {
+  return locator == null ? null : { kind: locator.kind, value: locator.value };
+}
+
 function textDocument(hit: PassageHit, context: string | undefined): Document {
   const lanes: Record<string, { rank: number; score: number }> = {};
   if (hit.lanes.bm25 !== undefined) {
@@ -564,7 +574,8 @@ function textDocument(hit: PassageHit, context: string | undefined): Document {
       context: context ?? null,
       source: hit.source_id,
       paragraph: hit.paragraph,
-      section: null,
+      section: hit.section ?? null,
+      locator: locatorMeta(hit.locator),
       lane: "text",
       score: hit.score,
       lanes,

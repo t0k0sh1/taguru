@@ -715,12 +715,18 @@ export interface PassageLanes {
   vector?: LaneEvidence;
 }
 
-/** One paragraph hit from `searchPassages`. `text` is that paragraph alone. */
+/**
+ * One paragraph hit from `searchPassages`. `text` is that paragraph alone.
+ * `section`/`locator` place the paragraph in its source as an attribution does
+ * (a `table` locator: the hit is a table's rows); omitted when it has none.
+ */
 export interface PassageHit {
   source_id: string;
   paragraph: number;
   score: number;
   text: string;
+  section?: string;
+  locator?: Locator;
   lanes: PassageLanes;
 }
 

@@ -43,6 +43,7 @@ from taguru import (
     AsyncTaguru,
     Citation,
     GroupEntry,
+    Locator,
     NotFoundError,
     PassageHit,
     Taguru,
@@ -637,6 +638,7 @@ def _graph_documents(
                             "source": key[0],
                             "paragraph": key[1],
                             "section": citation.section,
+                            "locator": _locator_meta(citation.locator),
                             "lane": "graph",
                             "associations": [_association_meta(activation)],
                         },
@@ -659,6 +661,7 @@ def _graph_documents(
                         "source": best_source,
                         "paragraph": None,
                         "section": None,
+                        "locator": None,
                         "lane": "graph",
                         "associations": [_association_meta(activation)],
                     },
@@ -686,6 +689,15 @@ def _hit_context(hit: PassageHit, fallback: str | None) -> str | None:
     return getattr(hit, "context_id", None) or fallback
 
 
+def _locator_meta(locator: Locator | None) -> dict[str, str] | None:
+    """A typed locator (taguru ADR 0007 §7) as plain metadata — ``kind`` and
+    ``value`` — so a vector store can keep it; ``None`` when absent. A
+    ``table`` locator means the paragraph is a table's rows (ADR 0060)."""
+    if locator is None:
+        return None
+    return {"kind": locator.kind, "value": locator.value}
+
+
 def _text_document(hit: PassageHit, context: str | None) -> Document:
     lanes: dict[str, Any] = {}
     if hit.lanes.bm25 is not None:
@@ -698,7 +710,8 @@ def _text_document(hit: PassageHit, context: str | None) -> Document:
             "context": context,
             "source": hit.source_id,
             "paragraph": hit.paragraph,
-            "section": None,
+            "section": hit.section,
+            "locator": _locator_meta(hit.locator),
             "lane": "text",
             "score": hit.score,
             "lanes": lanes,

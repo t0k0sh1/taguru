@@ -578,13 +578,22 @@ impl<'a> PassageKeyParams<'a> {
 /// the lookup endpoint. `score` is the fused reciprocal-rank number
 /// when the semantic lane ran, the raw BM25 score otherwise; `lanes`
 /// carries each lane's own rank and raw score — evidence for the
-/// reading LLM, the same posture as resolve's tiers.
+/// reading LLM, the same posture as resolve's tiers. `section` and
+/// `locator` place the paragraph in its source exactly as
+/// `attributions[]` and a citation do (`PassageRecord::section_for` /
+/// `locator_for`, ADR 0060 §2.8) — a `table` locator says the hit is a
+/// row of that table — and are left out when the paragraph has none
+/// (ADR 0005 §5).
 #[derive(Debug, Serialize, Deserialize)]
 pub struct PassageHit {
     pub source_id: String,
     pub paragraph: u32,
     pub score: f32,
     pub text: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub section: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub locator: Option<crate::passages::Locator>,
     pub lanes: PassageLanes,
 }
 
@@ -612,11 +621,20 @@ impl LaneEvidence {
 
 impl From<crate::registry::PassageSearchHit> for PassageHit {
     fn from(hit: crate::registry::PassageSearchHit) -> Self {
+        // Read off the record the text was cut from, so the hit's text
+        // and its placement can never come from two different writes.
+        let section = hit
+            .record
+            .section_for(hit.index as usize)
+            .map(str::to_string);
+        let locator = hit.record.locator_for(hit.index as usize).cloned();
         Self {
             source_id: hit.source,
             paragraph: hit.index,
             score: hit.score,
             text: hit.text,
+            section,
+            locator,
             lanes: PassageLanes {
                 bm25: LaneEvidence::from_lane(hit.bm25),
                 vector: LaneEvidence::from_lane(hit.vector),
