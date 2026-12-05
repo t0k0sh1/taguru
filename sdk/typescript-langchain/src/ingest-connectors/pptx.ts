@@ -362,6 +362,8 @@ function resolveOoxmlTarget(basePartDir: string, target: string): string {
 interface OoxmlRelationship {
   type: string;
   target: string;
+  /** `TargetMode="External"`: the target is a URI, not a part. */
+  external: boolean;
 }
 
 function parseRelationships(
@@ -383,7 +385,7 @@ function parseRelationships(
     const type = attrs["@_Type"];
     const target = attrs["@_Target"];
     if (id && type && target) {
-      map.set(id, { type, target });
+      map.set(id, { type, target, external: attrs["@_TargetMode"] === "External" });
     }
   }
   return map;
@@ -407,7 +409,10 @@ const CORE_PROPERTIES_RELATIONSHIP =
 const PACKAGE_RELS = "_rels/.rels";
 
 /** The part names the package's own `_rels/.rels` relates to under
- * `type`, in document order. A package with no `_rels/.rels` relates
+ * `type`, in document order. An internal relationship whose target part
+ * is not in the package is skipped, as python-pptx skips it when it loads
+ * the package (a plugin "removes" one by pointing it at `/ppt/NULL`); an
+ * external one is kept. A package with no `_rels/.rels` relates
  * nothing. */
 function packageRelatedParts(
   deps: OoxmlDeps,
@@ -420,7 +425,9 @@ function packageRelatedParts(
   }
   return [...parseRelationships(deps, decodeUtf8(bytes), PACKAGE_RELS).values()]
     .filter((rel) => rel.type === type)
-    .map((rel) => resolveOoxmlTarget("", rel.target));
+    .map((rel) => ({ rel, part: resolveOoxmlTarget("", rel.target) }))
+    .filter(({ rel, part }) => rel.external || entries[part] !== undefined)
+    .map(({ part }) => part);
 }
 
 /** The presentation part: the one target of the package's officeDocument
@@ -430,6 +437,9 @@ function presentationPartName(
   deps: OoxmlDeps,
   entries: Record<string, Uint8Array>,
 ): string {
+  if (entries[PACKAGE_RELS] === undefined) {
+    throw new Error(`missing required part ${PACKAGE_RELS}`);
+  }
   const targets = packageRelatedParts(deps, entries, OFFICE_DOCUMENT_RELATIONSHIP);
   if (targets.length !== 1) {
     throw new Error(
@@ -461,8 +471,10 @@ function paragraphText(paragraph: XmlNode): string {
 }
 
 /** The title in the core-properties part the package relates to, or
- * `null`: none when there is no such part, or more than one, as the
- * Python twin degrades a lookup that raises to "no title". */
+ * `null` when there is no such part or more than one. With more than one
+ * the Python twin degrades python-pptx's error to "no title" too. With
+ * none, python-pptx makes a default part titled "PowerPoint Presentation"
+ * and the Python twin returns that title; this port does not copy it. */
 function readCoreTitle(
   deps: OoxmlDeps,
   entries: Record<string, Uint8Array>,

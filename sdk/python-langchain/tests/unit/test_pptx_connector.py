@@ -735,6 +735,34 @@ def test_a_package_with_no_presentation_relationship_is_corrupt(tmp_path: Path) 
     assert [d.code for d in PptxConnector().read(str(path)).diagnostics] == ["corrupt"]
 
 
+def test_a_relationship_to_a_missing_part_is_skipped(tmp_path: Path) -> None:
+    # Issue #1128 review: python-pptx skips an internal relationship whose
+    # target part is not in the package (a plugin "removes" one by pointing
+    # it at `/ppt/NULL`), so a second, voided officeDocument or
+    # core-properties relationship changes nothing. The TypeScript twin has
+    # the same case.
+    raw = _namespace_deck()
+    with zipfile.ZipFile(io.BytesIO(raw)) as archive:
+        rels = archive.read("_rels/.rels")
+    voided = rels.replace(
+        b"</Relationships>",
+        b'<Relationship Id="rId90" Type="http://schemas.openxmlformats.org/officeDocument/'
+        b'2006/relationships/officeDocument" Target="/ppt/NULL"/>'
+        b'<Relationship Id="rId91" Type="http://schemas.openxmlformats.org/package/2006/'
+        b'relationships/metadata/core-properties" Target="/docProps/NULL"/>'
+        b"</Relationships>",
+    )
+    assert voided != rels
+    usual = PptxConnector().read(str(_write(tmp_path, "usual.pptx", raw)))
+    document = PptxConnector().read(
+        str(_write(tmp_path, "a.pptx", _pptx.replace_part(raw, "_rels/.rels", voided)))
+    )
+
+    assert document.text == usual.text
+    assert document.metadata.title == "Deck"
+    assert document.diagnostics == ()
+
+
 def test_corrupt_pptx_variants_are_reported_as_corrupt(tmp_path: Path) -> None:
     for kind in ("not_zip", "missing_part", "malformed_xml"):
         path = _write(tmp_path, f"broken-{kind}.pptx", _pptx.corrupt_pptx(kind))

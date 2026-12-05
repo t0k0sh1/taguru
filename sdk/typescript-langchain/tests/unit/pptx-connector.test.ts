@@ -601,6 +601,31 @@ describe("parts written with other namespace prefixes (issue #1119)", () => {
     expect(document.diagnostics.map((d) => d.code)).toEqual(["corrupt"]);
   });
 
+  test("a relationship to a missing part is skipped (issue #1128)", async () => {
+    // python-pptx skips an internal relationship whose target part is not
+    // in the package (a plugin "removes" one by pointing it at
+    // `/ppt/NULL`), so a second, voided officeDocument or core-properties
+    // relationship changes nothing. The Python twin has the same case.
+    const entries = unzipSync(deck());
+    const rels = new TextDecoder().decode(entries["_rels/.rels"]);
+    const voided = rels.replace(
+      "</Relationships>",
+      '<Relationship Id="rId90" Type="http://schemas.openxmlformats.org/officeDocument/' +
+        '2006/relationships/officeDocument" Target="/ppt/NULL"/>' +
+        '<Relationship Id="rId91" Type="http://schemas.openxmlformats.org/package/2006/' +
+        'relationships/metadata/core-properties" Target="/docProps/NULL"/>' +
+        "</Relationships>",
+    );
+    expect(voided).not.toBe(rels);
+    const usual = await new PptxConnector().read(await write("usual.pptx", deck()));
+    entries["_rels/.rels"] = strToU8(voided);
+    const document = await new PptxConnector().read(await write("a.pptx", zipSync(entries)));
+
+    expect(document.text).toBe(usual.text);
+    expect(document.metadata.title).toBe("Deck");
+    expect(document.diagnostics).toEqual([]);
+  });
+
   test.each([
     [
       "another namespace's",
