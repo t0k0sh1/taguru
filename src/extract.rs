@@ -113,6 +113,8 @@ mod segments;
 mod signals;
 #[path = "extract/structured_output.rs"]
 mod structured_output;
+#[path = "extract/tables.rs"]
+mod tables;
 #[path = "extract/tests.rs"]
 #[cfg(test)]
 mod tests;
@@ -209,7 +211,8 @@ use prompt::{
 #[cfg(test)]
 use render::chunk;
 use render::{
-    chunk_preferring, floor_char_boundary, render_batch, split_labeled_piece, split_oversized,
+    PassageLine, chunk_preferring, floor_char_boundary, render_batch, split_labeled_piece,
+    split_oversized,
 };
 #[cfg(test)]
 use replay::parse_settings_record;

@@ -119,9 +119,13 @@ pub(super) fn leading_paragraph_number(block: &str) -> u32 {
 /// enough to detect an overflow the stat missed without letting an
 /// unbounded stream through.
 ///
+/// A `.md` segment is read with the blank lines its tables are missing
+/// inserted (ADR 0060 §2.1) — the text every later step, the passage
+/// included, sees.
+///
 /// `pub(crate)` so `benchmark`'s preflight hashes a segment's text the
-/// exact same way `extract`'s own manifest does (BOM-stripped, size-
-/// capped, UTF-8-validated) — the segment dictionary in
+/// exact same way `extract`'s own manifest does (BOM-stripped, tables
+/// separated, size-capped, UTF-8-validated) — the segment dictionary in
 /// `manifest.json` (ADR 0003 §9.1) must agree with what a cell's own
 /// `.extract-manifest.json` records, or a resumed matrix could not tell
 /// "unchanged" from "drifted."
@@ -147,10 +151,24 @@ pub(crate) fn read_segment(path: &Path) -> Result<String, String> {
     // A leading BOM is invisible in an editor but would otherwise become
     // the first character of paragraph 0 — silently breaking any exact
     // match against the segment's true opening text.
-    Ok(match text.strip_prefix('\u{FEFF}') {
+    let text = match text.strip_prefix('\u{FEFF}') {
         Some(rest) => rest.to_string(),
         None => text,
-    })
+    };
+    if !super::tables::is_markdown_path(path) {
+        return Ok(text);
+    }
+    // ADR 0060 §2.1: a Markdown table becomes its own paragraph. The
+    // inserted blank lines can carry a segment just under the cap over
+    // it, and the passage line would then fail import.
+    let text = super::tables::separate_tables(&text);
+    if text.len() > MAX_PASSAGE_BYTES {
+        return Err(format!(
+            "exceeds the {MAX_PASSAGE_BYTES}-byte segment cap once its tables are \
+             separated by blank lines — split the segment"
+        ));
+    }
+    Ok(text)
 }
 
 /// Explicit files are taken as given; a directory contributes its

@@ -161,4 +161,59 @@ describe("TextFileConnector", () => {
     expect(document.fingerprintInputs.parser).toBe(connector.parser);
     expect(document.fingerprintInputs.parserVersion).toBe(connector.parserVersion);
   });
+
+  it("parser version is the table revision", () => {
+    // ADR 0060: a .md file's text changed, so a checkpointed sync must read
+    // every Markdown file again.
+    expect(new TextFileConnector().parserVersion).toBe("1.1.0");
+  });
+
+  it("a markdown table becomes its own paragraph with a table locator", async () => {
+    const text =
+      "# 対応表\n| 機能 | OS 4.2 |\n|---|---|\n| スナップショット | ○ |\n注記\n| a |\n| - |\n";
+    const path = write(dir, "doc.MD", text);
+    const document = await new TextFileConnector().read(path);
+
+    expect(document.text).toBe(
+      "# 対応表\n\n| 機能 | OS 4.2 |\n|---|---|\n| スナップショット | ○ |\n\n注記\n\n| a |\n| - |\n",
+    );
+    expect(document.locators.map((entry) => entry.toDict())).toEqual([
+      { paragraph: 1, locator: { kind: "table", value: "1" } },
+      { paragraph: 3, locator: { kind: "table", value: "2" } },
+    ]);
+    // The heading the table was glued to is now a paragraph of its own, so
+    // it reads as a section too.
+    expect(document.sections.map((entry) => [entry.paragraph, entry.section])).toEqual([
+      [0, "対応表"],
+    ]);
+    expect(document.diagnostics).toEqual([]);
+  });
+
+  it("a markdown table is separated even with headings off", async () => {
+    const path = write(dir, "doc.md", "前文\n| a |\n| - |\n");
+    const document = await new TextFileConnector({ extractHeadings: false }).read(path);
+    expect(document.text).toBe("前文\n\n| a |\n| - |\n");
+    expect(document.locators.map((entry) => entry.paragraph)).toEqual([1]);
+  });
+
+  it("a txt table is read as it is", async () => {
+    const text = "前文\n| a |\n| - |\n";
+    const path = write(dir, "doc.txt", text);
+    const document = await new TextFileConnector().read(path);
+    expect(document.text).toBe(text);
+    expect(document.locators).toEqual([]);
+  });
+
+  it("a markdown file its blank lines carry over the cap is too large", async () => {
+    const table = "x\n| a |\n| - |\n";
+    const filler = "y".repeat(MAX_PASSAGE_BYTES - table.length);
+    const over = await new TextFileConnector().read(write(dir, "over.md", filler + table));
+    expect(over.text).toBe("");
+    expect(over.diagnostics.map((d) => d.code)).toEqual(["content_too_large"]);
+    expect(over.diagnostics[0]!.message).toContain("once its tables are separated");
+
+    const fits = await new TextFileConnector().read(write(dir, "fits.md", filler.slice(1) + table));
+    expect(Buffer.byteLength(fits.text, "utf-8")).toBe(MAX_PASSAGE_BYTES);
+    expect(fits.diagnostics).toEqual([]);
+  });
 });

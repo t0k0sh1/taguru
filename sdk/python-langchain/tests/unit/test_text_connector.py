@@ -150,3 +150,62 @@ def test_parser_identity_is_stamped_into_the_fingerprint(tmp_path: Path) -> None
     document = connector.read(str(path))
     assert document.fingerprint_inputs.parser == connector.parser
     assert document.fingerprint_inputs.parser_version == connector.parser_version
+
+
+def test_parser_version_is_the_table_revision() -> None:
+    # ADR 0060: a .md file's text changed, so a checkpointed sync must read
+    # every Markdown file again.
+    assert TextFileConnector().parser_version == "1.1.0"
+
+
+def test_a_markdown_table_becomes_its_own_paragraph_with_a_table_locator(
+    tmp_path: Path,
+) -> None:
+    text = "# 対応表\n| 機能 | OS 4.2 |\n|---|---|\n| スナップショット | ○ |\n注記\n| a |\n| - |\n"
+    path = _write(tmp_path, "doc.MD", text)
+    document = TextFileConnector().read(str(path))
+
+    assert document.text == (
+        "# 対応表\n\n| 機能 | OS 4.2 |\n|---|---|\n| スナップショット | ○ |\n\n"
+        "注記\n\n| a |\n| - |\n"
+    )
+    assert [entry.to_dict() for entry in document.locators] == [
+        {"paragraph": 1, "locator": {"kind": "table", "value": "1"}},
+        {"paragraph": 3, "locator": {"kind": "table", "value": "2"}},
+    ]
+    # The heading the table was glued to is now a paragraph of its own, so
+    # it reads as a section too.
+    assert [(entry.paragraph, entry.section) for entry in document.sections] == [(0, "対応表")]
+    assert document.diagnostics == ()
+
+
+def test_a_markdown_table_is_separated_even_with_headings_off(tmp_path: Path) -> None:
+    path = _write(tmp_path, "doc.md", "前文\n| a |\n| - |\n")
+    document = TextFileConnector(extract_headings=False).read(str(path))
+    assert document.text == "前文\n\n| a |\n| - |\n"
+    assert [entry.paragraph for entry in document.locators] == [1]
+
+
+def test_a_txt_table_is_read_as_it_is(tmp_path: Path) -> None:
+    text = "前文\n| a |\n| - |\n"
+    path = _write(tmp_path, "doc.txt", text)
+    document = TextFileConnector().read(str(path))
+    assert document.text == text
+    assert document.locators == ()
+
+
+def test_a_markdown_file_its_blank_lines_carry_over_the_cap_is_too_large(
+    tmp_path: Path,
+) -> None:
+    table = "x\n| a |\n| - |\n"
+    filler = "y" * (MAX_PASSAGE_BYTES - len(table))
+    over = _write(tmp_path, "over.md", filler + table)
+    document = TextFileConnector().read(str(over))
+    assert document.text == ""
+    assert [d.code for d in document.diagnostics] == ["content_too_large"]
+    assert "once its tables are separated" in document.diagnostics[0].message
+
+    fits = _write(tmp_path, "fits.md", filler[1:] + table)
+    document = TextFileConnector().read(str(fits))
+    assert len(document.text.encode("utf-8")) == MAX_PASSAGE_BYTES
+    assert document.diagnostics == ()

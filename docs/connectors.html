@@ -130,7 +130,7 @@ print(report.to_dict())  <span class="c"># one JSON object: counts, duration_ms,
       <table>
         <thead><tr><th>Class</th><th>Reads</th><th>Locator <code>kind</code></th><th>Install</th></tr></thead>
         <tbody>
-          <tr><td><code>TextFileConnector</code></td><td><code>.md</code> <code>.txt</code></td><td>— (sections only)</td><td>always available</td></tr>
+          <tr><td><code>TextFileConnector</code></td><td><code>.md</code> <code>.txt</code></td><td><code>table</code> (<code>.md</code> only)</td><td>always available</td></tr>
           <tr><td><code>PdfConnector</code></td><td><code>.pdf</code></td><td><code>page</code></td><td><code>pip install "langchain-taguru[pdf]"</code></td></tr>
           <tr><td><code>HtmlConnector</code></td><td><code>.html</code>/<code>.htm</code>/<code>.xhtml</code>, <code>http(s)://</code></td><td><code>fragment</code></td><td>always available (stdlib <code>html.parser</code>)</td></tr>
           <tr><td><code>DocxConnector</code></td><td><code>.docx</code></td><td><code>table</code></td><td><code>pip install "langchain-taguru[docx]"</code></td></tr>
@@ -149,6 +149,17 @@ print(report.to_dict())  <span class="c"># one JSON object: counts, duration_ms,
       with the exact <code>pip install</code> line to run.
     </p>
     <ul>
+      <li><b><code>TextFileConnector</code>.</b> A <code>.md</code> file's single-line ATX headings
+        become <code>sections</code> and its first H1 the <code>title</code>; a <code>.txt</code>
+        file is read as plain text. A Markdown pipe table becomes its own paragraph — the blank
+        lines it is missing before or after it are inserted into <code>text</code> — carrying a
+        <code>table</code> locator, its value the table's 1-based position among the file's tables.
+        The rule (a header line, a delimiter line like <code>|---|:-:|</code> with the same number
+        of cells, then every next non-blank line holding a pipe; never inside a fenced code
+        block) is the one <a href="extract.html#markdown-tables"><code>taguru extract</code></a>
+        applies, so both produce the same text and locators for the same file (<a
+        href="https://github.com/t0k0sh1/taguru/blob/main/adr/0060-a-markdown-table-is-its-own-paragraph.md">ADR
+        0060</a>).</li>
       <li><b><code>PdfConnector</code>.</b> One <code>{"kind": "page", "value": ...}</code> locator per
         paragraph, derived from the PDF's own page boundaries; its outline (bookmarks), if any,
         becomes <code>sections</code> and the document <code>title</code>. A page whose extracted
@@ -308,6 +319,7 @@ print(report.to_dict())  <span class="c"># one JSON object: counts, duration_ms,
           <tr><td><code>page</code></td><td><code>PdfConnector</code></td><td>1-based page number, e.g. <code>"12"</code></td></tr>
           <tr><td><code>fragment</code></td><td><code>HtmlConnector</code></td><td>the nearest heading's <code>id</code></td></tr>
           <tr><td><code>table</code></td><td><code>DocxConnector</code></td><td><code>"3"</code>, or <code>"3.1"</code> for a table nested in table 3's cell</td></tr>
+          <tr><td><code>table</code></td><td><code>TextFileConnector</code> (<code>.md</code>)</td><td>1-based position among the file's Markdown tables, e.g. <code>"2"</code></td></tr>
           <tr><td><code>slide</code></td><td><code>PptxConnector</code></td><td>1-based slide number</td></tr>
           <tr><td><code>speaker_notes</code></td><td><code>PptxConnector</code></td><td>1-based slide number the notes belong to</td></tr>
         </tbody>

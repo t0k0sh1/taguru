@@ -3446,9 +3446,12 @@ fn rendered_batches_pass_the_import_parser() {
             description: "酒蔵の記憶",
         }),
         &extraction,
-        Some("一段落目。\n\n二段落目。"),
-        None,
-        &[],
+        Some(PassageLine {
+            text: "一段落目。\n\n二段落目。",
+            date: None,
+            tags: &[],
+            tables: &[],
+        }),
     );
     // A passage with newlines still serializes to one line each:
     // header, passage, question, fact, alias.
@@ -3490,9 +3493,12 @@ fn batch_label_usage_counts_excludes_the_reserved_schema_type_label() {
         "docs/aomine.md",
         None,
         &extraction,
-        Some("一段落目。\n\n二段落目。"),
-        None,
-        &[],
+        Some(PassageLine {
+            text: "一段落目。\n\n二段落目。",
+            date: None,
+            tags: &[],
+            tables: &[],
+        }),
     );
     let batch = crate::ingest::parse_batch(Cursor::new(body.as_bytes()))
         .expect("extract must never emit what import refuses");
@@ -3502,6 +3508,78 @@ fn batch_label_usage_counts_excludes_the_reserved_schema_type_label() {
         !counts.contains_key(crate::schema::SCHEMA_TYPE_LABEL),
         "{counts:?}"
     );
+}
+
+#[test]
+fn markdown_tables_ride_the_batch_as_table_locators_numbered_from_one() {
+    let extraction = merge(Vec::new(), 0, 4);
+    let passage = "見出し\n\n| a | b |\n|---|---|\n| 1 | 2 |\n\n後書き\n\n| c |\n| - |";
+    let body = render_batch(
+        "cef2e28b-43f0-4b6c-8201-abab0785399f",
+        "docs/aomine.md",
+        None,
+        &extraction,
+        Some(PassageLine {
+            text: passage,
+            date: None,
+            tags: &[],
+            tables: &[1, 3],
+        }),
+    );
+    crate::ingest::parse_batch(Cursor::new(body.as_bytes()))
+        .expect("extract must never emit what import refuses");
+    let locators: Vec<serde_json::Value> = body
+        .lines()
+        .map(|line| serde_json::from_str::<serde_json::Value>(line).unwrap())
+        .filter(|line| line.get("locator").is_some())
+        .collect();
+    assert_eq!(
+        locators,
+        vec![
+            serde_json::json!({"paragraph": 1, "locator": {"kind": "table", "value": "1"}}),
+            serde_json::json!({"paragraph": 3, "locator": {"kind": "table", "value": "2"}}),
+        ]
+    );
+}
+
+#[test]
+fn a_markdown_segment_is_read_with_its_tables_separated_and_a_text_one_as_is() {
+    let dir = scratch_dir("separated");
+    let text = "前文\n| a | b |\n|---|---|\n| 1 | 2 |\n後文\n";
+    let markdown = dir.join("doc.MD");
+    let plain = dir.join("doc.txt");
+    std::fs::write(&markdown, text).unwrap();
+    std::fs::write(&plain, text).unwrap();
+    assert_eq!(
+        read_segment(&markdown).unwrap(),
+        "前文\n\n| a | b |\n|---|---|\n| 1 | 2 |\n\n後文\n"
+    );
+    assert_eq!(read_segment(&plain).unwrap(), text);
+    let _ = fs::remove_dir_all(&dir);
+}
+
+/// A fresh directory under the system temp dir, unique to this process
+/// and `name`.
+fn scratch_dir(name: &str) -> PathBuf {
+    let dir = std::env::temp_dir().join(format!("taguru-tables-{name}-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).unwrap();
+    dir
+}
+
+#[test]
+fn a_markdown_segment_its_blank_lines_carry_over_the_cap_is_refused() {
+    let dir = scratch_dir("cap");
+    let table = "x\n| a |\n| - |\n";
+    let filler = "y".repeat(MAX_PASSAGE_BYTES - table.len());
+    let path = dir.join("doc.md");
+    std::fs::write(&path, format!("{filler}{table}")).unwrap();
+    let error = read_segment(&path).unwrap_err();
+    assert!(error.contains("once its tables are separated"), "{error}");
+    let fits = dir.join("fits.md");
+    std::fs::write(&fits, format!("{}{table}", &filler[1..])).unwrap();
+    assert_eq!(read_segment(&fits).unwrap().len(), MAX_PASSAGE_BYTES);
+    let _ = fs::remove_dir_all(&dir);
 }
 
 #[test]
@@ -3530,8 +3608,6 @@ fn a_stripped_passage_strips_the_paragraph_locators_too() {
         None,
         &extraction,
         None,
-        None,
-        &[],
     );
     assert!(
         !body.contains("\"paragraph\""),
@@ -3563,9 +3639,12 @@ fn a_paragraph_survives_extract_through_ingest_into_a_queried_attribution() {
             description: "配線テスト",
         }),
         &extraction,
-        Some("一段落目。\n\n二段落目。"),
-        None,
-        &[],
+        Some(PassageLine {
+            text: "一段落目。\n\n二段落目。",
+            date: None,
+            tags: &[],
+            tables: &[],
+        }),
     );
     let batch = crate::ingest::parse_batch(Cursor::new(body.as_bytes()))
         .expect("extract must never emit what import refuses");
@@ -4882,9 +4961,12 @@ fn the_passage_line_carries_date_and_tags_exactly_when_given() {
         "s",
         None,
         &extraction,
-        Some("本文。"),
-        None,
-        &[],
+        Some(PassageLine {
+            text: "本文。",
+            date: None,
+            tags: &[],
+            tables: &[],
+        }),
     );
     let passage_line = plain.lines().nth(1).expect("header then passage");
     // No flags → the passage line stays byte-for-byte pre-S1.
@@ -4895,9 +4977,12 @@ fn the_passage_line_carries_date_and_tags_exactly_when_given() {
         "session:claude:abc",
         None,
         &extraction,
-        Some("本文。"),
-        Some(1785974400),
-        &["ops".to_string(), "リリース".to_string()],
+        Some(PassageLine {
+            text: "本文。",
+            date: Some(1785974400),
+            tags: &["ops".to_string(), "リリース".to_string()],
+            tables: &[],
+        }),
     );
     let header: serde_json::Value = serde_json::from_str(tagged.lines().next().unwrap()).unwrap();
     assert_eq!(header["id"], "session:claude:abc");

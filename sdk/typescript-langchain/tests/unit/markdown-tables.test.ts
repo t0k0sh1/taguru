@@ -1,0 +1,57 @@
+/**
+ * Markdown pipe tables (taguru ADR 0060) against the fixture file the Rust
+ * and Python implementations read too.
+ */
+
+import { readFileSync } from "node:fs";
+import { dirname, join } from "node:path";
+import { fileURLToPath } from "node:url";
+
+import { describe, expect, it } from "vitest";
+
+import { isBlankLine, splitParagraphs } from "../../src/extract.js";
+import { separateTables, tableParagraphs } from "../../src/markdown-tables.js";
+
+interface Case {
+  name: string;
+  input: string;
+  separated: string;
+  table_paragraphs: number[];
+}
+
+// tests/unit/ -> repo root: the same depth as extract.test.ts's fixtures.
+const CASES = join(
+  dirname(fileURLToPath(import.meta.url)),
+  "../../../../tests/fixtures/markdown_tables/cases.json",
+);
+
+describe("markdown tables", () => {
+  const cases = JSON.parse(readFileSync(CASES, "utf-8")) as Case[];
+
+  it("the fixture file keeps its cases", () => {
+    expect(cases.length).toBeGreaterThanOrEqual(20);
+  });
+
+  it.each(cases.map((testCase) => [testCase.name, testCase] as const))(
+    "%s separates and locates as written",
+    (_name, testCase) => {
+      const separated = separateTables(testCase.input);
+      expect(separated).toBe(testCase.separated);
+      expect(separateTables(separated)).toBe(separated);
+      expect(tableParagraphs(separated)).toEqual(testCase.table_paragraphs);
+    },
+  );
+});
+
+describe("isBlankLine", () => {
+  it("judges a line blank as src/paragraph.rs does, not as trim() does", () => {
+    // U+0085 is Unicode White_Space (Rust counts it); U+FEFF is not (trim()
+    // strips it).
+    expect(isBlankLine("\u0085")).toBe(true);
+    expect(isBlankLine("﻿")).toBe(false);
+    expect(isBlankLine(" \t　")).toBe(true);
+    expect(isBlankLine("")).toBe(true);
+    expect(splitParagraphs("a\n\u0085\nb")).toEqual(["a", "b"]);
+    expect(splitParagraphs("a\n﻿\nb")).toEqual(["a\n﻿\nb"]);
+  });
+});
