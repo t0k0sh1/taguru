@@ -13,14 +13,21 @@
  * which degrades quietly, never incorrectly — a paragraph that doesn't
  * parse as a heading just carries no `section`, exactly like
  * `taguru extract` itself has never emitted sections.
+ *
+ * A Markdown pipe table becomes its own paragraph, with the blank lines it
+ * is missing inserted into the text, and carries a `table` locator whose
+ * value is its 1-based position among the document's tables (taguru ADR
+ * 0060) — the same text and locators `taguru extract` writes for the file.
  */
 
 import { MAX_PASSAGE_BYTES, splitParagraphs } from "../extract.js";
+import { separateTables, tableParagraphs } from "../markdown-tables.js";
 import {
   ConnectorDocument,
   ConnectorMetadata,
   Diagnostic,
   FingerprintInputs,
+  LocatorEntry,
   MAX_SECTION_BYTES,
   optionsDigest,
   SectionEntry,
@@ -30,7 +37,9 @@ import type { Connector } from "./protocol.js";
 import { checkSourceId, fileSourceId } from "./sources.js";
 
 export const PARSER_NAME = "taguru-text-connector";
-export const PARSER_VERSION = "1.0.0";
+// 1.1.0 (ADR 0060): a .md file's tables are separated by blank lines and
+// carry `table` locators.
+export const PARSER_VERSION = "1.1.0";
 
 const SUPPORTED_SUFFIXES: ReadonlySet<string> = new Set([".md", ".txt"]);
 
@@ -244,6 +253,24 @@ export class TextFileConnector implements Connector {
       text = text.slice(1);
     }
 
+    let locators: LocatorEntry[] = [];
+    if (isMarkdown) {
+      // ADR 0060: a table becomes its own paragraph. The inserted blank
+      // lines can carry a file just under the cap over it.
+      text = separateTables(text);
+      if (byteLen(text) > MAX_PASSAGE_BYTES) {
+        return failure(
+          "content_too_large",
+          `exceeds the ${MAX_PASSAGE_BYTES}-byte passage cap once its tables are separated by blank lines`,
+          rawContentSha256,
+        );
+      }
+      locators = tableParagraphs(text).map(
+        (paragraph, index) =>
+          new LocatorEntry({ paragraph, locator: { kind: "table", value: String(index + 1) } }),
+      );
+    }
+
     let sections: SectionEntry[] = [];
     let title: string | null = null;
     if (isMarkdown && this.extractHeadings) {
@@ -255,6 +282,7 @@ export class TextFileConnector implements Connector {
     return new ConnectorDocument({
       source,
       text,
+      locators,
       sections,
       metadata: new ConnectorMetadata({
         originUri: source,

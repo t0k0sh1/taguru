@@ -193,6 +193,22 @@ export const MODEL_OUTPUT_JSON_SCHEMA = {
 // -- paragraph split (mirrors src/paragraph.rs exactly) --------------------------
 
 /**
+ * A blank line as src/paragraph.rs judges one: empty, or every code point
+ * Unicode White_Space (Rust's `char::is_whitespace`). `trim()` is not this:
+ * it strips U+FEFF, which Rust keeps as content, and keeps U+0085, which
+ * Rust counts as whitespace — either would move a paragraph boundary away
+ * from the server's.
+ */
+export function isBlankLine(content: string): boolean {
+  for (const char of content) {
+    if (!WHITE_SPACE.test(char)) {
+      return false;
+    }
+  }
+  return true;
+}
+
+/**
  * Blank (all-whitespace) lines separate paragraphs; interior line breaks stay
  * in; the terminating newline (and a final CR) stays out. Only `\n` is a line
  * break — the same rule the server splits stored passages with, so paragraph
@@ -213,7 +229,7 @@ export function splitParagraphs(text: string): string[] {
       contentEnd -= 1;
     }
     const content = text.slice(offset, contentEnd);
-    if (content === "" || content.trim() === "") {
+    if (isBlankLine(content)) {
       if (runStart !== null) {
         spans.push(text.slice(runStart, runEnd));
         runStart = null;

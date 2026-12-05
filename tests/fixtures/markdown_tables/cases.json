@@ -1,0 +1,263 @@
+[
+  {
+    "name": "empty",
+    "input": "",
+    "separated": "",
+    "table_paragraphs": []
+  },
+  {
+    "name": "no_table",
+    "input": "本文。\n二行目。",
+    "separated": "本文。\n二行目。",
+    "table_paragraphs": []
+  },
+  {
+    "name": "table_already_separated",
+    "input": "前文\n\n| a | b |\n|---|---|\n| 1 | 2 |\n\n後文",
+    "separated": "前文\n\n| a | b |\n|---|---|\n| 1 | 2 |\n\n後文",
+    "table_paragraphs": [
+      1
+    ]
+  },
+  {
+    "name": "table_glued_on_both_sides",
+    "input": "前文\n| a | b |\n|---|---|\n| 1 | 2 |\n後文",
+    "separated": "前文\n\n| a | b |\n|---|---|\n| 1 | 2 |\n\n後文",
+    "table_paragraphs": [
+      1
+    ]
+  },
+  {
+    "name": "table_directly_under_a_heading",
+    "input": "## 対応表\n| 機能 | OS 4.2 |\n|:--|:-:|\n| スナップショット | ○ |\n",
+    "separated": "## 対応表\n\n| 機能 | OS 4.2 |\n|:--|:-:|\n| スナップショット | ○ |\n",
+    "table_paragraphs": [
+      1
+    ]
+  },
+  {
+    "name": "table_is_the_whole_text",
+    "input": "| a |\n| - |\n| 1 |",
+    "separated": "| a |\n| - |\n| 1 |",
+    "table_paragraphs": [
+      0
+    ]
+  },
+  {
+    "name": "crlf_line_endings",
+    "input": "前文\r\n| a | b |\r\n| --- | --- |\r\n| 1 | 2 |\r\n後文\r\n",
+    "separated": "前文\r\n\r\n| a | b |\r\n| --- | --- |\r\n| 1 | 2 |\r\n\r\n後文\r\n",
+    "table_paragraphs": [
+      1
+    ]
+  },
+  {
+    "name": "last_line_ends_in_a_bare_cr",
+    "input": "前文\n| a |\n| - |\r",
+    "separated": "前文\n\n| a |\n| - |\r",
+    "table_paragraphs": [
+      1
+    ]
+  },
+  {
+    "name": "rows_without_outer_pipes",
+    "input": "前文\na | b\n--- | ---\n1 | 2\n後文",
+    "separated": "前文\n\na | b\n--- | ---\n1 | 2\n\n後文",
+    "table_paragraphs": [
+      1
+    ]
+  },
+  {
+    "name": "alignment_colons_and_spaces",
+    "input": "|名前|値|\n| :--- | ---: |\n|x|y|",
+    "separated": "|名前|値|\n| :--- | ---: |\n|x|y|",
+    "table_paragraphs": [
+      0
+    ]
+  },
+  {
+    "name": "header_and_delimiter_only",
+    "input": "前文\n| a |\n| - |",
+    "separated": "前文\n\n| a |\n| - |",
+    "table_paragraphs": [
+      1
+    ]
+  },
+  {
+    "name": "cell_counts_differ",
+    "input": "前文\n| a | b |\n| --- |\n| 1 | 2 |",
+    "separated": "前文\n| a | b |\n| --- |\n| 1 | 2 |",
+    "table_paragraphs": []
+  },
+  {
+    "name": "second_line_is_not_a_delimiter",
+    "input": "前文\n| a | b |\n| x | y |\n",
+    "separated": "前文\n| a | b |\n| x | y |\n",
+    "table_paragraphs": []
+  },
+  {
+    "name": "setext_heading_has_no_pipe",
+    "input": "見出し\n---\n本文",
+    "separated": "見出し\n---\n本文",
+    "table_paragraphs": []
+  },
+  {
+    "name": "a_line_without_a_pipe_ends_the_table",
+    "input": "| a |\n| - |\n| 1 |\n注: ○は対応\n",
+    "separated": "| a |\n| - |\n| 1 |\n\n注: ○は対応\n",
+    "table_paragraphs": [
+      0
+    ]
+  },
+  {
+    "name": "a_delimiter_shaped_line_after_the_table_is_a_row",
+    "input": "| a |\n| - |\n| - |",
+    "separated": "| a |\n| - |\n| - |",
+    "table_paragraphs": [
+      0
+    ]
+  },
+  {
+    "name": "two_tables_with_prose_between",
+    "input": "| a |\n| - |\n| 1 |\n間\n| b |\n| - |\n| 2 |",
+    "separated": "| a |\n| - |\n| 1 |\n\n間\n\n| b |\n| - |\n| 2 |",
+    "table_paragraphs": [
+      0,
+      2
+    ]
+  },
+  {
+    "name": "whitespace_only_lines_already_separate",
+    "input": "前文\n \t\n| a |\n| - |\n　\n後",
+    "separated": "前文\n \t\n| a |\n| - |\n　\n後",
+    "table_paragraphs": [
+      1
+    ]
+  },
+  {
+    "name": "table_inside_a_list_item",
+    "input": "- 項目\n  | a | b |\n  | - | - |\n  | 1 | 2 |",
+    "separated": "- 項目\n\n  | a | b |\n  | - | - |\n  | 1 | 2 |",
+    "table_paragraphs": [
+      1
+    ]
+  },
+  {
+    "name": "escaped_pipe_is_not_a_separator",
+    "input": "前文\n| a \\| b |\n| - |\n",
+    "separated": "前文\n\n| a \\| b |\n| - |\n",
+    "table_paragraphs": [
+      1
+    ]
+  },
+  {
+    "name": "only_escaped_pipes_is_no_table",
+    "input": "a \\| b\n- \\| -\n",
+    "separated": "a \\| b\n- \\| -\n",
+    "table_paragraphs": []
+  },
+  {
+    "name": "a_pipe_in_inline_code_still_separates",
+    "input": "前文\n| `a|b` | c |\n| - | - | - |",
+    "separated": "前文\n\n| `a|b` | c |\n| - | - | - |",
+    "table_paragraphs": [
+      1
+    ]
+  },
+  {
+    "name": "inside_a_backtick_fence",
+    "input": "```\n| a |\n| - |\n```\n",
+    "separated": "```\n| a |\n| - |\n```\n",
+    "table_paragraphs": []
+  },
+  {
+    "name": "a_shorter_run_does_not_close_a_fence",
+    "input": "~~~~\n| a |\n| - |\n~~~\n| b |\n| - |\n~~~~~\n後",
+    "separated": "~~~~\n| a |\n| - |\n~~~\n| b |\n| - |\n~~~~~\n後",
+    "table_paragraphs": []
+  },
+  {
+    "name": "text_after_a_closing_run_does_not_close_a_fence",
+    "input": "```\n``` x\n| a |\n| - |\n```\n",
+    "separated": "```\n``` x\n| a |\n| - |\n```\n",
+    "table_paragraphs": []
+  },
+  {
+    "name": "a_table_after_a_closed_fence",
+    "input": "```md\n| x |\n| - |\n```\n| a |\n| - |\n| 1 |",
+    "separated": "```md\n| x |\n| - |\n```\n\n| a |\n| - |\n| 1 |",
+    "table_paragraphs": [
+      1
+    ]
+  },
+  {
+    "name": "an_unclosed_fence_runs_to_the_end",
+    "input": "```\n| a |\n| - |",
+    "separated": "```\n| a |\n| - |",
+    "table_paragraphs": []
+  },
+  {
+    "name": "three_spaces_of_indent_still_fence",
+    "input": "   ```\n| a |\n| - |\n   ```\n",
+    "separated": "   ```\n| a |\n| - |\n   ```\n",
+    "table_paragraphs": []
+  },
+  {
+    "name": "four_spaces_of_indent_is_no_fence",
+    "input": "    ```\n| a |\n| - |\n",
+    "separated": "    ```\n\n| a |\n| - |\n",
+    "table_paragraphs": [
+      1
+    ]
+  },
+  {
+    "name": "a_backtick_in_the_info_string_is_no_fence",
+    "input": "``` a`b\n| a |\n| - |\n",
+    "separated": "``` a`b\n\n| a |\n| - |\n",
+    "table_paragraphs": [
+      1
+    ]
+  },
+  {
+    "name": "a_two_character_run_is_no_fence",
+    "input": "``\n| a |\n| - |\n",
+    "separated": "``\n\n| a |\n| - |\n",
+    "table_paragraphs": [
+      1
+    ]
+  },
+  {
+    "name": "a_row_that_opens_a_fence_ends_the_table",
+    "input": "| a |\n| - |\n```|\n| 1 |\n```",
+    "separated": "| a |\n| - |\n\n```|\n| 1 |\n```",
+    "table_paragraphs": [
+      0
+    ]
+  },
+  {
+    "name": "a_tilde_fence_allows_backticks_in_its_info",
+    "input": "~~~ a`b\n| a |\n| - |\n~~~\n",
+    "separated": "~~~ a`b\n| a |\n| - |\n~~~\n",
+    "table_paragraphs": []
+  },
+  {
+    "name": "each_inserted_line_copies_the_line_before_it",
+    "input": "前文\r\n| a |\n| - |\n後\r\n",
+    "separated": "前文\r\n\r\n| a |\n| - |\n\n後\r\n",
+    "table_paragraphs": [
+      1
+    ]
+  },
+  {
+    "name": "a_header_without_a_pipe_is_no_table",
+    "input": "見出し\n| --- |\n",
+    "separated": "見出し\n| --- |\n",
+    "table_paragraphs": []
+  },
+  {
+    "name": "a_delimiter_without_a_pipe_is_no_table",
+    "input": "| a |\n---\n",
+    "separated": "| a |\n---\n",
+    "table_paragraphs": []
+  }
+]

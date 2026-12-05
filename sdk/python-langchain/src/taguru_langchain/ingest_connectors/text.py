@@ -11,6 +11,11 @@ simply not recognized as a section boundary, which degrades quietly, never
 incorrectly — a paragraph that doesn't parse as a heading just carries no
 ``section``, exactly like ``taguru extract`` itself has never emitted
 sections.
+
+A Markdown pipe table becomes its own paragraph, with the blank lines it is
+missing inserted into the text, and carries a ``table`` locator whose value
+is its 1-based position among the document's tables (taguru ADR 0060) — the
+same text and locators ``taguru extract`` writes for the file.
 """
 
 from __future__ import annotations
@@ -20,7 +25,10 @@ import re
 from pathlib import Path
 from typing import Final
 
+from taguru import Locator
+
 from .._extract import MAX_PASSAGE_BYTES, split_paragraphs
+from .._markdown_tables import separate_tables, table_paragraphs
 from .document import (
     MAX_SECTION_BYTES,
     ConnectorDocument,
@@ -28,13 +36,16 @@ from .document import (
     Diagnostic,
     DiagnosticCode,
     FingerprintInputs,
+    LocatorEntry,
     SectionEntry,
     options_digest,
 )
 from .sources import check_source_id, file_source_id
 
 PARSER_NAME: Final = "taguru-text-connector"
-PARSER_VERSION: Final = "1.0.0"
+# 1.1.0 (ADR 0060): a .md file's tables are separated by blank lines and
+# carry ``table`` locators.
+PARSER_VERSION: Final = "1.1.0"
 
 _SUPPORTED_SUFFIXES: Final = frozenset({".md", ".txt"})
 
@@ -177,6 +188,25 @@ class TextFileConnector:
         # paragraph 0 verbatim. Mirrors src/extract.rs's read_document.
         text = text.removeprefix("﻿")
 
+        locators: list[LocatorEntry] = []
+        if is_markdown:
+            # ADR 0060: a table becomes its own paragraph. The inserted
+            # blank lines can carry a file just under the cap over it.
+            text = separate_tables(text)
+            if _byte_len(text) > MAX_PASSAGE_BYTES:
+                return failure(
+                    "content_too_large",
+                    f"exceeds the {MAX_PASSAGE_BYTES}-byte passage cap once its tables "
+                    "are separated by blank lines",
+                    raw_content_sha256,
+                )
+            locators = [
+                LocatorEntry(
+                    paragraph=paragraph, locator=Locator(kind="table", value=str(position))
+                )
+                for position, paragraph in enumerate(table_paragraphs(text), start=1)
+            ]
+
         sections: list[SectionEntry] = []
         title: str | None = None
         if is_markdown and self._extract_headings:
@@ -185,6 +215,7 @@ class TextFileConnector:
         return ConnectorDocument(
             source=source,
             text=text,
+            locators=tuple(locators),
             sections=tuple(sections),
             metadata=ConnectorMetadata(
                 origin_uri=source,

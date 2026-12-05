@@ -1377,6 +1377,85 @@ fn extract_suffixed_source_ids_respect_the_name_cap() {
     let _ = std::fs::remove_dir_all(&out);
 }
 
+/// ADR 0060 (#1114): a `.md` segment's table becomes its own paragraph
+/// in the passage and the prompt, and rides the batch as a `table`
+/// locator; the same text in a `.txt` segment is read as it is.
+#[test]
+fn a_markdown_table_is_separated_and_located_but_a_text_file_is_not() {
+    let docs = batch_dir("extract-md-table-docs");
+    let text = "対応表\n| 機能 | OS 4.2 |\n|---|---|\n| スナップショット | ○ |\n注記";
+    std::fs::write(docs.join("a.md"), text).unwrap();
+    std::fs::write(docs.join("b.txt"), text).unwrap();
+    let out = batch_dir("extract-md-table-out");
+    let empty = json!({"associations": []}).to_string();
+    let (url, requests) = stub_chat_server(vec![empty.clone(), empty]);
+    let (code, stdout, stderr) = run_extract(
+        &out,
+        &[
+            ("TAGURU_EXTRACT_URL", url.as_str()),
+            ("TAGURU_EXTRACT_MODEL", "stub-model"),
+        ],
+        &[
+            "--context",
+            "a92c36e6-6a25-4e99-bf86-2faa8e87987b",
+            docs.to_str().unwrap(),
+        ],
+    );
+    assert_eq!(code, 0, "stdout: {stdout}\nstderr: {stderr}");
+    let requests = requests.join().unwrap();
+    assert!(
+        requests[0].contains(r"[0] 対応表\n\n[1] | 機能 | OS 4.2 |"),
+        "the table is paragraph 1 of the .md prompt: {}",
+        requests[0]
+    );
+    assert!(
+        requests[1].contains(r"[0] 対応表\n| 機能 | OS 4.2 |"),
+        "the .txt prompt reads the text as it is: {}",
+        requests[1]
+    );
+
+    let mut batches = std::collections::BTreeMap::new();
+    for entry in std::fs::read_dir(&out).unwrap() {
+        let path = entry.unwrap().path();
+        if path.extension().and_then(|e| e.to_str()) != Some("jsonl") {
+            continue;
+        }
+        let lines: Vec<Value> = std::fs::read_to_string(&path)
+            .unwrap()
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect();
+        let source = lines[0]["id"].as_str().unwrap().to_string();
+        batches.insert(source, lines);
+    }
+    let markdown = batches
+        .iter()
+        .find(|(source, _)| source.ends_with("a.md"))
+        .map(|(_, lines)| lines)
+        .expect("a.md's batch");
+    assert_eq!(
+        markdown[1]["passage"],
+        "対応表\n\n| 機能 | OS 4.2 |\n|---|---|\n| スナップショット | ○ |\n\n注記"
+    );
+    assert_eq!(
+        markdown[2],
+        json!({"paragraph": 1, "locator": {"kind": "table", "value": "1"}})
+    );
+    let plain = batches
+        .iter()
+        .find(|(source, _)| source.ends_with("b.txt"))
+        .map(|(_, lines)| lines)
+        .expect("b.txt's batch");
+    assert_eq!(plain[1]["passage"], text);
+    assert!(
+        plain.iter().all(|line| line.get("locator").is_none()),
+        "{plain:?}"
+    );
+
+    let _ = std::fs::remove_dir_all(&docs);
+    let _ = std::fs::remove_dir_all(&out);
+}
+
 /// The `--source-id` usage errors name their actual cause: a
 /// duplicate says "given twice", an empty id says "must not be
 /// empty" — both exit 2, so only the wording tells the operator

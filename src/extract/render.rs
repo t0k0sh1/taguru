@@ -3,20 +3,38 @@
 
 use super::*;
 
-/// Serializes the batch: header, passage (the segment itself), the
-/// facts, then aliases. serde_json strings never contain raw newlines,
-/// so every `to_string` is one line by construction.
+/// What the passage line and the lines tied to it carry: the segment's
+/// text, the runbook's source metadata (ADR 0017), and the paragraphs
+/// that are Markdown tables, in document order (ADR 0060 §2.5: the
+/// `table` locator's value is the 1-based position). All of it is left
+/// out with the passage (`--no-passage`).
+pub(super) struct PassageLine<'a> {
+    pub(super) text: &'a str,
+    pub(super) date: Option<u64>,
+    pub(super) tags: &'a [String],
+    pub(super) tables: &'a [u32],
+}
+
+/// Serializes the batch: header, passage (the segment itself), its
+/// questions and `table` locators, the facts, then aliases.
+/// serde_json strings never contain raw newlines, so every
+/// `to_string` is one line by construction.
 pub(super) fn render_batch(
     context: &str,
     source: &str,
     create: Option<crate::format::HeaderCreate<'_>>,
     extraction: &Extraction,
-    passage: Option<&str>,
-    date: Option<u64>,
-    tags: &[String],
+    passage: Option<PassageLine<'_>>,
 ) -> String {
     let mut lines = vec![crate::format::source_header_line(source, context, create)];
-    if let Some(text) = passage {
+    let has_passage = passage.is_some();
+    if let Some(PassageLine {
+        text,
+        date,
+        tags,
+        tables,
+    }) = passage
+    {
         // #466 S1 (ADR 0017): the runbook's source metadata rides the
         // passage line, exactly where the import wire format carries it
         // (docs/import.html). Absent fields are omitted, keeping the
@@ -34,6 +52,15 @@ pub(super) fn render_batch(
                 serde_json::json!({ "paragraph": paragraph, "question": question }).to_string(),
             );
         }
+        for (position, paragraph) in tables.iter().enumerate() {
+            lines.push(
+                serde_json::json!({
+                    "paragraph": paragraph,
+                    "locator": { "kind": "table", "value": (position + 1).to_string() },
+                })
+                .to_string(),
+            );
+        }
     }
     for fact in &extraction.associations {
         let mut line = serde_json::json!({
@@ -46,9 +73,7 @@ pub(super) fn render_batch(
         // with the passage stripped (--no-passage) there is nothing to
         // locate into, and import refuses the dangling reference — so
         // strip the locators with the text they pointed at.
-        if passage.is_some()
-            && let Some(paragraph) = fact.paragraph
-        {
+        if has_passage && let Some(paragraph) = fact.paragraph {
             line["paragraph"] = serde_json::json!(paragraph);
         }
         lines.push(line.to_string());

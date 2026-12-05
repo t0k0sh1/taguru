@@ -120,7 +120,7 @@
           <tr>
             <td>paragraph</td>
             <td>a block of text between blank lines, numbered <code>[N]</code> from 0 across the whole segment</td>
-            <td>the segment's own blank lines</td>
+            <td>the segment's own blank lines, plus the ones a <code>.md</code> segment's tables are given (<a href="#markdown-tables">Markdown tables</a>)</td>
             <td>the <code>[N]</code> labels in the prompt; <code>paragraphs A–B</code> in failure lines and <code>inspect</code> rows; <code>inspect --paragraph N</code>; the paragraph a citation points back to</td>
           </tr>
         </tbody>
@@ -1025,7 +1025,8 @@ taguru extract --context cef2e28b-43f0-4b6c-8201-abab0785399f --out sources/ --r
       duplicate folding stay coherent across chunks — an alias in chunk 1 whose canonical first
       appears in chunk 3 still lands). A fact whose evidence straddles a chunk boundary can be
       missed; that is why the cap leans large. Passages are never chunked: the passage line
-      carries the full segment text as-is. Segments over 8 MiB are refused. Their passage could
+      carries the full segment text as read (a <code>.md</code> segment's tables separated by
+      blank lines — <a href="#markdown-tables">below</a>). Segments over 8 MiB are refused. Their passage could
       not fit in the source file. Split the segment. Under the escalation ladder
       (<a href="#structured-output">above</a>) a length-limited or timed-out chunk can split further at run
       time, so <code>--dry-run</code>'s chunk count, less the chunks it reports as reusable from a
@@ -1052,6 +1053,31 @@ taguru extract --context cef2e28b-43f0-4b6c-8201-abab0785399f --out sources/ --r
       concurrently would race that hand-off and let labels diverge between them. Fanning out
       chunks multiplies request pressure on the provider, which is also why the retry policy
       above leans toward more attempts and jittered spacing rather than fixed timing.
+    </p>
+  </section>
+
+  <section id="markdown-tables">
+    <h2>Markdown tables</h2>
+    <p>
+      In a <code>.md</code> segment (the extension compared case-insensitively; a
+      <code>.txt</code> segment is read as it is), a pipe table becomes its own paragraph: a
+      blank line is inserted before a table whose header follows a non-blank line, and after a
+      table followed by one. Everything else in the text is left as it is, and the inserted
+      lines are part of the passage the source file stores. Each table paragraph rides the
+      source file as a <code>table</code> <a href="import.html#locator-lines">locator line</a>,
+      its value the table's 1-based position among the segment's tables (<code>"1"</code>,
+      <code>"2"</code>) — only when the passage does, as with <code>--no-passage</code> there is
+      nothing to locate into.
+    </p>
+    <p>
+      A table is a header line directly followed by a delimiter line (<code>|---|:-:|</code>),
+      both holding an unescaped <code>|</code>, with the same number of cells; it goes on over
+      each next non-blank line that holds an unescaped <code>|</code>. A line with no pipe ends
+      the table, so a note written directly under it stays prose. Lines inside a fenced code
+      block are never a table. The SDK's <code>TextFileConnector</code> applies the same rule
+      (<a href="https://github.com/t0k0sh1/taguru/blob/main/adr/0060-a-markdown-table-is-its-own-paragraph.md">ADR
+      0060</a>). The paragraph split itself is unchanged, so a passage stored before this rule
+      keeps its paragraph numbers; extracting the segment again replaces it.
     </p>
   </section>
 

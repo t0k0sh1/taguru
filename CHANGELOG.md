@@ -40,14 +40,35 @@ Entries that change an on-disk format or a response shape say so.
   change), so connector checkpoints re-read files they read before. The
   pipes add a few bytes per row, so a table-heavy document just under the
   passage cap can now be `content_too_large`.
+- **A Markdown table is its own paragraph, cited as a table** (#1114, ADR
+  0060). `taguru extract` (for a `.md` segment) and `TextFileConnector`
+  (Python and TypeScript, for a `.md` file) insert the blank line a pipe
+  table is missing before or after it, so the table no longer shares a
+  paragraph with the heading or sentence around it. The stored passage of a
+  `.md` file is therefore no longer byte-for-byte the file. Each table
+  paragraph carries a `table` locator whose value is its 1-based position
+  among the file's tables: `taguru extract` writes it as a locator line
+  (its first), the connector as a `LocatorEntry`. The paragraph split is
+  unchanged, so passages already stored keep their paragraph numbers;
+  ingesting the file again replaces the source as any edit does. A `.txt`
+  file is read as before.
 - **Parser versions.** With the changes in this release, the connectors
   record these parser versions: PPTX `1.8.0` in TypeScript and `1.3.0`
   in Python, DOCX `1.7.0` in TypeScript and `1.2.0` in Python, HTML
-  `1.1.0` in both. A connector checkpoint written
-  by an earlier release re-reads every PPTX, DOCX and HTML file.
+  `1.1.0` in both, text `1.1.0` in both. A connector checkpoint written
+  by an earlier release re-reads every PPTX, DOCX, HTML and Markdown or
+  text file.
 
 ### Fixed
 
+- **The TypeScript SDK splits paragraphs at the same blank lines as the
+  server.** `splitParagraphs` judged a line blank with `trim()`, which
+  treats U+FEFF as whitespace and U+0085 as content — the reverse of
+  `src/paragraph.rs`. A line holding only one of them moved a paragraph
+  boundary, so the paragraph numbers the SDK computed (questions,
+  sections, locators, fact citations) could point one paragraph away from
+  where the server stored them. It now uses Unicode's White_Space, as
+  Rust and the Python SDK do.
 - **The TypeScript DOCX and PPTX connectors keep numeric-looking text as
   written.** The XML parser turned text such as `007` into `7` and
   `1.0E+3` into `1000`, so these connectors' text differed from the

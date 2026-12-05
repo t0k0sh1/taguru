@@ -958,14 +958,24 @@ impl Run {
             self.questions,
             canonical_paragraphs,
         );
+        // ADR 0060 §2.5: read off the text as the passage line stores
+        // it, `--redact`'s placeholders included.
+        let markdown_tables = if tables::is_markdown_path(path) {
+            tables::table_paragraphs(&text)
+        } else {
+            Vec::new()
+        };
         let body = render_batch(
             &self.context,
             &written_source,
             self.header_create(),
             &extraction,
-            (!self.no_passage).then_some(text.as_str()),
-            self.date,
-            &self.tags,
+            (!self.no_passage).then_some(PassageLine {
+                text: text.as_str(),
+                date: self.date,
+                tags: &self.tags,
+                tables: &markdown_tables,
+            }),
         );
         // Both failures below keep the checkpoint file too (it is
         // cleared only once the batch has landed), so they carry the
