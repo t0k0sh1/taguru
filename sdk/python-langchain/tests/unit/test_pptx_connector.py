@@ -795,6 +795,116 @@ def test_an_external_core_properties_relationship_gives_no_core_title(tmp_path: 
     assert "body one" in document.text
 
 
+_PRESENTATION_MAIN = (
+    "application/vnd.openxmlformats-officedocument.presentationml.presentation.main+xml"
+)
+
+
+_NO_PRESENTATION_OVERRIDE = ('PartName="/ppt/presentation.xml"', 'PartName="/ppt/other.xml"')
+_XML_DEFAULT = '<Default Extension="xml" ContentType="application/xml"/>'
+
+
+def _read_with_content_types(tmp_path: Path, replacements: list[tuple[str, str]]):
+    raw = _pptx.pptx_bytes(bodies=["Body."])
+    with zipfile.ZipFile(io.BytesIO(raw)) as archive:
+        types = archive.read("[Content_Types].xml").decode()
+    for old, new in replacements:
+        assert old in types
+        types = types.replace(old, new, 1)
+    raw = _pptx.replace_part(raw, "[Content_Types].xml", types.encode())
+    return PptxConnector().read(str(_write(tmp_path, "a.pptx", raw)))
+
+
+@pytest.mark.parametrize(
+    "replacements",
+    [
+        pytest.param(
+            [
+                (
+                    _PRESENTATION_MAIN,
+                    "application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml",
+                )
+            ],
+            id="a Word document's",
+        ),
+        pytest.param(
+            [
+                (
+                    _PRESENTATION_MAIN,
+                    "application/vnd.openxmlformats-officedocument.presentationml.template.main+xml",
+                )
+            ],
+            id="a template's",
+        ),
+        pytest.param(
+            [
+                (
+                    _PRESENTATION_MAIN,
+                    "application/vnd.openxmlformats-officedocument.presentationml.slideshow.main+xml",
+                )
+            ],
+            id="a slide show's",
+        ),
+        pytest.param([_NO_PRESENTATION_OVERRIDE, ('Extension="xml"', 'Extension="xmlx"')], id="no"),
+        pytest.param(
+            [("</Types>", '<Override ContentType="a/b"/></Types>')],
+            id="an Override with no PartName beside the",
+        ),
+        pytest.param(
+            [("</Types>", '<Override PartName="/x/y.xml"/></Types>')],
+            id="an Override with no ContentType beside the",
+        ),
+        pytest.param(
+            [("</Types>", '<Default ContentType="a/b"/></Types>')],
+            id="a Default with no Extension beside the",
+        ),
+    ],
+)
+def test_a_presentation_part_of_another_content_type_is_corrupt(
+    tmp_path: Path, replacements: list[tuple[str, str]]
+) -> None:
+    # Issue #1129: python-pptx opens only a part whose content type is a
+    # presentation's or a macro-enabled one's. The TypeScript twin pins the
+    # same cases.
+    document = _read_with_content_types(tmp_path, replacements)
+
+    assert [d.code for d in document.diagnostics] == ["corrupt"]
+
+
+@pytest.mark.parametrize(
+    "replacements",
+    [
+        pytest.param(
+            [
+                (
+                    _PRESENTATION_MAIN,
+                    "application/vnd.ms-powerpoint.presentation.macroEnabled.main+xml",
+                )
+            ],
+            id="a macro-enabled presentation reads",
+        ),
+        pytest.param(
+            [('PartName="/ppt/presentation.xml"', 'PartName="/PPT/Presentation.XML"')],
+            id="a part name in another case still matches its Override",
+        ),
+        pytest.param(
+            [
+                _NO_PRESENTATION_OVERRIDE,
+                (_XML_DEFAULT, f'<Default Extension="xml" ContentType="{_PRESENTATION_MAIN}"/>'),
+            ],
+            id="the extension's Default types a part with no Override",
+        ),
+    ],
+)
+def test_a_presentation_part_of_a_presentation_content_type_reads(
+    tmp_path: Path, replacements: list[tuple[str, str]]
+) -> None:
+    document = _read_with_content_types(tmp_path, replacements)
+
+    assert document.text == "Body."
+    assert document.diagnostics == ()
+
+
 def test_corrupt_pptx_variants_are_reported_as_corrupt(tmp_path: Path) -> None:
     for kind in ("not_zip", "missing_part", "malformed_xml"):
         path = _write(tmp_path, f"broken-{kind}.pptx", _pptx.corrupt_pptx(kind))

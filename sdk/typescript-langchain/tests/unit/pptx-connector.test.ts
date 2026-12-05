@@ -832,15 +832,71 @@ test("a malformed chart part makes the deck corrupt", async () => {
   ).toEqual(["corrupt"]);
 });
 
-test("the parser version moved when parts began to be found through relationships", () => {
+describe("the presentation part's content type (issue #1129)", () => {
+  // python-pptx opens only a part whose content type, from
+  // `[Content_Types].xml`, is a presentation's or a macro-enabled one's.
+  // The Python twin pins the same cases.
+  const PRESENTATION =
+    "application/vnd.openxmlformats-officedocument.presentationml.presentation.main+xml";
+  const NO_OVERRIDE: [string, string] = [
+    'PartName="/ppt/presentation.xml"',
+    'PartName="/ppt/other.xml"',
+  ];
+  const XML_DEFAULT = '<Default Extension="xml" ContentType="application/xml"/>';
+  async function read(replacements: [string, string][]) {
+    const entries = unzipSync(pptxBytes({ bodies: ["Body."] }));
+    let types = new TextDecoder().decode(entries["[Content_Types].xml"]);
+    for (const [from, to] of replacements) {
+      expect(types).toContain(from);
+      types = types.replace(from, to);
+    }
+    entries["[Content_Types].xml"] = strToU8(types);
+    return new PptxConnector().read(await write("a.pptx", zipSync(entries)));
+  }
+
+  test.each<[string, [string, string][]]>([
+    ["a Word document's", [[PRESENTATION, "application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"]]],
+    ["a template's", [[PRESENTATION, "application/vnd.openxmlformats-officedocument.presentationml.template.main+xml"]]],
+    ["a slide show's", [[PRESENTATION, "application/vnd.openxmlformats-officedocument.presentationml.slideshow.main+xml"]]],
+    ["no", [NO_OVERRIDE, ['Extension="xml"', 'Extension="xmlx"']]],
+    ["an Override with no PartName beside the", [["</Types>", '<Override ContentType="a/b"/></Types>']]],
+    ["an Override with no ContentType beside the", [["</Types>", '<Override PartName="/x/y.xml"/></Types>']]],
+    ["a Default with no Extension beside the", [["</Types>", '<Default ContentType="a/b"/></Types>']]],
+  ])("%s content type is corrupt", async (_label, replacements) => {
+    const document = await read(replacements);
+
+    expect(document.diagnostics.map((d) => d.code)).toEqual(["corrupt"]);
+  });
+
+  test.each<[string, [string, string][]]>([
+    ["a macro-enabled presentation reads", [
+      [PRESENTATION, "application/vnd.ms-powerpoint.presentation.macroEnabled.main+xml"],
+    ]],
+    ["a part name in another case still matches its Override", [
+      ['PartName="/ppt/presentation.xml"', 'PartName="/PPT/Presentation.XML"'],
+    ]],
+    ["the extension's Default types a part with no Override", [
+      NO_OVERRIDE,
+      [XML_DEFAULT, `<Default Extension="xml" ContentType="${PRESENTATION}"/>`],
+    ]],
+  ])("%s", async (_label, replacements) => {
+    const document = await read(replacements);
+
+    expect(document.text).toBe("Body.");
+    expect(document.diagnostics).toEqual([]);
+  });
+});
+
+test("the parser version moved when the presentation content type began to be checked", () => {
   // 1.1.0 read charts (ADR 0059 §2.9); 1.2.0 reads a part written with
   // another prefix (issue #1119); 1.3.0 names unread content under another
   // prefix (issue #1122); 1.4.0 counts a walked chart frame by the chart
   // references it holds (issue #1124); 1.5.0 finds the presentation and
-  // core properties through the package's relationships (issue #1128). A
-  // checkpoint recorded under any of them must not skip re-reading the
-  // deck.
-  expect(new PptxConnector().parserVersion).toBe("1.5.0");
+  // core properties through the package's relationships (issue #1128);
+  // 1.6.0 refuses a presentation part whose content type is not a
+  // presentation's (issue #1129). A checkpoint recorded under any of them
+  // must not skip re-reading the deck.
+  expect(new PptxConnector().parserVersion).toBe("1.6.0");
 });
 
 test("numeric-looking slide and table text is kept verbatim", async () => {

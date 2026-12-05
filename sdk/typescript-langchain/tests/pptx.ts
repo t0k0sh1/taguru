@@ -343,6 +343,12 @@ function contentTypesXml(): string {
     `<Default Extension="rels" ContentType=` +
     `"application/vnd.openxmlformats-package.relationships+xml"/>` +
     `<Default Extension="xml" ContentType="application/xml"/>` +
+    // python-pptx opens a package only when the presentation part's own
+    // content type is a presentation's (issue #1129).
+    `<Override PartName="/ppt/presentation.xml" ContentType=` +
+    `"application/vnd.openxmlformats-officedocument.presentationml.presentation.main+xml"/>` +
+    `<Override PartName="/docProps/core.xml" ContentType=` +
+    `"application/vnd.openxmlformats-package.core-properties+xml"/>` +
     `</Types>`
   );
 }

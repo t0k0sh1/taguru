@@ -395,6 +395,108 @@ def test_a_package_with_no_document_relationship_is_corrupt(tmp_path: Path) -> N
     assert [d.code for d in DocxConnector().read(str(path)).diagnostics] == ["corrupt"]
 
 
+_WORD_MAIN = "application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"
+_NO_DOCUMENT_OVERRIDE = ('PartName="/word/document.xml"', 'PartName="/word/other.xml"')
+_XML_DEFAULT = '<Default Extension="xml" ContentType="application/xml"/>'
+
+
+def _with_content_types(raw: bytes, *replacements: tuple[str, str]) -> bytes:
+    with zipfile.ZipFile(io.BytesIO(raw)) as archive:
+        entries = {part: archive.read(part) for part in archive.namelist()}
+    types = entries["[Content_Types].xml"].decode()
+    for old, new in replacements:
+        assert old in types
+        types = types.replace(old, new, 1)
+    entries["[Content_Types].xml"] = types.encode()
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w") as archive:
+        for part, data in entries.items():
+            archive.writestr(part, data)
+    return buf.getvalue()
+
+
+@pytest.mark.parametrize(
+    "replacements",
+    [
+        pytest.param(
+            [
+                (
+                    _WORD_MAIN,
+                    "application/vnd.openxmlformats-officedocument.presentationml.presentation.main+xml",
+                )
+            ],
+            id="a presentation's",
+        ),
+        pytest.param(
+            [(_WORD_MAIN, "application/vnd.ms-word.document.macroEnabled.main+xml")],
+            id="a macro-enabled document's",
+        ),
+        pytest.param(
+            [
+                (
+                    _WORD_MAIN,
+                    "application/vnd.openxmlformats-officedocument.wordprocessingml.template.main+xml",
+                )
+            ],
+            id="a template's",
+        ),
+        pytest.param(
+            [_NO_DOCUMENT_OVERRIDE, ('Extension="xml"', 'Extension="xmlx"')],
+            id="no",
+        ),
+        pytest.param(
+            [("</Types>", '<Override ContentType="a/b"/></Types>')],
+            id="an Override with no PartName beside the",
+        ),
+        pytest.param(
+            [("</Types>", '<Default ContentType="a/b"/></Types>')],
+            id="a Default with no Extension beside the",
+        ),
+    ],
+)
+def test_a_document_part_of_another_content_type_is_corrupt(
+    tmp_path: Path, replacements: list[tuple[str, str]]
+) -> None:
+    # Issue #1129: python-docx opens only a part whose content type is
+    # WordprocessingML's document main type. The TypeScript twin pins the
+    # same cases.
+    raw = _with_content_types(docx_bytes(para("hello")), *replacements)
+
+    assert [
+        d.code for d in DocxConnector().read(str(_write(tmp_path, "a.docx", raw))).diagnostics
+    ] == ["corrupt"]
+
+
+@pytest.mark.parametrize(
+    "replacements",
+    [
+        pytest.param(
+            [('PartName="/word/document.xml"', 'PartName="/WORD/Document.XML"')],
+            id="a part name in another case still matches its Override",
+        ),
+        pytest.param(
+            [
+                _NO_DOCUMENT_OVERRIDE,
+                (_XML_DEFAULT, f'<Default Extension="xml" ContentType="{_WORD_MAIN}"/>'),
+            ],
+            id="the extension's Default types a part with no Override",
+        ),
+        pytest.param(
+            [("</Types>", '<Override PartName="/x/y.xml"/></Types>')],
+            id="another part's Override with no ContentType is let be",
+        ),
+    ],
+)
+def test_a_document_part_of_the_word_content_type_reads(
+    tmp_path: Path, replacements: list[tuple[str, str]]
+) -> None:
+    raw = _with_content_types(docx_bytes(para("hello")), *replacements)
+    document = DocxConnector().read(str(_write(tmp_path, "a.docx", raw)))
+
+    assert document.text == "hello"
+    assert document.diagnostics == ()
+
+
 def test_corrupt_docx_variants_are_reported_as_corrupt(tmp_path: Path) -> None:
     for kind in ("not_zip", "missing_part", "malformed_xml"):
         path = _write(tmp_path, f"broken-{kind}.docx", corrupt_docx(kind))
