@@ -709,13 +709,18 @@ class PassageLanes:
 
 @dataclass(slots=True, frozen=True)
 class PassageHit:
-    """One paragraph hit from ``search_passages``. ``text`` is that paragraph alone."""
+    """One paragraph hit from ``search_passages``. ``text`` is that paragraph alone.
+    ``section``/``locator`` place the paragraph in its source as
+    :class:`Attribution` does (a ``table`` locator: the hit is a table's rows);
+    ``None`` when the paragraph has none."""
 
     source_id: str
     paragraph: int
     score: float
     text: str
     lanes: PassageLanes = field(default_factory=PassageLanes)
+    section: str | None = None
+    locator: Locator | None = None
 
 
 @dataclass(slots=True, frozen=True)

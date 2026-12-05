@@ -26,6 +26,7 @@ import { fileURLToPath } from "node:url";
 
 import { describe, expect, it } from "vitest";
 
+import type { PassagePage } from "../../src/models.js";
 import { unwrapEnvelope } from "../../src/transport.js";
 
 // tests/unit/wire-contract.test.ts -> repo root: same depth as the
@@ -153,5 +154,19 @@ describe("golden wire-contract fixtures (#301)", () => {
         }
       }
     }
+  });
+});
+
+describe("passage hit placement", () => {
+  // ADR 0060 §2.8 (#1114): the search golden pins a hit on a table row, so
+  // the typed hit names its section and its `table` locator.
+  it("a passage hit carries its section and locator", () => {
+    const fixture = JSON.parse(
+      readFileSync(join(WIRE_DIR, "http", "sources_search.json"), "utf-8"),
+    ) as Fixture;
+    const page = unwrapEnvelope(fixture.status, JSON.stringify(fixture.response)) as PassagePage;
+    const hit = page.hits[0]!;
+    expect(hit.section).toBe("蔵元一覧");
+    expect(hit.locator).toEqual({ kind: "table", value: "1" });
   });
 });

@@ -296,7 +296,12 @@ export class FakeServer {
     }
     if (path.endsWith("/citations")) {
       const { source_id } = body as { source_id: string };
-      return ok({ text: "杜氏は高瀬である。", source_id, section: "人物" });
+      return ok({
+        text: "杜氏は高瀬である。",
+        source_id,
+        section: "人物",
+        locator: { kind: "page", value: "3" },
+      });
     }
     if (path.endsWith("/sources/search")) {
       if (this.failTextSearch) {
@@ -331,6 +336,8 @@ export class FakeServer {
             paragraph: 0,
             score: 1.0,
             text: "別の文書の段落。",
+            section: "比較表",
+            locator: { kind: "table", value: "2" },
             lanes: { bm25: { rank: 1, score: 1.0 } },
           },
         ],

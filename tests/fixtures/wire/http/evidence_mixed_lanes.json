@@ -10,14 +10,14 @@
   "response": {
     "result": {
       "budget": {
-        "bytes_used": 1195,
+        "bytes_used": 1233,
         "items_used": 2,
         "limits": {
           "max_bytes": 65536,
           "max_items": 40,
           "max_tokens": 4000
         },
-        "tokens_used": 317
+        "tokens_used": 326
       },
       "citations": [
         {
@@ -86,10 +86,10 @@
           ]
         },
         {
-          "bytes": 402,
+          "bytes": 440,
           "candidate_id": "passage\u000000000000-0000-4000-8000-000000000001\u0000docs/kura.md\u00000",
           "citation_refs": [],
-          "estimated_tokens": 108,
+          "estimated_tokens": 117,
           "fused_rank": 2,
           "kind": "passage",
           "lane_ranks": [
@@ -104,6 +104,10 @@
                 "rank": 1,
                 "score": 0.86304635
               }
+            },
+            "locator": {
+              "kind": "page",
+              "value": "1"
             },
             "paragraph": 0,
             "score": 0.86304635,

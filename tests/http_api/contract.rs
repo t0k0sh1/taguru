@@ -506,9 +506,16 @@ fn sources_search_passage_page() {
     server.ok(
         "POST",
         &format!("/contexts/{}/sources", server.cx("corpus-c")),
-        Some(json!({"passages": {
-            "doc.md": "青嶺酒造は雲居県霧沢町の蔵元である。"
-        }})),
+        // A section and a `table` locator (ADR 0060 §2.8) on the
+        // paragraph the query lands on, so the golden pins both keys
+        // on a hit, not only their absence.
+        Some(json!({
+            "passages": {
+                "doc.md": "## 蔵元一覧\n\n| 蔵元 | 所在地 |\n|---|---|\n| 青嶺酒造 | 雲居県霧沢町 |"
+            },
+            "sections": {"doc.md": [{"paragraph": 0, "section": "蔵元一覧"}]},
+            "locators": {"doc.md": [{"paragraph": 1, "locator": {"kind": "table", "value": "1"}}]}
+        })),
     );
 
     let request = json!({"query": "酒造"});

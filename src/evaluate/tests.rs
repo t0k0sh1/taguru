@@ -533,6 +533,8 @@ fn hit_locator_never_carries_the_passage_body_text() {
         paragraph: 0,
         score: 1.0,
         text: "TOP-SECRET-PASSAGE-BODY-TEXT".to_string(),
+        section: None,
+        locator: None,
         lanes: PassageLanes {
             bm25: None,
             vector: None,
@@ -574,6 +576,8 @@ fn evidence_locator_never_carries_the_passage_body_text() {
             paragraph: 0,
             score: 1.0,
             text: "TOP-SECRET-PASSAGE-BODY-TEXT".to_string(),
+            section: None,
+            locator: None,
             lanes: PassageLanes {
                 bm25: None,
                 vector: None,
@@ -614,6 +618,8 @@ fn passage_evidence_item(source: &str, paragraph: u32, rank: usize) -> EvidenceI
             paragraph,
             score: 1.0,
             text: String::new(),
+            section: None,
+            locator: None,
             lanes: PassageLanes {
                 bm25: None,
                 vector: None,

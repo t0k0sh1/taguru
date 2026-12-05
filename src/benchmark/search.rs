@@ -917,6 +917,8 @@ fn extract_hits(value: &Value) -> Result<(Vec<PassageHit>, Option<SearchContextP
             paragraph,
             score,
             text,
+            section: None,
+            locator: None,
             lanes: PassageLanes {
                 bm25: None,
                 vector: None,

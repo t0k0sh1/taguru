@@ -80,6 +80,94 @@ fn passage_search_serves_paragraph_hits_with_lane_evidence() {
 /// `null`; `citation_resolves_the_section_governing_its_paragraph` and
 /// `a_locator_stored_via_store_passages_resolves_on_citation` cover the
 /// cases where one is actually stored.
+/// ADR 0060 §2.8 (#1114): a hit carries the paragraph's section and
+/// locator the way `attributions[]` and a citation do — a `table`
+/// locator says the hit is a row of that table — on the single-context
+/// and the cross-context search alike, and leaves both keys out for a
+/// paragraph that has neither (ADR 0005 §5).
+#[test]
+fn passage_hits_carry_the_paragraphs_section_and_locator() {
+    let server = Server::start("passages-hit-placement");
+    server.ok("POST", "/contexts", Some(json!({"name": "nas"})));
+    server.ok(
+        "POST",
+        &format!("/contexts/{}/sources", server.cx("nas")),
+        Some(json!({
+            "passages": {"docs/matrix.md": "スナップショットの前置き。\n\n\
+                | 機能 | OS 5.0 |\n|---|---|\n| スナップショット | ○ |\n\n\
+                付録はレプリケーションの補足。"},
+            "sections": {"docs/matrix.md": [{"paragraph": 1, "section": "機能対応表"}]},
+            "locators": {"docs/matrix.md": [
+                {"paragraph": 1, "locator": {"kind": "table", "value": "1"}}
+            ]}
+        })),
+    );
+    let by_paragraph = |page: &serde_json::Value| -> Vec<(u64, serde_json::Value)> {
+        let mut hits: Vec<(u64, serde_json::Value)> = page["hits"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|hit| (hit["paragraph"].as_u64().unwrap(), hit.clone()))
+            .collect();
+        hits.sort_by_key(|(paragraph, _)| *paragraph);
+        hits
+    };
+
+    let page = server.ok(
+        "POST",
+        &format!("/contexts/{}/sources/search", server.cx("nas")),
+        Some(json!({"query": "スナップショット", "limit": 5})),
+    );
+    let hits = by_paragraph(&page);
+    assert_eq!(
+        hits.iter()
+            .map(|(paragraph, _)| *paragraph)
+            .collect::<Vec<_>>()[..2],
+        [0, 1],
+        "{page}"
+    );
+    let (_, before) = &hits[0];
+    assert!(
+        before.get("section").is_none() && before.get("locator").is_none(),
+        "paragraph 0 precedes the section and has no locator: {before}"
+    );
+    let (_, table) = &hits[1];
+    assert_eq!(table["section"], "機能対応表", "{table}");
+    assert_eq!(
+        table["locator"],
+        json!({"kind": "table", "value": "1"}),
+        "{table}"
+    );
+
+    // The section extends to the next paragraph; the locator does not.
+    let appendix = server.ok(
+        "POST",
+        &format!("/contexts/{}/sources/search", server.cx("nas")),
+        Some(json!({"query": "レプリケーション", "limit": 5})),
+    );
+    let (_, hit) = by_paragraph(&appendix)
+        .into_iter()
+        .find(|(paragraph, _)| *paragraph == 2)
+        .unwrap_or_else(|| panic!("{appendix}"));
+    assert_eq!(hit["section"], "機能対応表", "{hit}");
+    assert!(hit.get("locator").is_none(), "{hit}");
+
+    let cross = server.ok(
+        "POST",
+        "/sources/search",
+        Some(json!({"context_ids": [server.cx("nas")], "query": "スナップショット"})),
+    );
+    let table = cross["hits"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|hit| hit["paragraph"] == 1)
+        .unwrap_or_else(|| panic!("{cross}"));
+    assert_eq!(table["section"], "機能対応表", "{cross}");
+    assert_eq!(table["locator"]["kind"], "table", "{cross}");
+    let _ = std::fs::remove_dir_all(server.stop_gracefully());
+}
+
 #[test]
 fn citation_returns_the_verbatim_paragraph_named_by_source_and_paragraph() {
     let server = Server::start("citation-hit");

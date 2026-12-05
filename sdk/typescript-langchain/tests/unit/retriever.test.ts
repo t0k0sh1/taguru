@@ -21,6 +21,7 @@ describe("TaguruRetriever", () => {
     expect(top.metadata["source"]).toBe("docs/aomine.md");
     expect(top.metadata["paragraph"]).toBe(1);
     expect(top.metadata["section"]).toBe("人物");
+    expect(top.metadata["locator"]).toEqual({ kind: "page", value: "3" });
     expect((top.metadata["associations"] as Array<{ label: string }>)[0]!.label).toBe("杜氏");
     expect(documents[0]).toBe(top); // dual-lane evidence outranks single-lane
 
@@ -31,6 +32,11 @@ describe("TaguruRetriever", () => {
 
     const textOnly = documents.filter((d) => d.metadata["lane"] === "text");
     expect(textOnly.map((d) => d.metadata["source"])).toEqual(["docs/other.md"]);
+    // ADR 0060 §2.8: a text-lane hit carries its own section and locator.
+    expect(textOnly[0]!.metadata["section"]).toBe("比較表");
+    expect(textOnly[0]!.metadata["locator"]).toEqual({ kind: "table", value: "2" });
+    expect(facts[0]!.metadata["section"]).toBeNull();
+    expect(facts[0]!.metadata["locator"]).toBeNull();
   });
 
   it("honors lane toggles", async () => {
