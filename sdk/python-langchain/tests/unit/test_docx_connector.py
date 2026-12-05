@@ -577,6 +577,85 @@ def test_a_styles_part_with_no_content_type_is_corrupt(tmp_path: Path) -> None:
     ] == ["corrupt"]
 
 
+_HEADER_TYPE = "application/vnd.openxmlformats-officedocument.wordprocessingml.header+xml"
+_HEADER_XML = (
+    '<w:hdr xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">'
+    "<w:p><w:r><w:t>h</w:t></w:r></w:p></w:hdr>"
+)
+
+
+def _with_header(
+    *,
+    rel_type: str = "header",
+    content_type: str | None = _HEADER_TYPE,
+    xml: str | None = _HEADER_XML,
+    rels: str | None = None,
+    xml_default: bool = True,
+) -> bytes:
+    with zipfile.ZipFile(io.BytesIO(docx_bytes(para("hello")))) as archive:
+        entries = {part: archive.read(part) for part in archive.namelist()}
+    entries["word/_rels/document.xml.rels"] = (
+        entries["word/_rels/document.xml.rels"]
+        .decode()
+        .replace(
+            "</Relationships>",
+            '<Relationship Id="rId9" Type="http://schemas.openxmlformats.org/officeDocument/'
+            f'2006/relationships/{rel_type}" Target="header1.xml"/></Relationships>',
+        )
+        .encode()
+    )
+    types = entries["[Content_Types].xml"].decode()
+    if content_type is not None:
+        types = types.replace(
+            "</Types>",
+            f'<Override PartName="/word/header1.xml" ContentType="{content_type}"/></Types>',
+        )
+    if not xml_default:
+        types = types.replace(_XML_DEFAULT, "")
+    entries["[Content_Types].xml"] = types.encode()
+    if xml is not None:
+        entries["word/header1.xml"] = xml.encode()
+    if rels is not None:
+        entries["word/_rels/header1.xml.rels"] = rels.encode()
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w") as archive:
+        for part, data in entries.items():
+            archive.writestr(part, data)
+    return buf.getvalue()
+
+
+@pytest.mark.parametrize(
+    ("options", "codes"),
+    [
+        pytest.param({}, [], id="a well-formed, typed header reads"),
+        pytest.param(
+            {"content_type": None, "xml_default": False}, ["corrupt"], id="an untyped header"
+        ),
+        pytest.param({"xml": "<"}, ["corrupt"], id="a broken header"),
+        pytest.param(
+            {"content_type": "application/xml", "xml": "<"},
+            [],
+            id="a broken part of a type python-docx never parses",
+        ),
+        pytest.param(
+            {"rel_type": "image", "xml": "<"}, [], id="a broken part behind an image relationship"
+        ),
+        pytest.param({"rels": "<"}, ["corrupt"], id="a broken .rels of the header"),
+        pytest.param({"xml": None}, ["corrupt"], id="a relationship to a missing header"),
+    ],
+)
+def test_a_part_the_connector_never_reads_is_checked_as_python_docx_loads_it(
+    tmp_path: Path, options: dict[str, object], codes: list[str]
+) -> None:
+    # Issue #1141: python-docx loads every part it can reach through
+    # relationships when it opens the package. The TypeScript twin pins the
+    # same cases.
+    raw = _with_header(**options)
+    document = DocxConnector().read(str(_write(tmp_path, "a.docx", raw)))
+
+    assert [d.code for d in document.diagnostics] == codes
+
+
 def test_corrupt_docx_variants_are_reported_as_corrupt(tmp_path: Path) -> None:
     for kind in ("not_zip", "missing_part", "malformed_xml"):
         path = _write(tmp_path, f"broken-{kind}.docx", corrupt_docx(kind))

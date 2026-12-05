@@ -122,7 +122,10 @@ export const PARSER_NAME = "taguru-pptx-connector";
 // 1.7.0: a slide part of another content type is corrupt, and a notes or
 // core-properties part of another type gives no notes or no core title,
 // as python-pptx loads it as a plain part (issue #1140).
-export const PARSER_VERSION = "1.7.0";
+// 1.8.0: the whole package is checked as python-pptx checks it on opening
+// it, so an untyped part, a broken XML part or a broken `.rels` in a part
+// this connector never reads is corrupt too (issue #1141).
+export const PARSER_VERSION = "1.8.0";
 
 const SUPPORTED_SUFFIXES: ReadonlySet<string> = new Set([".pptx"]);
 const CONTENT_TYPE =
@@ -547,6 +550,50 @@ function packageRelatedParts(
     }
   }
   return targets;
+}
+
+/** Checks the package as python-pptx checks it on opening it (issue
+ * #1141), so a file it refuses is corrupt here too, even where the fault
+ * lies in a part this connector never reads (a slide layout or master).
+ * From the package's own relationships it follows every internal
+ * relationship, part by part, reading each part's `.rels`; each part it
+ * reaches that the package holds must have a content type, and one of a
+ * type python-pptx loads as XML must be well-formed. A target the package
+ * does not hold is passed over, as python-pptx passes it over. Each part
+ * is checked once. */
+function checkPackageAsLoaded(
+  deps: OoxmlDeps,
+  entries: Record<string, Uint8Array>,
+  contentTypeOf: ContentTypeOf,
+): void {
+  const visited = new Set<string>();
+  const pending: string[] = [""]; // "" is the package itself
+  while (pending.length > 0) {
+    const source = pending.pop()!;
+    const relsName = source === "" ? PACKAGE_RELS : partRelsName(source);
+    const relsBytes = entries[relsName];
+    if (!relsBytes) {
+      continue;
+    }
+    for (const rel of parseRelationships(deps, decodeUtf8(relsBytes), relsName).values()) {
+      if (rel.external) {
+        continue;
+      }
+      const target = resolveOoxmlTarget(partDir(source), rel.target);
+      if (visited.has(target)) {
+        continue;
+      }
+      visited.add(target);
+      const bytes = entries[target];
+      if (bytes) {
+        if (XML_PART_CONTENT_TYPES.has(contentTypeOf(target))) {
+          parseXmlPart(deps, decodeUtf8(bytes), target);
+        }
+      }
+      // python-pptx reads the `.rels` of a target it does not hold too.
+      pending.push(target);
+    }
+  }
 }
 
 /** The presentation part: the one target of the package's officeDocument
@@ -1457,6 +1504,7 @@ export class PptxConnector implements Connector {
         maxChartRows: this.maxChartRows,
       });
       coreTitle = readCoreTitle(deps, entries, contentTypeOf);
+      checkPackageAsLoaded(deps, entries, contentTypeOf);
     } catch (error) {
       if (error instanceof DecompressedSizeExceededError) {
         return failure("content_too_large", error.message, rawContentSha256);

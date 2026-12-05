@@ -125,7 +125,10 @@ export const PARSER_NAME = "taguru-docx-connector";
 // 1.6.0: a styles or core-properties part of another content type gives
 // no style names or no core title, as python-docx loads it as a plain
 // part (issue #1140).
-export const PARSER_VERSION = "1.6.0";
+// 1.7.0: the whole package is checked as python-docx checks it on opening
+// it, so an untyped, missing or broken XML part, or a broken `.rels`, in a
+// part this connector never reads is corrupt too (issue #1141).
+export const PARSER_VERSION = "1.7.0";
 
 const SUPPORTED_SUFFIXES: ReadonlySet<string> = new Set([".docx"]);
 const CONTENT_TYPE =
@@ -511,15 +514,20 @@ function partRelsName(partName: string): string {
   return dir === "" ? `_rels/${file}.rels` : `${dir}/_rels/${file}.rels`;
 }
 
-/** The part names `relsName` relates to under `type`, resolved against
- * `baseDir`, in document order. A missing `.rels` part relates nothing. */
-function relatedParts(
+interface PackageRelationship {
+  type: string;
+  target: string;
+  /** `TargetMode="External"`: the target is a URI, not a part. */
+  external: boolean;
+}
+
+/** The relationships in the `.rels` part `relsName`, in document order. A
+ * missing `.rels` part holds none. */
+function readRelationships(
   deps: OoxmlDeps,
   entries: Record<string, Uint8Array>,
   relsName: string,
-  baseDir: string,
-  type: string,
-): string[] {
+): PackageRelationship[] {
   const bytes = entries[relsName];
   if (!bytes) {
     return [];
@@ -531,14 +539,75 @@ function relatedParts(
     // document as corrupt rather than reading it with no relationships.
     throw new Error(`${relsName} has no Relationships root element`);
   }
-  const targets: string[] = [];
+  const rels: PackageRelationship[] = [];
   for (const rel of xmlChildrenNamed(relsNode, "Relationship")) {
     const attrs = xmlAttrs(rel);
-    if (attrs["@_Type"] === type && attrs["@_Target"]) {
-      targets.push(resolveOoxmlTarget(baseDir, attrs["@_Target"]));
+    const type = attrs["@_Type"];
+    const target = attrs["@_Target"];
+    if (type && target) {
+      rels.push({ type, target, external: attrs["@_TargetMode"] === "External" });
     }
   }
-  return targets;
+  return rels;
+}
+
+/** The part names `relsName` relates to under `type`, resolved against
+ * `baseDir`, in document order. A missing `.rels` part relates nothing. */
+function relatedParts(
+  deps: OoxmlDeps,
+  entries: Record<string, Uint8Array>,
+  relsName: string,
+  baseDir: string,
+  type: string,
+): string[] {
+  return readRelationships(deps, entries, relsName)
+    .filter((rel) => rel.type === type)
+    .map((rel) => resolveOoxmlTarget(baseDir, rel.target));
+}
+
+// python-docx loads the target of an image relationship as an image part
+// whatever its content type, never parsing it.
+const IMAGE_RELATIONSHIP =
+  "http://schemas.openxmlformats.org/officeDocument/2006/relationships/image";
+
+/** Checks the package as python-docx checks it on opening it (issue
+ * #1141), so a file it refuses is corrupt here too, even where the fault
+ * lies in a part this connector never reads (a header, a footer,
+ * numbering, settings). From the package's own relationships it follows
+ * every internal relationship, part by part, reading each part's `.rels`;
+ * each part it reaches must be in the package and have a content type,
+ * and one of a type python-docx loads as XML must be well-formed. Each
+ * part is checked once, under the first relationship that reaches it. */
+function checkPackageAsLoaded(
+  deps: OoxmlDeps,
+  entries: Record<string, Uint8Array>,
+  contentTypeOf: ContentTypeOf,
+): void {
+  const visited = new Set<string>();
+  const pending: string[] = [""]; // "" is the package itself
+  while (pending.length > 0) {
+    const source = pending.pop()!;
+    const relsName = source === "" ? PACKAGE_RELS : partRelsName(source);
+    for (const rel of readRelationships(deps, entries, relsName)) {
+      if (rel.external) {
+        continue;
+      }
+      const target = resolveOoxmlTarget(partDir(source), rel.target);
+      if (visited.has(target)) {
+        continue;
+      }
+      visited.add(target);
+      const bytes = entries[target];
+      if (!bytes) {
+        throw new Error(`${relsName} relates to ${target}, a part the package does not hold`);
+      }
+      const contentType = contentTypeOf(target);
+      if (rel.type !== IMAGE_RELATIONSHIP && XML_PART_CONTENT_TYPES.has(contentType)) {
+        parseXmlPart(deps, decodeUtf8(bytes), target);
+      }
+      pending.push(target);
+    }
+  }
 }
 
 /** The document part: the one target of the package's officeDocument
@@ -1105,6 +1174,7 @@ export class DocxConnector implements Connector {
           `${documentPart} is not a Word document: its content type is ${documentType}`,
         );
       }
+      checkPackageAsLoaded(deps, entries, contentTypeOf);
       const documentXmlBytes = entries[documentPart];
       if (!documentXmlBytes) {
         throw new Error(`missing required part ${documentPart}`);

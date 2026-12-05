@@ -1013,6 +1013,73 @@ def test_a_notes_part_with_no_content_type_is_corrupt(
     ]
 
 
+_LAYOUT = "ppt/slideLayouts/slideLayout1.xml"
+
+
+def _with_layout_changed(
+    *,
+    untyped: bool = False,
+    broken: str | None = None,
+    broken_rels: bool = False,
+    dangling: bool = False,
+) -> bytes:
+    """The fixture deck with its first slide layout (a part python-pptx
+    loads and this connector never reads) changed one way."""
+    raw = _pptx.pptx_bytes(bodies=["Body."])
+    with zipfile.ZipFile(io.BytesIO(raw)) as archive:
+        entries = {part: archive.read(part) for part in archive.namelist()}
+    if untyped:
+        types = entries["[Content_Types].xml"].decode()
+        types = re.sub(r'<Override PartName="/' + re.escape(_LAYOUT) + r'"[^>]*/>', "", types)
+        entries["[Content_Types].xml"] = types.replace(_XML_DEFAULT, "").encode()
+    if broken is not None:
+        entries[broken] = b"<"
+    if broken_rels:
+        entries["ppt/slideLayouts/_rels/slideLayout1.xml.rels"] = b"<"
+    if dangling:
+        name = "ppt/slideLayouts/_rels/slideLayout1.xml.rels"
+        entries[name] = entries[name].replace(
+            b"</Relationships>",
+            b'<Relationship Id="rId999" Type="http://schemas.openxmlformats.org/officeDocument/'
+            b'2006/relationships/image" Target="../media/missing.png"/></Relationships>',
+        )
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w") as archive:
+        for part, data in entries.items():
+            archive.writestr(part, data)
+    return buf.getvalue()
+
+
+@pytest.mark.parametrize(
+    ("options", "codes"),
+    [
+        pytest.param({}, [], id="a well-formed, typed layout reads"),
+        pytest.param({"untyped": True}, ["corrupt"], id="an untyped layout"),
+        pytest.param({"broken": _LAYOUT}, ["corrupt"], id="a broken layout"),
+        pytest.param(
+            {"broken": "ppt/theme/theme1.xml"},
+            [],
+            id="a broken part of a type python-pptx never parses",
+        ),
+        pytest.param({"broken_rels": True}, ["corrupt"], id="a broken .rels of the layout"),
+        pytest.param({"dangling": True}, [], id="a relationship to a missing part"),
+    ],
+)
+def test_a_part_the_connector_never_reads_is_checked_as_python_pptx_loads_it(
+    tmp_path: Path, options: dict[str, object], codes: list[str]
+) -> None:
+    # Issue #1141: python-pptx loads every part it can reach through
+    # relationships when it opens the package, passing over a target it
+    # does not hold. The TypeScript twin pins the same cases.
+    document = PptxConnector().read(
+        str(_write(tmp_path, "a.pptx", _with_layout_changed(**options)))
+    )
+
+    assert [d.code for d in document.diagnostics] == codes
+    if not codes:
+        assert document.text == "Body."
+
+
 def test_corrupt_pptx_variants_are_reported_as_corrupt(tmp_path: Path) -> None:
     for kind in ("not_zip", "missing_part", "malformed_xml"):
         path = _write(tmp_path, f"broken-{kind}.pptx", _pptx.corrupt_pptx(kind))

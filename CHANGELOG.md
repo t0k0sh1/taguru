@@ -41,8 +41,8 @@ Entries that change an on-disk format or a response shape say so.
   pipes add a few bytes per row, so a table-heavy document just under the
   passage cap can now be `content_too_large`.
 - **Parser versions.** With the changes in this release, the connectors
-  record these parser versions: PPTX `1.7.0` in TypeScript and `1.3.0`
-  in Python, DOCX `1.6.0` in TypeScript and `1.2.0` in Python, HTML
+  record these parser versions: PPTX `1.8.0` in TypeScript and `1.3.0`
+  in Python, DOCX `1.7.0` in TypeScript and `1.2.0` in Python, HTML
   `1.1.0` in both. A connector checkpoint written
   by an earlier release re-reads every PPTX, DOCX and HTML file.
 
@@ -102,6 +102,17 @@ Entries that change an on-disk format or a response shape say so.
   type at all is `corrupt`, as in Python, and so is a mislabeled one that
   is not well-formed XML when its type is one that python-docx or
   python-pptx parses as XML.
+- **The TypeScript DOCX and PPTX connectors check the whole package as
+  Python does on opening it** (#1141). python-docx and python-pptx load
+  every part they can reach through relationships when they open a file,
+  so a fault in a part the connectors never read (a slide layout, a
+  header) made the file `corrupt` in Python while TypeScript read it. The
+  TypeScript connectors now follow the same relationships and refuse the
+  same files: a part with no content type, a part that is not
+  well-formed XML under a type the library parses as XML, a `.rels` part
+  that is not well-formed, and (DOCX only, as python-docx does) a
+  relationship to a part the package does not hold. python-pptx passes
+  such a relationship over, and so does the TypeScript PPTX connector.
 - **The TypeScript PPTX connector finds the presentation through the
   package's relationships** (#1128). It read `ppt/presentation.xml` and
   `docProps/core.xml`, the paths PowerPoint uses, so a PPTX another tool
