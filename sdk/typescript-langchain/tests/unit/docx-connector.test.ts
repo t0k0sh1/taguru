@@ -639,14 +639,15 @@ test("numeric-looking paragraph and table text is kept verbatim", async () => {
   expect((await new DocxConnector().read(path)).text).toBe("007\n\n| 1.0E+3 | 0123 |");
 });
 
-test("the parser version moved when parts began to be found through relationships", () => {
+test("the parser version moved when the document content type began to be checked", () => {
   // 1.1.0 changed the table row format and stopped coercing numeric text;
   // 1.2.0 reads a part written with another prefix (issue #1119); 1.3.0
   // names unread content under another prefix (issue #1122); 1.4.0 finds
   // the document, styles and core properties through the package's
-  // relationships (issue #1125). A checkpoint recorded under any of them
-  // must not skip re-reading the file.
-  expect(new DocxConnector().parserVersion).toBe("1.4.0");
+  // relationships (issue #1125); 1.5.0 refuses a document part whose
+  // content type is not a Word document's (issue #1129). A checkpoint
+  // recorded under any of them must not skip re-reading the file.
+  expect(new DocxConnector().parserVersion).toBe("1.5.0");
 });
 
 describe("parts off the usual paths (issue #1125)", () => {
@@ -683,6 +684,47 @@ describe("parts off the usual paths (issue #1125)", () => {
     const document = await new DocxConnector().read(await write("a.docx", zipSync(entries)));
 
     expect(document.diagnostics.map((d) => d.code)).toEqual(["corrupt"]);
+  });
+});
+
+describe("the document part's content type (issue #1129)", () => {
+  // python-docx opens only a part whose content type, from
+  // `[Content_Types].xml`, is WordprocessingML's document main type. The
+  // Python twin pins the same cases.
+  const WORD = "application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml";
+  function withContentTypes(raw: Uint8Array, from: string, to: string): Uint8Array {
+    const entries = unzipSync(raw);
+    const types = new TextDecoder().decode(entries["[Content_Types].xml"]);
+    expect(types).toContain(from);
+    entries["[Content_Types].xml"] = strToU8(types.replace(from, to));
+    return zipSync(entries);
+  }
+
+  test.each([
+    ["a presentation's", WORD, "application/vnd.openxmlformats-officedocument.presentationml.presentation.main+xml"],
+    ["a macro-enabled document's", WORD, "application/vnd.ms-word.document.macroEnabled.main+xml"],
+    ["a template's", WORD, "application/vnd.openxmlformats-officedocument.wordprocessingml.template.main+xml"],
+    ["none at all", 'PartName="/word/document.xml"', 'PartName="/word/other.xml"'],
+  ])("%s content type is corrupt", async (_label, from, to) => {
+    let raw = withContentTypes(docxBytes(para("hello")), from, to);
+    if (to.includes("other.xml")) {
+      raw = withContentTypes(raw, 'Extension="xml"', 'Extension="xmlx"');
+    }
+    const document = await new DocxConnector().read(await write("a.docx", raw));
+
+    expect(document.diagnostics.map((d) => d.code)).toEqual(["corrupt"]);
+  });
+
+  test("a part name in another case still matches its override", async () => {
+    const raw = withContentTypes(
+      docxBytes(para("hello")),
+      'PartName="/word/document.xml"',
+      'PartName="/WORD/Document.XML"',
+    );
+    const document = await new DocxConnector().read(await write("a.docx", raw));
+
+    expect(document.text).toBe("hello");
+    expect(document.diagnostics).toEqual([]);
   });
 });
 

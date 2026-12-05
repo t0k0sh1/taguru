@@ -117,7 +117,9 @@ export const PARSER_NAME = "taguru-pptx-connector";
 // chart (issue #1124).
 // 1.5.0: the presentation and core-properties parts are found through the
 // package's relationships, not at fixed paths (issue #1128).
-export const PARSER_VERSION = "1.5.0";
+// 1.6.0: a presentation part whose content type is not a presentation's
+// is corrupt, as python-pptx refuses it (issue #1129).
+export const PARSER_VERSION = "1.6.0";
 
 const SUPPORTED_SUFFIXES: ReadonlySet<string> = new Set([".pptx"]);
 const CONTENT_TYPE =
@@ -408,6 +410,79 @@ const CORE_PROPERTIES_RELATIONSHIP =
   "http://schemas.openxmlformats.org/package/2006/relationships/metadata/core-properties";
 const PACKAGE_RELS = "_rels/.rels";
 
+// The content types python-pptx opens as a presentation (issue #1129):
+// a presentation and a macro-enabled one. A template or slide show is
+// refused, so it is corrupt here too.
+const PRESENTATION_CONTENT_TYPES: ReadonlySet<string> = new Set([
+  "application/vnd.openxmlformats-officedocument.presentationml.presentation.main+xml",
+  "application/vnd.ms-powerpoint.presentation.macroEnabled.main+xml",
+]);
+
+// -- content types ([Content_Types].xml) ------------------------------------
+
+const CONTENT_TYPES_PART = "[Content_Types].xml";
+// The content-types namespace has no canonical prefix (xml-names.ts), so
+// its elements come through as `{uri}local`.
+const CONTENT_TYPES_NS = "{http://schemas.openxmlformats.org/package/2006/content-types}";
+
+/** A part's extension as python-docx/-pptx's `PackURI.ext` gives it
+ * (`posixpath.splitext` of the part name, without the dot): `xml` for
+ * `word/document.xml`, `""` for a name with no dot after leading dots. */
+function partExtension(partName: string): string {
+  const base = partName.slice(partName.lastIndexOf("/") + 1).replace(/^\.+/, "");
+  const dot = base.lastIndexOf(".");
+  return dot < 0 ? "" : base.slice(dot + 1);
+}
+
+/** `partName`'s content type, looked up as python-docx/-pptx look it up:
+ * an `Override` for the part name first, then a `Default` for its
+ * extension, both matched without regard to case, the last entry winning
+ * a repeat. A package with no `[Content_Types].xml`, or one that gives the
+ * part no content type, is corrupt, as both libraries refuse to load it. */
+function partContentType(
+  deps: OoxmlDeps,
+  entries: Record<string, Uint8Array>,
+  partName: string,
+): string {
+  const bytes = entries[CONTENT_TYPES_PART];
+  if (!bytes) {
+    throw new Error(`missing required part ${CONTENT_TYPES_PART}`);
+  }
+  const root = parseXmlPart(deps, decodeUtf8(bytes), CONTENT_TYPES_PART);
+  const types = root.find((node) => xmlTagName(node) === `${CONTENT_TYPES_NS}Types`);
+  if (!types) {
+    throw new Error(`${CONTENT_TYPES_PART} has no Types root element`);
+  }
+  const wantedName = `/${partName}`.toLowerCase();
+  const wantedExtension = partExtension(partName).toLowerCase();
+  let override: string | undefined;
+  let byExtension: string | undefined;
+  for (const node of xmlChildren(types)) {
+    const tag = xmlTagName(node);
+    const attrs = xmlAttrs(node);
+    const contentType = attrs["@_ContentType"];
+    if (contentType === undefined) {
+      continue;
+    }
+    if (
+      tag === `${CONTENT_TYPES_NS}Override` &&
+      attrs["@_PartName"]?.toLowerCase() === wantedName
+    ) {
+      override = contentType;
+    } else if (
+      tag === `${CONTENT_TYPES_NS}Default` &&
+      attrs["@_Extension"]?.toLowerCase() === wantedExtension
+    ) {
+      byExtension = contentType;
+    }
+  }
+  const contentType = override ?? byExtension;
+  if (contentType === undefined) {
+    throw new Error(`no content type for part ${partName} in ${CONTENT_TYPES_PART}`);
+  }
+  return contentType;
+}
+
 /** The part names the package's own `_rels/.rels` relates to under
  * `type`, in document order, with `null` for an external relationship
  * (its target is a URI, not a part). An internal relationship whose
@@ -531,6 +606,12 @@ function slidePartOrder(
   entries: Record<string, Uint8Array>,
 ): string[] {
   const presentationPart = presentationPartName(deps, entries);
+  const presentationType = partContentType(deps, entries, presentationPart);
+  if (!PRESENTATION_CONTENT_TYPES.has(presentationType)) {
+    throw new Error(
+      `${presentationPart} is not a PowerPoint presentation: its content type is ${presentationType}`,
+    );
+  }
   const presentationBytes = entries[presentationPart];
   if (!presentationBytes) {
     throw new Error(`missing required part ${presentationPart}`);

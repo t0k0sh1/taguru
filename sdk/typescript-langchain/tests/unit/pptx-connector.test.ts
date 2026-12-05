@@ -832,15 +832,66 @@ test("a malformed chart part makes the deck corrupt", async () => {
   ).toEqual(["corrupt"]);
 });
 
-test("the parser version moved when parts began to be found through relationships", () => {
+describe("the presentation part's content type (issue #1129)", () => {
+  // python-pptx opens only a part whose content type, from
+  // `[Content_Types].xml`, is a presentation's or a macro-enabled one's.
+  // The Python twin pins the same cases.
+  const PRESENTATION =
+    "application/vnd.openxmlformats-officedocument.presentationml.presentation.main+xml";
+  function withContentTypes(raw: Uint8Array, from: string, to: string): Uint8Array {
+    const entries = unzipSync(raw);
+    const types = new TextDecoder().decode(entries["[Content_Types].xml"]);
+    expect(types).toContain(from);
+    entries["[Content_Types].xml"] = strToU8(types.replace(from, to));
+    return zipSync(entries);
+  }
+  async function codes(raw: Uint8Array): Promise<string[]> {
+    const document = await new PptxConnector().read(await write("a.pptx", raw));
+    return document.diagnostics.map((d) => d.code);
+  }
+
+  test.each([
+    ["a Word document's", "application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"],
+    ["a template's", "application/vnd.openxmlformats-officedocument.presentationml.template.main+xml"],
+    ["a slide show's", "application/vnd.openxmlformats-officedocument.presentationml.slideshow.main+xml"],
+  ])("%s content type is corrupt", async (_label, to) => {
+    expect(await codes(withContentTypes(pptxBytes({ bodies: ["Body."] }), PRESENTATION, to))).toEqual([
+      "corrupt",
+    ]);
+  });
+
+  test("a macro-enabled presentation reads", async () => {
+    const raw = withContentTypes(
+      pptxBytes({ bodies: ["Body."] }),
+      PRESENTATION,
+      "application/vnd.ms-powerpoint.presentation.macroEnabled.main+xml",
+    );
+    expect(await codes(raw)).toEqual([]);
+  });
+
+  test("a part name in another case still matches its override", async () => {
+    const raw = withContentTypes(
+      pptxBytes({ bodies: ["Body."] }),
+      'PartName="/ppt/presentation.xml"',
+      'PartName="/PPT/Presentation.XML"',
+    );
+    const document = await new PptxConnector().read(await write("a.pptx", raw));
+
+    expect(document.text).toBe("Body.");
+    expect(document.diagnostics).toEqual([]);
+  });
+});
+
+test("the parser version moved when the presentation content type began to be checked", () => {
   // 1.1.0 read charts (ADR 0059 §2.9); 1.2.0 reads a part written with
   // another prefix (issue #1119); 1.3.0 names unread content under another
   // prefix (issue #1122); 1.4.0 counts a walked chart frame by the chart
   // references it holds (issue #1124); 1.5.0 finds the presentation and
-  // core properties through the package's relationships (issue #1128). A
-  // checkpoint recorded under any of them must not skip re-reading the
-  // deck.
-  expect(new PptxConnector().parserVersion).toBe("1.5.0");
+  // core properties through the package's relationships (issue #1128);
+  // 1.6.0 refuses a presentation part whose content type is not a
+  // presentation's (issue #1129). A checkpoint recorded under any of them
+  // must not skip re-reading the deck.
+  expect(new PptxConnector().parserVersion).toBe("1.6.0");
 });
 
 test("numeric-looking slide and table text is kept verbatim", async () => {

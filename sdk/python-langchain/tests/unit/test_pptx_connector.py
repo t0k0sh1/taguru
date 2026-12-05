@@ -795,6 +795,63 @@ def test_an_external_core_properties_relationship_gives_no_core_title(tmp_path: 
     assert "body one" in document.text
 
 
+_PRESENTATION_MAIN = (
+    "application/vnd.openxmlformats-officedocument.presentationml.presentation.main+xml"
+)
+
+
+def _with_content_types(raw: bytes, old: str, new: str) -> bytes:
+    with zipfile.ZipFile(io.BytesIO(raw)) as archive:
+        types = archive.read("[Content_Types].xml").decode()
+    assert old in types
+    return _pptx.replace_part(raw, "[Content_Types].xml", types.replace(old, new, 1).encode())
+
+
+@pytest.mark.parametrize(
+    "content_type",
+    [
+        "application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml",
+        "application/vnd.openxmlformats-officedocument.presentationml.template.main+xml",
+        "application/vnd.openxmlformats-officedocument.presentationml.slideshow.main+xml",
+    ],
+)
+def test_a_presentation_part_of_another_content_type_is_corrupt(
+    tmp_path: Path, content_type: str
+) -> None:
+    # Issue #1129: python-pptx opens only a part whose content type is a
+    # presentation's or a macro-enabled one's. The TypeScript twin pins the
+    # same cases.
+    raw = _with_content_types(_pptx.pptx_bytes(bodies=["Body."]), _PRESENTATION_MAIN, content_type)
+
+    assert [
+        d.code for d in PptxConnector().read(str(_write(tmp_path, "a.pptx", raw))).diagnostics
+    ] == ["corrupt"]
+
+
+def test_a_macro_enabled_presentation_reads(tmp_path: Path) -> None:
+    raw = _with_content_types(
+        _pptx.pptx_bytes(bodies=["Body."]),
+        _PRESENTATION_MAIN,
+        "application/vnd.ms-powerpoint.presentation.macroEnabled.main+xml",
+    )
+
+    assert PptxConnector().read(str(_write(tmp_path, "a.pptx", raw))).diagnostics == ()
+
+
+def test_a_presentation_part_name_in_another_case_still_matches_its_override(
+    tmp_path: Path,
+) -> None:
+    raw = _with_content_types(
+        _pptx.pptx_bytes(bodies=["Body."]),
+        'PartName="/ppt/presentation.xml"',
+        'PartName="/PPT/Presentation.XML"',
+    )
+    document = PptxConnector().read(str(_write(tmp_path, "a.pptx", raw)))
+
+    assert document.text == "Body."
+    assert document.diagnostics == ()
+
+
 def test_corrupt_pptx_variants_are_reported_as_corrupt(tmp_path: Path) -> None:
     for kind in ("not_zip", "missing_part", "malformed_xml"):
         path = _write(tmp_path, f"broken-{kind}.pptx", _pptx.corrupt_pptx(kind))
