@@ -122,7 +122,10 @@ export const PARSER_NAME = "taguru-docx-connector";
 // the package's relationships, not at fixed paths (issue #1125).
 // 1.5.0: a document part whose content type is not WordprocessingML's
 // document main type is corrupt, as python-docx refuses it (issue #1129).
-export const PARSER_VERSION = "1.5.0";
+// 1.6.0: a styles or core-properties part of another content type gives
+// no style names or no core title, as python-docx loads it as a plain
+// part (issue #1140).
+export const PARSER_VERSION = "1.6.0";
 
 const SUPPORTED_SUFFIXES: ReadonlySet<string> = new Set([".docx"]);
 const CONTENT_TYPE =
@@ -203,6 +206,13 @@ const PACKAGE_RELS = "_rels/.rels";
 // too.
 const WORD_DOCUMENT_CONTENT_TYPE =
   "application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml";
+// python-docx picks each part's class by its exact content type (issue
+// #1140); a part of any other type loads as a plain `Part`, which has no
+// styles or core properties to give.
+const STYLES_CONTENT_TYPE =
+  "application/vnd.openxmlformats-officedocument.wordprocessingml.styles+xml";
+const CORE_PROPERTIES_CONTENT_TYPE =
+  "application/vnd.openxmlformats-package.core-properties+xml";
 
 // -- content types ([Content_Types].xml) ------------------------------------
 
@@ -220,19 +230,23 @@ function partExtension(partName: string): string {
   return dot < 0 ? "" : base.slice(dot + 1);
 }
 
-/** `partName`'s content type, looked up as python-docx/-pptx look it up:
- * an `Override` for the part name first, then a `Default` for its
- * extension, both matched without regard to case, the last entry winning
- * a repeat. A package with no `[Content_Types].xml`, one that gives the
- * part no content type, or one with an `Override` that has no `PartName`
- * or a `Default` that has no `Extension`, is corrupt, as python-docx
- * refuses to load it. An entry with no `ContentType` is kept as
- * python-docx keeps it: as no type at all, which no check accepts. */
-function partContentType(
+/** Gives a part's content type, as `contentTypesOf` reads it. */
+type ContentTypeOf = (partName: string) => string;
+
+/** The package's content types, read once from `[Content_Types].xml` and
+ * looked up as python-docx looks them up: an `Override` for the part name
+ * first, then a `Default` for its extension, both matched without regard
+ * to case, the last entry winning a repeat. A package with no
+ * `[Content_Types].xml`, or with an `Override` that has no `PartName` or
+ * a `Default` that has no `Extension`, is corrupt, as python-docx refuses
+ * to load it; so is looking up a part that has no content type, since
+ * python-docx looks up every part it loads. An entry with no
+ * `ContentType` is kept as python-docx keeps it: as no type at all, which
+ * no check accepts. */
+function contentTypesOf(
   deps: OoxmlDeps,
   entries: Record<string, Uint8Array>,
-  partName: string,
-): string {
+): ContentTypeOf {
   const bytes = entries[CONTENT_TYPES_PART];
   if (!bytes) {
     throw new Error(`missing required part ${CONTENT_TYPES_PART}`);
@@ -242,10 +256,8 @@ function partContentType(
   if (!types) {
     throw new Error(`${CONTENT_TYPES_PART} has no Types root element`);
   }
-  const wantedName = `/${partName}`.toLowerCase();
-  const wantedExtension = partExtension(partName).toLowerCase();
-  let override: string | undefined;
-  let byExtension: string | undefined;
+  const overrides = new Map<string, string>();
+  const defaults = new Map<string, string>();
   for (const node of xmlChildren(types)) {
     const tag = xmlTagName(node);
     const attrs = xmlAttrs(node);
@@ -257,24 +269,24 @@ function partContentType(
       if (name === undefined) {
         throw new Error(`${CONTENT_TYPES_PART} has an Override with no PartName`);
       }
-      if (name.toLowerCase() === wantedName) {
-        override = contentType;
-      }
+      overrides.set(name.toLowerCase(), contentType);
     } else if (tag === `${CONTENT_TYPES_NS}Default`) {
       const extension = attrs["@_Extension"];
       if (extension === undefined) {
         throw new Error(`${CONTENT_TYPES_PART} has a Default with no Extension`);
       }
-      if (extension.toLowerCase() === wantedExtension) {
-        byExtension = contentType;
-      }
+      defaults.set(extension.toLowerCase(), contentType);
     }
   }
-  const contentType = override ?? byExtension;
-  if (contentType === undefined) {
-    throw new Error(`no content type for part ${partName} in ${CONTENT_TYPES_PART}`);
-  }
-  return contentType;
+  return (partName) => {
+    const contentType =
+      overrides.get(`/${partName}`.toLowerCase()) ??
+      defaults.get(partExtension(partName).toLowerCase());
+    if (contentType === undefined) {
+      throw new Error(`no content type for part ${partName} in ${CONTENT_TYPES_PART}`);
+    }
+    return contentType;
+  };
 }
 
 // -- minimal preserveOrder XML node helpers (shared shape with pptx.ts, --
@@ -667,9 +679,14 @@ function parseStyleNames(
   return map;
 }
 
+/** The title in the core-properties part the package relates to, or
+ * `null`. A part of another content type loads in python-docx as a plain
+ * `Part` with no core properties, and the Python twin degrades that to
+ * "no title" (issue #1140). */
 function readCoreTitle(
   deps: OoxmlDeps,
   entries: Record<string, Uint8Array>,
+  contentTypeOf: ContentTypeOf,
 ): string | null {
   const partName = soleRelatedPart(
     deps,
@@ -679,7 +696,7 @@ function readCoreTitle(
     CORE_PROPERTIES_RELATIONSHIP,
   );
   const coreXmlBytes = partName !== null ? entries[partName] : undefined;
-  if (!coreXmlBytes) {
+  if (!coreXmlBytes || contentTypeOf(partName!) !== CORE_PROPERTIES_CONTENT_TYPE) {
     return null;
   }
   const root = parseXmlPart(deps, decodeUtf8(coreXmlBytes), partName!);
@@ -1041,8 +1058,9 @@ export class DocxConnector implements Connector {
       // Every part is found as python-docx finds it, through the
       // package's relationships, never at the path Word happens to use
       // (issue #1125).
+      const contentTypeOf = contentTypesOf(deps, entries);
       const documentPart = documentPartName(deps, entries);
-      const documentType = partContentType(deps, entries, documentPart);
+      const documentType = contentTypeOf(documentPart);
       if (documentType !== WORD_DOCUMENT_CONTENT_TYPE) {
         throw new Error(
           `${documentPart} is not a Word document: its content type is ${documentType}`,
@@ -1067,16 +1085,21 @@ export class DocxConnector implements Connector {
         STYLES_RELATIONSHIP,
       );
       const stylesXmlBytes = stylesPart !== null ? entries[stylesPart] : undefined;
-      const styleNames = stylesXmlBytes
-        ? parseStyleNames(deps, decodeUtf8(stylesXmlBytes), stylesPart!)
-        : new Map<string, string>();
+      // A styles part of another content type loads in python-docx as a
+      // plain `Part` with no styles, so no paragraph gets a style name and
+      // only a paragraph's own outline level can make it a heading (issue
+      // #1140).
+      const styleNames =
+        stylesXmlBytes && contentTypeOf(stylesPart!) === STYLES_CONTENT_TYPE
+          ? parseStyleNames(deps, decodeUtf8(stylesXmlBytes), stylesPart!)
+          : new Map<string, string>();
 
       body = buildBody(documentRoot, documentPart, styleNames, {
         extractHeadings: this.extractHeadings,
         headingSeparator: this.headingSeparator,
         extractTables: this.extractTables,
       });
-      coreTitle = readCoreTitle(deps, entries);
+      coreTitle = readCoreTitle(deps, entries, contentTypeOf);
     } catch (error) {
       if (error instanceof DecompressedSizeExceededError) {
         return failure("content_too_large", error.message, rawContentSha256);

@@ -119,7 +119,10 @@ export const PARSER_NAME = "taguru-pptx-connector";
 // package's relationships, not at fixed paths (issue #1128).
 // 1.6.0: a presentation part whose content type is not a presentation's
 // is corrupt, as python-pptx refuses it (issue #1129).
-export const PARSER_VERSION = "1.6.0";
+// 1.7.0: a slide part of another content type is corrupt, and a notes or
+// core-properties part of another type gives no notes or no core title,
+// as python-pptx loads it as a plain part (issue #1140).
+export const PARSER_VERSION = "1.7.0";
 
 const SUPPORTED_SUFFIXES: ReadonlySet<string> = new Set([".pptx"]);
 const CONTENT_TYPE =
@@ -417,6 +420,15 @@ const PRESENTATION_CONTENT_TYPES: ReadonlySet<string> = new Set([
   "application/vnd.openxmlformats-officedocument.presentationml.presentation.main+xml",
   "application/vnd.ms-powerpoint.presentation.macroEnabled.main+xml",
 ]);
+// python-pptx picks each part's class by its exact content type (issue
+// #1140); a part of any other type loads as a plain `Part`, which has no
+// slide, notes or core properties to give.
+const SLIDE_CONTENT_TYPE =
+  "application/vnd.openxmlformats-officedocument.presentationml.slide+xml";
+const NOTES_SLIDE_CONTENT_TYPE =
+  "application/vnd.openxmlformats-officedocument.presentationml.notesSlide+xml";
+const CORE_PROPERTIES_CONTENT_TYPE =
+  "application/vnd.openxmlformats-package.core-properties+xml";
 
 // -- content types ([Content_Types].xml) ------------------------------------
 
@@ -434,18 +446,21 @@ function partExtension(partName: string): string {
   return dot < 0 ? "" : base.slice(dot + 1);
 }
 
-/** `partName`'s content type, looked up as python-docx/-pptx look it up:
- * an `Override` for the part name first, then a `Default` for its
- * extension, both matched without regard to case, the last entry winning
- * a repeat. A package with no `[Content_Types].xml`, one that gives the
- * part no content type, or one with an `Override` or `Default` missing a
- * required attribute (`PartName`/`Extension`, `ContentType`), is
- * corrupt, as python-pptx refuses to load it. */
-function partContentType(
+/** Gives a part's content type, as `contentTypesOf` reads it. */
+type ContentTypeOf = (partName: string) => string;
+
+/** The package's content types, read once from `[Content_Types].xml` and
+ * looked up as python-pptx looks them up: an `Override` for the part name
+ * first, then a `Default` for its extension, both matched without regard
+ * to case, the last entry winning a repeat. A package with no
+ * `[Content_Types].xml`, or with an `Override` or `Default` missing a
+ * required attribute (`PartName`/`Extension`, `ContentType`), is corrupt,
+ * as python-pptx refuses to load it; so is looking up a part that has no
+ * content type, since python-pptx looks up every part it loads. */
+function contentTypesOf(
   deps: OoxmlDeps,
   entries: Record<string, Uint8Array>,
-  partName: string,
-): string {
+): ContentTypeOf {
   const bytes = entries[CONTENT_TYPES_PART];
   if (!bytes) {
     throw new Error(`missing required part ${CONTENT_TYPES_PART}`);
@@ -455,10 +470,8 @@ function partContentType(
   if (!types) {
     throw new Error(`${CONTENT_TYPES_PART} has no Types root element`);
   }
-  const wantedName = `/${partName}`.toLowerCase();
-  const wantedExtension = partExtension(partName).toLowerCase();
-  let override: string | undefined;
-  let byExtension: string | undefined;
+  const overrides = new Map<string, string>();
+  const defaults = new Map<string, string>();
   for (const node of xmlChildren(types)) {
     const tag = xmlTagName(node);
     const isOverride = tag === `${CONTENT_TYPES_NS}Override`;
@@ -473,17 +486,17 @@ function partContentType(
         `${CONTENT_TYPES_PART} has ${isOverride ? "an Override" : "a Default"} missing a required attribute`,
       );
     }
-    if (isOverride && key.toLowerCase() === wantedName) {
-      override = contentType;
-    } else if (!isOverride && key.toLowerCase() === wantedExtension) {
-      byExtension = contentType;
+    (isOverride ? overrides : defaults).set(key.toLowerCase(), contentType);
+  }
+  return (partName) => {
+    const contentType =
+      overrides.get(`/${partName}`.toLowerCase()) ??
+      defaults.get(partExtension(partName).toLowerCase());
+    if (contentType === undefined) {
+      throw new Error(`no content type for part ${partName} in ${CONTENT_TYPES_PART}`);
     }
-  }
-  const contentType = override ?? byExtension;
-  if (contentType === undefined) {
-    throw new Error(`no content type for part ${partName} in ${CONTENT_TYPES_PART}`);
-  }
-  return contentType;
+    return contentType;
+  };
 }
 
 /** The part names the package's own `_rels/.rels` relates to under
@@ -564,19 +577,21 @@ function paragraphText(paragraph: XmlNode): string {
 }
 
 /** The title in the core-properties part the package relates to, or
- * `null` when there is no such part, more than one, or an external one.
- * In the last two cases python-pptx raises, and the Python twin degrades
- * that error to "no title" too. With
- * none, python-pptx makes a default part titled "PowerPoint Presentation"
- * and the Python twin returns that title; this port does not copy it. */
+ * `null` when there is no such part, more than one, an external one, or
+ * one whose content type is not core properties'. In the last three cases
+ * python-pptx raises (it loads a part of another type as a plain `Part`),
+ * and the Python twin degrades that error to "no title" too. With none,
+ * python-pptx makes a default part titled "PowerPoint Presentation" and
+ * the Python twin returns that title; this port does not copy it. */
 function readCoreTitle(
   deps: OoxmlDeps,
   entries: Record<string, Uint8Array>,
+  contentTypeOf: ContentTypeOf,
 ): string | null {
   const targets = packageRelatedParts(deps, entries, CORE_PROPERTIES_RELATIONSHIP);
   const partName = targets.length === 1 ? targets[0]! : null; // null: external
   const coreXmlBytes = partName !== null ? entries[partName] : undefined;
-  if (!coreXmlBytes) {
+  if (!coreXmlBytes || contentTypeOf(partName!) !== CORE_PROPERTIES_CONTENT_TYPE) {
     return null;
   }
   const root = parseXmlPart(deps, decodeUtf8(coreXmlBytes), partName!);
@@ -607,9 +622,10 @@ function readCoreTitle(
 function slidePartOrder(
   deps: OoxmlDeps,
   entries: Record<string, Uint8Array>,
+  contentTypeOf: ContentTypeOf,
 ): string[] {
   const presentationPart = presentationPartName(deps, entries);
-  const presentationType = partContentType(deps, entries, presentationPart);
+  const presentationType = contentTypeOf(presentationPart);
   if (!PRESENTATION_CONTENT_TYPES.has(presentationType)) {
     throw new Error(
       `${presentationPart} is not a PowerPoint presentation: its content type is ${presentationType}`,
@@ -846,6 +862,7 @@ function handleChart(
 function buildSlide(
   deps: OoxmlDeps,
   entries: Record<string, Uint8Array>,
+  contentTypeOf: ContentTypeOf,
   slidePartName: string,
   slideNumber: number,
   result: BodyResult,
@@ -1025,6 +1042,13 @@ function buildSlide(
   if (!notesBytes) {
     return; // a dangling relationship degrades to "no notes"
   }
+  // A notes part of another content type loads in python-pptx as a plain
+  // `Part` with no notes to give, so the slide reads as having none (issue
+  // #1140). One with no content type at all is corrupt, as python-pptx
+  // refuses to load it.
+  if (contentTypeOf(notesTarget) !== NOTES_SLIDE_CONTENT_TYPE) {
+    return;
+  }
 
   let notesTxBody: XmlNode | null = null;
   try {
@@ -1060,6 +1084,7 @@ function buildSlide(
 function buildPresentation(
   deps: OoxmlDeps,
   entries: Record<string, Uint8Array>,
+  contentTypeOf: ContentTypeOf,
   options: BuildOptions,
 ): BodyResult {
   const result: BodyResult = {
@@ -1072,9 +1097,17 @@ function buildPresentation(
     chartRefsWalked: 0,
     markerCounts: new Map(),
   };
-  const order = slidePartOrder(deps, entries);
+  const order = slidePartOrder(deps, entries, contentTypeOf);
+  // A slide part of another content type has no slide for python-pptx to
+  // give, so the whole deck is corrupt (issue #1140), before any is read.
+  for (const slidePartName of order) {
+    const slideType = contentTypeOf(slidePartName);
+    if (slideType !== SLIDE_CONTENT_TYPE) {
+      throw new Error(`${slidePartName} is not a slide: its content type is ${slideType}`);
+    }
+  }
   order.forEach((slidePartName, index) => {
-    buildSlide(deps, entries, slidePartName, index + 1, result, options);
+    buildSlide(deps, entries, contentTypeOf, slidePartName, index + 1, result, options);
   });
   return result;
 }
@@ -1370,14 +1403,15 @@ export class PptxConnector implements Connector {
     let coreTitle: string | null;
     try {
       entries = unzipBounded(deps, raw);
-      body = buildPresentation(deps, entries, {
+      const contentTypeOf = contentTypesOf(deps, entries);
+      body = buildPresentation(deps, entries, contentTypeOf, {
         extractTitles: this.extractTitles,
         extractSpeakerNotes: this.extractSpeakerNotes,
         extractTables: this.extractTables,
         extractCharts: this.extractCharts,
         maxChartRows: this.maxChartRows,
       });
-      coreTitle = readCoreTitle(deps, entries);
+      coreTitle = readCoreTitle(deps, entries, contentTypeOf);
     } catch (error) {
       if (error instanceof DecompressedSizeExceededError) {
         return failure("content_too_large", error.message, rawContentSha256);

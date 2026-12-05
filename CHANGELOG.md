@@ -41,8 +41,8 @@ Entries that change an on-disk format or a response shape say so.
   pipes add a few bytes per row, so a table-heavy document just under the
   passage cap can now be `content_too_large`.
 - **Parser versions.** With the changes in this release, the connectors
-  record these parser versions: PPTX `1.6.0` in TypeScript and `1.3.0`
-  in Python, DOCX `1.5.0` in TypeScript and `1.2.0` in Python, HTML
+  record these parser versions: PPTX `1.7.0` in TypeScript and `1.3.0`
+  in Python, DOCX `1.6.0` in TypeScript and `1.2.0` in Python, HTML
   `1.1.0` in both. A connector checkpoint written
   by an earlier release re-reads every PPTX, DOCX and HTML file.
 
@@ -88,8 +88,18 @@ Entries that change an on-disk format or a response shape say so.
   part only what python-docx and python-pptx open: a Word document; a
   presentation or a macro-enabled one. Any other type for that part, no
   content type for it, or a `[Content_Types].xml` entry missing a
-  required attribute, is `corrupt`. The content types of the other parts
-  are not checked yet.
+  required attribute, is `corrupt`.
+- **The TypeScript DOCX and PPTX connectors check the other parts'
+  content types too** (#1140). python-docx and python-pptx load a part
+  whose content type is not its own as a plain part, so the Python
+  connectors read no styles, slide, notes or core properties from it. The
+  TypeScript connectors read those parts whatever their type. They now
+  do as Python does: a mislabeled slide makes the PPTX `corrupt`; a
+  mislabeled notes part gives no notes; a mislabeled core-properties part
+  gives no core title, so the first heading or slide title is used; and a
+  mislabeled DOCX styles part gives no style names, so only a paragraph's
+  own outline level makes it a heading. One of these parts with no content
+  type at all is `corrupt`, as in Python.
 - **The TypeScript PPTX connector finds the presentation through the
   package's relationships** (#1128). It read `ppt/presentation.xml` and
   `docProps/core.xml`, the paths PowerPoint uses, so a PPTX another tool
