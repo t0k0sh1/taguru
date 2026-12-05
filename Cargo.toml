@@ -138,7 +138,7 @@ gungraun = "0.20.0"
 # Default features off — they pull in reqwest/resolve-file/resolve-http/
 # tls-aws-lc-rs for remote $ref resolution the self-contained schema never
 # needs.
-jsonschema = { version = "0.58.1", default-features = false }
+jsonschema = { version = "0.64.0", default-features = false }
 # Already in the tree transitively (object_store implements
 # `ObjectStore` with it); made a direct dev-dependency so ship.rs's
 # tests can wrap a store in a thin failing proxy — object_store's
