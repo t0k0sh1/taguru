@@ -902,7 +902,8 @@ describe("a part other than the presentation of another content type (issue #114
   function retype(raw: Uint8Array, partName: string): Uint8Array {
     const entries = unzipSync(raw);
     const types = new TextDecoder().decode(entries["[Content_Types].xml"]);
-    const pattern = new RegExp(`(<Override\\s+PartName="${partName}"\\s+ContentType=)\\s*"[^"]*"`);
+    const name = partName.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+    const pattern = new RegExp(`(<Override\\s+PartName="${name}"\\s+ContentType=)\\s*"[^"]*"`);
     expect(types).toMatch(pattern);
     entries["[Content_Types].xml"] = strToU8(types.replace(pattern, '$1"application/xml"'));
     return zipSync(entries);
@@ -943,17 +944,25 @@ describe("a part other than the presentation of another content type (issue #114
     expect(document.text).toBe("Title\n\nbody\n\nnote\n\nTwo\n\nmore");
   });
 
-  test("a notes part with no content type at all is corrupt", async () => {
-    const entries = unzipSync(deck());
-    const types = new TextDecoder().decode(entries["[Content_Types].xml"]);
-    const untyped = types
-      .replace('PartName="/ppt/notesSlides/notesSlide1.xml"', 'PartName="/ppt/notesSlides/other.xml"')
-      .replace('<Default Extension="xml" ContentType="application/xml"/>', "");
-    expect(untyped).not.toContain('Extension="xml"');
-    entries["[Content_Types].xml"] = strToU8(untyped);
+  // python-pptx looks up every part's content type when it opens the
+  // package, so the notes options make no difference.
+  test.each([true, false])(
+    "a notes part with no content type at all is corrupt (extractSpeakerNotes: %s)",
+    async (extractSpeakerNotes) => {
+      const entries = unzipSync(deck());
+      const types = new TextDecoder().decode(entries["[Content_Types].xml"]);
+      const untyped = types
+        .replace('PartName="/ppt/notesSlides/notesSlide1.xml"', 'PartName="/ppt/notesSlides/other.xml"')
+        .replace('<Default Extension="xml" ContentType="application/xml"/>', "");
+      expect(untyped).not.toContain('Extension="xml"');
+      entries["[Content_Types].xml"] = strToU8(untyped);
+      const document = await new PptxConnector({ extractSpeakerNotes }).read(
+        await write("a.pptx", zipSync(entries)),
+      );
 
-    expect((await read(zipSync(entries))).diagnostics.map((d) => d.code)).toEqual(["corrupt"]);
-  });
+      expect(document.diagnostics.map((d) => d.code)).toEqual(["corrupt"]);
+    },
+  );
 });
 
 test("the parser version moved when the other parts' content types began to be checked", () => {

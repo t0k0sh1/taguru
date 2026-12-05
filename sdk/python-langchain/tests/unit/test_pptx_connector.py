@@ -961,7 +961,12 @@ def test_a_core_properties_part_of_another_type_gives_no_core_title(tmp_path: Pa
     assert document.text == "Title\n\nbody\n\nnote\n\nTwo\n\nmore"
 
 
-def test_a_notes_part_with_no_content_type_is_corrupt(tmp_path: Path) -> None:
+@pytest.mark.parametrize("extract_speaker_notes", [True, False])
+def test_a_notes_part_with_no_content_type_is_corrupt(
+    tmp_path: Path, extract_speaker_notes: bool
+) -> None:
+    # python-pptx looks up every part's content type when it opens the
+    # package, so the notes options make no difference.
     raw = _part_type_deck()
     with zipfile.ZipFile(io.BytesIO(raw)) as archive:
         types = archive.read("[Content_Types].xml").decode()
@@ -970,10 +975,11 @@ def test_a_notes_part_with_no_content_type_is_corrupt(tmp_path: Path) -> None:
     ).replace(_XML_DEFAULT, "")
     assert 'Extension="xml"' not in untyped
     raw = _pptx.replace_part(raw, "[Content_Types].xml", untyped.encode())
+    connector = PptxConnector(extract_speaker_notes=extract_speaker_notes)
 
-    assert [
-        d.code for d in PptxConnector().read(str(_write(tmp_path, "a.pptx", raw))).diagnostics
-    ] == ["corrupt"]
+    assert [d.code for d in connector.read(str(_write(tmp_path, "a.pptx", raw))).diagnostics] == [
+        "corrupt"
+    ]
 
 
 def test_corrupt_pptx_variants_are_reported_as_corrupt(tmp_path: Path) -> None:

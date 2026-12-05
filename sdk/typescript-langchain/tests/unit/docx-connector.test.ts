@@ -647,7 +647,8 @@ describe("a part other than the document of another content type (issue #1140)",
   function retype(raw: Uint8Array, partName: string): Uint8Array {
     const entries = unzipSync(raw);
     const types = new TextDecoder().decode(entries["[Content_Types].xml"]);
-    const pattern = new RegExp(`(<Override\\s+PartName="${partName}"\\s+ContentType=)\\s*"[^"]*"`);
+    const name = partName.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+    const pattern = new RegExp(`(<Override\\s+PartName="${name}"\\s+ContentType=)\\s*"[^"]*"`);
     expect(types).toMatch(pattern);
     entries["[Content_Types].xml"] = strToU8(types.replace(pattern, '$1"application/xml"'));
     return zipSync(entries);

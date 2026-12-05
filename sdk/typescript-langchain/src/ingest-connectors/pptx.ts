@@ -1006,10 +1006,12 @@ function buildSlide(
     }
   }
 
-  if (!options.extractSpeakerNotes) {
-    return;
-  }
-
+  // The slide's relationships and its notes part's content type are looked
+  // at even when notes are not extracted: python-pptx loads every part's
+  // relationships and content type when it opens the package, whatever
+  // the connector's options, so a malformed slide `.rels` or an untyped
+  // notes part is corrupt either way (issue #1140).
+  //
   // The slide's own relationship to a notes part (`ppt/slides/_rels/
   // slideN.xml.rels`) is resolved OUTSIDE the try/catch below: a
   // malformed `.rels` part is treated the same as any other malformed
@@ -1047,6 +1049,9 @@ function buildSlide(
   // #1140). One with no content type at all is corrupt, as python-pptx
   // refuses to load it.
   if (contentTypeOf(notesTarget) !== NOTES_SLIDE_CONTENT_TYPE) {
+    return;
+  }
+  if (!options.extractSpeakerNotes) {
     return;
   }
 
