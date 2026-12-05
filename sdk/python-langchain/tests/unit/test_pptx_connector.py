@@ -905,6 +905,114 @@ def test_a_presentation_part_of_a_presentation_content_type_reads(
     assert document.diagnostics == ()
 
 
+def _retype(
+    raw: bytes, part_name: str, *, new_type: str = "application/xml", broken: bool = False
+) -> bytes:
+    """``raw`` with one part's Override retyped, as a tool that mislabels it
+    would (issue #1140): by default to a type no part class claims.
+    ``broken`` also makes the part itself not well-formed."""
+    with zipfile.ZipFile(io.BytesIO(raw)) as archive:
+        entries = {part: archive.read(part) for part in archive.namelist()}
+    pattern = r'(<Override\s+PartName="' + re.escape(part_name) + r'"\s+ContentType=)\s*"[^"]*"'
+    types, count = re.subn(
+        pattern, r'\1"' + new_type + '"', entries["[Content_Types].xml"].decode()
+    )
+    assert count == 1
+    entries["[Content_Types].xml"] = types.encode()
+    if broken:
+        entries[part_name.lstrip("/")] = b"<"
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w") as archive:
+        for part, data in entries.items():
+            archive.writestr(part, data)
+    return buf.getvalue()
+
+
+def _part_type_deck() -> bytes:
+    presentation = _pptx.blank_presentation()
+    _pptx.set_core_title(presentation, "Deck")
+    slide = _pptx.add_title_slide(presentation, "Title")
+    _pptx.add_body(slide, ["body"])
+    _pptx.add_notes(slide, ["note"])
+    _pptx.add_body(_pptx.add_title_slide(presentation, "Two"), ["more"])
+    return _pptx.save_bytes(presentation)
+
+
+@pytest.mark.parametrize("part_name", ["/ppt/slides/slide1.xml", "/ppt/slides/slide2.xml"])
+def test_a_slide_part_of_another_type_makes_the_deck_corrupt(
+    tmp_path: Path, part_name: str
+) -> None:
+    # Issue #1140: python-pptx loads a part of another content type as a
+    # plain part, with no slide, notes or core properties to give. The
+    # TypeScript twin pins the same cases.
+    raw = _retype(_part_type_deck(), part_name)
+
+    assert [
+        d.code for d in PptxConnector().read(str(_write(tmp_path, "a.pptx", raw))).diagnostics
+    ] == ["corrupt"]
+
+
+_SLIDE_TYPE = "application/vnd.openxmlformats-officedocument.presentationml.slide+xml"
+
+
+@pytest.mark.parametrize(
+    ("part_name", "new_type", "codes"),
+    [
+        ("/ppt/notesSlides/notesSlide1.xml", _SLIDE_TYPE, ["corrupt"]),
+        ("/docProps/core.xml", _SLIDE_TYPE, ["corrupt"]),
+        ("/ppt/notesSlides/notesSlide1.xml", "application/xml", []),
+        ("/docProps/core.xml", "application/xml", []),
+    ],
+)
+def test_a_broken_part_is_corrupt_only_under_a_registered_type(
+    tmp_path: Path, part_name: str, new_type: str, codes: list[str]
+) -> None:
+    # python-pptx parses a part of any type it registers as XML, so a broken
+    # one is corrupt even under the wrong one of those types, and read past
+    # under a type it does not register. The TypeScript twin pins the same.
+    raw = _retype(_part_type_deck(), part_name, new_type=new_type, broken=True)
+    document = PptxConnector().read(str(_write(tmp_path, "a.pptx", raw)))
+
+    assert [d.code for d in document.diagnostics] == codes
+
+
+def test_a_notes_part_of_another_type_gives_no_notes(tmp_path: Path) -> None:
+    raw = _retype(_part_type_deck(), "/ppt/notesSlides/notesSlide1.xml")
+    document = PptxConnector().read(str(_write(tmp_path, "a.pptx", raw)))
+
+    assert document.text == "Title\n\nbody\n\nTwo\n\nmore"
+    assert document.diagnostics == ()
+
+
+def test_a_core_properties_part_of_another_type_gives_no_core_title(tmp_path: Path) -> None:
+    raw = _retype(_part_type_deck(), "/docProps/core.xml")
+    document = PptxConnector().read(str(_write(tmp_path, "a.pptx", raw)))
+
+    assert document.metadata.title == "Title"
+    assert document.text == "Title\n\nbody\n\nnote\n\nTwo\n\nmore"
+
+
+@pytest.mark.parametrize("extract_speaker_notes", [True, False])
+def test_a_notes_part_with_no_content_type_is_corrupt(
+    tmp_path: Path, extract_speaker_notes: bool
+) -> None:
+    # python-pptx looks up every part's content type when it opens the
+    # package, so the notes options make no difference.
+    raw = _part_type_deck()
+    with zipfile.ZipFile(io.BytesIO(raw)) as archive:
+        types = archive.read("[Content_Types].xml").decode()
+    untyped = types.replace(
+        'PartName="/ppt/notesSlides/notesSlide1.xml"', 'PartName="/ppt/notesSlides/other.xml"'
+    ).replace(_XML_DEFAULT, "")
+    assert 'Extension="xml"' not in untyped
+    raw = _pptx.replace_part(raw, "[Content_Types].xml", untyped.encode())
+    connector = PptxConnector(extract_speaker_notes=extract_speaker_notes)
+
+    assert [d.code for d in connector.read(str(_write(tmp_path, "a.pptx", raw))).diagnostics] == [
+        "corrupt"
+    ]
+
+
 def test_corrupt_pptx_variants_are_reported_as_corrupt(tmp_path: Path) -> None:
     for kind in ("not_zip", "missing_part", "malformed_xml"):
         path = _write(tmp_path, f"broken-{kind}.pptx", _pptx.corrupt_pptx(kind))

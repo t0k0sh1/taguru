@@ -336,19 +336,32 @@ function notesSlideXml(paragraphs: readonly string[]): string {
   );
 }
 
-function contentTypesXml(): string {
+// Each part's own content type, as PowerPoint writes it: python-pptx
+// opens a package only when the presentation part's is a presentation's
+// (issue #1129), and gives a slide, notes or core properties only from a
+// part of that exact type (issue #1140).
+const PART_CONTENT_TYPES: ReadonlyArray<readonly [RegExp, string]> = [
+  [/^ppt\/presentation\.xml$/, "application/vnd.openxmlformats-officedocument.presentationml.presentation.main+xml"],
+  [/^ppt\/slides\/slide\d+\.xml$/, "application/vnd.openxmlformats-officedocument.presentationml.slide+xml"],
+  [/^ppt\/notesSlides\/notesSlide\d+\.xml$/, "application/vnd.openxmlformats-officedocument.presentationml.notesSlide+xml"],
+  [/^ppt\/charts\/chart\d+\.xml$/, "application/vnd.openxmlformats-officedocument.drawingml.chart+xml"],
+  [/^docProps\/core\.xml$/, "application/vnd.openxmlformats-package.core-properties+xml"],
+];
+
+function contentTypesXml(partNames: readonly string[]): string {
+  const overrides = partNames
+    .map((name) => {
+      const match = PART_CONTENT_TYPES.find(([pattern]) => pattern.test(name));
+      return match ? `<Override PartName="/${name}" ContentType="${match[1]}"/>` : "";
+    })
+    .join("");
   return (
     `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>` +
     `<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">` +
     `<Default Extension="rels" ContentType=` +
     `"application/vnd.openxmlformats-package.relationships+xml"/>` +
     `<Default Extension="xml" ContentType="application/xml"/>` +
-    // python-pptx opens a package only when the presentation part's own
-    // content type is a presentation's (issue #1129).
-    `<Override PartName="/ppt/presentation.xml" ContentType=` +
-    `"application/vnd.openxmlformats-officedocument.presentationml.presentation.main+xml"/>` +
-    `<Override PartName="/docProps/core.xml" ContentType=` +
-    `"application/vnd.openxmlformats-package.core-properties+xml"/>` +
+    overrides +
     `</Types>`
   );
 }
@@ -373,7 +386,6 @@ function packageRelsXml(): string {
  * omitted entirely). */
 export function saveBytes(presentation: PresentationState): Uint8Array {
   const files: Record<string, Uint8Array> = {
-    "[Content_Types].xml": strToU8(contentTypesXml()),
     "_rels/.rels": strToU8(packageRelsXml()),
   };
 
@@ -442,6 +454,7 @@ export function saveBytes(presentation: PresentationState): Uint8Array {
       `${titleXml}</cp:coreProperties>`,
   );
 
+  files["[Content_Types].xml"] = strToU8(contentTypesXml(Object.keys(files)));
   return zipSync(files);
 }
 

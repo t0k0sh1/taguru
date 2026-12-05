@@ -514,6 +514,13 @@ test("a chart on a slide outside ppt/slides/ resolves against the slide's own fo
       'Target="slides/deck/slide1.xml"',
     ),
   );
+  // The slide's own content type moves with it (issue #1140).
+  moved["[Content_Types].xml"] = encode(
+    decode("[Content_Types].xml").replace(
+      'PartName="/ppt/slides/slide1.xml"',
+      'PartName="/ppt/slides/deck/slide1.xml"',
+    ),
+  );
   const path = await write("deck.pptx", zipSync(moved));
   const document = await new PptxConnector().read(path);
 
@@ -887,16 +894,111 @@ describe("the presentation part's content type (issue #1129)", () => {
   });
 });
 
-test("the parser version moved when the presentation content type began to be checked", () => {
+describe("a part other than the presentation of another content type (issue #1140)", () => {
+  // python-pptx loads a part whose content type is not its own as a plain
+  // part, with no slide, notes or core properties to give. The Python twin
+  // pins the same cases.
+  // Retypes one part's Override, as a tool that mislabels it would.
+  // `newType` defaults to one no part class claims; `broken` also makes
+  // the part itself not well-formed.
+  function retype(
+    raw: Uint8Array,
+    partName: string,
+    { newType = "application/xml", broken = false }: { newType?: string; broken?: boolean } = {},
+  ): Uint8Array {
+    const entries = unzipSync(raw);
+    const types = new TextDecoder().decode(entries["[Content_Types].xml"]);
+    const name = partName.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+    const pattern = new RegExp(`(<Override\\s+PartName="${name}"\\s+ContentType=)\\s*"[^"]*"`);
+    expect(types).toMatch(pattern);
+    entries["[Content_Types].xml"] = strToU8(types.replace(pattern, `$1"${newType}"`));
+    if (broken) {
+      entries[partName.slice(1)] = strToU8("<");
+    }
+    return zipSync(entries);
+  }
+  function deck(): Uint8Array {
+    const presentation = blankPresentation();
+    setCoreTitle(presentation, "Deck");
+    const slide = addTitleSlide(presentation, "Title");
+    addBody(slide, ["body"]);
+    addNotes(slide, ["note"]);
+    addBody(addTitleSlide(presentation, "Two"), ["more"]);
+    return saveBytes(presentation);
+  }
+  async function read(raw: Uint8Array) {
+    return new PptxConnector().read(await write("a.pptx", raw));
+  }
+
+  test.each(["/ppt/slides/slide1.xml", "/ppt/slides/slide2.xml"])(
+    "a slide part (%s) makes the deck corrupt",
+    async (partName) => {
+      const document = await read(retype(deck(), partName));
+
+      expect(document.diagnostics.map((d) => d.code)).toEqual(["corrupt"]);
+    },
+  );
+
+  // python-pptx parses a part of any type it registers as XML, so a
+  // broken one is corrupt even under the wrong one of those types, and
+  // read past under a type it does not register.
+  test.each<[string, string, string, string[]]>([
+    ["notes part", "/ppt/notesSlides/notesSlide1.xml", "application/vnd.openxmlformats-officedocument.presentationml.slide+xml", ["corrupt"]],
+    ["core-properties part", "/docProps/core.xml", "application/vnd.openxmlformats-officedocument.presentationml.slide+xml", ["corrupt"]],
+    ["notes part", "/ppt/notesSlides/notesSlide1.xml", "application/xml", []],
+    ["core-properties part", "/docProps/core.xml", "application/xml", []],
+  ])("a broken %s (%s) under type %s", async (_label, partName, newType, codes) => {
+    const document = await read(retype(deck(), partName, { newType, broken: true }));
+
+    expect(document.diagnostics.map((d) => d.code)).toEqual(codes);
+  });
+
+  test("a notes part gives no notes", async () => {
+    const document = await read(retype(deck(), "/ppt/notesSlides/notesSlide1.xml"));
+
+    expect(document.text).toBe("Title\n\nbody\n\nTwo\n\nmore");
+    expect(document.diagnostics).toEqual([]);
+  });
+
+  test("a core-properties part gives no core title", async () => {
+    const document = await read(retype(deck(), "/docProps/core.xml"));
+
+    expect(document.metadata.title).toBe("Title");
+    expect(document.text).toBe("Title\n\nbody\n\nnote\n\nTwo\n\nmore");
+  });
+
+  // python-pptx looks up every part's content type when it opens the
+  // package, so the notes options make no difference.
+  test.each([true, false])(
+    "a notes part with no content type at all is corrupt (extractSpeakerNotes: %s)",
+    async (extractSpeakerNotes) => {
+      const entries = unzipSync(deck());
+      const types = new TextDecoder().decode(entries["[Content_Types].xml"]);
+      const untyped = types
+        .replace('PartName="/ppt/notesSlides/notesSlide1.xml"', 'PartName="/ppt/notesSlides/other.xml"')
+        .replace('<Default Extension="xml" ContentType="application/xml"/>', "");
+      expect(untyped).not.toContain('Extension="xml"');
+      entries["[Content_Types].xml"] = strToU8(untyped);
+      const document = await new PptxConnector({ extractSpeakerNotes }).read(
+        await write("a.pptx", zipSync(entries)),
+      );
+
+      expect(document.diagnostics.map((d) => d.code)).toEqual(["corrupt"]);
+    },
+  );
+});
+
+test("the parser version moved when the other parts' content types began to be checked", () => {
   // 1.1.0 read charts (ADR 0059 §2.9); 1.2.0 reads a part written with
   // another prefix (issue #1119); 1.3.0 names unread content under another
   // prefix (issue #1122); 1.4.0 counts a walked chart frame by the chart
   // references it holds (issue #1124); 1.5.0 finds the presentation and
   // core properties through the package's relationships (issue #1128);
   // 1.6.0 refuses a presentation part whose content type is not a
-  // presentation's (issue #1129). A checkpoint recorded under any of them
-  // must not skip re-reading the deck.
-  expect(new PptxConnector().parserVersion).toBe("1.6.0");
+  // presentation's (issue #1129); 1.7.0 reads no slide, notes or core
+  // properties from a part of another type (issue #1140). A checkpoint
+  // recorded under any of them must not skip re-reading the deck.
+  expect(new PptxConnector().parserVersion).toBe("1.7.0");
 });
 
 test("numeric-looking slide and table text is kept verbatim", async () => {

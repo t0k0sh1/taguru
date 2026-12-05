@@ -639,15 +639,90 @@ test("numeric-looking paragraph and table text is kept verbatim", async () => {
   expect((await new DocxConnector().read(path)).text).toBe("007\n\n| 1.0E+3 | 0123 |");
 });
 
-test("the parser version moved when the document content type began to be checked", () => {
+describe("a part other than the document of another content type (issue #1140)", () => {
+  // python-docx loads a part whose content type is not its own as a plain
+  // part, with no styles or core properties to give. The Python twin pins
+  // the same cases.
+  // Retypes one part's Override, as a tool that mislabels it would.
+  // `newType` defaults to one no part class claims; `broken` also makes
+  // the part itself not well-formed.
+  function retype(
+    raw: Uint8Array,
+    partName: string,
+    { newType = "application/xml", broken = false }: { newType?: string; broken?: boolean } = {},
+  ): Uint8Array {
+    const entries = unzipSync(raw);
+    const types = new TextDecoder().decode(entries["[Content_Types].xml"]);
+    const name = partName.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+    const pattern = new RegExp(`(<Override\\s+PartName="${name}"\\s+ContentType=)\\s*"[^"]*"`);
+    expect(types).toMatch(pattern);
+    entries["[Content_Types].xml"] = strToU8(types.replace(pattern, `$1"${newType}"`));
+    if (broken) {
+      entries[partName.slice(1)] = strToU8("<");
+    }
+    return zipSync(entries);
+  }
+  const deck = (): Uint8Array =>
+    docxBytes(heading("H", 1) + outlineHeading("O", 2) + para("hello"), { title: "T" });
+
+  test("a styles part leaves only a paragraph's own outline level as a heading", async () => {
+    const document = await new DocxConnector().read(
+      await write("a.docx", retype(deck(), "/word/styles.xml")),
+    );
+
+    expect(document.text).toBe("H\n\nO\n\nhello");
+    expect(document.sections.map((s) => s.section)).toEqual(["O"]);
+    expect(document.metadata.title).toBe("T");
+  });
+
+  test("a core-properties part gives no core title", async () => {
+    const document = await new DocxConnector().read(
+      await write("a.docx", retype(deck(), "/docProps/core.xml")),
+    );
+
+    expect(document.metadata.title).toBe("H");
+    expect(document.sections.map((s) => s.section)).toEqual(["H", "H > O"]);
+  });
+
+  // python-docx parses a part of any type it registers as XML, so a
+  // broken one is corrupt even under the wrong one of those types, and
+  // read past under a type it does not register.
+  test.each<[string, string, string[]]>([
+    ["core properties'", "application/vnd.openxmlformats-package.core-properties+xml", ["corrupt"]],
+    ["an unregistered", "application/xml", []],
+  ])("a broken styles part under %s type", async (_label, newType, codes) => {
+    const document = await new DocxConnector().read(
+      await write("a.docx", retype(deck(), "/word/styles.xml", { newType, broken: true })),
+    );
+
+    expect(document.diagnostics.map((d) => d.code)).toEqual(codes);
+  });
+
+  test("a styles part with no content type at all is corrupt", async () => {
+    const entries = unzipSync(deck());
+    const types = new TextDecoder().decode(entries["[Content_Types].xml"]);
+    const untyped = types
+      .replace('PartName="/word/styles.xml"', 'PartName="/word/other.xml"')
+      .replace('<Default Extension="xml" ContentType="application/xml"/>', "");
+    expect(untyped).not.toContain('Extension="xml"');
+    entries["[Content_Types].xml"] = strToU8(untyped);
+    const document = await new DocxConnector().read(await write("a.docx", zipSync(entries)));
+
+    expect(document.diagnostics.map((d) => d.code)).toEqual(["corrupt"]);
+  });
+});
+
+test("the parser version moved when the other parts' content types began to be checked", () => {
   // 1.1.0 changed the table row format and stopped coercing numeric text;
   // 1.2.0 reads a part written with another prefix (issue #1119); 1.3.0
   // names unread content under another prefix (issue #1122); 1.4.0 finds
   // the document, styles and core properties through the package's
   // relationships (issue #1125); 1.5.0 refuses a document part whose
-  // content type is not a Word document's (issue #1129). A checkpoint
-  // recorded under any of them must not skip re-reading the file.
-  expect(new DocxConnector().parserVersion).toBe("1.5.0");
+  // content type is not a Word document's (issue #1129); 1.6.0 reads no
+  // styles or core properties from a part of another type (issue #1140).
+  // A checkpoint recorded under any of them must not skip re-reading the
+  // file.
+  expect(new DocxConnector().parserVersion).toBe("1.6.0");
 });
 
 describe("parts off the usual paths (issue #1125)", () => {
