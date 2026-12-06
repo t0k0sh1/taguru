@@ -35,7 +35,10 @@ Eleven pieces:
   :class:`PdfConnector` offers it the pages with no usable text layer, and
   :class:`ImageConnector` (``image.py``, ADR 0062, issue #1116) reads
   ``.png``/``.jpg`` files only through it; text it recovers is cited by an
-  ``ocr_page`` or ``ocr_image`` locator.
+  ``ocr_page`` or ``ocr_image`` locator. :class:`TesseractOcrAdapter`
+  (``tesseract.py``, ADR 0062, optional ``pytesseract``/``pypdfium2``/
+  ``Pillow`` via the ``ocr`` extra) is the reference adapter, used only when
+  passed.
 - :mod:`~taguru_langchain.ingest_connectors.objectstore` (issue #351) — the
   object-storage boundary: :class:`ObjectStore`, its ``s3://``
   (:class:`S3ObjectStore`, optional ``boto3`` dependency via the ``s3``
@@ -137,6 +140,7 @@ from .sources import (
     file_source_id,
     sub_source_id,
 )
+from .tesseract import TesseractOcrAdapter, normalize_ocr_text
 from .text import TextFileConnector
 from .watch import watch_directory
 from .xlsx import XlsxConnector
@@ -188,6 +192,7 @@ __all__ = [
     "SourceEvent",
     "SourceEventSink",
     "SourceIdRegistry",
+    "TesseractOcrAdapter",
     "TextFileConnector",
     "TransientStoreError",
     "XlsxConnector",
@@ -199,6 +204,7 @@ __all__ = [
     "file_source_id",
     "ingest_connector_document",
     "ingest_connector_documents",
+    "normalize_ocr_text",
     "object_fingerprint",
     "open_object_store",
     "options_digest",

@@ -8,7 +8,7 @@ caller — "Converting a PDF to text is this pipeline's job — plain
 ``pypdf``... before any Taguru code runs at all" — done once, here,
 against the normalized document contract instead of a bare string.
 
-No OCR engine ships in this connector (ADR 0007 §10): a page whose
+This connector runs no OCR engine itself (ADR 0007 §10): a page whose
 extracted text has fewer than ``min_chars_per_page`` non-whitespace
 characters is treated as having no usable text layer and is named in an
 ``ocr_required`` diagnostic — never silently passed through as low-quality

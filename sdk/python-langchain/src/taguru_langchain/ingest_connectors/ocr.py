@@ -1,12 +1,12 @@
 """The external OCR adapter boundary (ADR 0007 §10, issue #352).
 
-No OCR engine ships in this package, or in any connector — the same
-posture ``pdf.py``'s own module docstring already states. A page (or, for a
-future connector, any other locator-shaped unit) whose text layer is empty
-or near-empty is diagnosed ``ocr_required`` with empty ``text`` in its
-``ConnectorDocument`` (§5, §8, §10); an adapter is how an operator who has
-their own OCR engine plugs it in, without this package ever depending on
-one.
+No connector runs an OCR engine itself. A page (or, for a future
+connector, any other locator-shaped unit) whose text layer is empty or
+near-empty is diagnosed ``ocr_required`` with empty ``text`` in its
+``ConnectorDocument`` (§5, §8, §10); an adapter is how an OCR engine plugs
+in. :class:`~.tesseract.TesseractOcrAdapter` (ADR 0062) is the reference one,
+its engine an optional dependency (the ``ocr`` extra) used only when the
+adapter is passed; any other engine plugs in the same way.
 
 The interface is deliberately narrow, per §10's own wording: "given the raw
 document bytes (or a rendered page image), return recovered text plus the

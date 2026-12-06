@@ -72,6 +72,29 @@ Entries that change an on-disk format or a response shape say so.
   still reports images as `unsupported_format` unless the caller adds
   `ImageConnector(ocr_adapter=...)`. The object-storage sync's
   content-type fallback knows `image/png` and `image/jpeg` for that case.
+- **A Tesseract OCR adapter** (#1116, ADR 0062). `TesseractOcrAdapter`
+  (Python and TypeScript) recognizes scanned PDF pages and PNG/JPEG images
+  offline. It is used only when passed, as
+  `PdfConnector(ocr_adapter=TesseractOcrAdapter())` or the same for
+  `ImageConnector`; the default languages are `jpn+eng` and PDF pages render
+  at 300 DPI. Python: the new `ocr` extra (`pytesseract`, `pypdfium2`,
+  `Pillow`) plus the `tesseract` program and its language data from the
+  operating system. TypeScript: the optional peers `tesseract.js` and
+  `@tesseract.js-data/<lang>` (the language data is read from those
+  packages, never downloaded; Japanese also needs
+  `@tesseract.js-data/jpn_vert`, which its data loads with it), and
+  `pdfjs-dist` with `@napi-rs/canvas` for PDFs. Each bound is checked
+  before the work: an image's or rendered page's pixels (`max_pixels` /
+  `maxPixels`, default 40 million), the pages one request renders
+  (`max_pages` / `maxPages`, default 100) and the time per page
+  (`page_timeout` / `pageTimeout`, default 60 seconds). A page past one is named in a
+  diagnostic, which joins the `ocr_required` message when nothing is
+  recovered. A missing package, program or language makes the connector
+  report `ocr_required` naming it, not fail the read. A space between two
+  CJK characters is removed, since tesseract.js puts one between nearly
+  every Japanese word. Tables are not rebuilt. The two SDKs run different
+  Tesseract builds, so they can read the same scan into slightly different
+  text.
 
 ### Changed
 

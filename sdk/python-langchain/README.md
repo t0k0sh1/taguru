@@ -147,7 +147,7 @@ default install per ADR 0007 §3/§4 so a caller ingesting nothing but
 `.md`/`.txt` never pays for a PDF parser. One `{"kind": "page", "value":
 ...}` locator is emitted per paragraph, derived from the PDF's own page
 boundaries; its outline (bookmarks), if any, becomes `sections` and the
-document `title`. No OCR engine ships here: a page whose extracted text
+document `title`. The connector runs no OCR itself: a page whose extracted text
 has fewer than `min_chars_per_page` (default 16) non-whitespace characters
 is named in an `ocr_required` diagnostic instead of silently passed
 through as low-quality text — raise the threshold for a corpus of
@@ -292,7 +292,7 @@ document = XlsxConnector().read("docs/sales.xlsx")
 outcome = ingest_connector_document(ingester, document)
 ```
 
-No OCR engine ships in this package, or in any connector (ADR 0007 §10).
+No connector runs an OCR engine itself (ADR 0007 §10).
 `OcrAdapter` (issue #352) is the external boundary a connector calls out to
 when one is configured — given the raw document bytes and the locators
 naming which pages are unusable, an adapter returns whatever text it
@@ -302,7 +302,9 @@ could recover for them, each tagged with the locator it was asked about.
 and cites a recovered page by `{"kind": "ocr_page", ...}` rather than
 `page` (ADR 0062). `ImageConnector` reads `.png`/`.jpg` files only through
 an adapter, citing their text by `ocr_image`; it is not in the default
-connector list.
+connector list. `TesseractOcrAdapter` (the `ocr` extra, plus the
+`tesseract` program and its language data from the operating system) is
+the reference adapter, used only when passed (ADR 0062).
 An adapter's own failure — an exception, or simply recovering nothing for
 a page — leaves that page exactly `ocr_required`, as if no adapter had
 been configured at all:
