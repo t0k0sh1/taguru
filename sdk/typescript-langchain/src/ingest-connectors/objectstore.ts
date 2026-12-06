@@ -242,6 +242,7 @@ const EXTENSION_CONTENT_TYPES: ReadonlyMap<string, string> = new Map([
   [".docx", "application/vnd.openxmlformats-officedocument.wordprocessingml.document"],
   [".pptx", "application/vnd.openxmlformats-officedocument.presentationml.presentation"],
   [".xlsx", "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"],
+  [".xlsm", "application/vnd.ms-excel.sheet.macroEnabled.12"],
   [".zip", "application/zip"],
   [".png", "image/png"],
   [".jpg", "image/jpeg"],

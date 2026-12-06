@@ -10,6 +10,7 @@ from __future__ import annotations
 import dataclasses
 import io
 import json
+import zipfile
 from datetime import UTC, datetime
 from pathlib import Path
 
@@ -116,6 +117,39 @@ def test_dispatches_a_docx_object() -> None:
 
     assert document.text == "quarterly results"
     assert document.fingerprint_inputs.parser == "taguru-docx-connector"
+
+
+def _workbook_bytes() -> bytes:
+    """The shared XLSX fixture's first workbook (ADR 0061)."""
+    cases = json.loads(
+        (Path(__file__).resolve().parents[4] / "tests/fixtures/xlsx/cases.json").read_text(
+            encoding="utf-8"
+        )
+    )
+    buffer = io.BytesIO()
+    with zipfile.ZipFile(buffer, "w", zipfile.ZIP_DEFLATED) as archive:
+        for name, xml in cases[0]["parts"].items():
+            archive.writestr(name, xml.encode("utf-8"))
+    return buffer.getvalue()
+
+
+@pytest.mark.parametrize(
+    ("key", "content_type"),
+    [
+        ("sales.XLSX", None),
+        ("sales", "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"),
+        ("sales", "application/vnd.ms-excel.sheet.macroEnabled.12"),
+    ],
+)
+def test_dispatches_a_workbook_object(key: str, content_type: str | None) -> None:
+    store = FakeObjectStore()
+    store.put(key, _workbook_bytes(), content_type=content_type)
+    connector = S3Connector(store)
+
+    document = connector.read_object(next(store.list("")))
+
+    assert document.text == "| 品目 | 数量 |\n| りんご | 10 |\n\n| 備考 |"
+    assert document.fingerprint_inputs.parser == "taguru-xlsx-connector"
 
 
 def test_unsupported_extension_still_gets_one_content_type_check() -> None:

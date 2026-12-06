@@ -92,6 +92,9 @@ _CONTENT_TYPE_SUFFIXES: Final[dict[str, str]] = {
     "application/xhtml+xml": ".xhtml",
     "application/vnd.openxmlformats-officedocument.wordprocessingml.document": ".docx",
     "application/vnd.openxmlformats-officedocument.presentationml.presentation": ".pptx",
+    "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet": ".xlsx",
+    # Looked up lowercased, so the registered `macroEnabled` is spelled lower.
+    "application/vnd.ms-excel.sheet.macroenabled.12": ".xlsm",
     "text/markdown": ".md",
     "text/plain": ".txt",
 }

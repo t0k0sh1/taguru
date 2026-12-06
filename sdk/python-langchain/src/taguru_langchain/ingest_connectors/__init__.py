@@ -27,7 +27,8 @@ Eleven pieces:
   ``http(s)://`` URLs, stdlib-only parsing), :class:`DocxConnector`
   (``docx.py``, issue #350, optional ``python-docx`` dependency via the
   ``docx`` extra), and :class:`PptxConnector` (``pptx.py``, issue #352,
-  optional ``python-pptx`` dependency via the ``pptx`` extra) — the
+  optional ``python-pptx`` dependency via the ``pptx`` extra), and
+  :class:`XlsxConnector` (``xlsx.py``, issue #1115, stdlib only) — the
   reference implementations.
 - :class:`OcrAdapter` (``ocr.py``, ADR 0007 §10, issue #352) — the external
   OCR engine boundary a connector calls out to when one is configured; no
@@ -135,6 +136,7 @@ from .sources import (
 )
 from .text import TextFileConnector
 from .watch import watch_directory
+from .xlsx import XlsxConnector
 
 __all__ = [
     "CONNECTOR_DOCUMENT_VERSION",
@@ -184,6 +186,7 @@ __all__ = [
     "SourceIdRegistry",
     "TextFileConnector",
     "TransientStoreError",
+    "XlsxConnector",
     "aingest_connector_document",
     "aingest_connector_documents",
     "canonicalize_url",

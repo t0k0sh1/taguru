@@ -1,6 +1,6 @@
 # 0060. A Markdown table is its own paragraph, cited as a table
 
-- **Status**: Proposed
+- **Status**: Accepted
 - **Date**: 2026-12-05
 - **Issue**: #1114
 - **Related**: ADR 0003 §7 (the one paragraph split every lane shares),

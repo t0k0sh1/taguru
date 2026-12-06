@@ -9,7 +9,7 @@ Three entry points:
   discipline, applied via ``POST /import`` (per-source replace, idempotent).
 - :mod:`taguru_langchain.ingest_connectors` (ADR 0007, issue #347) — the
   normalized document contract standard ingest connectors (``.md``/``.txt``/
-  ``.pdf``/``.html``/``.docx``/``.pptx``/S3) produce, and the bridge that
+  ``.pdf``/``.html``/``.docx``/``.pptx``/``.xlsx``/S3) produce, and the bridge that
   feeds a
   :class:`~taguru_langchain.ingest_connectors.document.ConnectorDocument`
   into :class:`TaguruIngester` instead of a bare string.
@@ -89,6 +89,7 @@ from .ingest_connectors import (
     SourceIdRegistry,
     TextFileConnector,
     TransientStoreError,
+    XlsxConnector,
     aingest_connector_document,
     aingest_connector_documents,
     canonicalize_url,
@@ -177,6 +178,7 @@ __all__ = [
     "SourceIdRegistry",
     "TextFileConnector",
     "TransientStoreError",
+    "XlsxConnector",
     "aingest_connector_document",
     "aingest_connector_documents",
     "canonicalize_url",

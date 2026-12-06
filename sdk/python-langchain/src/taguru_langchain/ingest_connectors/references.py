@@ -63,6 +63,7 @@ from .pptx import PptxConnector
 from .protocol import Connector
 from .sources import SourceIdRegistry, canonicalize_url, check_source_id, file_source_id
 from .text import TextFileConnector
+from .xlsx import XlsxConnector
 
 PARSER_NAME: Final = "taguru-reference-sync"
 """This driver's own identity in :attr:`~taguru_langchain.
@@ -84,7 +85,8 @@ those schemes."""
 
 def default_connectors() -> tuple[Connector, ...]:
     """The installed reference connectors, in ADR 0007's own PDF/HTML/DOCX/
-    PPTX order plus the original ``.md``/``.txt`` reference — an optional
+    PPTX order plus the original ``.md``/``.txt`` reference and XLSX (ADR
+    0061) — an optional
     dependency's connector (``pdf``, ``docx``, ``pptx``) is simply absent
     when its extra was never installed, so a reference in that format
     legitimately reports ``unsupported_format`` rather than raising at
@@ -104,6 +106,8 @@ def default_connectors() -> tuple[Connector, ...]:
         connectors.append(PptxConnector())
     except ImportError:
         pass
+    # Stdlib only (ADR 0061): always present.
+    connectors.append(XlsxConnector())
     return tuple(connectors)
 
 

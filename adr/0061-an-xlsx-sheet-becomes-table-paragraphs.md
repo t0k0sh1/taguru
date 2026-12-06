@@ -1,0 +1,182 @@
+# 0061. An XLSX sheet becomes table paragraphs, one per block
+
+- **Status**: Proposed
+- **Date**: 2026-12-06
+- **Issue**: #1115
+- **Related**: ADR 0007 (ingest connectors; §7's one locator per
+  paragraph), ADR 0059 (the chart paragraph and the `| a | b |` row),
+  ADR 0060 (a table paragraph's header repeated when it is cut)
+- **Supersedes**: — / **Superseded by**: —
+
+Once Accepted, this document's Decision is immutable: a changed decision gets a
+new `adr/000N-*.md` that names this one in *Supersedes*, never an edit here.
+
+## 1. Context
+
+The ingest connectors read PDF, HTML, DOCX, PPTX, Markdown and plain text,
+but not Excel. A workbook is almost entirely tables, so how a table becomes
+text decides almost everything about how well a workbook can be searched
+and cited. ADR 0060 settled how a table paragraph is handed to the model
+(its header repeated when it is cut); this ADR settles how a sheet becomes
+table paragraphs.
+
+The Python and TypeScript connectors must produce the same text for the
+same file. The DOCX and PPTX work (#1125–#1141) showed how a library that
+reads a format one way in one language and the hand-written reader in the
+other drift apart, and ADR 0059 already chose to read chart XML directly
+because `python-pptx` re-formats numbers. A spreadsheet library does the
+same to cell values (`openpyxl` turns a date-formatted number into a
+`datetime` and every number into an `int` or a `float`).
+
+## 2. Decision
+
+**Both connectors read the workbook's OOXML directly. Each sheet is cut
+into blocks at blank rows; each block becomes one table paragraph whose
+rows are written `| a | b |`, under the sheet's name as its section and a
+`sheet` locator naming the block's range. Cell values are copied verbatim
+from the file, except that a date-formatted number becomes an ISO date.**
+
+1. **Which files.** `.xlsx` and `.xlsm` (a macro-enabled workbook; the
+   macros are not read), compared case-insensitively. The workbook part's
+   content type must be a worksheet workbook's (`…spreadsheetml.sheet.
+   main+xml` or `…ms-excel.sheet.macroEnabled.main+xml`); anything else is
+   `corrupt`. `.xls` (the binary format) and `.csv` are not read:
+   `unsupported_format`.
+2. **How it is read.** Python with `zipfile` and `xml.etree`, TypeScript
+   with `fflate` and `fast-xml-parser`, both following the package's
+   relationships (`_rels/.rels` → workbook → its `.rels` → sheets, shared
+   strings, styles) and matching elements by local name, so a Strict-
+   conformance workbook reads the same. No new dependency. A password-
+   protected workbook (an OLE2/CFB container) is `encrypted`; a file that
+   is not a readable package, or whose XML does not parse, is `corrupt`.
+   The file is capped at 64 MiB, enforced by the read itself (a size
+   checked first and read after could change in between), and its
+   decompressed parts at 256 MiB (`content_too_large`), measured by real
+   decompression as the other OOXML connectors do. A part whose prolog
+   declares a DTD (the same characters in a comment or a cell's text are
+   content, not a declaration), declaring an encoding
+   other than UTF-8 or UTF-16, holding bytes its encoding cannot decode,
+   or using a namespace prefix it never binds is `corrupt`, as is a member
+   whose compressed data does not inflate; both languages refuse the same
+   parts, so neither reads text the other cannot.
+3. **Which sheets, rows and columns.** Worksheets in workbook order. A
+   hidden or very hidden sheet, a hidden row and a hidden column are not
+   read; each sheet, and the count of hidden rows and columns that hold a
+   value, is named in one `partial_extraction` diagnostic. A hidden column
+   range is clamped to the sheet's last column (XFD, 16384), so a
+   declared range costs no more than the sheet can hold. A chartsheet
+   and a worksheet's charts are left to the next step (item 9).
+4. **Blocks.** Only cells holding a value count; formatting alone never
+   extends a sheet. Rows are walked in order, skipping hidden ones. Two
+   visible rows belong to the same block when no visible row between them
+   is missing or empty, so a blank row (or a run of them) ends a block. A
+   row whose only values sit in hidden columns is not blank: it is left
+   out of the block but does not split it. The rows between two blocks
+   are counted, not walked, so a gap of a billion rows costs nothing. A
+   block's columns run from its leftmost to its rightmost value, hidden
+   columns left out, and every row in it writes every such column, empty
+   cells included, so the columns line up.
+5. **The paragraph.** A block's rows joined with `\n`, each written by the
+   shared `table_row` (`| a | b |`). Nothing decides which row is the
+   header: ADR 0060 §2.6.2 repeats a block's first line when the block is
+   cut, so a title written directly above a table, with no blank row
+   between, is what gets repeated.
+6. **Section and locator.** Every block's paragraph carries a `sheet`
+   locator whose value is the block's range in A1 notation with its sheet,
+   `売上!A1:F30` — the sheet name in single quotes, a quote inside it
+   doubled, when it holds an ASCII character other than a letter, a digit,
+   `_` or `.`, is empty, starts with a digit, or reads as an A1 or R1C1
+   cell reference (`A1`, `RC`), as Excel itself quotes it. A sheet's first
+   block also starts a section named after the sheet, which covers the
+   sheet's later blocks. A locator over ADR 0007's locator cap, and a
+   section that is empty or over the section cap, is left off; the
+   paragraph's text is kept.
+7. **Cell values.**
+   1. A shared string or an inline string is its text: the text runs in
+      order, without the phonetic guide (`rPh`) Japanese workbooks carry,
+      and with OOXML's `_xHHHH_` escapes decoded: an escaped surrogate
+      pair joins into its character, and a lone surrogate becomes U+FFFD.
+   2. A number is the `<v>` text exactly as written — never parsed and
+      formatted again, so `1` stays `1` and `0.1` stays `0.1` in both
+      languages. A boolean is `TRUE` or `FALSE`; an error is its code
+      (`#N/A`); a formula's string result is its text.
+   3. A number whose style's number format is a date or time format is
+      written as an ISO date (`2025-01-01`), date and time
+      (`2025-01-01 09:30:00`), or time (`09:30:00`), by the rules in
+      item 8. Every other number format (thousands separators, percents,
+      currencies) is not applied. A cell with no `s` attribute has style
+      0, the workbook's first cell format, as OOXML defines.
+   4. A formula with no cached result is empty, and the count of such
+      cells is named in `partial_extraction`. A string formula whose
+      cached result is the empty string (`t="str"` with an empty `<v>`)
+      has a result, and is not counted.
+   5. A merged range's value is the top-left cell's, as the file stores
+      it; the range's other cells are empty.
+   6. Inside a cell, a line break becomes a space and `|` becomes `\|`,
+      so a cell can never read as more rows or more columns (ADR 0060's
+      table rule does not split at `\|`). Backslashes standing right
+      before a `|` are doubled first, since that rule reads a backslash
+      as escaping the next character: the cell `a\|b` is written
+      `a\\\|b`, not `a\\|b`. Spaces and tabs at a cell's
+      edges are trimmed. Only this connector does this; the DOCX, PPTX and
+      HTML connectors keep writing a cell as it is.
+8. **Dates.**
+   1. A number format is a date or time format when its id is a built-in
+      date or time id (14–22, 27–36, 45–47, 50–58), or when its format
+      code — with quoted text, `\`-escaped characters, `[…]` sections and
+      `E+`/`E-` removed, and `General` excepted — contains `y`, `m`, `d`,
+      `h` or `s` in either case.
+   2. The date part is written when the format has `y` or `d`, or has `m`
+      and neither `h` nor `s`; the time part when it has `h` or `s`. The
+      built-in ids 18–21, 32, 33 and 45–47 are time only; 22 is both; the
+      other built-in ids are date only.
+   3. The serial counts days from the workbook's epoch: 1899-12-30, or
+      1904-01-01 when the workbook says `date1904`. In the 1900 system a
+      serial below 60 counts from 1899-12-31, and 60 itself is written
+      `1900-02-29`, the day Excel shows for it.
+   4. The fraction is rounded to the nearest second, a half second up; a
+      time that rounds to 24:00:00 moves to the next day.
+   5. A value that is not a number, is negative, falls after 9999-12-31,
+      or is a time-only format's value of a day or more is written as the
+      raw `<v>` text instead.
+9. **Charts** are not read in this step; a sheet that holds one (a
+   classic chart or a newer `chartEx` one) is named in
+   `partial_extraction`. The next pull request reads them in ADR 0059's
+   format, reusing `_chart.py` and `chart.ts`.
+10. **Title and failure.** The document title is the core properties'
+    `dc:title` when present. A workbook with no value in any visible cell
+    is `ocr_required`, as an empty deck is. Text over the passage cap is
+    `content_too_large`, checked row by row as the text is built, so a
+    sparse sheet whose blocks span thousands of empty columns stops at the
+    cap instead of first writing them all.
+11. **Parity.** A shared fixture file (`tests/fixtures/xlsx/cases.json`)
+    holds each case's package parts as XML text and the expected text,
+    locators, sections and diagnostics; both languages build the zip from
+    it and read it.
+
+## 3. Consequences
+
+- A workbook's tables can be searched, cited by range and handed to the
+  model a block at a time, with a large block's later pieces still under
+  their column names.
+- A date reads as a date. A chart in the same workbook still shows its
+  date categories as serial numbers (ADR 0059 applies no number format),
+  so the two can disagree in how they write the same day.
+- Percentages, currencies and thousands separators are not applied:
+  `0.25` reads as `0.25`, not `25%`, as in charts.
+- A title row directly above its table is repeated as the table's header
+  in later pieces. A blank row between the title and the table makes the
+  title its own paragraph.
+- A merged header cell spanning several columns names only its first
+  column; the cells it covers read empty.
+- Hidden content is never ingested silently: each hidden sheet, and the
+  hidden rows and columns that hold values, is named.
+
+## 4. Rollout
+
+1. Items 1–8, 10, 11: the connector in Python and TypeScript. It joins the
+   default connector list, which the object-storage sync shares, so the
+   same step adds the workbook content types to that sync's content-type
+   fallback.
+2. Item 9: charts.
+3. Docs.

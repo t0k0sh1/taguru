@@ -36,7 +36,10 @@
 
 import { mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
+import { fileURLToPath } from "node:url";
+
+import { strToU8, zipSync } from "fflate";
 
 import { FakeListChatModel } from "@langchain/core/utils/testing";
 import { PermissionDeniedError, Taguru } from "taguru";
@@ -68,6 +71,19 @@ import { textPdf } from "../pdfs.js";
 import { RecordingCheckpointStore } from "./checkpoints.test.js";
 
 const EMPTY_ANSWER = JSON.stringify({ associations: [], aliases: [], questions: [] });
+
+/** The shared XLSX fixture's first workbook (ADR 0061). */
+function workbookBytes(): Uint8Array {
+  const cases = JSON.parse(
+    readFileSync(
+      join(dirname(fileURLToPath(import.meta.url)), "../../../../tests/fixtures/xlsx/cases.json"),
+      "utf-8",
+    ),
+  ) as { parts: Record<string, string> }[];
+  return zipSync(
+    Object.fromEntries(Object.entries(cases[0]!.parts).map(([name, xml]) => [name, strToU8(xml)])),
+  );
+}
 
 function enc(text: string): Uint8Array {
   return new TextEncoder().encode(text);
@@ -313,6 +329,21 @@ describe("S3Connector dispatch", () => {
 
     expect(document.text).toBe("quarterly results");
     expect(document.fingerprintInputs.parser).toBe("taguru-docx-connector");
+  });
+
+  test.each([
+    ["sales.XLSX", undefined],
+    ["sales", "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"],
+    ["sales", "application/vnd.ms-excel.sheet.macroEnabled.12"],
+  ])("dispatches a workbook object (%s, %s)", async (key, contentType) => {
+    const store = new FakeObjectStore();
+    store.put(key, workbookBytes(), contentType === undefined ? {} : { contentType });
+    const connector = new S3Connector(store);
+
+    const document = await connector.readObject(await firstMeta(store, ""));
+
+    expect(document.text).toBe("| 品目 | 数量 |\n| りんご | 10 |\n\n| 備考 |");
+    expect(document.fingerprintInputs.parser).toBe("taguru-xlsx-connector");
   });
 
   test("unsupported extension still gets one content-type check", async () => {
