@@ -2,7 +2,7 @@
 (ADR 0059, issue #1117).
 
 Shared by every connector whose format stores charts as DrawingML chart parts:
-``pptx.py`` today, the Excel connector (#1115) later. The caller resolves the
+``pptx.py`` and ``xlsx.py`` (ADR 0061 §2.9). The caller resolves the
 chart part and supplies its bytes and the locator; this module only turns the
 part's XML into text. The TypeScript twin is ``chart.ts``. The two must produce
 the same text for the same bytes, so every value is the part's own cached

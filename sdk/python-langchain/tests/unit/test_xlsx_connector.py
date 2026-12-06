@@ -190,6 +190,86 @@ def test_cells_referencing_a_shared_string_share_it_rather_than_copy_it() -> Non
     assert sheet.cells[1][2] is shared[0]
 
 
+def _parts(name: str) -> dict[str, str]:
+    return dict(next(case for case in _CASES if case["name"] == name)["parts"])
+
+
+def _read(tmp_path: Path, parts: dict[str, str], **options: Any) -> Any:
+    path = tmp_path / "book.xlsx"
+    path.write_bytes(_package(parts))
+    return XlsxConnector(**options).read(str(path))
+
+
+_CHARTS = "charts_on_a_worksheet_and_a_chartsheet_are_read"
+_ONLY_A_CHART = "a_sheet_of_only_a_chart_starts_its_section_at_the_chart"
+
+
+def test_charts_off_only_names_the_sheets_holding_them(tmp_path: Path) -> None:
+    document = _read(tmp_path, _parts(_CHARTS), extract_charts=False)
+    assert document.text == "| a |"
+    assert [[d.code, d.message] for d in document.diagnostics] == [
+        ["partial_extraction", "not read: S: chart(s); C: chartsheet"]
+    ]
+
+
+def test_the_row_cap_cuts_a_chart_and_names_the_cut(tmp_path: Path) -> None:
+    document = _read(tmp_path, _parts(_CHARTS), max_chart_rows=1)
+    assert document.text == "| a |\n\n売上\n| | 2024 |\n| 東 | 10 |\n\n| | |\n| 1月 | 5 |"
+    assert [d.message for d in document.diagnostics] == [
+        "not read: S: chart 1 truncated to 1 of 2 rows"
+    ]
+
+
+@pytest.mark.parametrize(
+    ("value", "error"), [(-1, ValueError), (True, TypeError), (1.5, TypeError)]
+)
+def test_max_chart_rows_must_be_a_non_negative_int(value: object, error: type) -> None:
+    with pytest.raises(error):
+        XlsxConnector(max_chart_rows=value)  # type: ignore[arg-type]
+
+
+def test_the_chart_options_enter_the_options_digest() -> None:
+    digests = {
+        XlsxConnector().parse_options_digest,
+        XlsxConnector(extract_charts=False).parse_options_digest,
+        XlsxConnector(max_chart_rows=5).parse_options_digest,
+    }
+    assert len(digests) == 3
+
+
+def test_a_chart_over_the_passage_cap_is_left_out_and_named(tmp_path: Path) -> None:
+    parts = _parts(_CHARTS)
+    parts["xl/charts/chart1.xml"] = parts["xl/charts/chart1.xml"].replace(
+        "20.5", "9" * MAX_PASSAGE_BYTES
+    )
+    document = _read(tmp_path, parts)
+    assert document.text == "| a |\n\n| | |\n| 1月 | 5 |"
+    assert [[e.paragraph, e.locator.value] for e in document.locators] == [[0, "S!A1"], [1, "'C'"]]
+    assert [[e.paragraph, e.section] for e in document.sections] == [[0, "S"], [1, "C"]]
+    assert [d.message for d in document.diagnostics] == [
+        "not read: S: chart 1 left out: the workbook's text is over the "
+        f"{MAX_PASSAGE_BYTES}-byte passage cap"
+    ]
+
+
+def test_a_workbook_of_one_chart_over_the_cap_is_content_too_large(tmp_path: Path) -> None:
+    parts = _parts(_ONLY_A_CHART)
+    parts["xl/charts/chart1.xml"] = parts["xl/charts/chart1.xml"].replace(
+        "<c:v>1</c:v>", f"<c:v>{'9' * MAX_PASSAGE_BYTES}</c:v>"
+    )
+    document = _read(tmp_path, parts)
+    assert [d.code for d in document.diagnostics] == ["content_too_large"]
+
+
+def test_anchor_digits_with_leading_zeros_name_the_same_cells(tmp_path: Path) -> None:
+    parts = _parts(_ONLY_A_CHART)
+    parts["xl/drawings/drawing1.xml"] = parts["xl/drawings/drawing1.xml"].replace(
+        "<xdr:col>5</xdr:col>", "<xdr:col>00000000005</xdr:col>"
+    )
+    document = _read(tmp_path, parts)
+    assert [e.locator.value for e in document.locators] == ["Only!B2:F11"]
+
+
 def test_only_xlsx_and_xlsm_are_supported(tmp_path: Path) -> None:
     connector = XlsxConnector()
     assert connector.supports("a.XLSX") and connector.supports("a.xlsm")

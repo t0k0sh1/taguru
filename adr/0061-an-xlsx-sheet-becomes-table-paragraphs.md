@@ -65,7 +65,7 @@ from the file, except that a date-formatted number becomes an ISO date.**
    value, is named in one `partial_extraction` diagnostic. A hidden column
    range is clamped to the sheet's last column (XFD, 16384), so a
    declared range costs no more than the sheet can hold. A chartsheet
-   and a worksheet's charts are left to the next step (item 9).
+   (a sheet that is one chart) is read for its charts (item 9).
 4. **Blocks.** Only cells holding a value count; formatting alone never
    extends a sheet. Rows are walked in order, skipping hidden ones. Two
    visible rows belong to the same block when no visible row between them
@@ -139,10 +139,56 @@ from the file, except that a date-formatted number becomes an ISO date.**
    5. A value that is not a number, is negative, falls after 9999-12-31,
       or is a time-only format's value of a day or more is written as the
       raw `<v>` text instead.
-9. **Charts** are not read in this step; a sheet that holds one (a
-   classic chart or a newer `chartEx` one) is named in
-   `partial_extraction`. The next pull request reads them in ADR 0059's
-   format, reusing `_chart.py` and `chart.ts`.
+9. **Charts.** Each chart becomes one paragraph in ADR 0059's format
+   (title, axis titles, then the data as table rows, every value the
+   chart part's own cached text), read by the module the PPTX connector
+   uses (`_chart.py`, `chart.ts`).
+   1. **Which charts.** A worksheet's or a chartsheet's drawings, in their
+      relationship order, and in each drawing every chart reference in
+      document order: group shapes and `mc:Choice` are entered,
+      `mc:Fallback` is not (it repeats a choice). A reference in the chart
+      namespace is read; the newer `chartEx` kind (`cx:chart`) is named,
+      not read. Charts are numbered per sheet in this order, counting every
+      reference, read or not.
+   2. **Where.** A worksheet's charts follow its blocks; a sheet whose
+      first paragraph is a chart starts its section there. A chartsheet's
+      charts start a section named after it.
+   3. **Locator.** The `sheet` locator names the cells the chart is
+      anchored over: a two-cell anchor's `from` to `to` (`売上!C1:I16`), a
+      one-cell anchor's `from` cell (`売上!C1`). An absolute anchor, an
+      anchor whose cell lies past the grid (XFD, row 1,048,576), and every
+      chart on a chartsheet carry the sheet alone (`売上`, quoted as in
+      item 6). The cap rules of item 6 apply.
+   4. **Failure stays local.** A reference with no relationship, a
+      relationship that is not a chart relationship, a missing part, or a
+      part that fails the workbook's own XML checks (item 2) or is not a
+      chart (its root is not `c:chartSpace`, which includes a Strict-
+      conformance chart part, since the shared reader reads Transitional
+      charts) is named as not read, and the rest of the workbook is read.
+      Unlike a deck (ADR 0059 §2.7), a malformed chart part does not make
+      the workbook `corrupt`: nothing here parses every part up front. A
+      chart that yields no text is named too, and a chartsheet with no
+      chart reference is named.
+   5. **Bounds.** `max_chart_rows` (default 1000; `maxChartRows`) caps one
+      chart's rows, and a cut is named, as in ADR 0059 §2.6. The cell
+      paragraphs keep the row-by-row passage-cap check of item 10; charts
+      are then left out, largest first (the earlier on a tie), until the
+      text fits, each named, with locators and sections renumbered. Charts
+      never turn a workbook whose cells read into `content_too_large`; a
+      workbook of nothing but charts that are over the cap is.
+   6. **Diagnostics.** Each chart is named in `partial_extraction` with its
+      sheet and number: `売上: chart 2 could not be read`,
+      `売上: chart 1 has no readable data`,
+      `売上: chart 1 truncated to 1000 of 4200 rows`,
+      `売上: chart 3 is a newer chart type (chartEx), not read`,
+      `グラフ: chartsheet with no chart`, and, after every other part,
+      `売上: chart 1 left out: the workbook's text is over the 8388608-byte
+      passage cap`.
+   7. **Option.** `extract_charts` (default on; `extractCharts`) turns this
+      off: a worksheet holding a chart is then named `売上: chart(s)` and a
+      chartsheet `グラフ: chartsheet`, as before charts were read. Both
+      options enter the options digest. `PARSER_VERSION` stays `1.0.0`: no
+      release has shipped the connector without charts.
 10. **Title and failure.** The document title is the core properties'
     `dc:title` when present. A workbook with no value in any visible cell
     is `ocr_required`, as an empty deck is. Text over the passage cap is
@@ -171,6 +217,12 @@ from the file, except that a date-formatted number becomes an ISO date.**
   column; the cells it covers read empty.
 - Hidden content is never ingested silently: each hidden sheet, and the
   hidden rows and columns that hold values, is named.
+- A chart is cited by where it sits on the sheet, so a block and the
+  chart drawn beside it can be told apart, but the locator says nothing
+  of which cells the chart plots; its series references (`c:f`) are not
+  read.
+- A chart of the newer `chartEx` kinds (waterfall, treemap, sunburst,
+  histogram, box and whisker, funnel, map) is named but not read.
 
 ## 4. Rollout
 
