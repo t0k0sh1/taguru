@@ -12,6 +12,7 @@ import { fileURLToPath } from "node:url";
 import { strToU8, zipSync } from "fflate";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 
+import { MAX_PASSAGE_BYTES } from "../../src/extract.js";
 import { PARSER_VERSION, XlsxConnector } from "../../src/ingest-connectors/xlsx.js";
 
 interface Case {
@@ -34,6 +35,14 @@ const CASES = JSON.parse(
     "utf-8",
   ),
 ) as Case[];
+
+function columnName(number: number): string {
+  let letters = "";
+  for (let rest = number; rest > 0; rest = Math.floor((rest - 1) / 26)) {
+    letters = String.fromCharCode(65 + ((rest - 1) % 26)) + letters;
+  }
+  return letters;
+}
 
 function packageOf(parts: Record<string, string>): Uint8Array {
   return zipSync(
@@ -140,6 +149,62 @@ describe("XlsxConnector", () => {
     expect(document.diagnostics.map((d) => d.code)).toEqual(["content_too_large"]);
     expect(document.diagnostics[0]!.message).toContain("passage cap");
     expect(document.text).toBe("");
+  });
+
+  it("stops one row of a repeated shared string at the cap", async () => {
+    // 16,384 cells referencing one 600-character shared string: ~10 MB of
+    // row from a few hundred kilobytes of XML, refused before it is written.
+    let cells = "";
+    for (let column = 1; column <= 16384; column += 1) {
+      cells += `<c r="${columnName(column)}1" t="s"><v>0</v></c>`;
+    }
+    const parts = {
+      ...CASES[0]!.parts,
+      "xl/worksheets/sheet1.xml":
+        '<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">' +
+        `<sheetData><row r="1">${cells}</row></sheetData></worksheet>`,
+      "xl/sharedStrings.xml":
+        '<sst xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">' +
+        `<si><t>${"x".repeat(600)}</t></si></sst>`,
+      "xl/_rels/workbook.xml.rels":
+        '<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">' +
+        '<Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/' +
+        'relationships/worksheet" Target="worksheets/sheet1.xml"/>' +
+        '<Relationship Id="rIdS" Type="http://schemas.openxmlformats.org/officeDocument/2006/' +
+        'relationships/sharedStrings" Target="sharedStrings.xml"/></Relationships>',
+    };
+    const path = join(dir, "repeated.xlsx");
+    writeFileSync(path, packageOf(parts));
+    const document = await new XlsxConnector().read(path);
+    expect(document.diagnostics.map((d) => d.code)).toEqual(["content_too_large"]);
+  });
+
+  it.each([
+    [0, true],
+    [1, false],
+  ])("counts the passage cap exactly (%i byte(s) over reads: %s)", async (over, reads) => {
+    // "| x | | z |\n| S | | |\n\n| y |": an empty cell, a row break and a
+    // block break around one long, partly multibyte cell, 27 bytes besides S.
+    const longCell = "あ" + "a".repeat(MAX_PASSAGE_BYTES - 27 + over - 3);
+    const parts = {
+      ...CASES[0]!.parts,
+      "xl/worksheets/sheet1.xml":
+        '<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData>' +
+        '<row r="1"><c r="A1" t="inlineStr"><is><t>x</t></is></c>' +
+        '<c r="C1" t="inlineStr"><is><t>z</t></is></c></row>' +
+        `<row r="2"><c r="A2" t="inlineStr"><is><t>${longCell}</t></is></c></row>` +
+        '<row r="4"><c r="A4" t="inlineStr"><is><t>y</t></is></c></row>' +
+        "</sheetData></worksheet>",
+    };
+    const path = join(dir, "edge.xlsx");
+    writeFileSync(path, packageOf(parts));
+    const document = await new XlsxConnector().read(path);
+    if (reads) {
+      expect(document.diagnostics).toEqual([]);
+      expect(new TextEncoder().encode(document.text).length).toBe(MAX_PASSAGE_BYTES);
+    } else {
+      expect(document.diagnostics.map((d) => d.code)).toEqual(["content_too_large"]);
+    }
   });
 
   it("supports only .xlsx and .xlsm", async () => {

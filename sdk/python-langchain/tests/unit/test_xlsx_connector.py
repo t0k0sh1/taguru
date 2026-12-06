@@ -12,12 +12,21 @@ from typing import Any
 
 import pytest
 
+from taguru_langchain._extract import MAX_PASSAGE_BYTES
 from taguru_langchain.ingest_connectors.xlsx import PARSER_VERSION, XlsxConnector
 
 _REPO = Path(__file__).resolve().parents[4]
 _CASES: list[dict[str, Any]] = json.loads(
     (_REPO / "tests" / "fixtures" / "xlsx" / "cases.json").read_text(encoding="utf-8")
 )
+
+
+def _column(number: int) -> str:
+    letters = ""
+    while number:
+        number, remainder = divmod(number - 1, 26)
+        letters = chr(ord("A") + remainder) + letters
+    return letters
 
 
 def _package(parts: dict[str, str]) -> bytes:
@@ -109,6 +118,56 @@ def test_a_sparse_sheet_wider_than_the_passage_cap_is_content_too_large(tmp_path
     assert [d.code for d in document.diagnostics] == ["content_too_large"]
     assert "passage cap" in document.diagnostics[0].message
     assert document.text == ""
+
+
+def test_one_row_of_a_repeated_shared_string_stops_at_the_cap(tmp_path: Path) -> None:
+    # 16,384 cells referencing one 600-character shared string: ~10 MB of
+    # row from a few hundred kilobytes of XML, refused before it is written.
+    cells = "".join(f'<c r="{_column(column)}1" t="s"><v>0</v></c>' for column in range(1, 16385))
+    parts = dict(_CASES[0]["parts"])
+    parts["xl/worksheets/sheet1.xml"] = (
+        '<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">'
+        f'<sheetData><row r="1">{cells}</row></sheetData></worksheet>'
+    )
+    parts["xl/sharedStrings.xml"] = (
+        '<sst xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">'
+        f"<si><t>{'x' * 600}</t></si></sst>"
+    )
+    parts["xl/_rels/workbook.xml.rels"] = (
+        '<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">'
+        '<Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/'
+        'relationships/worksheet" Target="worksheets/sheet1.xml"/>'
+        '<Relationship Id="rIdS" Type="http://schemas.openxmlformats.org/officeDocument/2006/'
+        'relationships/sharedStrings" Target="sharedStrings.xml"/></Relationships>'
+    )
+    path = tmp_path / "repeated.xlsx"
+    path.write_bytes(_package(parts))
+    document = XlsxConnector().read(str(path))
+    assert [d.code for d in document.diagnostics] == ["content_too_large"]
+
+
+@pytest.mark.parametrize(("over", "reads"), [(0, True), (1, False)])
+def test_the_passage_cap_counts_the_text_exactly(tmp_path: Path, over: int, reads: bool) -> None:
+    # "| x | | z |\n| S | | |\n\n| y |": an empty cell, a row break and a
+    # block break around one long, partly multibyte cell, 27 bytes besides S.
+    long_cell = "あ" + "a" * (MAX_PASSAGE_BYTES - 27 + over - 3)
+    parts = dict(_CASES[0]["parts"])
+    parts["xl/worksheets/sheet1.xml"] = (
+        '<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData>'
+        '<row r="1"><c r="A1" t="inlineStr"><is><t>x</t></is></c>'
+        '<c r="C1" t="inlineStr"><is><t>z</t></is></c></row>'
+        f'<row r="2"><c r="A2" t="inlineStr"><is><t>{long_cell}</t></is></c></row>'
+        '<row r="4"><c r="A4" t="inlineStr"><is><t>y</t></is></c></row>'
+        "</sheetData></worksheet>"
+    )
+    path = tmp_path / "edge.xlsx"
+    path.write_bytes(_package(parts))
+    document = XlsxConnector().read(str(path))
+    if reads:
+        assert document.diagnostics == ()
+        assert len(document.text.encode("utf-8")) == MAX_PASSAGE_BYTES
+    else:
+        assert [d.code for d in document.diagnostics] == ["content_too_large"]
 
 
 def test_only_xlsx_and_xlsm_are_supported(tmp_path: Path) -> None:

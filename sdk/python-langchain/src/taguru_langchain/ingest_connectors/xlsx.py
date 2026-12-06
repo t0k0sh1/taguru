@@ -548,11 +548,17 @@ def _add_sheet(workbook: _Workbook, name: str, sheet: _Sheet) -> None:
         used = workbook.text_bytes + (2 if workbook.paragraphs else 0)
         lines: list[str] = []
         for row in rows:
-            line = table_row([sheet.cells[row].get(column, "") for column in visible])
-            used += byte_len(line) + (1 if lines else 0)
-            if used > MAX_PASSAGE_BYTES:
-                raise _TooLargeError
-            lines.append(line)
+            values = [sheet.cells[row].get(column, "") for column in visible]
+            # Counted cell by cell before the row is written: one shared
+            # string referenced by 16,384 cells would otherwise make a row
+            # of hundreds of megabytes first. `table_row` writes "|", then
+            # " value |" or " |" per cell.
+            used += 1 + (1 if lines else 0)
+            for value in values:
+                used += byte_len(value) + 3 if value else 2
+                if used > MAX_PASSAGE_BYTES:
+                    raise _TooLargeError
+            lines.append(table_row(values))
         workbook.text_bytes = used
         start = f"{_column_letters(low)}{rows[0]}"
         end = f"{_column_letters(high)}{rows[-1]}"

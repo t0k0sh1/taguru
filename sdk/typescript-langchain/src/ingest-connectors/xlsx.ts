@@ -836,12 +836,19 @@ function addSheet(workbook: Workbook, name: string, sheet: Sheet): void {
     let used = workbook.textBytes + (workbook.paragraphs.length > 0 ? 2 : 0);
     const lines: string[] = [];
     for (const row of rows) {
-      const line = tableRow(visible.map((column) => sheet.cells.get(row)!.get(column) ?? ""));
-      used += byteLen(line) + (lines.length > 0 ? 1 : 0);
-      if (used > MAX_PASSAGE_BYTES) {
-        throw new TooLargeError();
+      const values = visible.map((column) => sheet.cells.get(row)!.get(column) ?? "");
+      // Counted cell by cell before the row is written: one shared string
+      // referenced by 16,384 cells would otherwise make a row of hundreds
+      // of megabytes first. `tableRow` writes "|", then " value |" or " |"
+      // per cell.
+      used += 1 + (lines.length > 0 ? 1 : 0);
+      for (const value of values) {
+        used += value === "" ? 2 : byteLen(value) + 3;
+        if (used > MAX_PASSAGE_BYTES) {
+          throw new TooLargeError();
+        }
       }
-      lines.push(line);
+      lines.push(tableRow(values));
     }
     workbook.textBytes = used;
     const start = `${columnLetters(low)}${rows[0]}`;
