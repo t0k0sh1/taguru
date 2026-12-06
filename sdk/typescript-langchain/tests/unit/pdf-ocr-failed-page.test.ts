@@ -97,6 +97,12 @@ test("an extraction-raising page is recovered when an adapter is configured", as
 
   expect(document.diagnostics).toEqual([]);
   expect(document.text).toContain("Recovered failed page, plenty of characters.");
+  // The page the PDF's own text layer gave keeps `page`; only the recovered
+  // one is `ocr_page` (ADR 0062 §2.7).
+  expect(document.locators.map((entry) => entry.locator)).toEqual([
+    { kind: "page", value: "1" },
+    { kind: "ocr_page", value: "2" },
+  ]);
 });
 
 test("a raising page the adapter cannot recover stays partial_extraction", async () => {

@@ -296,10 +296,13 @@ No OCR engine ships in this package, or in any connector (ADR 0007 §10).
 `OcrAdapter` (issue #352) is the external boundary a connector calls out to
 when one is configured — given the raw document bytes and the locators
 naming which pages are unusable, an adapter returns whatever text it
-could recover for them, each still tagged with the same locator it was
-asked about; `PdfConnector` is the one connector wired to call one today
-(`ocr_adapter=`), offering it exactly the pages its own
-`min_chars_per_page` threshold found unusable, never the whole document.
+could recover for them, each tagged with the locator it was asked about.
+`PdfConnector` (`ocr_adapter=`) offers it exactly the pages its own
+`min_chars_per_page` threshold found unusable, never the whole document,
+and cites a recovered page by `{"kind": "ocr_page", ...}` rather than
+`page` (ADR 0062). `ImageConnector` reads `.png`/`.jpg` files only through
+an adapter, citing their text by `ocr_image`; it is not in the default
+connector list.
 An adapter's own failure — an exception, or simply recovering nothing for
 a page — leaves that page exactly `ocr_required`, as if no adapter had
 been configured at all:

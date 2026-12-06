@@ -31,9 +31,11 @@ Eleven pieces:
   :class:`XlsxConnector` (``xlsx.py``, issue #1115, stdlib only) — the
   reference implementations.
 - :class:`OcrAdapter` (``ocr.py``, ADR 0007 §10, issue #352) — the external
-  OCR engine boundary a connector calls out to when one is configured; no
-  OCR engine ships here or in any connector. :class:`PdfConnector` is the
-  one connector that calls out to a configured adapter today.
+  OCR engine boundary a connector calls out to when one is configured.
+  :class:`PdfConnector` offers it the pages with no usable text layer, and
+  :class:`ImageConnector` (``image.py``, ADR 0062, issue #1116) reads
+  ``.png``/``.jpg`` files only through it; text it recovers is cited by an
+  ``ocr_page`` or ``ocr_image`` locator.
 - :mod:`~taguru_langchain.ingest_connectors.objectstore` (issue #351) — the
   object-storage boundary: :class:`ObjectStore`, its ``s3://``
   (:class:`S3ObjectStore`, optional ``boto3`` dependency via the ``s3``
@@ -90,6 +92,7 @@ from .document import (
 )
 from .docx import DocxConnector
 from .html import HtmlConnector
+from .image import ImageConnector
 from .objectstore import (
     FetchedObject,
     FileObjectStore,
@@ -160,6 +163,7 @@ __all__ = [
     "FingerprintTier",
     "GCSObjectStore",
     "HtmlConnector",
+    "ImageConnector",
     "LocatorEntry",
     "ObjectMeta",
     "ObjectNotFoundError",

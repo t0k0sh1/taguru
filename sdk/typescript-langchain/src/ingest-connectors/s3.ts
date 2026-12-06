@@ -124,6 +124,9 @@ const CONTENT_TYPE_SUFFIXES: ReadonlyMap<string, string> = new Map([
   ["application/vnd.openxmlformats-officedocument.spreadsheetml.sheet", ".xlsx"],
   // Looked up lowercased, so the registered `macroEnabled` is spelled lower.
   ["application/vnd.ms-excel.sheet.macroenabled.12", ".xlsm"],
+  // Dispatched only when the caller passes an ImageConnector (ADR 0062 §2.6).
+  ["image/png", ".png"],
+  ["image/jpeg", ".jpg"],
   ["text/markdown", ".md"],
   ["text/plain", ".txt"],
 ]);

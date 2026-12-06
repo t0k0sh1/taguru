@@ -20,7 +20,7 @@ itself found unusable — never the whole document, and never a page this
 connector already extracted usable text from — and each recovered page
 that clears the same ``min_chars_per_page`` bar every other page's text
 must clear is spliced back in as if this connector had extracted it
-itself: its own ``{"kind": "page", ...}`` locator, its own place in the
+itself, under an ``{"kind": "ocr_page", ...}`` locator (ADR 0062 §2.7), its own place in the
 outline fall-forward, its own contribution to ``sections``. An adapter's
 own failure (an exception, or simply recovering nothing) leaves the pages
 it was asked about exactly as ``ocr_required`` as if no adapter had been
@@ -65,7 +65,7 @@ from .ocr import OcrAdapter, OcrRequest
 from .sources import check_source_id, file_source_id
 
 PARSER_NAME: Final = "taguru-pdf-connector"
-PARSER_VERSION: Final = "1.0.0"
+PARSER_VERSION: Final = "1.1.0"
 
 _SUPPORTED_SUFFIXES: Final = frozenset({".pdf"})
 
@@ -366,6 +366,7 @@ class PdfConnector:
 
         ocr_diagnostics: list[Diagnostic] = []
         ocr_adapter_error: str | None = None
+        recovered_pages: set[int] = set()
         if self._ocr_adapter is not None:
             # A page whose extract_text() raised is exactly as unusable to
             # this connector as one that decoded to nothing — both are
@@ -402,11 +403,15 @@ class PdfConnector:
             if not page_paragraphs:
                 continue
             page_paragraph_starts[index] = len(paragraphs)
+            # A page whose text came from the OCR adapter says so in its
+            # locator kind (ADR 0062 §2.7): a citation to it shows that the
+            # text is OCR output, not the PDF's own text layer.
+            kind = "ocr_page" if page_number in recovered_pages else "page"
             for paragraph in page_paragraphs:
                 locators.append(
                     LocatorEntry(
                         paragraph=len(paragraphs),
-                        locator=Locator(kind="page", value=str(page_number)),
+                        locator=Locator(kind=kind, value=str(page_number)),
                     )
                 )
                 paragraphs.append(paragraph)
@@ -414,9 +419,14 @@ class PdfConnector:
         if not paragraphs:
             if empty_pages:
                 unusable = sorted({*empty_pages, *failed_pages})
+                # A failure carries one diagnostic, so the adapter's own
+                # reasons (ADR 0062 §2.9) join its message.
                 return failure(
                     "ocr_required",
-                    _ocr_required_message(unusable, ocr_adapter_error),
+                    "; ".join(
+                        [_ocr_required_message(unusable, ocr_adapter_error)]
+                        + [diagnostic.message for diagnostic in ocr_diagnostics]
+                    ),
                     raw_content_sha256,
                 )
             return failure(

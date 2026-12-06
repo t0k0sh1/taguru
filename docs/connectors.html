@@ -354,6 +354,8 @@ print(report.to_dict())  <span class="c"># one JSON object: counts, duration_ms,
         <thead><tr><th><code>kind</code></th><th>Connector</th><th><code>value</code></th></tr></thead>
         <tbody>
           <tr><td><code>page</code></td><td><code>PdfConnector</code></td><td>1-based page number, e.g. <code>"12"</code></td></tr>
+          <tr><td><code>ocr_page</code></td><td><code>PdfConnector</code> (with an OCR adapter)</td><td>1-based number of a page whose text the adapter recovered</td></tr>
+          <tr><td><code>ocr_image</code></td><td><code>ImageConnector</code></td><td><code>"1"</code>, the image whose text the adapter recovered</td></tr>
           <tr><td><code>fragment</code></td><td><code>HtmlConnector</code></td><td>the nearest heading's <code>id</code></td></tr>
           <tr><td><code>table</code></td><td><code>DocxConnector</code></td><td><code>"3"</code>, or <code>"3.1"</code> for a table nested in table 3's cell</td></tr>
           <tr><td><code>table</code></td><td><code>TextFileConnector</code> (<code>.md</code>)</td><td>1-based position among the file's Markdown tables, e.g. <code>"2"</code></td></tr>
@@ -539,10 +541,15 @@ cached = checkpoint.load(source, fresh_fingerprint)  <span class="c"># None on a
       No OCR engine ships in this package or in any connector (ADR 0007 §10). <code>OcrAdapter</code>
       is the external boundary a connector calls out to when one is configured — given the raw
       document bytes and the locators naming which pages/slides are unusable, an adapter returns
-      whatever text it could recover, each text still tagged with the locator it was asked about.
-      <code>PdfConnector</code> is the one connector wired to call an adapter today
-      (<code>ocr_adapter=</code>), and only for the exact pages its own <code>min_chars_per_page</code>
-      threshold found unusable — never the whole document. An adapter's own failure (an exception,
+      whatever text it could recover, each text tagged with the locator it was asked about.
+      <code>PdfConnector</code> (<code>ocr_adapter=</code>) calls an adapter only for the exact
+      pages its own <code>min_chars_per_page</code> threshold found unusable — never the whole
+      document — and cites a recovered page by <code>{"kind": "ocr_page", …}</code> rather than
+      <code>page</code>. <code>ImageConnector</code> reads <code>.png</code>/<code>.jpg</code>
+      files only through an adapter, citing their text by <code>ocr_image</code>; it is not in
+      the default connector list (<a
+      href="https://github.com/t0k0sh1/taguru/blob/main/adr/0062-ocr-with-tesseract-for-pdfs-and-images.md">ADR
+      0062</a>). An adapter's own failure (an exception,
       or simply recovering nothing) leaves that page exactly <code>ocr_required</code>, as if no
       adapter had been configured at all.
     </p>

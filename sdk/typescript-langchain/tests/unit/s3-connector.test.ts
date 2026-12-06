@@ -49,6 +49,8 @@ import { docxBytes, para } from "../docx.js";
 import { FakeObjectStore } from "../s3.js";
 import { TaguruIngester, type TaguruIngesterFields } from "../../src/ingest.js";
 import { MAX_NAME_BYTES, MAX_TAG_BYTES } from "../../src/ingest-connectors/document.js";
+import { ImageConnector } from "../../src/ingest-connectors/image.js";
+import { type OcrAdapter, OcrRecoveredText, OcrResult } from "../../src/ingest-connectors/ocr.js";
 import {
   ObjectMeta,
   ObjectNotFoundError,
@@ -344,6 +346,49 @@ describe("S3Connector dispatch", () => {
 
     expect(document.text).toBe("| 品目 | 数量 |\n| りんご | 10 |\n\n| 備考 |");
     expect(document.fingerprintInputs.parser).toBe("taguru-xlsx-connector");
+  });
+
+  test.each([
+    ["receipt.PNG", undefined],
+    ["receipt", "image/png"],
+    ["receipt", "image/jpeg"],
+  ])("dispatches an image to an image connector the caller passes (%s, %s)", async (key, contentType) => {
+    // Images are dispatched only to an ImageConnector in the caller's own
+    // list (ADR 0062 §2.6), by extension or by content type.
+    const signature =
+      contentType === "image/jpeg" ? [0xff, 0xd8, 0xff] : [0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a];
+    const store = new FakeObjectStore();
+    store.put(
+      key,
+      new Uint8Array([...signature, ...enc("pixels")]),
+      contentType === undefined ? {} : { contentType },
+    );
+    const adapter: OcrAdapter = {
+      name: "one-text-ocr",
+      version: "1.0.0",
+      recognize: async (request) =>
+        new OcrResult({
+          texts: request.locators.map(
+            (locator) => new OcrRecoveredText({ locator, text: "Text recovered from the scanned image." }),
+          ),
+        }),
+    };
+    const connector = new S3Connector(store, { connectors: [new ImageConnector({ ocrAdapter: adapter })] });
+
+    const document = await connector.readObject(await firstMeta(store, ""));
+
+    expect(document.text).toBe("Text recovered from the scanned image.");
+    expect(document.fingerprintInputs.parser).toBe("taguru-image-connector");
+    expect(document.locators.map((entry) => entry.locator.kind)).toEqual(["ocr_image"]);
+  });
+
+  test("an image is unsupported under the default connectors", async () => {
+    const store = new FakeObjectStore();
+    store.put("receipt.png", new Uint8Array([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]));
+
+    const document = await new S3Connector(store).readObject(await firstMeta(store, ""));
+
+    expect(document.diagnostics.map((d) => d.code)).toEqual(["unsupported_format"]);
   });
 
   test("unsupported extension still gets one content-type check", async () => {

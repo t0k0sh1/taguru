@@ -93,7 +93,7 @@ def test_absent_adapter_leaves_ocr_required_exactly_as_before(tmp_path: Path) ->
     assert [d.code for d in document.diagnostics] == ["ocr_required"]
 
 
-def test_full_recovery_clears_ocr_required_and_uses_page_locators(tmp_path: Path) -> None:
+def test_full_recovery_clears_ocr_required_and_uses_ocr_page_locators(tmp_path: Path) -> None:
     adapter = FakeOcrAdapter(
         recovered={
             "1": "Recovered page one text, plenty of characters.",
@@ -109,9 +109,11 @@ def test_full_recovery_clears_ocr_required_and_uses_page_locators(tmp_path: Path
         "Recovered page one text, plenty of characters.\n\n"
         "Recovered page two text, plenty of characters."
     )
+    # A recovered page's paragraphs say they are OCR output (ADR 0062 §2.7);
+    # the request still names pages by their `page` locator.
     assert [(entry.paragraph, entry.locator) for entry in document.locators] == [
-        (0, Locator(kind="page", value="1")),
-        (1, Locator(kind="page", value="2")),
+        (0, Locator(kind="ocr_page", value="1")),
+        (1, Locator(kind="ocr_page", value="2")),
     ]
     # The adapter was offered exactly the unusable pages, the raw bytes,
     # and this document's own source id/content type — never asked to
@@ -131,7 +133,7 @@ def test_partial_recovery_leaves_the_remaining_pages_named(tmp_path: Path) -> No
     document = PdfConnector(ocr_adapter=adapter).read(str(path))
 
     assert document.text == "Recovered middle page, plenty of characters."
-    assert [entry.locator for entry in document.locators] == [Locator(kind="page", value="2")]
+    assert [entry.locator for entry in document.locators] == [Locator(kind="ocr_page", value="2")]
     assert [d.code for d in document.diagnostics] == ["ocr_required"]
     assert "page(s) 1, 3" in document.diagnostics[0].message
 
@@ -173,6 +175,12 @@ def test_extraction_raising_page_is_recovered_when_an_adapter_is_configured(
     assert document.diagnostics == ()
     assert "Recovered failed page, plenty of characters." in document.text
     assert adapter.received_requests[0].locators == (Locator(kind="page", value="2"),)
+    # The page the PDF's own text layer gave keeps `page`; only the
+    # recovered one is `ocr_page`.
+    assert [entry.locator for entry in document.locators] == [
+        Locator(kind="page", value="1"),
+        Locator(kind="ocr_page", value="2"),
+    ]
 
 
 def test_extraction_raising_page_the_adapter_cannot_recover_stays_partial_extraction(
@@ -272,6 +280,33 @@ def test_ocr_result_diagnostics_propagate_to_the_document(tmp_path: Path) -> Non
     assert document.text == "Recovered page text, plenty of characters."
     assert [d.code for d in document.diagnostics] == ["partial_extraction"]
     assert document.diagnostics[0].message == "adapter skipped a region"
+
+
+def test_adapter_diagnostics_join_the_failure_when_no_page_is_recovered(
+    tmp_path: Path,
+) -> None:
+    """A failure carries one diagnostic, so the reason an adapter gives for
+    recovering nothing (a bound it hit) joins the ocr_required message
+    rather than being lost (ADR 0062 §2.9)."""
+    path = _write(tmp_path, "scan.pdf", scanned_pdf(1))
+    adapter = FakeOcrAdapter(
+        diagnostics=(
+            Diagnostic(
+                code="content_too_large",
+                message="page 1 is over the pixel cap",
+                source=str(path),
+            ),
+        ),
+    )
+
+    document = PdfConnector(ocr_adapter=adapter).read(str(path))
+
+    assert [[d.code, d.message] for d in document.diagnostics] == [
+        [
+            "ocr_required",
+            "no extractable text layer on page(s) 1; page 1 is over the pixel cap",
+        ]
+    ]
 
 
 def test_configuring_an_adapter_changes_the_digest_but_not_the_raw_hash(

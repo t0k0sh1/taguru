@@ -62,8 +62,27 @@ Entries that change an on-disk format or a response shape say so.
   `ocr_required`. The values are the chart's raw cached values: number
   formats are not applied, so a date category reads as its serial number
   and a `0%` value as `0.25`.
+- **Image files can be read through an OCR adapter** (#1116, ADR 0062).
+  A new `ImageConnector` (Python and TypeScript) reads `.png`, `.jpg` and
+  `.jpeg` files by handing them to the `OcrAdapter` it is given. Text that
+  clears `min_chars` (default 16) becomes paragraphs cited by an
+  `{"kind": "ocr_image", "value": "1"}` locator. Without an adapter, or
+  when nothing usable comes back, the file is `ocr_required`. It is not in
+  the default connector list, so a synced bucket or watched directory
+  still reports images as `unsupported_format` unless the caller adds
+  `ImageConnector(ocr_adapter=...)`. The object-storage sync's
+  content-type fallback knows `image/png` and `image/jpeg` for that case.
 
 ### Changed
+
+- **OCR text is cited as OCR text** (#1116, ADR 0062). A PDF page whose
+  text came from the configured `ocr_adapter` now carries an
+  `{"kind": "ocr_page", "value": "N"}` locator instead of `page`, so a
+  citation shows the text is OCR output. This changes the locators of
+  documents read with an adapter: a caller that collects `page` locators
+  must also collect `ocr_page`. Pages read from the PDF's own text layer
+  keep `page`. `PdfConnector`'s parser version moves to `1.1.0` in both
+  SDKs, so a connector checkpoint re-reads every PDF.
 
 - **Breaking (re-extraction) — a table cut into chunk pieces keeps its
   header** (#1114, ADR 0060). When a table paragraph is larger than one
@@ -101,9 +120,9 @@ Entries that change an on-disk format or a response shape say so.
 - **Parser versions.** With the changes in this release, the connectors
   record these parser versions: PPTX `1.8.0` in TypeScript and `1.3.0`
   in Python, DOCX `1.7.0` in TypeScript and `1.2.0` in Python, HTML
-  `1.1.0` in both, text `1.1.0` in both. A connector checkpoint written
-  by an earlier release re-reads every PPTX, DOCX, HTML and Markdown or
-  text file.
+  `1.1.0` in both, text `1.1.0` in both, PDF `1.1.0` in both. A connector
+  checkpoint written by an earlier release re-reads every PPTX, DOCX,
+  HTML, PDF and Markdown or text file.
 
 ### Fixed
 
