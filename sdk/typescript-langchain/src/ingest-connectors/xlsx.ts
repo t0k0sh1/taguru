@@ -737,8 +737,11 @@ function cellValue(
     if (!isDigits(raw) || Number(raw) >= shared.length) {
       throw new CorruptError(`shared string index ${JSON.stringify(raw)} out of range`);
     }
-    text = shared[Number(raw)]!;
-  } else if (kind === "b") {
+    // Already cell text (see `readWorkbook`): every cell that references it
+    // shares the one string, never a copy of its own.
+    return shared[Number(raw)]!;
+  }
+  if (kind === "b") {
     text = raw === "1" ? "TRUE" : "FALSE";
   } else if (kind === "str" || kind === "e" || kind === "d") {
     text = kind === "str" ? decodeEscapes(raw) : raw;
@@ -911,7 +914,11 @@ function readWorkbook(pkg: Package): { workbook: Workbook; title: string | null 
   let styles = new Styles();
   for (const relationship of relationships.values()) {
     if (relationship.type.endsWith(SHARED_STRINGS) && pkg.has(relationship.target)) {
-      shared = childrenNamed(pkg.xml(relationship.target), "si").map(stringItem);
+      // Rewritten as cell text once per string, not once per cell: a string
+      // referenced by millions of cells is never copied.
+      shared = childrenNamed(pkg.xml(relationship.target), "si").map((item) =>
+        cellText(stringItem(item)),
+      );
     } else if (relationship.type.endsWith(STYLES) && pkg.has(relationship.target)) {
       styles = readStyles(pkg.xml(relationship.target));
     }

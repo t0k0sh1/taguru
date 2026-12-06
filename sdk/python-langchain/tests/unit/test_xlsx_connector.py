@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import io
 import json
+import xml.etree.ElementTree as ET
 import zipfile
 from pathlib import Path
 from typing import Any
@@ -13,7 +14,12 @@ from typing import Any
 import pytest
 
 from taguru_langchain._extract import MAX_PASSAGE_BYTES
-from taguru_langchain.ingest_connectors.xlsx import PARSER_VERSION, XlsxConnector
+from taguru_langchain.ingest_connectors.xlsx import (
+    PARSER_VERSION,
+    XlsxConnector,
+    _read_sheet,
+    _Styles,
+)
 
 _REPO = Path(__file__).resolve().parents[4]
 _CASES: list[dict[str, Any]] = json.loads(
@@ -168,6 +174,20 @@ def test_the_passage_cap_counts_the_text_exactly(tmp_path: Path, over: int, read
         assert len(document.text.encode("utf-8")) == MAX_PASSAGE_BYTES
     else:
         assert [d.code for d in document.diagnostics] == ["content_too_large"]
+
+
+def test_cells_referencing_a_shared_string_share_it_rather_than_copy_it() -> None:
+    # A string referenced by millions of cells must not be rewritten (and
+    # so copied) once per cell; the shared list already holds cell text.
+    shared = ["a\\|b"]
+    root = ET.fromstring(
+        '<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData>'
+        '<row r="1"><c r="A1" t="s"><v>0</v></c><c r="B1" t="s"><v>0</v></c></row>'
+        "</sheetData></worksheet>"
+    )
+    sheet = _read_sheet(root, shared, _Styles(), False)
+    assert sheet.cells[1][1] is shared[0]
+    assert sheet.cells[1][2] is shared[0]
 
 
 def test_only_xlsx_and_xlsm_are_supported(tmp_path: Path) -> None:

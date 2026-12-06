@@ -479,8 +479,10 @@ def _cell_value(
     if kind == "s":
         if not _is_digits(raw) or int(raw) >= len(shared):
             raise _CorruptError(f"shared string index {raw!r} out of range")
-        text = shared[int(raw)]
-    elif kind == "b":
+        # Already cell text (see `_read_workbook`): every cell that
+        # references it shares the one string, never a copy of its own.
+        return shared[int(raw)]
+    if kind == "b":
         text = "TRUE" if raw == "1" else "FALSE"
     elif kind in ("str", "e", "d"):
         text = _decode_escapes(raw) if kind == "str" else raw
@@ -611,7 +613,11 @@ def _read_workbook(package: _Package) -> tuple[_Workbook, str | None]:
     styles = _Styles()
     for kind, target in relationships.values():
         if kind.endswith(_SHARED_STRINGS) and package.has(target):
-            shared = [_string_item(item) for item in _children(package.xml(target), "si")]
+            # Rewritten as cell text once per string, not once per cell: a
+            # string referenced by millions of cells is never copied.
+            shared = [
+                _cell_text(_string_item(item)) for item in _children(package.xml(target), "si")
+            ]
         elif kind.endswith(_STYLES) and package.has(target):
             styles = _read_styles(package.xml(target))
 
