@@ -35,7 +35,13 @@ from typing import Final
 from taguru import Locator
 
 from .._extract import MAX_PASSAGE_BYTES
-from ._structure import byte_len, decompressed_size_within, table_row
+from ._chart import DEFAULT_MAX_CHART_ROWS, chart_text
+from ._structure import (
+    byte_len,
+    decompressed_size_within,
+    sanitize_paragraph_text,
+    table_row,
+)
 from .document import (
     MAX_LOCATOR_VALUE_BYTES,
     MAX_SECTION_BYTES,
@@ -86,9 +92,22 @@ _DRAWING: Final = "/drawing"
 _CHART: Final = "/chart"
 _CHART_EX: Final = "/chartEx"
 
+# A drawing's chart references (ADR 0061 §2.9), matched by namespace: the
+# chart namespace (Transitional or Strict) is read, the newer chartEx one is
+# named. `mc:Fallback` repeats an `mc:Choice` and is not entered.
+_CHART_NAMESPACES: Final = (
+    "http://schemas.openxmlformats.org/drawingml/2006/chart",
+    "http://purl.oclc.org/ooxml/drawingml/chart",
+)
+_C_CHARTS: Final = frozenset(f"{{{namespace}}}chart" for namespace in _CHART_NAMESPACES)
+_CX_CHART: Final = "{http://schemas.microsoft.com/office/drawing/2014/chartex}chart"
+_MC_FALLBACK: Final = "{http://schemas.openxmlformats.org/markup-compatibility/2006}Fallback"
+_ANCHORS: Final = frozenset({"twoCellAnchor", "oneCellAnchor", "absoluteAnchor"})
+
 # Excel's own grid: a hidden-column range is clamped to it, so a few bytes
 # of `<col max="2000000000">` cannot demand billions of entries.
 _LAST_COLUMN: Final = 16384
+_LAST_ROW: Final = 1048576
 # The encodings an OOXML part may declare; any other is refused, so both
 # twins read the same characters.
 _XML_ENCODINGS: Final = frozenset({"utf-8", "utf8", "utf-16"})
@@ -536,18 +555,48 @@ class _Workbook:
     locators: list[LocatorEntry] = field(default_factory=list)
     sections: list[SectionEntry] = field(default_factory=list)
     skipped: list[str] = field(default_factory=list)
-    # UTF-8 bytes of the paragraphs joined by blank lines, kept as they are
-    # built so a sparse sheet's empty cells never grow past the passage cap.
+    # UTF-8 bytes of the cell paragraphs joined by blank lines, kept as they
+    # are built so a sparse sheet's empty cells never grow past the passage
+    # cap. Charts are not counted here: they are left out, not refused,
+    # when the text is over the cap (ADR 0061 §2.9).
     text_bytes: int = 0
+    cell_paragraphs: int = 0
+    # Each chart paragraph's index and its label (`売上: chart 1`).
+    charts: list[tuple[int, str]] = field(default_factory=list)
+    # The sheet (its position in the workbook) each paragraph came from, so
+    # a section whose paragraph is left out moves to the sheet's next one.
+    paragraph_sheets: list[int] = field(default_factory=list)
+    sheet: int = 0
 
 
-def _add_sheet(workbook: _Workbook, name: str, sheet: _Sheet) -> None:
+def _add_paragraph(
+    workbook: _Workbook, name: str, text: str, reference: str | None, *, first: bool
+) -> int:
+    """Appends one paragraph under the sheet's `sheet` locator (the range,
+    or the sheet alone when ``reference`` is ``None``) and, for the sheet's
+    first paragraph, its section."""
+    index = len(workbook.paragraphs)
+    workbook.paragraphs.append(text)
+    workbook.paragraph_sheets.append(workbook.sheet)
+    value = _quoted_sheet(name) if reference is None else f"{_quoted_sheet(name)}!{reference}"
+    # A name too long for either cap loses that marker, never the text.
+    if byte_len(value) <= MAX_LOCATOR_VALUE_BYTES:
+        workbook.locators.append(
+            LocatorEntry(paragraph=index, locator=Locator(kind="sheet", value=value))
+        )
+    if first and name and byte_len(name) <= MAX_SECTION_BYTES:
+        workbook.sections.append(SectionEntry(paragraph=index, section=name))
+    return index
+
+
+def _add_sheet(workbook: _Workbook, name: str, sheet: _Sheet) -> bool:
+    """The sheet's blocks as paragraphs; whether it added any."""
     first = True
     for rows in _blocks(sheet):
         columns = sorted({column for row in rows for column in sheet.cells[row]})
         low, high = columns[0], columns[-1]
         visible = [column for column in range(low, high + 1) if column not in sheet.hidden_columns]
-        used = workbook.text_bytes + (2 if workbook.paragraphs else 0)
+        used = workbook.text_bytes + (2 if workbook.cell_paragraphs else 0)
         lines: list[str] = []
         for row in rows:
             values = [sheet.cells[row].get(column, "") for column in visible]
@@ -562,20 +611,213 @@ def _add_sheet(workbook: _Workbook, name: str, sheet: _Sheet) -> None:
                     raise _TooLargeError
             lines.append(table_row(values))
         workbook.text_bytes = used
-        start = f"{_column_letters(low)}{rows[0]}"
-        end = f"{_column_letters(high)}{rows[-1]}"
-        reference = start if start == end else f"{start}:{end}"
-        index = len(workbook.paragraphs)
-        workbook.paragraphs.append("\n".join(lines))
-        value = f"{_quoted_sheet(name)}!{reference}"
-        # A name too long for either cap loses that marker, never the text.
-        if byte_len(value) <= MAX_LOCATOR_VALUE_BYTES:
-            workbook.locators.append(
-                LocatorEntry(paragraph=index, locator=Locator(kind="sheet", value=value))
-            )
-        if first and name and byte_len(name) <= MAX_SECTION_BYTES:
-            workbook.sections.append(SectionEntry(paragraph=index, section=name))
+        workbook.cell_paragraphs += 1
+        _add_paragraph(
+            workbook,
+            name,
+            "\n".join(lines),
+            _range_reference(low, rows[0], high, rows[-1]),
+            first=first,
+        )
         first = False
+    return not first
+
+
+def _range_reference(left: int, top: int, right: int, bottom: int) -> str:
+    start = f"{_column_letters(left)}{top}"
+    end = f"{_column_letters(right)}{bottom}"
+    return start if start == end else f"{start}:{end}"
+
+
+def _anchor_cell(marker: ET.Element | None) -> tuple[int, int] | None:
+    """A drawing anchor's `xdr:from`/`xdr:to` as a 1-based (column, row), or
+    ``None`` when it does not name a cell of the grid."""
+    if marker is None:
+        return None
+    column = _child(marker, "col")
+    row = _child(marker, "row")
+    column_text = (column.text or "").strip(" \t\r\n") if column is not None else ""
+    row_text = (row.text or "").strip(" \t\r\n") if row is not None else ""
+    if not _is_digits(column_text) or not _is_digits(row_text):
+        return None
+    column_number, row_number = int(column_text) + 1, int(row_text) + 1
+    if column_number > _LAST_COLUMN or row_number > _LAST_ROW:
+        return None
+    return column_number, row_number
+
+
+def _anchor_reference(anchor: ET.Element | None) -> str | None:
+    """ADR 0061 §2.9: the cells a chart is anchored over (``C1:I16``), its
+    top-left cell for a one-cell anchor, ``None`` for an absolute anchor or
+    one that names no cell of the grid."""
+    if anchor is None:
+        return None
+    kind = _local(anchor.tag)
+    if kind not in ("twoCellAnchor", "oneCellAnchor"):
+        return None
+    start = _anchor_cell(_child(anchor, "from"))
+    if start is None:
+        return None
+    end = _anchor_cell(_child(anchor, "to")) if kind == "twoCellAnchor" else start
+    if end is None:
+        return None
+    return _range_reference(
+        min(start[0], end[0]), min(start[1], end[1]), max(start[0], end[0]), max(start[1], end[1])
+    )
+
+
+def _chart_references(drawing: ET.Element) -> list[tuple[ET.Element, ET.Element | None]]:
+    """Every chart reference in a drawing (`c:chart`, or a newer `cx:chart`)
+    in document order, with the anchor it sits in. Group shapes and
+    `mc:Choice` are entered, `mc:Fallback` is not (it repeats a choice).
+    Walked with a stack, so nesting depth costs no recursion."""
+    found: list[tuple[ET.Element, ET.Element | None]] = []
+    stack: list[tuple[ET.Element, ET.Element | None]] = [
+        (child, None) for child in reversed(list(drawing))
+    ]
+    while stack:
+        element, anchor = stack.pop()
+        if element.tag in _C_CHARTS or element.tag == _CX_CHART:
+            found.append((element, anchor))
+            continue
+        if element.tag == _MC_FALLBACK:
+            continue
+        if _local(element.tag) in _ANCHORS:
+            anchor = element
+        stack.extend((child, anchor) for child in reversed(list(element)))
+    return found
+
+
+def _add_charts(
+    workbook: _Workbook,
+    package: _Package,
+    name: str,
+    sheet_part: str,
+    *,
+    chartsheet: bool,
+    first: bool,
+    max_chart_rows: int,
+) -> None:
+    """ADR 0061 §2.9: each chart a sheet's drawings hold becomes one
+    paragraph (ADR 0059's format), after the sheet's blocks. A chart that
+    cannot be read, holds no data, or is cut is named; the rest of the
+    workbook is read."""
+    number = 0
+    drawings = 0
+    unreadable = False
+    for _, kind, drawing in package.relationships(sheet_part):
+        if not kind.endswith(_DRAWING) or not package.has(drawing):
+            continue
+        drawings += 1
+        # A drawing that does not parse costs its own charts only: the
+        # sheet's cells, its other drawings and later sheets still read.
+        try:
+            relationships = {
+                rel_id: (rel_kind, target)
+                for rel_id, rel_kind, target in package.relationships(drawing)
+            }
+            references = _chart_references(package.xml(drawing))
+        except _CorruptError:
+            workbook.skipped.append(f"{name}: drawing {drawings} could not be read")
+            unreadable = True
+            continue
+        for reference, anchor in references:
+            number += 1
+            label = f"{name}: chart {number}"
+            if reference.tag == _CX_CHART:
+                workbook.skipped.append(f"{label} is a newer chart type (chartEx), not read")
+                continue
+            rel_kind, target = relationships.get(_attribute(reference, "id") or "", ("", ""))
+            try:
+                if not rel_kind.endswith(_CHART) or not package.has(target):
+                    raise ValueError("no chart part")
+                # The workbook's own checks (DTD, encoding) first; then the
+                # shared reader, which parses the bytes itself.
+                package.xml(target)
+                chart = chart_text(package.read(target), max_rows=max_chart_rows)
+            except (_CorruptError, ValueError, ET.ParseError):
+                workbook.skipped.append(f"{label} could not be read")
+                continue
+            # One paragraph, as a deck's chart is (ADR 0059): a blank line
+            # inside, from an empty title paragraph or a value holding one,
+            # would split it in two downstream and shift every later
+            # locator and section.
+            text = sanitize_paragraph_text(chart.text)
+            if not text:
+                workbook.skipped.append(f"{label} has no readable data")
+                continue
+            index = _add_paragraph(
+                workbook,
+                name,
+                text,
+                None if chartsheet else _anchor_reference(anchor),
+                first=first,
+            )
+            first = False
+            workbook.charts.append((index, label))
+            if chart.truncated:
+                workbook.skipped.append(
+                    f"{label} truncated to {chart.kept_rows} of {chart.total_rows} rows"
+                )
+    if chartsheet and number == 0 and not unreadable:
+        workbook.skipped.append(f"{name}: chartsheet with no chart")
+
+
+def _leave_out_charts_over_the_passage_cap(workbook: _Workbook) -> None:
+    """Leaves chart paragraphs out, largest first (the earlier one on a
+    tie), until the workbook's text fits ``MAX_PASSAGE_BYTES``, as ADR 0059
+    §2.6 does for a deck. Each is named; locators and sections are
+    renumbered. The cell paragraphs alone always fit: they were refused
+    while being built otherwise."""
+    sizes = [byte_len(paragraph) for paragraph in workbook.paragraphs]
+    count = len(sizes)
+    total = sum(sizes) + 2 * max(count - 1, 0)
+    left_out: dict[int, str] = {}
+    for index, label in sorted(workbook.charts, key=lambda entry: (-sizes[entry[0]], entry[0])):
+        if total <= MAX_PASSAGE_BYTES:
+            break
+        left_out[index] = label
+        total -= sizes[index] + (2 if count > 1 else 0)
+        count -= 1
+    if not left_out:
+        return
+    new_index: dict[int, int] = {}
+    paragraphs: list[str] = []
+    for index, paragraph in enumerate(workbook.paragraphs):
+        if index not in left_out:
+            new_index[index] = len(paragraphs)
+            paragraphs.append(paragraph)
+    workbook.paragraphs = paragraphs
+    workbook.locators = [
+        LocatorEntry(paragraph=new_index[entry.paragraph], locator=entry.locator)
+        for entry in workbook.locators
+        if entry.paragraph in new_index
+    ]
+    # A section stays with its sheet: when the paragraph it started at is
+    # left out, it starts at the sheet's next remaining paragraph, and is
+    # dropped only when none of the sheet's paragraphs remain.
+    sections: list[SectionEntry] = []
+    for entry in workbook.sections:
+        start = entry.paragraph
+        while start < len(workbook.paragraph_sheets) and start in left_out:
+            start += 1
+        if (
+            start < len(workbook.paragraph_sheets)
+            and workbook.paragraph_sheets[start] == workbook.paragraph_sheets[entry.paragraph]
+        ):
+            sections.append(SectionEntry(paragraph=new_index[start], section=entry.section))
+    workbook.sections = sections
+    workbook.paragraph_sheets = [
+        sheet for index, sheet in enumerate(workbook.paragraph_sheets) if index in new_index
+    ]
+    workbook.charts = [
+        (new_index[index], label) for index, label in workbook.charts if index in new_index
+    ]
+    workbook.skipped.extend(
+        f"{left_out[index]} left out: the workbook's text is over the "
+        f"{MAX_PASSAGE_BYTES}-byte passage cap"
+        for index in sorted(left_out)
+    )
 
 
 def _drawing_has_chart(package: _Package, sheet_part: str) -> bool:
@@ -589,7 +831,9 @@ def _drawing_has_chart(package: _Package, sheet_part: str) -> bool:
     return False
 
 
-def _read_workbook(package: _Package) -> tuple[_Workbook, str | None]:
+def _read_workbook(
+    package: _Package, *, extract_charts: bool, max_chart_rows: int
+) -> tuple[_Workbook, str | None]:
     document_part: str | None = None
     core_part: str | None = None
     for _, kind, target in package.relationships(""):
@@ -624,19 +868,31 @@ def _read_workbook(package: _Package) -> tuple[_Workbook, str | None]:
     workbook = _Workbook()
     sheets = _child(root, "sheets")
     for entry in _children(sheets, "sheet") if sheets is not None else []:
+        workbook.sheet += 1
         name = entry.get("name") or ""
         if (entry.get("state") or "visible") != "visible":
             workbook.skipped.append(f"{name}: hidden sheet")
             continue
         kind, target = relationships.get(_attribute(entry, "id") or "", ("", ""))
         if kind.endswith(_CHARTSHEET):
-            workbook.skipped.append(f"{name}: chartsheet")
+            if not extract_charts or not package.has(target):
+                workbook.skipped.append(f"{name}: chartsheet")
+            else:
+                _add_charts(
+                    workbook,
+                    package,
+                    name,
+                    target,
+                    chartsheet=True,
+                    first=True,
+                    max_chart_rows=max_chart_rows,
+                )
             continue
         if not kind.endswith(_WORKSHEET) or not package.has(target):
             workbook.skipped.append(f"{name}: not a worksheet")
             continue
         sheet = _read_sheet(package.xml(target), shared, styles, date1904)
-        _add_sheet(workbook, name, sheet)
+        has_blocks = _add_sheet(workbook, name, sheet)
         if sheet.hidden_row_values:
             workbook.skipped.append(f"{name}: {len(sheet.hidden_row_values)} hidden row(s)")
         if sheet.hidden_column_values:
@@ -645,7 +901,17 @@ def _read_workbook(package: _Package) -> tuple[_Workbook, str | None]:
             workbook.skipped.append(
                 f"{name}: {sheet.uncached_formulas} formula cell(s) with no cached value"
             )
-        if _drawing_has_chart(package, target):
+        if extract_charts:
+            _add_charts(
+                workbook,
+                package,
+                name,
+                target,
+                chartsheet=False,
+                first=not has_blocks,
+                max_chart_rows=max_chart_rows,
+            )
+        elif _drawing_has_chart(package, target):
             workbook.skipped.append(f"{name}: chart(s)")
 
     title: str | None = None
@@ -661,16 +927,29 @@ def _read_workbook(package: _Package) -> tuple[_Workbook, str | None]:
 
 class XlsxConnector:
     """``.xlsx``/``.xlsm`` workbooks (ADR 0061). Stdlib only — no extra to
-    install."""
+    install.
+
+    ``extract_charts`` (default ``True``) reads each chart, on a worksheet or
+    a chartsheet, as one paragraph in ADR 0059's format; off, a sheet holding
+    charts is only named in ``partial_extraction``. ``max_chart_rows``
+    (default 1000) caps one chart's data rows, as in ``PptxConnector``."""
 
     def __init__(
         self,
         *,
         max_file_bytes: int = _DEFAULT_MAX_FILE_BYTES,
         max_decompressed_bytes: int = _DEFAULT_MAX_DECOMPRESSED_BYTES,
+        extract_charts: bool = True,
+        max_chart_rows: int = DEFAULT_MAX_CHART_ROWS,
     ) -> None:
         self._max_file_bytes = max_file_bytes
         self._max_decompressed_bytes = max_decompressed_bytes
+        self._extract_charts = extract_charts
+        if isinstance(max_chart_rows, bool) or not isinstance(max_chart_rows, int):
+            raise TypeError(f"max_chart_rows must be an int, not {type(max_chart_rows).__name__}")
+        if max_chart_rows < 0:
+            raise ValueError(f"max_chart_rows must not be negative, got {max_chart_rows}")
+        self._max_chart_rows = max_chart_rows
 
     @property
     def parser(self) -> str:
@@ -695,6 +974,8 @@ class XlsxConnector:
             {
                 "max_file_bytes": self._max_file_bytes,
                 "max_decompressed_bytes": self._max_decompressed_bytes,
+                "extract_charts": self._extract_charts,
+                "max_chart_rows": self._max_chart_rows,
             }
         )
 
@@ -765,7 +1046,11 @@ class XlsxConnector:
                 raw_content_sha256,
             )
         try:
-            workbook, title = _read_workbook(_Package(raw))
+            workbook, title = _read_workbook(
+                _Package(raw),
+                extract_charts=self._extract_charts,
+                max_chart_rows=self._max_chart_rows,
+            )
         except _TooLargeError:
             return failure(
                 "content_too_large",
@@ -779,6 +1064,15 @@ class XlsxConnector:
             # twin reports it.
             return failure("corrupt", str(error), raw_content_sha256)
 
+        read_any = bool(workbook.paragraphs)
+        _leave_out_charts_over_the_passage_cap(workbook)
+        if read_any and not workbook.paragraphs:
+            # Only charts, and even the smallest alone is over the cap.
+            return failure(
+                "content_too_large",
+                f"the extracted text exceeds the {MAX_PASSAGE_BYTES}-byte passage cap",
+                raw_content_sha256,
+            )
         if not workbook.paragraphs:
             return failure(
                 "ocr_required",

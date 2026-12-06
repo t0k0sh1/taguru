@@ -207,6 +207,131 @@ describe("XlsxConnector", () => {
     }
   });
 
+  const CHARTS = "charts_on_a_worksheet_and_a_chartsheet_are_read";
+  const ONLY_A_CHART = "a_sheet_of_only_a_chart_starts_its_section_at_the_chart";
+
+  function partsOf(name: string): Record<string, string> {
+    return { ...CASES.find((testCase) => testCase.name === name)!.parts };
+  }
+
+  async function readParts(parts: Record<string, string>, options = {}) {
+    const path = join(dir, "book.xlsx");
+    writeFileSync(path, packageOf(parts));
+    return new XlsxConnector(options).read(path);
+  }
+
+  it("with charts off, only names the sheets holding them", async () => {
+    const document = await readParts(partsOf(CHARTS), { extractCharts: false });
+    expect(document.text).toBe("| a |");
+    expect(document.diagnostics.map((d) => [d.code, d.message])).toEqual([
+      ["partial_extraction", "not read: S: chart(s); C: chartsheet"],
+    ]);
+  });
+
+  it("cuts a chart at the row cap and names the cut", async () => {
+    const document = await readParts(partsOf(CHARTS), { maxChartRows: 1 });
+    expect(document.text).toBe("| a |\n\n売上\n| | 2024 |\n| 東 | 10 |\n\n| | |\n| 1月 | 5 |");
+    expect(document.diagnostics.map((d) => d.message)).toEqual([
+      "not read: S: chart 1 truncated to 1 of 2 rows",
+    ]);
+  });
+
+  it.each([-1, 1.5])("refuses maxChartRows %s", (value) => {
+    expect(() => new XlsxConnector({ maxChartRows: value })).toThrow(RangeError);
+  });
+
+  it("puts the chart options into the options digest", async () => {
+    const digests = new Set([
+      await new XlsxConnector().parseOptionsDigest(),
+      await new XlsxConnector({ extractCharts: false }).parseOptionsDigest(),
+      await new XlsxConnector({ maxChartRows: 5 }).parseOptionsDigest(),
+    ]);
+    expect(digests.size).toBe(3);
+  });
+
+  it("leaves a chart over the passage cap out and names it", async () => {
+    const parts = partsOf(CHARTS);
+    parts["xl/charts/chart1.xml"] = parts["xl/charts/chart1.xml"]!.replace(
+      "20.5",
+      "9".repeat(MAX_PASSAGE_BYTES),
+    );
+    const document = await readParts(parts);
+    expect(document.text).toBe("| a |\n\n| | |\n| 1月 | 5 |");
+    expect(document.locators.map((e) => [e.paragraph, e.locator.value])).toEqual([
+      [0, "S!A1"],
+      [1, "'C'"],
+    ]);
+    expect(document.sections.map((e) => [e.paragraph, e.section])).toEqual([
+      [0, "S"],
+      [1, "C"],
+    ]);
+    expect(document.diagnostics.map((d) => d.message)).toEqual([
+      "not read: S: chart 1 left out: the workbook's text is over the " +
+        `${MAX_PASSAGE_BYTES}-byte passage cap`,
+    ]);
+  });
+
+  it("moves a section to its sheet's next paragraph when its chart is left out", async () => {
+    // The chartsheet C holds two charts; the first, which starts C's
+    // section, is over the cap. The section moves to C's second chart, not
+    // away with the first.
+    const parts = partsOf(CHARTS);
+    parts["xl/drawings/drawing2.xml"] = parts["xl/drawings/drawing2.xml"]!.replace(
+      "</xdr:wsDr>",
+      '<xdr:absoluteAnchor><xdr:pos x="0" y="0"/><xdr:ext cx="1" cy="1"/>' +
+        '<xdr:graphicFrame macro=""><a:graphic>' +
+        '<a:graphicData uri="http://schemas.openxmlformats.org/drawingml/2006/chart">' +
+        '<c:chart r:id="rId2"/></a:graphicData></a:graphic></xdr:graphicFrame>' +
+        "<xdr:clientData/></xdr:absoluteAnchor></xdr:wsDr>",
+    );
+    parts["xl/drawings/_rels/drawing2.xml.rels"] = parts[
+      "xl/drawings/_rels/drawing2.xml.rels"
+    ]!.replace(
+      "</Relationships>",
+      '<Relationship Id="rId2" Type="http://schemas.openxmlformats.org/officeDocument/2006/' +
+        'relationships/chart" Target="../charts/chart3.xml"/></Relationships>',
+    );
+    parts["xl/charts/chart3.xml"] = parts["xl/charts/chart1.xml"]!;
+    parts["xl/charts/chart2.xml"] = parts["xl/charts/chart2.xml"]!.replace(
+      "<c:v>5</c:v>",
+      `<c:v>${"9".repeat(MAX_PASSAGE_BYTES)}</c:v>`,
+    );
+    const document = await readParts(parts);
+    expect(document.locators.map((e) => [e.paragraph, e.locator.value])).toEqual([
+      [0, "S!A1"],
+      [1, "S!C1:I16"],
+      [2, "'C'"],
+    ]);
+    expect(document.sections.map((e) => [e.paragraph, e.section])).toEqual([
+      [0, "S"],
+      [2, "C"],
+    ]);
+    expect(document.diagnostics.map((d) => d.message)).toEqual([
+      "not read: C: chart 1 left out: the workbook's text is over the " +
+        `${MAX_PASSAGE_BYTES}-byte passage cap`,
+    ]);
+  });
+
+  it("reports a workbook of one chart over the cap as content_too_large", async () => {
+    const parts = partsOf(ONLY_A_CHART);
+    parts["xl/charts/chart1.xml"] = parts["xl/charts/chart1.xml"]!.replace(
+      "<c:v>1</c:v>",
+      `<c:v>${"9".repeat(MAX_PASSAGE_BYTES)}</c:v>`,
+    );
+    const document = await readParts(parts);
+    expect(document.diagnostics.map((d) => d.code)).toEqual(["content_too_large"]);
+  });
+
+  it("reads anchor digits with leading zeros as the same cells", async () => {
+    const parts = partsOf(ONLY_A_CHART);
+    parts["xl/drawings/drawing1.xml"] = parts["xl/drawings/drawing1.xml"]!.replace(
+      "<xdr:col>5</xdr:col>",
+      "<xdr:col>00000000005</xdr:col>",
+    );
+    const document = await readParts(parts);
+    expect(document.locators.map((e) => e.locator.value)).toEqual(["Only!B2:F11"]);
+  });
+
   it("supports only .xlsx and .xlsm", async () => {
     const connector = new XlsxConnector();
     expect(connector.supports("a.XLSX") && connector.supports("a.xlsm")).toBe(true);

@@ -23,6 +23,7 @@ import type { Connector } from "./protocol.js";
 import {
   byteLen,
   DecompressedSizeExceededError,
+  sanitizeParagraphText,
   tableRow,
   unzipWithinCap,
 } from "./structure.js";
@@ -40,6 +41,7 @@ import {
   SectionEntry,
 } from "./document.js";
 import { canonicalNames } from "./xml-names.js";
+import { type ChartText, DEFAULT_MAX_CHART_ROWS, chartText } from "./chart.js";
 
 export const PARSER_NAME = "taguru-xlsx-connector";
 export const PARSER_VERSION = "1.0.0";
@@ -72,9 +74,22 @@ const DRAWING = "/drawing";
 const CHART = "/chart";
 const CHART_EX = "/chartEx";
 
+// A drawing's chart references (ADR 0061 §2.9), matched by namespace as
+// `canonicalNames` writes them: the chart namespace (Transitional, or
+// Strict, which has no canonical prefix) is read, the newer chartEx one is
+// named. `mc:Fallback` repeats an `mc:Choice` and is not entered.
+const C_CHARTS: ReadonlySet<string> = new Set([
+  "c:chart",
+  "{http://purl.oclc.org/ooxml/drawingml/chart}chart",
+]);
+const CX_CHART = "{http://schemas.microsoft.com/office/drawing/2014/chartex}chart";
+const MC_FALLBACK = "{http://schemas.openxmlformats.org/markup-compatibility/2006}Fallback";
+const ANCHORS: ReadonlySet<string> = new Set(["twoCellAnchor", "oneCellAnchor", "absoluteAnchor"]);
+
 // Excel's own grid: a hidden-column range is clamped to it, so a few bytes
 // of `<col max="2000000000">` cannot demand billions of entries.
 const LAST_COLUMN = 16384;
+const LAST_ROW = 1048576;
 // The encodings an OOXML part may declare; any other is refused, so both
 // twins read the same characters.
 const XML_ENCODINGS: ReadonlySet<string> = new Set(["utf-8", "utf8", "utf-16"]);
@@ -333,7 +348,7 @@ interface Relationship {
 
 class Package {
   private readonly names: Map<string, string>;
-  private readonly parsed = new Map<string, XmlNode>();
+  private readonly parsed = new Map<string, XmlNode[]>();
 
   constructor(
     private readonly deps: OoxmlDeps,
@@ -355,6 +370,11 @@ class Package {
   }
 
   xml(part: string): XmlNode {
+    return rootElement(this.nodes(part));
+  }
+
+  /** The part's parsed nodes, prolog included, as `chartText` takes them. */
+  nodes(part: string): XmlNode[] {
     const cached = this.parsed.get(part.toLowerCase());
     if (cached !== undefined) {
       return cached;
@@ -385,9 +405,9 @@ class Package {
     // twice in one namespace), as the Python twin's namespace-aware parser
     // does; names stay matched by local part below.
     const nodes = canonicalNames(parser.parse(text) as XmlNode[]);
-    const root = rootElement(nodes);
-    this.parsed.set(part.toLowerCase(), root);
-    return root;
+    rootElement(nodes);
+    this.parsed.set(part.toLowerCase(), nodes);
+    return nodes;
   }
 
   /** Each internal relationship of `part` (`""` for the package), in
@@ -813,12 +833,292 @@ interface Workbook {
   locators: LocatorEntry[];
   sections: SectionEntry[];
   skipped: string[];
-  // UTF-8 bytes of the paragraphs joined by blank lines, kept as they are
-  // built so a sparse sheet's empty cells never grow past the passage cap.
+  // UTF-8 bytes of the cell paragraphs joined by blank lines, kept as they
+  // are built so a sparse sheet's empty cells never grow past the passage
+  // cap. Charts are not counted here: they are left out, not refused, when
+  // the text is over the cap (ADR 0061 §2.9).
   textBytes: number;
+  cellParagraphs: number;
+  // Each chart paragraph's index and its label (`売上: chart 1`).
+  charts: [number, string][];
+  // The sheet (its position in the workbook) each paragraph came from, so a
+  // section whose paragraph is left out moves to the sheet's next one.
+  paragraphSheets: number[];
+  sheet: number;
 }
 
-function addSheet(workbook: Workbook, name: string, sheet: Sheet): void {
+/** Appends one paragraph under the sheet's `sheet` locator (the range, or
+ * the sheet alone when `reference` is null) and, for the sheet's first
+ * paragraph, its section. */
+function addParagraph(
+  workbook: Workbook,
+  name: string,
+  text: string,
+  reference: string | null,
+  first: boolean,
+): number {
+  const index = workbook.paragraphs.length;
+  workbook.paragraphs.push(text);
+  workbook.paragraphSheets.push(workbook.sheet);
+  const value = reference === null ? quotedSheet(name) : `${quotedSheet(name)}!${reference}`;
+  // A name too long for either cap loses that marker, never the text.
+  if (byteLen(value) <= MAX_LOCATOR_VALUE_BYTES) {
+    const locator: Locator = { kind: "sheet", value };
+    workbook.locators.push(new LocatorEntry({ paragraph: index, locator }));
+  }
+  if (first && name !== "" && byteLen(name) <= MAX_SECTION_BYTES) {
+    workbook.sections.push(new SectionEntry({ paragraph: index, section: name }));
+  }
+  return index;
+}
+
+function rangeReference(left: number, top: number, right: number, bottom: number): string {
+  const start = `${columnLetters(left)}${top}`;
+  const end = `${columnLetters(right)}${bottom}`;
+  return start === end ? start : `${start}:${end}`;
+}
+
+/** A drawing anchor's `xdr:from`/`xdr:to` as a 1-based [column, row], or
+ * null when it does not name a cell of the grid. */
+function anchorCell(marker: XmlNode | null): [number, number] | null {
+  if (marker === null) {
+    return null;
+  }
+  const column = childNamed(marker, "col");
+  const row = childNamed(marker, "row");
+  const columnText = column !== null ? textOf(column).replace(/^[ \t\r\n]+|[ \t\r\n]+$/g, "") : "";
+  const rowText = row !== null ? textOf(row).replace(/^[ \t\r\n]+|[ \t\r\n]+$/g, "") : "";
+  if (!isDigits(columnText) || !isDigits(rowText)) {
+    return null;
+  }
+  // Leading zeros dropped first, as the Python twin's `int` reads them; a
+  // digit string still longer than any grid index is past the grid's edge
+  // whatever its value, and is never turned into an inexact number.
+  const columnDigits = columnText.replace(/^0+(?=[0-9])/, "");
+  const rowDigits = rowText.replace(/^0+(?=[0-9])/, "");
+  if (columnDigits.length > 7 || rowDigits.length > 8) {
+    return null;
+  }
+  const columnNumber = Number(columnDigits) + 1;
+  const rowNumber = Number(rowDigits) + 1;
+  if (columnNumber > LAST_COLUMN || rowNumber > LAST_ROW) {
+    return null;
+  }
+  return [columnNumber, rowNumber];
+}
+
+/** ADR 0061 §2.9: the cells a chart is anchored over (`C1:I16`), its
+ * top-left cell for a one-cell anchor, null for an absolute anchor or one
+ * that names no cell of the grid. */
+function anchorReference(anchor: XmlNode | null): string | null {
+  if (anchor === null) {
+    return null;
+  }
+  const kind = localTag(anchor);
+  if (kind !== "twoCellAnchor" && kind !== "oneCellAnchor") {
+    return null;
+  }
+  const start = anchorCell(childNamed(anchor, "from"));
+  if (start === null) {
+    return null;
+  }
+  const end = kind === "twoCellAnchor" ? anchorCell(childNamed(anchor, "to")) : start;
+  if (end === null) {
+    return null;
+  }
+  return rangeReference(
+    Math.min(start[0], end[0]),
+    Math.min(start[1], end[1]),
+    Math.max(start[0], end[0]),
+    Math.max(start[1], end[1]),
+  );
+}
+
+/** Every chart reference in a drawing (`c:chart`, or a newer `cx:chart`) in
+ * document order, with the anchor it sits in. Group shapes and `mc:Choice`
+ * are entered, `mc:Fallback` is not (it repeats a choice). Walked with a
+ * stack, so nesting depth costs no recursion. */
+function chartReferences(drawing: XmlNode): [XmlNode, XmlNode | null][] {
+  const found: [XmlNode, XmlNode | null][] = [];
+  const stack: [XmlNode, XmlNode | null][] = childrenOf(drawing)
+    .map((child): [XmlNode, XmlNode | null] => [child, null])
+    .reverse();
+  while (stack.length > 0) {
+    const [element, enclosing] = stack.pop()!;
+    const tag = tagOf(element);
+    if (tag === null || tag === "#text") {
+      continue;
+    }
+    if (C_CHARTS.has(tag) || tag === CX_CHART) {
+      found.push([element, enclosing]);
+      continue;
+    }
+    if (tag === MC_FALLBACK) {
+      continue;
+    }
+    const anchor = ANCHORS.has(localName(tag)) ? element : enclosing;
+    const children = childrenOf(element);
+    for (let index = children.length - 1; index >= 0; index -= 1) {
+      stack.push([children[index]!, anchor]);
+    }
+  }
+  return found;
+}
+
+/** ADR 0061 §2.9: each chart a sheet's drawings hold becomes one paragraph
+ * (ADR 0059's format), after the sheet's blocks. A chart that cannot be
+ * read, holds no data, or is cut is named; the rest of the workbook is
+ * read. */
+function addCharts(
+  workbook: Workbook,
+  pkg: Package,
+  name: string,
+  sheetPart: string,
+  chartsheet: boolean,
+  firstParagraph: boolean,
+  maxChartRows: number,
+): void {
+  let first = firstParagraph;
+  let number = 0;
+  let drawings = 0;
+  let unreadable = false;
+  for (const relationship of pkg.relationships(sheetPart)) {
+    if (!relationship.type.endsWith(DRAWING) || !pkg.has(relationship.target)) {
+      continue;
+    }
+    drawings += 1;
+    // A drawing that does not parse costs its own charts only: the sheet's
+    // cells, its other drawings and later sheets still read.
+    const drawingRelationships = new Map<string, Relationship>();
+    let references: [XmlNode, XmlNode | null][];
+    try {
+      for (const entry of pkg.relationships(relationship.target)) {
+        drawingRelationships.set(entry.id, entry);
+      }
+      references = chartReferences(pkg.xml(relationship.target));
+    } catch {
+      workbook.skipped.push(`${name}: drawing ${drawings} could not be read`);
+      unreadable = true;
+      continue;
+    }
+    for (const [reference, anchor] of references) {
+      number += 1;
+      const label = `${name}: chart ${number}`;
+      if (tagOf(reference) === CX_CHART) {
+        workbook.skipped.push(`${label} is a newer chart type (chartEx), not read`);
+        continue;
+      }
+      const chartRelationship = drawingRelationships.get(attribute(reference, "id") ?? "");
+      let chart: ChartText;
+      try {
+        if (
+          chartRelationship === undefined ||
+          !chartRelationship.type.endsWith(CHART) ||
+          !pkg.has(chartRelationship.target)
+        ) {
+          throw new Error("no chart part");
+        }
+        // The workbook's own checks (encoding, DTD, well-formedness) run
+        // as the part is parsed; then the shared reader takes its nodes.
+        chart = chartText(pkg.nodes(chartRelationship.target), maxChartRows);
+      } catch {
+        workbook.skipped.push(`${label} could not be read`);
+        continue;
+      }
+      // One paragraph, as a deck's chart is (ADR 0059): a blank line inside,
+      // from an empty title paragraph or a value holding one, would split it
+      // in two downstream and shift every later locator and section.
+      const text = sanitizeParagraphText(chart.text);
+      if (text === "") {
+        workbook.skipped.push(`${label} has no readable data`);
+        continue;
+      }
+      const index = addParagraph(
+        workbook,
+        name,
+        text,
+        chartsheet ? null : anchorReference(anchor),
+        first,
+      );
+      first = false;
+      workbook.charts.push([index, label]);
+      if (chart.keptRows < chart.totalRows) {
+        workbook.skipped.push(`${label} truncated to ${chart.keptRows} of ${chart.totalRows} rows`);
+      }
+    }
+  }
+  if (chartsheet && number === 0 && !unreadable) {
+    workbook.skipped.push(`${name}: chartsheet with no chart`);
+  }
+}
+
+/** Leaves chart paragraphs out, largest first (the earlier one on a tie),
+ * until the workbook's text fits `MAX_PASSAGE_BYTES`, as ADR 0059 §2.6 does
+ * for a deck. Each is named; locators and sections are renumbered. The cell
+ * paragraphs alone always fit: they were refused while being built
+ * otherwise. */
+function leaveOutChartsOverThePassageCap(workbook: Workbook): void {
+  const sizes = workbook.paragraphs.map((paragraph) => byteLen(paragraph));
+  let count = sizes.length;
+  let total = sizes.reduce((sum, size) => sum + size, 0) + 2 * Math.max(count - 1, 0);
+  const leftOut = new Map<number, string>();
+  const bySize = [...workbook.charts].sort(
+    ([a], [b]) => sizes[b]! - sizes[a]! || a - b,
+  );
+  for (const [index, label] of bySize) {
+    if (total <= MAX_PASSAGE_BYTES) {
+      break;
+    }
+    leftOut.set(index, label);
+    total -= sizes[index]! + (count > 1 ? 2 : 0);
+    count -= 1;
+  }
+  if (leftOut.size === 0) {
+    return;
+  }
+  const newIndex = new Map<number, number>();
+  const paragraphs: string[] = [];
+  workbook.paragraphs.forEach((paragraph, index) => {
+    if (!leftOut.has(index)) {
+      newIndex.set(index, paragraphs.length);
+      paragraphs.push(paragraph);
+    }
+  });
+  workbook.paragraphs = paragraphs;
+  workbook.locators = workbook.locators
+    .filter((entry) => newIndex.has(entry.paragraph))
+    .map(
+      (entry) =>
+        new LocatorEntry({ paragraph: newIndex.get(entry.paragraph)!, locator: entry.locator }),
+    );
+  // A section stays with its sheet: when the paragraph it started at is left
+  // out, it starts at the sheet's next remaining paragraph, and is dropped
+  // only when none of the sheet's paragraphs remain.
+  const sheets = workbook.paragraphSheets;
+  const sections: SectionEntry[] = [];
+  for (const entry of workbook.sections) {
+    let start = entry.paragraph;
+    while (start < sheets.length && leftOut.has(start)) {
+      start += 1;
+    }
+    if (start < sheets.length && sheets[start] === sheets[entry.paragraph]) {
+      sections.push(new SectionEntry({ paragraph: newIndex.get(start)!, section: entry.section }));
+    }
+  }
+  workbook.sections = sections;
+  workbook.paragraphSheets = sheets.filter((_, index) => newIndex.has(index));
+  workbook.charts = workbook.charts
+    .filter(([index]) => newIndex.has(index))
+    .map(([index, label]): [number, string] => [newIndex.get(index)!, label]);
+  for (const index of [...leftOut.keys()].sort((a, b) => a - b)) {
+    workbook.skipped.push(
+      `${leftOut.get(index)!} left out: the workbook's text is over the ${MAX_PASSAGE_BYTES}-byte passage cap`,
+    );
+  }
+}
+
+/** The sheet's blocks as paragraphs; whether it added any. */
+function addSheet(workbook: Workbook, name: string, sheet: Sheet): boolean {
   let first = true;
   for (const rows of blocksOf(sheet)) {
     const columns = new Set<number>();
@@ -836,7 +1136,7 @@ function addSheet(workbook: Workbook, name: string, sheet: Sheet): void {
         visible.push(column);
       }
     }
-    let used = workbook.textBytes + (workbook.paragraphs.length > 0 ? 2 : 0);
+    let used = workbook.textBytes + (workbook.cellParagraphs > 0 ? 2 : 0);
     const lines: string[] = [];
     for (const row of rows) {
       const values = visible.map((column) => sheet.cells.get(row)!.get(column) ?? "");
@@ -854,21 +1154,17 @@ function addSheet(workbook: Workbook, name: string, sheet: Sheet): void {
       lines.push(tableRow(values));
     }
     workbook.textBytes = used;
-    const start = `${columnLetters(low)}${rows[0]}`;
-    const end = `${columnLetters(high)}${rows[rows.length - 1]}`;
-    const reference = start === end ? start : `${start}:${end}`;
-    const index = workbook.paragraphs.length;
-    workbook.paragraphs.push(lines.join("\n"));
-    const locator: Locator = { kind: "sheet", value: `${quotedSheet(name)}!${reference}` };
-    // A name too long for either cap loses that marker, never the text.
-    if (byteLen(locator.value) <= MAX_LOCATOR_VALUE_BYTES) {
-      workbook.locators.push(new LocatorEntry({ paragraph: index, locator }));
-    }
-    if (first && name !== "" && byteLen(name) <= MAX_SECTION_BYTES) {
-      workbook.sections.push(new SectionEntry({ paragraph: index, section: name }));
-    }
+    workbook.cellParagraphs += 1;
+    addParagraph(
+      workbook,
+      name,
+      lines.join("\n"),
+      rangeReference(low, rows[0]!, high, rows[rows.length - 1]!),
+      first,
+    );
     first = false;
   }
+  return !first;
 }
 
 function drawingHasChart(pkg: Package, sheetPart: string): boolean {
@@ -883,7 +1179,11 @@ function drawingHasChart(pkg: Package, sheetPart: string): boolean {
   return false;
 }
 
-function readWorkbook(pkg: Package): { workbook: Workbook; title: string | null } {
+function readWorkbook(
+  pkg: Package,
+  extractCharts: boolean,
+  maxChartRows: number,
+): { workbook: Workbook; title: string | null } {
   let documentPart: string | null = null;
   let corePart: string | null = null;
   for (const relationship of pkg.relationships("")) {
@@ -930,9 +1230,14 @@ function readWorkbook(pkg: Package): { workbook: Workbook; title: string | null 
     sections: [],
     skipped: [],
     textBytes: 0,
+    cellParagraphs: 0,
+    charts: [],
+    paragraphSheets: [],
+    sheet: 0,
   };
   const sheets = childNamed(root, "sheets");
   for (const entry of sheets !== null ? childrenNamed(sheets, "sheet") : []) {
+    workbook.sheet += 1;
     const name = attribute(entry, "name") ?? "";
     // `||`, not `??`: an empty state reads as visible, as the Python
     // twin's `or` reads it.
@@ -944,7 +1249,11 @@ function readWorkbook(pkg: Package): { workbook: Workbook; title: string | null 
     const kind = relationship?.type ?? "";
     const target = relationship?.target ?? "";
     if (kind.endsWith(CHARTSHEET)) {
-      workbook.skipped.push(`${name}: chartsheet`);
+      if (!extractCharts || !pkg.has(target)) {
+        workbook.skipped.push(`${name}: chartsheet`);
+      } else {
+        addCharts(workbook, pkg, name, target, true, true, maxChartRows);
+      }
       continue;
     }
     if (!kind.endsWith(WORKSHEET) || !pkg.has(target)) {
@@ -952,7 +1261,7 @@ function readWorkbook(pkg: Package): { workbook: Workbook; title: string | null 
       continue;
     }
     const sheet = readSheet(pkg.xml(target), shared, styles, date1904);
-    addSheet(workbook, name, sheet);
+    const hasBlocks = addSheet(workbook, name, sheet);
     if (sheet.hiddenRowValues.size > 0) {
       workbook.skipped.push(`${name}: ${sheet.hiddenRowValues.size} hidden row(s)`);
     }
@@ -964,7 +1273,9 @@ function readWorkbook(pkg: Package): { workbook: Workbook; title: string | null 
         `${name}: ${sheet.uncachedFormulas} formula cell(s) with no cached value`,
       );
     }
-    if (drawingHasChart(pkg, target)) {
+    if (extractCharts) {
+      addCharts(workbook, pkg, name, target, false, !hasBlocks, maxChartRows);
+    } else if (drawingHasChart(pkg, target)) {
       workbook.skipped.push(`${name}: chart(s)`);
     }
   }
@@ -1007,6 +1318,12 @@ function basenameOf(reference: string): string {
 export interface XlsxConnectorOptions {
   maxFileBytes?: number;
   maxDecompressedBytes?: number;
+  /** Read each chart, on a worksheet or a chartsheet, as one paragraph in
+   * ADR 0059's format (default true); off, a sheet holding charts is only
+   * named in `partial_extraction`. */
+  extractCharts?: boolean;
+  /** Caps one chart's data rows (default 1000), as in `PptxConnector`. */
+  maxChartRows?: number;
 }
 
 /** `.xlsx`/`.xlsm` workbooks (ADR 0061). */
@@ -1016,10 +1333,18 @@ export class XlsxConnector implements Connector {
 
   private readonly maxFileBytes: number;
   private readonly maxDecompressedBytes: number;
+  private readonly extractCharts: boolean;
+  private readonly maxChartRows: number;
 
   constructor(options: XlsxConnectorOptions = {}) {
     this.maxFileBytes = options.maxFileBytes ?? DEFAULT_MAX_FILE_BYTES;
     this.maxDecompressedBytes = options.maxDecompressedBytes ?? DEFAULT_MAX_DECOMPRESSED_BYTES;
+    this.extractCharts = options.extractCharts ?? true;
+    const maxChartRows = options.maxChartRows ?? DEFAULT_MAX_CHART_ROWS;
+    if (!Number.isInteger(maxChartRows) || maxChartRows < 0) {
+      throw new RangeError(`maxChartRows must be a non-negative integer, got ${maxChartRows}`);
+    }
+    this.maxChartRows = maxChartRows;
   }
 
   supports(reference: string): boolean {
@@ -1030,6 +1355,8 @@ export class XlsxConnector implements Connector {
     return optionsDigest({
       max_file_bytes: this.maxFileBytes,
       max_decompressed_bytes: this.maxDecompressedBytes,
+      extract_charts: this.extractCharts,
+      max_chart_rows: this.maxChartRows,
     });
   }
 
@@ -1103,7 +1430,11 @@ export class XlsxConnector implements Connector {
     let title: string | null;
     try {
       const entries = unzipWithinCap(deps, raw, this.maxDecompressedBytes);
-      ({ workbook, title } = readWorkbook(new Package(deps, entries)));
+      ({ workbook, title } = readWorkbook(
+        new Package(deps, entries),
+        this.extractCharts,
+        this.maxChartRows,
+      ));
     } catch (error) {
       if (error instanceof DecompressedSizeExceededError) {
         return failure("content_too_large", error.message, rawContentSha256);
@@ -1118,6 +1449,16 @@ export class XlsxConnector implements Connector {
       return failure("corrupt", String(error), rawContentSha256);
     }
 
+    const readAny = workbook.paragraphs.length > 0;
+    leaveOutChartsOverThePassageCap(workbook);
+    if (readAny && workbook.paragraphs.length === 0) {
+      // Only charts, and even the smallest alone is over the cap.
+      return failure(
+        "content_too_large",
+        `the extracted text exceeds the ${MAX_PASSAGE_BYTES}-byte passage cap`,
+        rawContentSha256,
+      );
+    }
     if (workbook.paragraphs.length === 0) {
       return failure(
         "ocr_required",

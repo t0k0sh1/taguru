@@ -20,9 +20,16 @@ Entries that change an on-disk format or a response shape say so.
   (`2025-01-01`), a time (`12:00:00`) or both (`2025-01-01 12:00:00`),
   as its format shows. No other number format (percents, currencies,
   thousands separators) is applied. Inside a cell, a line break becomes a
-  space and `|` becomes `\|`. Hidden sheets, rows and columns, formulas
-  with no cached result, and sheets holding charts (read in a later step)
-  are named in `partial_extraction`. The default connectors of the
+  space and `|` becomes `\|`. Hidden sheets, rows and columns, and formulas
+  with no cached result are named in `partial_extraction`. Each chart, on
+  a worksheet or a chartsheet, becomes one paragraph in the format PPTX
+  charts use (ADR 0059), after its sheet's blocks, with a `sheet` locator
+  naming the cells it is drawn over (`売上!C1:I16`). A chart or drawing
+  that cannot be read, a chart that holds no data, is cut at
+  `max_chart_rows`, or is of the newer chartEx kinds is named, and the
+  rest of the workbook still reads. Charts are left out, largest first,
+  rather than pushing a workbook over the passage cap. `extract_charts=False`
+  (`extractCharts: false`) turns chart reading off. The default connectors of the
   local-file driver and of the object-storage sync include it, and that
   sync's content-type fallback knows the workbook types. `.xls` and `.csv`
   are not read.
@@ -100,6 +107,13 @@ Entries that change an on-disk format or a response shape say so.
 
 ### Fixed
 
+- **A chart's row cap no longer builds the rows it cuts** (#1115). The
+  shared chart reader behind `PptxConnector` and `XlsxConnector` (Python
+  and TypeScript) built every data row of a chart, each as wide as its
+  series count, before `max_chart_rows` cut them. A chart that states many
+  points across many series could hold millions of cells however low the
+  cap. It now builds only the rows it keeps and counts the rest; the text
+  and the truncation message are unchanged.
 - **The TypeScript SDK splits paragraphs at the same blank lines as the
   server.** `splitParagraphs` judged a line blank with `trim()`, which
   treats U+FEFF as whitespace and U+0085 as content — the reverse of
