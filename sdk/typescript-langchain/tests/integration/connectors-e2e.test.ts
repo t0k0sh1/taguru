@@ -9,9 +9,11 @@
 
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, unlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
+import { fileURLToPath } from "node:url";
 
 import { FakeListChatModel } from "@langchain/core/utils/testing";
+import { strToU8, zipSync } from "fflate";
 import type { Locator } from "taguru";
 import { Taguru } from "taguru";
 import { serverBinary, spawnServer, type SpawnedServer } from "taguru/testing";
@@ -28,6 +30,7 @@ import { PptxConnector } from "../../src/ingest-connectors/pptx.js";
 import { syncReferences } from "../../src/ingest-connectors/references.js";
 import { syncObjectStorage } from "../../src/ingest-connectors/s3.js";
 import { TextFileConnector } from "../../src/ingest-connectors/text.js";
+import { XlsxConnector } from "../../src/ingest-connectors/xlsx.js";
 import { TaguruIngester } from "../../src/ingest.js";
 import { docxBytes, heading, para, table } from "../docx.js";
 import { serve, type Route } from "../httpd.js";
@@ -270,6 +273,63 @@ describe("ingest connectors (real server)", () => {
       expect(tableCitation.locator).toEqual({ kind: "table", value: "1" } satisfies Locator);
     } finally {
       await dropContext("pottery-studio");
+    }
+  });
+
+  it("XLSX connector document round-trips sheet locators to citations (#1115)", async () => {
+    // A block's range, a chart's anchored range and a chartsheet's
+    // sheet-only `sheet` locator, and each sheet's section, survive storage
+    // and the /citations round trip (ADR 0061). The workbook is the shared
+    // fixture's chart case, so the text is the one both SDKs pin.
+    const cases = JSON.parse(
+      readFileSync(
+        join(dirname(fileURLToPath(import.meta.url)), "../../../../tests/fixtures/xlsx/cases.json"),
+        "utf-8",
+      ),
+    ) as { name: string; parts: Record<string, string> }[];
+    const parts = cases.find(
+      (testCase) => testCase.name === "charts_on_a_worksheet_and_a_chartsheet_are_read",
+    )!.parts;
+    const dir = tmpSubdir("sales");
+    const path = join(dir, "sales.xlsx");
+    writeFileSync(
+      path,
+      zipSync(Object.fromEntries(Object.entries(parts).map(([name, xml]) => [name, strToU8(xml)]))),
+    );
+
+    const document = await new XlsxConnector().read(path);
+    expect(document.diagnostics).toHaveLength(0);
+    expect(document.locators.map((e) => [e.paragraph, e.locator.value])).toEqual([
+      [0, "S!A1"],
+      [1, "S!C1:I16"],
+      [2, "'C'"],
+    ]);
+
+    const ingester = new TaguruIngester({
+      context: "sales-workbook",
+      llm: emptyLlm(),
+      client,
+      create_context: true,
+      context_description: "XLSX connector round trip (issue #1115)",
+    });
+    try {
+      const outcome = await ingestConnectorDocument(ingester, document);
+      expect(outcome.ok).toBe(true);
+      expect(outcome.sections_stored).toBe(document.sections.length);
+      expect(outcome.locators_stored).toBe(document.locators.length);
+
+      const ctx = client.context(await contextIdOf("sales-workbook"));
+      for (const [paragraph, section, value] of [
+        [0, "S", "S!A1"],
+        [1, "S", "S!C1:I16"],
+        [2, "C", "'C'"],
+      ] as const) {
+        const citation = await ctx.citePassage(document.source, paragraph);
+        expect(citation.section).toBe(section);
+        expect(citation.locator).toEqual({ kind: "sheet", value } satisfies Locator);
+      }
+    } finally {
+      await dropContext("sales-workbook");
     }
   });
 

@@ -179,9 +179,9 @@
       The default work item is <b>one segment</b>. One file under <code>taguru extract</code>'s input
       directory becomes one source file, whose header names its own source id, which becomes one
       row in <code>--out</code>'s manifest. The same one-segment, one-source-id granularity holds
-      for the standard <a href="connectors.html">ingest connectors</a>: one PDF, DOCX, PPTX file,
+      for the standard <a href="connectors.html">ingest connectors</a>: one PDF, DOCX, PPTX, XLSX file,
       or S3 object becomes one <code>ConnectorDocument</code>, one source to retract and re-apply — page,
-      slide, and table boundaries surface as <a href="connectors.html#locators">citation
+      slide, sheet, and table boundaries surface as <a href="connectors.html#locators">citation
       locators</a> within that one segment, not as separate source ids or separate work items.
       For a corpus of a few large PDFs where that granularity is too coarse (per-section retries,
       per-section deletion), the natural work item shrinks to <b>one section</b>: split each PDF by

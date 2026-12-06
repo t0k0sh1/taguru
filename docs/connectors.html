@@ -4,7 +4,7 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>Ingest connectors — Taguru</title>
-  <meta name="description" content="The reference for taguru_langchain.ingest_connectors: PDF, HTML, DOCX, PPTX, and S3 into the source-file contract. The Python shape, the credential boundary, what a connector produces, work items and checkpoints, observability, and OCR as a boundary.">
+  <meta name="description" content="The reference for taguru_langchain.ingest_connectors: PDF, HTML, DOCX, PPTX, XLSX, and S3 into the source-file contract. The Python shape, the credential boundary, what a connector produces, work items and checkpoints, observability, and OCR as a boundary.">
   <link rel="icon" type="image/png" href="favicon.png">
   <link rel="stylesheet" href="style.css">
   <script src="site.js"></script>
@@ -76,9 +76,9 @@
     <h1>Ingest connectors — <code>taguru_langchain.ingest_connectors</code></h1>
     <p class="lede">
       <code>taguru extract</code> reads <code>.md</code>/<code>.txt</code> only — everything else
-      (PDF, HTML, DOCX, PPTX, and objects in S3-compatible storage) goes through this Python
+      (PDF, HTML, DOCX, PPTX, XLSX, and objects in S3-compatible storage) goes through this Python
       SDK module instead. A connector normalizes a source document — plain text plus
-      paragraph-indexed section headings and typed citation locators (page/slide/table/fragment)
+      paragraph-indexed section headings and typed citation locators (page/slide/sheet/table/fragment)
       — into the one <code>ConnectorDocument</code> shape <code>TaguruIngester</code> consumes, so
       every format lands in the same source-file contract as <a href="extract.html"><code>taguru
       extract</code></a>'s own output (ADR
@@ -107,7 +107,7 @@ print(report.to_dict())  <span class="c"># one JSON object: counts, duration_ms,
       ADR 0007 §3 weighed three packaging shapes: a second Rust binary, a Python SDK module, or a
       protocol plus a Python reference implementation. It chose the third — connector parsing
       stays entirely client-side, exactly as the SDK's own <code>.md</code>/<code>.txt</code>
-      reference connector already worked, rather than adding a PDF/HTML/DOCX/PPTX parser
+      reference connector already worked, rather than adding a PDF/HTML/DOCX/PPTX/XLSX parser
       dependency (and the corresponding Rust ecosystem immaturity, <code>Cargo.lock</code> audit
       surface, and <code>scratch</code>-image bloat) to <code>src/</code>. Every connector commit
       (#347–#353) states "no change to <code>src/</code>, the HTTP contract, or the MCP contract"
@@ -135,6 +135,7 @@ print(report.to_dict())  <span class="c"># one JSON object: counts, duration_ms,
           <tr><td><code>HtmlConnector</code></td><td><code>.html</code>/<code>.htm</code>/<code>.xhtml</code>, <code>http(s)://</code></td><td><code>fragment</code></td><td>always available (stdlib <code>html.parser</code>)</td></tr>
           <tr><td><code>DocxConnector</code></td><td><code>.docx</code></td><td><code>table</code></td><td><code>pip install "langchain-taguru[docx]"</code></td></tr>
           <tr><td><code>PptxConnector</code></td><td><code>.pptx</code></td><td><code>slide</code> / <code>speaker_notes</code></td><td><code>pip install "langchain-taguru[pptx]"</code></td></tr>
+          <tr><td><code>XlsxConnector</code></td><td><code>.xlsx</code> <code>.xlsm</code></td><td><code>sheet</code></td><td>always available (stdlib <code>zipfile</code>/<code>xml.etree</code>)</td></tr>
           <tr><td><code>S3Connector</code></td><td><code>s3://</code> objects (dispatches to the rows above by extension, then content-type)</td><td>the delegate's own</td><td><code>pip install "langchain-taguru[s3]"</code></td></tr>
           <tr><td><code>GCSObjectStore</code></td><td><code>gs://</code> objects (the same dispatch, through <code>sync_object_storage</code>)</td><td>the delegate's own</td><td><code>pip install "langchain-taguru[gcs]"</code></td></tr>
           <tr><td><code>AzureBlobObjectStore</code></td><td><code>az://</code> objects (the same dispatch, through <code>sync_object_storage</code>)</td><td>the delegate's own</td><td><code>pip install "langchain-taguru[azure]"</code></td></tr>
@@ -210,6 +211,42 @@ print(report.to_dict())  <span class="c"># one JSON object: counts, duration_ms,
         embedded/linked OLE objects are named in a single <code>partial_extraction</code>
         diagnostic. Only <code>.pptx</code> is read;
         <code>.ppt</code> and <code>.pptm</code> are both <code>unsupported_format</code>.</li>
+      <li><b><code>XlsxConnector</code>.</b> Reads <code>.xlsx</code> and <code>.xlsm</code> (the
+        macros are not read) straight from their XML, with no spreadsheet library (the Python
+        connector needs nothing beyond the standard library; the TypeScript one, the same
+        <code>fflate</code> and <code>fast-xml-parser</code> peers as DOCX and PPTX), so the Python
+        and TypeScript connectors produce the same text for the same workbook (<a
+        href="https://github.com/t0k0sh1/taguru/blob/main/adr/0061-an-xlsx-sheet-becomes-table-paragraphs.md">ADR
+        0061</a>). Each visible worksheet, in workbook order, is cut into blocks at blank rows;
+        each block becomes one paragraph whose rows are written <code>| a | b |</code>, with every
+        column from the block's leftmost to its rightmost value, so the columns line up. Its
+        <code>sheet</code> locator names the block's range (<code>売上!A1:F30</code>, the sheet
+        quoted as Excel quotes it), and a sheet's first paragraph starts a <code>section</code>
+        named after the sheet. No row is chosen as the header: when a large block is cut for the
+        model, its first line is repeated on every piece, so a title row directly above a table
+        is what gets repeated. Values are copied as the file stores them (<code>1</code> stays
+        <code>1</code>, <code>0.1</code> stays <code>0.1</code>), except that a number with a date
+        or time format is written as an ISO date, time or both (<code>2025-01-01</code>,
+        <code>09:30:00</code>, <code>2025-01-01 09:30:00</code>); percents, currencies and
+        thousands separators are not applied. A formula reads as its cached result; a merged
+        range's value sits in its top-left cell. Inside a cell a line break becomes a space and
+        <code>|</code> becomes <code>\|</code>, so a cell never reads as more rows or columns.
+        Each chart, on a worksheet or a chartsheet, becomes one paragraph in the PPTX chart
+        format above, after its sheet's blocks. A chart anchored to cells carries a
+        <code>sheet</code> locator naming the cells it is drawn over (<code>売上!C1:I16</code>);
+        a chart on a chartsheet, or one placed absolutely or past the grid, names the sheet
+        alone (<code>売上</code>), as the <a href="#locators">locator table</a> shows;
+        <code>extract_charts</code> and
+        <code>max_chart_rows</code> work as they do for a deck, and charts are left out, largest
+        first, rather than pushing a workbook over the passage cap; only a workbook of nothing
+        but charts, every one of them over the cap on its own, is
+        <code>content_too_large</code>. Hidden sheets, hidden rows
+        and columns that hold values, formulas with no cached result, and each chart or drawing
+        that cannot be read (including the newer chartEx kinds) are named in a single
+        <code>partial_extraction</code> diagnostic. A password-protected workbook is
+        <code>encrypted</code>; the decompressed parts are capped at 256 MiB
+        (<code>max_decompressed_bytes</code>). <code>.xls</code> and <code>.csv</code> are
+        <code>unsupported_format</code>.</li>
       <li><b><code>S3Connector</code>/<code>sync_object_storage</code>.</b> Lists a bucket/prefix and
         dispatches each object to whichever connector above its extension (or, failing that, its
         content-type) names, then re-stamps the delegate's <code>source</code>/
@@ -322,6 +359,7 @@ print(report.to_dict())  <span class="c"># one JSON object: counts, duration_ms,
           <tr><td><code>table</code></td><td><code>TextFileConnector</code> (<code>.md</code>)</td><td>1-based position among the file's Markdown tables, e.g. <code>"2"</code></td></tr>
           <tr><td><code>slide</code></td><td><code>PptxConnector</code></td><td>1-based slide number</td></tr>
           <tr><td><code>speaker_notes</code></td><td><code>PptxConnector</code></td><td>1-based slide number the notes belong to</td></tr>
+          <tr><td><code>sheet</code></td><td><code>XlsxConnector</code></td><td>a block's range with its sheet, <code>"売上!A1:F30"</code>; a chart's anchored cells, <code>"売上!C1:I16"</code>, or its top-left cell for a one-cell anchor, <code>"売上!C1"</code>; the sheet alone, <code>"売上"</code>, for a chart on a chartsheet, an absolutely placed chart, or one anchored past the grid</td></tr>
         </tbody>
       </table>
     </div>
@@ -330,7 +368,11 @@ print(report.to_dict())  <span class="c"># one JSON object: counts, duration_ms,
       locator at all, so "this paragraph has a locator" means "this paragraph is a table." A DOCX
       has no page-like structure of its own to spend a locator budget on instead; a PPTX slide
       already has a number, so its budget goes to distinguishing slide body from speaker notes
-      rather than to tables.
+      rather than to tables. A workbook is the other way round from a DOCX: almost every
+      paragraph is a table, so every paragraph carries a <code>sheet</code> locator (unless
+      the sheet's name makes it longer than the locator cap), and its value is usually a cell
+      range a reader can go straight to; a chart on a chartsheet or with no cell anchor names
+      the sheet alone.
     </p>
   </section>
 
@@ -353,7 +395,7 @@ print(report.to_dict())  <span class="c"># one JSON object: counts, duration_ms,
       before that:
     </p>
     <ul>
-      <li><b>Raw bytes.</b> <code>max_file_bytes</code> (default 64 MiB for PDF/DOCX/PPTX/S3, 16
+      <li><b>Raw bytes.</b> <code>max_file_bytes</code> (default 64 MiB for PDF/DOCX/PPTX/XLSX/S3, 16
         MiB for HTML) rejects an oversized source as <code>content_too_large</code> before parsing
         it.</li>
       <li><b>S3 listing size.</b> <code>S3Connector</code> checks an object's listed size against
