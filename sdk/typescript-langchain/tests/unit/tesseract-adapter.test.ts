@@ -171,14 +171,14 @@ describe("options and identity", () => {
         "max_pixels=1000; max_pages=3; page_timeout=1.5",
     );
     expect(new TesseractOcrAdapter().version).toBe(
-      "tesseract.js 7.0.0 (core 7.0.0); data=4.0.0_best_int (jpn 1.0.0, eng 1.0.0); lang=jpn+eng; dpi=300; " +
+      "tesseract.js 7.0.0 (core 7.0.0); data=4.0.0_best_int (jpn 1.0.0, eng 1.0.0, jpn_vert 1.0.0); lang=jpn+eng; dpi=300; " +
         "max_pixels=40000000; max_pages=100; page_timeout=60",
     );
   });
 
   it("names what is missing in its version, without throwing", () => {
     expect(new TesseractOcrAdapter({ languages: "jpn+xyz" }).version).toMatch(
-      /\(jpn 1\.0\.0, xyz unavailable\);.*; page_timeout=60; missing=@tesseract\.js-data\/xyz$/,
+      /\(jpn 1\.0\.0, xyz unavailable, jpn_vert 1\.0\.0\);.*; page_timeout=60; missing=@tesseract\.js-data\/xyz$/,
     );
   });
 
@@ -257,13 +257,19 @@ describe("sublanguages", () => {
     expect(sublanguages(traineddata(config))).toEqual(expected);
   });
 
+  it("is empty for data with no config", () => {
+    expect(sublanguages(traineddata("tessedit_load_sublangs x\n", [-1n, 20n]))).toEqual([]);
+  });
+
   it.each([
     ["too short", new Uint8Array(4)],
-    ["a missing config", traineddata("tessedit_load_sublangs x\n", [-1n, 20n])],
-    ["a config past the end", traineddata("tessedit_load_sublangs x\n", [9999n, 10000n])],
+    ["a component past the end", traineddata("tessedit_load_sublangs x\n", [9999n, 10000n])],
+    ["a component inside the header", traineddata("tessedit_load_sublangs x\n", [4n, 20n])],
+    ["no component at all", traineddata("x", [-1n, -1n])],
     ["an impossible component count", Uint8Array.from([0xff, 0xff, 0xff, 0x7f, ...new Uint8Array(16)])],
-  ])("is empty for %s", (_name, content) => {
-    expect(sublanguages(content)).toEqual([]);
+    ["random bytes", Uint8Array.from({ length: 5000 }, (_, index) => (index * 7919 + 13) % 256)],
+  ])("is null for %s, which is not language data", (_name, content) => {
+    expect(sublanguages(content)).toBeNull();
   });
 });
 
@@ -455,19 +461,22 @@ describe("the worker", () => {
     expect(existsSync(langPath)).toBe(false);
   });
 
-  it("links each language's best_int data into the folder", async () => {
-    const { readlinkSync, readdirSync } = await import("node:fs");
+  it("puts each language's best_int data into the folder", async () => {
+    const { readdirSync } = await import("node:fs");
     let listed: string[] = [];
-    let target = "";
+    let placed: Buffer | null = null;
     fake.answers.push(() => {
       const { langPath } = fake.createOptions[0] as { langPath: string };
       listed = readdirSync(langPath).sort();
-      target = readlinkSync(join(langPath, "jpn.traineddata.gz"));
+      // Read through the link, so a copy (where links are not allowed)
+      // passes the same check.
+      placed = readFileSync(join(langPath, "jpn.traineddata.gz"));
       return Promise.resolve({ data: { text: "" } });
     });
     await new TesseractOcrAdapter().recognize(request(PNG, "image/png"));
     expect(listed).toEqual(["eng.traineddata.gz", "jpn.traineddata.gz", "jpn_vert.traineddata.gz"]);
-    expect(target).toMatch(/@tesseract\.js-data[\\/]jpn[\\/]4\.0\.0_best_int[\\/]jpn\.traineddata\.gz$/);
+    const manifest = createRequire(import.meta.url).resolve("@tesseract.js-data/jpn/package.json");
+    expect(placed).toEqual(readFileSync(join(dirname(manifest), "4.0.0_best_int", "jpn.traineddata.gz")));
   });
 
   it("rejects when a language has no data package, and the connector names it", async () => {

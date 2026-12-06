@@ -244,6 +244,16 @@ class TesseractOcrAdapter:
         language pack); a unit past a bound, too slow or undecodable becomes
         a diagnostic."""
         pytesseract = self._pytesseract()
+        # tesseract skips a language it has no data for, with a warning, and
+        # still exits 0: jpn+eng with only eng installed would read Japanese
+        # as English without a word. So the languages are checked first.
+        installed = set(pytesseract.get_languages(config=""))
+        missing = [code for code in self._languages.split("+") if code not in installed]
+        if missing:
+            raise RuntimeError(
+                f"tesseract has no data for {', '.join(missing)} — install its language pack "
+                "(tesseract-ocr-<lang> on Debian and Ubuntu)"
+            )
         diagnostics: list[Diagnostic] = []
 
         def diagnose(code: DiagnosticCode, message: str) -> None:
@@ -337,11 +347,11 @@ class TesseractOcrAdapter:
         for number in wanted:
             try:
                 page = document[number - 1]
+                stack.callback(page.close)
+                width, height = page.get_size()
             except pypdfium2.PdfiumError as error:
                 diagnose("partial_extraction", f"OCR could not open page {number}: {error}")
                 continue
-            stack.callback(page.close)
-            width, height = page.get_size()
             pixels = math.ceil(width * scale) * math.ceil(height * scale)
 
             def produce(page: Any = page) -> Image:

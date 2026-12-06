@@ -52,6 +52,13 @@ def _page(number: int) -> Locator:
     return Locator(kind="page", value=str(number))
 
 
+@pytest.fixture(autouse=True)
+def languages_installed(monkeypatch: pytest.MonkeyPatch) -> None:
+    """jpn and eng installed, whatever this machine has; a test that needs
+    otherwise patches it again."""
+    monkeypatch.setattr(pytesseract, "get_languages", lambda config="": ["eng", "jpn", "osd"])
+
+
 @pytest.fixture
 def engine(monkeypatch: pytest.MonkeyPatch) -> list[Any]:
     """Replaces the engine call with one that records the image it is given
@@ -120,9 +127,9 @@ def test_the_timeout_must_fit_both_sdks(page_timeout: float) -> None:
 
 @pytest.fixture
 def installed(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Tesseract 5.5.5 with jpn and eng, whatever this machine has."""
+    """Tesseract 5.5.5, whatever this machine has (with jpn and eng, as
+    every test here has)."""
     monkeypatch.setattr(pytesseract, "get_tesseract_version", lambda: "5.5.5")
-    monkeypatch.setattr(pytesseract, "get_languages", lambda config="": ["eng", "jpn", "osd"])
 
 
 @pytest.mark.usefixtures("installed")
@@ -428,6 +435,22 @@ def test_an_engine_that_cannot_start_fails_the_call(
     monkeypatch.setattr(pytesseract, "image_to_string", image_to_string)
     with pytest.raises(pytesseract.TesseractError):
         TesseractOcrAdapter().recognize(_request(_PNG, "image/png"))
+
+
+def test_a_language_without_data_fails_the_call_before_any_work(
+    engine: list[Any], tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # tesseract itself would skip jpn with a warning and exit 0.
+    monkeypatch.setattr(pytesseract, "get_languages", lambda config="": ["eng", "osd"])
+    adapter = TesseractOcrAdapter()
+    with pytest.raises(RuntimeError, match="tesseract has no data for jpn — install"):
+        adapter.recognize(_request(_PNG, "image/png"))
+    assert engine == []
+    image = tmp_path / "invoice.png"
+    image.write_bytes(_PNG)
+    document = ImageConnector(ocr_adapter=adapter).read(str(image))
+    assert [d.code for d in document.diagnostics] == ["ocr_required"]
+    assert "tesseract has no data for jpn" in document.diagnostics[0].message
 
 
 @pytest.mark.parametrize(

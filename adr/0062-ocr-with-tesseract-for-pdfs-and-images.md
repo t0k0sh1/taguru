@@ -143,7 +143,14 @@ text came from. OCR text is never rebuilt into tables.**
     adapter that raises. A unit the engine cannot use (an image it cannot
     decode, a page that will not load, a page the engine fails on, a page
     past a bound or out of time, a locator the document has no unit for)
-    is a diagnostic instead, and the other units are still read. Content that is neither PDF, PNG nor JPEG is
+    is a diagnostic instead, and the other units are still read. Both
+    adapters check the language data before any work, because neither
+    engine reports a problem with it on its own: the `tesseract` program
+    skips a language it has no data for and still succeeds, and
+    tesseract.js 7, when its engine fails to initialize, throws inside its
+    own message listener and ends the process. Python asks `tesseract`
+    which languages it has; TypeScript checks that each data file's header
+    is that of language data. Content that is neither PDF, PNG nor JPEG is
     `unsupported_format`; content that does not open is `corrupt`.
 11. **Parity.** Both SDKs share this ADR, the request and locator shapes,
     the CJK-space rule and the bounds, and the handling around the engine

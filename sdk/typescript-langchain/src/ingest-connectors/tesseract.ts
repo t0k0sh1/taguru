@@ -36,10 +36,12 @@
  * data, so the two can recognize the same image differently (§2.11).
  */
 
+import { readFileSync } from "node:fs";
 import { mkdtemp, rm, symlink, copyFile } from "node:fs/promises";
 import { createRequire } from "node:module";
 import { tmpdir } from "node:os";
 import { dirname, join, sep } from "node:path";
+import { gunzipSync } from "node:zlib";
 
 import type { Locator } from "taguru";
 import type * as PdfjsLib from "pdfjs-dist/legacy/build/pdf.mjs";
@@ -69,6 +71,8 @@ const MAX_LISTED_PAGES = 10;
 const LANGUAGE_DATA = "4.0.0_best_int";
 // tesseract.js's `OEM.LSTM_ONLY`, the engine the `best_int` data is for.
 const LSTM_ONLY = 1;
+// More components than any .traineddata format has (Tesseract 5 defines 24).
+const MAX_COMPONENTS = 64;
 
 const LANGUAGES = /^[A-Za-z0-9_]+(?:\+[A-Za-z0-9_]+)*$/;
 const PAGE_NUMBER = /^[0-9]{1,9}$/;
@@ -279,18 +283,69 @@ function languageFile(code: string): string {
  * `eng` without an error. A `.traineddata` file starts with its component
  * count and their offsets; the config is component 0.
  */
-export function sublanguages(traineddata: Uint8Array): string[] {
+export function sublanguages(traineddata: Uint8Array): string[] | null {
+  // `null` when the bytes are not language data at all: a header whose
+  // count or offsets do not fit the file. Checked here, before tesseract.js
+  // sees the file, because tesseract.js 7 answers a failed initialization
+  // with both a rejection and a resolution, and the second throws inside
+  // its own message listener, where nothing can catch it: the process ends.
   const view = new DataView(traineddata.buffer, traineddata.byteOffset, traineddata.byteLength);
-  if (traineddata.length < 12) return [];
+  if (traineddata.length < 12) return null;
   const count = view.getInt32(0, true);
-  if (count < 1 || 4 + count * 8 > traineddata.length) return [];
+  if (count < 1 || count > MAX_COMPONENTS || 4 + count * 8 > traineddata.length) return null;
+  const headerEnd = 4 + count * 8;
   const offsets = Array.from({ length: count }, (_, index) => Number(view.getBigInt64(4 + index * 8, true)));
-  const start = offsets[0] ?? -1;
-  if (start < 0 || start >= traineddata.length) return [];
+  if (!offsets.every((offset) => offset === -1 || (offset >= headerEnd && offset < traineddata.length))) return null;
+  if (!offsets.some((offset) => offset >= 0)) return null;
+  const start = offsets[0]!;
+  if (start < 0) return [];
   const end = offsets.slice(1).find((offset) => offset > start) ?? traineddata.length;
-  const config = new TextDecoder().decode(traineddata.subarray(start, Math.min(end, traineddata.length)));
+  const config = new TextDecoder().decode(traineddata.subarray(start, end));
   const line = /^[ \t]*tessedit_load_sublangs[ \t]+(\S+)/m.exec(config);
   return line?.[1]?.split("+").filter((code) => LANGUAGES.test(code)) ?? [];
+}
+
+/**
+ * The data file of `code`'s installed package and the languages its config
+ * loads with it, read once per file. Throws when the package is missing or
+ * its file is not readable language data.
+ */
+function languageData(code: string): { file: string; sublanguages: readonly string[] } {
+  const file = languageFile(code);
+  let extras = sublanguagesByFile.get(file);
+  if (extras === undefined) {
+    let parsed: string[] | null;
+    try {
+      parsed = sublanguages(gunzipSync(readFileSync(file)));
+    } catch (error) {
+      throw new Error(`TesseractOcrAdapter cannot read ${file} — reinstall @tesseract.js-data/${code}`, {
+        cause: error,
+      });
+    }
+    if (parsed === null) {
+      throw new Error(`${file} is not Tesseract language data — reinstall @tesseract.js-data/${code}`);
+    }
+    extras = parsed;
+    sublanguagesByFile.set(file, extras);
+  }
+  return { file, sublanguages: extras };
+}
+
+/** Each language in `languages`, then each one their data loads with them,
+ * with its data file. Throws as `languageData` does. */
+function languageFiles(languages: string): Map<string, string> {
+  const codes = languages.split("+");
+  const files = new Map<string, string>();
+  for (let index = 0; index < codes.length; index += 1) {
+    const code = codes[index]!;
+    if (files.has(code)) continue;
+    const { file, sublanguages: extras } = languageData(code);
+    files.set(code, file);
+    for (const extra of extras) {
+      if (!codes.includes(extra)) codes.push(extra);
+    }
+  }
+  return files;
 }
 
 /**
@@ -301,24 +356,7 @@ export function sublanguages(traineddata: Uint8Array): string[] {
  * others.
  */
 async function languageFolder(languages: string): Promise<{ folder: string; workerLanguages: string }> {
-  const { gunzipSync } = await import("node:zlib");
-  const { readFile } = await import("node:fs/promises");
-  const codes = languages.split("+");
-  const files = new Map<string, string>();
-  for (let index = 0; index < codes.length; index += 1) {
-    const code = codes[index]!;
-    if (files.has(code)) continue;
-    const file = languageFile(code);
-    files.set(code, file);
-    let extras = sublanguagesByFile.get(file);
-    if (extras === undefined) {
-      extras = sublanguages(gunzipSync(await readFile(file)));
-      sublanguagesByFile.set(file, extras);
-    }
-    for (const extra of extras) {
-      if (!codes.includes(extra)) codes.push(extra);
-    }
-  }
+  const files = languageFiles(languages);
   const folder = await mkdtemp(join(tmpdir(), "taguru-tessdata-"));
   try {
     for (const [code, file] of files) {
@@ -379,10 +417,32 @@ export class TesseractOcrAdapter implements OcrAdapter {
       return found ?? "unavailable";
     };
     const engine = `tesseract.js ${versionOf("tesseract.js")} (core ${versionOf("tesseract.js-core", "tesseract.js")})`;
-    const data = this.languages
-      .split("+")
-      .map((code) => `${code} ${versionOf(`@tesseract.js-data/${code}`)}`)
-      .join(", ");
+    // Each language asked for, then each one their data loads with them
+    // (jpn's names jpn_vert), so that installing one of those changes the
+    // version too.
+    const codes = this.languages.split("+");
+    const entries: string[] = [];
+    for (let index = 0; index < codes.length; index += 1) {
+      const code = codes[index]!;
+      const found = versionOf(`@tesseract.js-data/${code}`);
+      if (found === "unavailable") {
+        entries.push(`${code} unavailable`);
+        continue;
+      }
+      let extras: readonly string[];
+      try {
+        extras = languageData(code).sublanguages;
+      } catch {
+        entries.push(`${code} ${found} unreadable`);
+        missing.push(`@tesseract.js-data/${code}`);
+        continue;
+      }
+      entries.push(`${code} ${found}`);
+      for (const extra of extras) {
+        if (!codes.includes(extra)) codes.push(extra);
+      }
+    }
+    const data = entries.join(", ");
     for (const name of ["pdfjs-dist", "@napi-rs/canvas"]) {
       if (packageVersion(name) === null) missing.push(name);
     }
