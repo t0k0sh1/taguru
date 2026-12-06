@@ -268,6 +268,29 @@ if document.diagnostics:
 outcome = ingest_connector_document(ingester, document)
 ```
 
+`XlsxConnector` (issue #1115, ADR 0061) reads `.xlsx` and `.xlsm` workbooks
+with the standard library alone (no extra to install), straight from their
+XML, so it and the TypeScript twin produce the same text. Each visible
+worksheet is cut into blocks at blank rows; each block becomes one
+paragraph of `| a | b |` rows carrying a `{"kind": "sheet", "value":
+"売上!A1:F30"}` locator, and a sheet's first paragraph starts a `section`
+named after it. Values are copied as the file stores them, except that a
+date- or time-formatted number is written in ISO form (`2025-01-01`,
+`09:30:00`, `2025-01-01 09:30:00`); no other number format is applied.
+Each chart, on a worksheet or a chartsheet, becomes one paragraph in the
+PPTX chart format above, its `sheet` locator naming the cells it is drawn
+over (`売上!C1:I16`); `extract_charts` and `max_chart_rows` work as they do
+for a deck. Hidden sheets, rows and columns, formulas with no cached
+result, and charts that cannot be read are named in `partial_extraction`.
+`.xls` and `.csv` are `unsupported_format`:
+
+```python
+from taguru_langchain.ingest_connectors import XlsxConnector
+
+document = XlsxConnector().read("docs/sales.xlsx")
+outcome = ingest_connector_document(ingester, document)
+```
+
 No OCR engine ships in this package, or in any connector (ADR 0007 §10).
 `OcrAdapter` (issue #352) is the external boundary a connector calls out to
 when one is configured — given the raw document bytes and the locators
@@ -367,7 +390,7 @@ store, prefix = open_object_store('s3://reports/', endpoint_url='http://localhos
 
 `sync_object_storage` and `sync_references` (issue #353's cross-connector
 driver for every local-file/`http(s)://` reference — `.md`/`.txt`/PDF/
-HTML/DOCX/PPTX, the non-S3 twin of `sync_object_storage` above) both
+HTML/DOCX/PPTX/XLSX, the non-S3 twin of `sync_object_storage` above) both
 return the same `RunReport`: `discovered`/`unchanged`/`parsed`/
 `extracted`/`imported`/`skipped`/`failed` counts (each source tallied
 once, under its LAST phase only — never separately under every phase it

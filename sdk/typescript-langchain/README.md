@@ -260,6 +260,19 @@ never pays for a PDF parser:
   (default 1000) caps one chart's rows. A chart that cannot be read,
   holds no data, is cut, or is left out to keep the deck under the
   passage cap is named in `partial_extraction`.
+- `XlsxConnector` (issue #1115, ADR 0061; same two packages as
+  `DocxConnector`) — `.xlsx`/`.xlsm` read straight from their XML, the
+  same text as the Python twin. Each visible worksheet is cut into blocks
+  at blank rows; a block becomes one paragraph of `| a | b |` rows
+  carrying a `{"kind": "sheet", "value": "売上!A1:F30"}` locator, and a
+  sheet's first paragraph starts a `section` named after it. Values are
+  copied as stored, except that a date- or time-formatted number is
+  written in ISO form. Each chart (worksheet or chartsheet) becomes one
+  paragraph in the PPTX chart format, its locator naming the cells it is
+  drawn over; `extractCharts` and `maxChartRows` work as for a deck.
+  Hidden sheets, rows and columns, uncached formulas and unreadable
+  charts are named in `partial_extraction`; `.xls`/`.csv` are
+  `unsupported_format`.
 
 No OCR engine ships in this package or any connector (ADR 0007 §10):
 `OcrAdapter` is the external boundary `PdfConnector` calls out to when one

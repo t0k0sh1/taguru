@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import dataclasses
+import io
 import json
+import zipfile
 from pathlib import Path
 
 import pytest
@@ -372,6 +374,69 @@ def test_docx_connector_document_round_trips_table_locators_to_citations(
         assert table_citation.locator == Locator(kind="table", value="1")
     finally:
         leftover = try_context_id_of(client, "pottery-studio")
+
+        if leftover is not None:
+            client.contexts.delete(leftover)
+
+
+def test_xlsx_connector_document_round_trips_sheet_locators_to_citations(
+    client: Taguru, tmp_path: Path
+) -> None:
+    """The XLSX connector against the real server (issue #1115, ADR 0061):
+    a block's range, a chart's anchored range and a chartsheet's sheet-only
+    `sheet` locator, and each sheet's section, survive storage and the
+    `/citations` round trip unchanged. The workbook is the shared fixture's
+    chart case, so the text is the one both SDKs pin."""
+    from taguru_langchain.ingest_connectors import XlsxConnector
+
+    cases = json.loads(
+        (Path(__file__).resolve().parents[4] / "tests/fixtures/xlsx/cases.json").read_text(
+            encoding="utf-8"
+        )
+    )
+    parts = next(
+        case["parts"]
+        for case in cases
+        if case["name"] == "charts_on_a_worksheet_and_a_chartsheet_are_read"
+    )
+    buffer = io.BytesIO()
+    with zipfile.ZipFile(buffer, "w", zipfile.ZIP_DEFLATED) as archive:
+        for name, xml in parts.items():
+            archive.writestr(name, xml.encode("utf-8"))
+    path = tmp_path / "sales.xlsx"
+    path.write_bytes(buffer.getvalue())
+
+    document = XlsxConnector().read(str(path))
+    assert document.diagnostics == ()
+    assert [(e.paragraph, e.locator.value) for e in document.locators] == [
+        (0, "S!A1"),
+        (1, "S!C1:I16"),
+        (2, "'C'"),
+    ]
+
+    llm = FakeListChatModel(
+        responses=[json.dumps({"associations": [], "aliases": [], "questions": []})]
+    )
+    ingester = TaguruIngester(
+        context="sales-workbook",
+        llm=llm,
+        client=client,
+        create_context=True,
+        context_description="XLSX connector round trip (issue #1115)",
+    )
+    try:
+        outcome = ingest_connector_document(ingester, document)
+        assert outcome.ok
+        assert outcome.sections_stored == len(document.sections)
+        assert outcome.locators_stored == len(document.locators)
+
+        ctx = client.context(context_id_of(client, "sales-workbook"))
+        for paragraph, section, value in ((0, "S", "S!A1"), (1, "S", "S!C1:I16"), (2, "C", "'C'")):
+            citation = ctx.cite_passage(document.source, paragraph)
+            assert citation.section == section
+            assert citation.locator == Locator(kind="sheet", value=value)
+    finally:
+        leftover = try_context_id_of(client, "sales-workbook")
 
         if leftover is not None:
             client.contexts.delete(leftover)

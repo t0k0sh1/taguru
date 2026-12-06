@@ -296,7 +296,7 @@ The server never holds model credentials; `TAGURU_EXTRACT_*` lives in
 the offline producer's environment only, and local or bridged models
 (Ollama, LiteLLM in front of Bedrock) work the same way.
 
-`taguru extract` reads `.md`/`.txt` only. For PDF, HTML, DOCX, PPTX, or
+`taguru extract` reads `.md`/`.txt` only. For PDF, HTML, DOCX, PPTX, XLSX, or
 objects in cloud storage (S3-compatible, GCS, Azure Blob), the Python SDK's
 `taguru_langchain.ingest_connectors` module is the producer instead —
 same normalized document shape, same source-file contract, and its own

@@ -1,6 +1,6 @@
 # 0061. An XLSX sheet becomes table paragraphs, one per block
 
-- **Status**: Proposed
+- **Status**: Accepted
 - **Date**: 2026-12-06
 - **Issue**: #1115
 - **Related**: ADR 0007 (ingest connectors; §7's one locator per
