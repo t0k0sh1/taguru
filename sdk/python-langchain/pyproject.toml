@@ -75,6 +75,16 @@ azure = [
     "azure-storage-blob>=12.19",
     "azure-identity>=1.17",
 ]
+# ADR 0062, for TesseractOcrAdapter (issue #1116): pytesseract drives the
+# `tesseract` program the operating system installs (with its language
+# data), pypdfium2 renders scanned PDF pages, Pillow decodes images. The
+# adapter imports each only when a request needs it, so a missing one fails
+# that OCR call rather than the import or the read.
+ocr = [
+    "pytesseract>=0.3.13",
+    "pypdfium2>=4.30",
+    "Pillow>=11",
+]
 dev = [
     "pytest>=8",
     "pytest-asyncio>=0.24",
@@ -109,6 +119,12 @@ dev = [
     "google-cloud-storage>=2.14",
     "azure-storage-blob>=12.19",
     "azure-identity>=1.17",
+    # TesseractOcrAdapter's own tests (tests/unit/test_tesseract_adapter.py)
+    # drive the real engine on committed images; they skip when the
+    # `tesseract` program or its Japanese data is not installed.
+    "pytesseract>=0.3.13",
+    "pypdfium2>=4.30",
+    "Pillow>=11",
 ]
 
 [tool.hatch.build.targets.wheel]
@@ -144,4 +160,10 @@ files = ["src"]
 # covers boto3 — its objects type as Any inside objectstore_gcs.py only.
 [[tool.mypy.overrides]]
 module = ["google.cloud", "google.cloud.storage"]
+ignore_missing_imports = true
+
+# Neither pytesseract nor pypdfium2 ships a py.typed marker; tesseract.py
+# types what it takes from them as Any.
+[[tool.mypy.overrides]]
+module = ["pytesseract", "pypdfium2"]
 ignore_missing_imports = true

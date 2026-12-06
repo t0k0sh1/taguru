@@ -40,7 +40,12 @@
     "fast-xml-parser": ">=4.5.0 <6.0.0",
     "@aws-sdk/client-s3": "^3.0.0",
     "@google-cloud/storage": "^7.0.0",
-    "@azure/storage-blob": "^12.0.0"
+    "@azure/storage-blob": "^12.0.0",
+    "tesseract.js": "^7.0.0",
+    "@tesseract.js-data/jpn": "^1.0.0",
+    "@tesseract.js-data/jpn_vert": "^1.0.0",
+    "@tesseract.js-data/eng": "^1.0.0",
+    "@napi-rs/canvas": "^1.1.0"
   },
   "peerDependenciesMeta": {
     "pdfjs-dist": { "optional": true },
@@ -48,7 +53,12 @@
     "fast-xml-parser": { "optional": true },
     "@aws-sdk/client-s3": { "optional": true },
     "@google-cloud/storage": { "optional": true },
-    "@azure/storage-blob": { "optional": true }
+    "@azure/storage-blob": { "optional": true },
+    "tesseract.js": { "optional": true },
+    "@tesseract.js-data/jpn": { "optional": true },
+    "@tesseract.js-data/jpn_vert": { "optional": true },
+    "@tesseract.js-data/eng": { "optional": true },
+    "@napi-rs/canvas": { "optional": true }
   },
   "devDependencies": {
     "taguru": "^0.11.2",
@@ -56,6 +66,11 @@
     "pdfjs-dist": "^6.4.299",
     "fflate": "^0.8.2",
     "fast-xml-parser": "^5.12.1",
+    "tesseract.js": "^7.0.0",
+    "@tesseract.js-data/jpn": "^1.0.0",
+    "@tesseract.js-data/jpn_vert": "^1.0.0",
+    "@tesseract.js-data/eng": "^1.0.0",
+    "@napi-rs/canvas": "^1.2.1",
     "@types/node": "^26.6.11",
     "ajv": "^8.20.0",
     "oxlint": "^1.96.0",

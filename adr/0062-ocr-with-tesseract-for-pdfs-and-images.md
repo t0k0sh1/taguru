@@ -32,8 +32,8 @@ files through the same adapter. A paragraph recovered by OCR carries its
 own locator kind (`ocr_page`, `ocr_image`), so a citation shows where its
 text came from. OCR text is never rebuilt into tables.**
 
-1. **The engine.** `TesseractOcrAdapter` in both SDKs (Apache-2.0
-   throughout, offline):
+1. **The engine.** `TesseractOcrAdapter` in both SDKs (offline, and
+   every piece under a permissive license: Apache-2.0, MIT, BSD or HPND):
    - Python: `pytesseract` calling the `tesseract` program installed on the
      machine, with its language data; `pypdfium2` renders PDF pages and
      `Pillow` decodes images. All three are in a new `ocr` extra
@@ -44,8 +44,15 @@ text came from. OCR text is never rebuilt into tables.**
      `4.0.0_best_int` data) and never downloaded: tesseract.js fetches
      from a CDN unless `langPath` names a local folder, so the adapter
      always gives it one (a temporary folder linking each package's file)
-     and turns its data cache off (`cacheMethod: "none"`). PDF pages are
-     rendered by `pdfjs-dist` on `@napi-rs/canvas`. All of these are
+     and turns its data cache off (`cacheMethod: "none"`). A language's
+     data can name others to load with it (`jpn`'s names `jpn_vert`);
+     tesseract.js writes only the files it is asked for, and the engine,
+     missing one, silently stops loading the rest (`jpn+eng` read without
+     `eng`). The adapter reads each file's config and asks for those
+     languages too, so `jpn` needs `@tesseract.js-data/jpn_vert`. PDF pages
+     are rendered by `pdfjs-dist` on `@napi-rs/canvas`, given pdfjs-dist's
+     own WebAssembly decoders, fonts and CMaps: without the decoders a
+     black-and-white scan (CCITT, JBIG2) renders blank. All of these are
      optional peers, as `fflate` is for DOCX.
    - The default languages are `jpn+eng`, configurable. PDF pages render at
      300 DPI by default.
@@ -53,19 +60,26 @@ text came from. OCR text is never rebuilt into tables.**
    `PdfConnector(ocr_adapter=TesseractOcrAdapter())`. Having the extra
    installed changes nothing, so a document's text and fingerprint never
    depend on what a machine happens to have. The adapter's `name` and
-   `version` (Tesseract's version and the languages) enter the connector's
-   options digest, as ADR 0007 §10.1 already says.
+   `version` enter the connector's options digest, as ADR 0007 §10.1
+   already says. `version` names the engine's version (the `tesseract`
+   program's in Python, `tesseract.js`'s and its data's in TypeScript), the
+   languages, the DPI and the bounds of §2.9, since each changes what is
+   recovered. It never raises: when the engine is missing it says
+   `unavailable`, and the call reports why.
 3. **The interface does not change.** `OcrAdapter`, `OcrRequest` and
    `OcrResult` (§10.1) stay as they are. The adapter receives the raw bytes
    and their content type and renders or decodes them itself, which §10
    already allowed ("the raw document bytes (or a rendered page image)").
 4. **The text.** Tesseract's lines are kept, its blank lines separate
-   paragraphs, and a space between two CJK characters (Han, kana, CJK
-   punctuation, full-width forms) is removed by one rule both SDKs share.
-   tesseract.js with its Japanese data puts one between nearly every word
-   (`請求 書 の 合計`) where the operating system's Tesseract 5.5 put none
-   on the same image; the rule makes either read as written. Nothing else
-   is rewritten.
+   paragraphs, and a run of spaces between two CJK characters (Han, kana,
+   CJK punctuation, half-width and full-width forms) is removed by one rule
+   both SDKs share. tesseract.js with its Japanese data puts one between
+   nearly every word (`請求 書 の 合計`) where the operating system's
+   Tesseract 5.5 put none on the same image; the rule makes either read as
+   written. Besides that, line breaks become `\n`, form feeds and the
+   spaces at a line's end are dropped, and so are line breaks at either
+   end. Nothing else is rewritten. The shared fixture
+   `tests/fixtures/ocr/normalize.json` pins the rule.
 5. **Formats.**
    1. PDF: unchanged in scope. The pages `PdfConnector` already finds
       unusable (`min_chars_per_page`) are the ones offered, and a page's
@@ -119,7 +133,11 @@ text came from. OCR text is never rebuilt into tables.**
     missing language pack or a missing optional package fails the
     adapter's call, not the read: the connector names the adapter failure
     in its `ocr_required` message, as ADR 0007 §10.1 already does for an
-    adapter that raises.
+    adapter that raises. A unit the engine cannot use (an image it cannot
+    decode, a page past a bound or out of time, a locator the document has
+    no unit for) is a diagnostic instead, and the other units are still
+    read. Content that is neither PDF, PNG nor JPEG is
+    `unsupported_format`; content that does not open is `corrupt`.
 11. **Parity.** Both SDKs share this ADR, the request and locator shapes,
     the CJK-space rule and the bounds, and the handling around the engine
     is tested on shared cases with a fake adapter. The recognized text

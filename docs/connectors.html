@@ -538,7 +538,7 @@ cached = checkpoint.load(source, fresh_fingerprint)  <span class="c"># None on a
   <section id="ocr">
     <h2>OCR is a boundary, not an engine</h2>
     <p>
-      No OCR engine ships in this package or in any connector (ADR 0007 §10). <code>OcrAdapter</code>
+      No connector runs an OCR engine itself (ADR 0007 §10). <code>OcrAdapter</code>
       is the external boundary a connector calls out to when one is configured — given the raw
       document bytes and the locators naming which pages/slides are unusable, an adapter returns
       whatever text it could recover, each text tagged with the locator it was asked about.
@@ -549,7 +549,8 @@ cached = checkpoint.load(source, fresh_fingerprint)  <span class="c"># None on a
       files only through an adapter, citing their text by <code>ocr_image</code>; it is not in
       the default connector list (<a
       href="https://github.com/t0k0sh1/taguru/blob/main/adr/0062-ocr-with-tesseract-for-pdfs-and-images.md">ADR
-      0062</a>). An adapter's own failure (an exception,
+      0062</a>). <code>TesseractOcrAdapter</code> is the reference adapter, used only when passed.
+      An adapter's own failure (an exception,
       or simply recovering nothing) leaves that page exactly <code>ocr_required</code>, as if no
       adapter had been configured at all.
     </p>

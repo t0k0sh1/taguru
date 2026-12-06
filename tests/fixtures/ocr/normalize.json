@@ -1,0 +1,105 @@
+{
+  "description": "normalize_ocr_text / normalizeOcrText (ADR 0062 \u00a72.4): Tesseract's raw text in, the adapter's text out. Both SDKs run every case.",
+  "cases": [
+    {
+      "name": "tesseract.js spaces between CJK words, kept beside digits",
+      "input": "\u8acb\u6c42 \u66f8 \u306e \u5408\u8a08 \u91d1\u984d \u306f 12.345 \u5186 \u3067 \u3059 \u3002\n\u652f\u6255 \u671f\u9650 \u306f 2025 \u5e74 1 \u6708 31 \u65e5 \u3067 \u3059 \u3002\n",
+      "expected": "\u8acb\u6c42\u66f8\u306e\u5408\u8a08\u91d1\u984d\u306f 12.345 \u5186\u3067\u3059\u3002\n\u652f\u6255\u671f\u9650\u306f 2025 \u5e74 1 \u6708 31 \u65e5\u3067\u3059\u3002"
+    },
+    {
+      "name": "a run of spaces between CJK characters",
+      "input": "\u8acb\u6c42   \u66f8",
+      "expected": "\u8acb\u6c42\u66f8"
+    },
+    {
+      "name": "Latin text is left alone",
+      "input": "Invoice total: 12,345 JPY",
+      "expected": "Invoice total: 12,345 JPY"
+    },
+    {
+      "name": "a space between CJK and Latin stays",
+      "input": "\u5408\u8a08 JPY \u3068 USD",
+      "expected": "\u5408\u8a08 JPY \u3068 USD"
+    },
+    {
+      "name": "a tab between CJK characters stays",
+      "input": "\u8acb\u6c42\t\u66f8",
+      "expected": "\u8acb\u6c42\t\u66f8"
+    },
+    {
+      "name": "a line break between CJK characters stays",
+      "input": "\u8acb\u6c42\n\u66f8",
+      "expected": "\u8acb\u6c42\n\u66f8"
+    },
+    {
+      "name": "an ideographic space is CJK punctuation; spaces beside it go",
+      "input": "\u8acb \u3000 \u66f8",
+      "expected": "\u8acb\u3000\u66f8"
+    },
+    {
+      "name": "full-width forms",
+      "input": "\uff21\uff22 \uff23\uff24 \uff11\uff12 \uff13",
+      "expected": "\uff21\uff22\uff23\uff24\uff11\uff12\uff13"
+    },
+    {
+      "name": "half-width katakana",
+      "input": "\uff76\uff80 \uff76\uff85",
+      "expected": "\uff76\uff80\uff76\uff85"
+    },
+    {
+      "name": "a Han character outside the basic plane",
+      "input": "\ud842\udfb7 \u91ce \u5bb6",
+      "expected": "\ud842\udfb7\u91ce\u5bb6"
+    },
+    {
+      "name": "kana before CJK punctuation",
+      "input": "\u3067\u3059 \u3002 \u307e\u3059 \u3001",
+      "expected": "\u3067\u3059\u3002\u307e\u3059\u3001"
+    },
+    {
+      "name": "CRLF and CR become LF",
+      "input": "a\r\nb\rc",
+      "expected": "a\nb\nc"
+    },
+    {
+      "name": "a form feed is dropped",
+      "input": "text\n\f",
+      "expected": "text"
+    },
+    {
+      "name": "spaces and tabs at a line's end are dropped",
+      "input": "\u8acb\u6c42 \t\n\u66f8  ",
+      "expected": "\u8acb\u6c42\n\u66f8"
+    },
+    {
+      "name": "a line separator is not a line break: the spaces before it stay",
+      "input": "\u8acb\u6c42 \u2028\u66f8 \t\n",
+      "expected": "\u8acb\u6c42 \u2028\u66f8"
+    },
+    {
+      "name": "spaces at a line's start stay",
+      "input": "  \u8acb\u6c42\n \u66f8",
+      "expected": "  \u8acb\u6c42\n \u66f8"
+    },
+    {
+      "name": "blank lines between paragraphs stay",
+      "input": "\u6bb5\u843d \u4e00\n\n\n\u6bb5\u843d \u4e8c",
+      "expected": "\u6bb5\u843d\u4e00\n\n\n\u6bb5\u843d\u4e8c"
+    },
+    {
+      "name": "line breaks at either end are dropped",
+      "input": "\n\nabc\n\n",
+      "expected": "abc"
+    },
+    {
+      "name": "only a form feed and blank lines",
+      "input": "\n\f\n",
+      "expected": ""
+    },
+    {
+      "name": "empty",
+      "input": "",
+      "expected": ""
+    }
+  ]
+}

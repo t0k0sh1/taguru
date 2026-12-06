@@ -276,7 +276,7 @@ never pays for a PDF parser:
   charts are named in `partial_extraction`; `.xls`/`.csv` are
   `unsupported_format`.
 
-No OCR engine ships in this package or any connector (ADR 0007 §10):
+No connector runs an OCR engine itself (ADR 0007 §10):
 `OcrAdapter` is the external boundary `PdfConnector` calls out to when one
 is configured (`ocrAdapter`), offered exactly the pages its own threshold
 found unusable; an adapter's failure leaves those pages `ocr_required`, as
@@ -284,6 +284,10 @@ if none had been configured. A recovered page is cited by
 `{"kind": "ocr_page", ...}` rather than `page` (ADR 0062).
 `ImageConnector` reads `.png`/`.jpg` files only through an adapter, citing
 their text by `ocr_image`; it is not in the default connector list.
+`TesseractOcrAdapter` (optional peers `tesseract.js`,
+`@tesseract.js-data/<lang>` — `jpn` also needs `jpn_vert` — and for PDFs `pdfjs-dist` with
+`@napi-rs/canvas`) is the reference adapter, used only when passed
+(ADR 0062).
 
 Object storage (issues #351/#414) mirrors `src/ship.rs`'s scheme set:
 `openObjectStore("s3://...")`/`"gs://..."`/`"az://..."`/`"file://..."`

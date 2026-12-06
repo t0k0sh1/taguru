@@ -77,6 +77,11 @@ export {
   OcrResult,
 } from "./ingest-connectors/ocr.js";
 export {
+  TesseractOcrAdapter,
+  type TesseractOcrAdapterOptions,
+  normalizeOcrText,
+} from "./ingest-connectors/tesseract.js";
+export {
   FetchedObject,
   FileObjectStore,
   type FingerprintTier,

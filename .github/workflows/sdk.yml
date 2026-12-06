@@ -76,15 +76,24 @@ jobs:
           name: taguru-server-binary
           path: bin
       - run: chmod +x bin/taguru
+      # TesseractOcrAdapter's real-engine tests (ADR 0062) need the
+      # `tesseract` program with its Japanese and English data.
+      # TAGURU_REQUIRE_TESSERACT below turns their skip into a failure, so a
+      # broken install cannot pass unnoticed.
+      - name: Install Tesseract
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends tesseract-ocr tesseract-ocr-jpn tesseract-ocr-eng
       # --locked fails if uv.lock no longer matches pyproject.toml. The
       # extras are the ones the tests exercise: sdk/python-langchain's own
       # [dev] extra carries pypdf (PdfConnector's tests, issue #348),
       # python-docx (#350), python-pptx (#352), boto3 plus its type stubs
-      # (#351), and pypdf again as the local_rag example's dependency.
+      # (#351), pytesseract, pypdfium2 and Pillow (#1116), and pypdf again
+      # as the local_rag example's dependency.
       - name: Install packages (locked)
         run: |
           uv sync --locked --project sdk/python --extra dev
-          uv sync --locked --project sdk/python-langchain --extra dev --extra pdf --extra docx --extra pptx --extra s3
+          uv sync --locked --project sdk/python-langchain --extra dev --extra pdf --extra docx --extra pptx --extra s3 --extra ocr
       # --skip-editable exempts only the local packages themselves; their
       # dependency trees are still audited. Runs before the OpenTelemetry
       # SDK is installed further down (see "Install OpenTelemetry SDK"),
@@ -141,6 +150,7 @@ jobs:
         run: '"$LC_PY" -m pytest sdk/python-langchain/tests -q'
         env:
           TAGURU_TEST_BIN: ${{ github.workspace }}/bin/taguru
+          TAGURU_REQUIRE_TESSERACT: "1"
       # The use-case examples double as end-to-end smoke tests: each spawns
       # the real binary and runs offline on canned fake chat models.
       - name: Run examples
@@ -175,12 +185,20 @@ jobs:
           name: taguru-server-binary
           path: bin
       - run: chmod +x bin/taguru
+      # TesseractOcrAdapter's real-engine tests (ADR 0062) need the
+      # `tesseract` program with its Japanese and English data.
+      # TAGURU_REQUIRE_TESSERACT below turns their skip into a failure, so a
+      # broken install cannot pass unnoticed.
+      - name: Install Tesseract
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends tesseract-ocr tesseract-ocr-jpn tesseract-ocr-eng
       # setuptools rides along: the runner's tool-cache copy lags behind
       # known advisories, and the audit below rightly refuses to look away.
       - name: Install packages (fresh resolve)
         run: |
           python -m pip install --upgrade pip setuptools
-          pip install -e "sdk/python[dev]" -e "sdk/python-langchain[dev,pdf,docx,pptx,s3]"
+          pip install -e "sdk/python[dev]" -e "sdk/python-langchain[dev,pdf,docx,pptx,s3,ocr]"
       - name: Audit dependencies (fresh resolve)
         run: pip-audit --skip-editable
       - name: Test (core)
@@ -191,6 +209,7 @@ jobs:
         run: python -m pytest sdk/python-langchain/tests -q
         env:
           TAGURU_TEST_BIN: ${{ github.workspace }}/bin/taguru
+          TAGURU_REQUIRE_TESSERACT: "1"
 
   # Mutation testing for the core Python SDK, gated against the reviewed
   # `mutation-baseline.txt`: a survivor not on that allowlist fails the job.
