@@ -232,8 +232,11 @@ print(report.to_dict())  <span class="c"># one JSON object: counts, duration_ms,
         range's value sits in its top-left cell. Inside a cell a line break becomes a space and
         <code>|</code> becomes <code>\|</code>, so a cell never reads as more rows or columns.
         Each chart, on a worksheet or a chartsheet, becomes one paragraph in the PPTX chart
-        format above, after its sheet's blocks, with a <code>sheet</code> locator naming the
-        cells it is drawn over (<code>売上!C1:I16</code>); <code>extract_charts</code> and
+        format above, after its sheet's blocks. A chart anchored to cells carries a
+        <code>sheet</code> locator naming the cells it is drawn over (<code>売上!C1:I16</code>);
+        a chart on a chartsheet, or one placed absolutely or past the grid, names the sheet
+        alone (<code>売上</code>), as the <a href="#locators">locator table</a> shows;
+        <code>extract_charts</code> and
         <code>max_chart_rows</code> work as they do for a deck, and charts are left out, largest
         first, rather than pushing a workbook over the passage cap; only a workbook of nothing
         but charts, every one of them over the cap on its own, is

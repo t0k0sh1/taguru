@@ -269,7 +269,8 @@ never pays for a PDF parser:
   copied as stored, except that a date- or time-formatted number is
   written in ISO form. Each chart (worksheet or chartsheet) becomes one
   paragraph in the PPTX chart format, its locator naming the cells it is
-  drawn over; `extractCharts` and `maxChartRows` work as for a deck.
+  drawn over, or the sheet alone for a chart on a chartsheet or one with
+  no cell anchor; `extractCharts` and `maxChartRows` work as for a deck.
   Hidden sheets, hidden rows and columns that hold values, uncached
   formulas and unreadable
   charts are named in `partial_extraction`; `.xls`/`.csv` are
