@@ -280,7 +280,7 @@ date- or time-formatted number is written in ISO form (`2025-01-01`,
 Each chart, on a worksheet or a chartsheet, becomes one paragraph in the
 PPTX chart format above, its `sheet` locator naming the cells it is drawn
 over (`売上!C1:I16`); `extract_charts` and `max_chart_rows` work as they do
-for a deck. Hidden sheets, rows and columns, formulas with no cached
+for a deck. Hidden sheets, hidden rows and columns that hold values, formulas with no cached
 result, and charts that cannot be read are named in `partial_extraction`.
 `.xls` and `.csv` are `unsupported_format`:
 

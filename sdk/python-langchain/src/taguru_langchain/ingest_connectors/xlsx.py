@@ -12,9 +12,12 @@ Each worksheet is cut into blocks at blank rows; each block becomes one
 table paragraph (``| a | b |`` rows) carrying a ``sheet`` locator naming its
 range (``売上!A1:F30``), and a sheet's first block starts a section named
 after the sheet. Values are copied verbatim from the file, except that a
-date-formatted number becomes an ISO date. Hidden sheets, rows and columns
-are not read and are named in ``partial_extraction``, as are formulas with
-no cached result and sheets holding charts (read in a later step).
+date-formatted number becomes an ISO date. Each chart, on a worksheet or a
+chartsheet, becomes one paragraph in ADR 0059's format (read by
+``_chart.py``), its ``sheet`` locator naming the cells it is drawn over.
+Hidden sheets, and hidden rows and columns that hold values, are not read
+and are named in ``partial_extraction``, as are formulas with no cached
+result and charts or drawings that cannot be read.
 """
 
 from __future__ import annotations

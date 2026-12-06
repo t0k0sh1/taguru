@@ -212,7 +212,9 @@ print(report.to_dict())  <span class="c"># one JSON object: counts, duration_ms,
         diagnostic. Only <code>.pptx</code> is read;
         <code>.ppt</code> and <code>.pptm</code> are both <code>unsupported_format</code>.</li>
       <li><b><code>XlsxConnector</code>.</b> Reads <code>.xlsx</code> and <code>.xlsm</code> (the
-        macros are not read) straight from their XML, with no parser dependency, so the Python
+        macros are not read) straight from their XML, with no spreadsheet library (the Python
+        connector needs nothing beyond the standard library; the TypeScript one, the same
+        <code>fflate</code> and <code>fast-xml-parser</code> peers as DOCX and PPTX), so the Python
         and TypeScript connectors produce the same text for the same workbook (<a
         href="https://github.com/t0k0sh1/taguru/blob/main/adr/0061-an-xlsx-sheet-becomes-table-paragraphs.md">ADR
         0061</a>). Each visible worksheet, in workbook order, is cut into blocks at blank rows;
@@ -233,7 +235,9 @@ print(report.to_dict())  <span class="c"># one JSON object: counts, duration_ms,
         format above, after its sheet's blocks, with a <code>sheet</code> locator naming the
         cells it is drawn over (<code>売上!C1:I16</code>); <code>extract_charts</code> and
         <code>max_chart_rows</code> work as they do for a deck, and charts are left out, largest
-        first, rather than pushing a workbook over the passage cap. Hidden sheets, hidden rows
+        first, rather than pushing a workbook over the passage cap; only a workbook of nothing
+        but charts, every one of them over the cap on its own, is
+        <code>content_too_large</code>. Hidden sheets, hidden rows
         and columns that hold values, formulas with no cached result, and each chart or drawing
         that cannot be read (including the newer chartEx kinds) are named in a single
         <code>partial_extraction</code> diagnostic. A password-protected workbook is
@@ -352,7 +356,7 @@ print(report.to_dict())  <span class="c"># one JSON object: counts, duration_ms,
           <tr><td><code>table</code></td><td><code>TextFileConnector</code> (<code>.md</code>)</td><td>1-based position among the file's Markdown tables, e.g. <code>"2"</code></td></tr>
           <tr><td><code>slide</code></td><td><code>PptxConnector</code></td><td>1-based slide number</td></tr>
           <tr><td><code>speaker_notes</code></td><td><code>PptxConnector</code></td><td>1-based slide number the notes belong to</td></tr>
-          <tr><td><code>sheet</code></td><td><code>XlsxConnector</code></td><td>a block's range with its sheet, <code>"売上!A1:F30"</code>; a chart's anchored cells, <code>"売上!C1:I16"</code>; the sheet alone, <code>"売上"</code>, for a chartsheet's or an absolutely placed chart</td></tr>
+          <tr><td><code>sheet</code></td><td><code>XlsxConnector</code></td><td>a block's range with its sheet, <code>"売上!A1:F30"</code>; a chart's anchored cells, <code>"売上!C1:I16"</code>, or its top-left cell for a one-cell anchor, <code>"売上!C1"</code>; the sheet alone, <code>"売上"</code>, for a chart on a chartsheet, an absolutely placed chart, or one anchored past the grid</td></tr>
         </tbody>
       </table>
     </div>
@@ -362,8 +366,10 @@ print(report.to_dict())  <span class="c"># one JSON object: counts, duration_ms,
       has no page-like structure of its own to spend a locator budget on instead; a PPTX slide
       already has a number, so its budget goes to distinguishing slide body from speaker notes
       rather than to tables. A workbook is the other way round from a DOCX: almost every
-      paragraph is a table, so every paragraph carries a <code>sheet</code> locator, and its
-      value is a cell range a reader can go straight to.
+      paragraph is a table, so every paragraph carries a <code>sheet</code> locator (unless
+      the sheet's name makes it longer than the locator cap), and its value is usually a cell
+      range a reader can go straight to; a chart on a chartsheet or with no cell anchor names
+      the sheet alone.
     </p>
   </section>
 

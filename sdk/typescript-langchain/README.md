@@ -270,7 +270,8 @@ never pays for a PDF parser:
   written in ISO form. Each chart (worksheet or chartsheet) becomes one
   paragraph in the PPTX chart format, its locator naming the cells it is
   drawn over; `extractCharts` and `maxChartRows` work as for a deck.
-  Hidden sheets, rows and columns, uncached formulas and unreadable
+  Hidden sheets, hidden rows and columns that hold values, uncached
+  formulas and unreadable
   charts are named in `partial_extraction`; `.xls`/`.csv` are
   `unsupported_format`.
 
