@@ -287,30 +287,36 @@ function isBlank(text: string): boolean {
   return BLANK_RE.test(text);
 }
 
-function rows(
+/** One table: its header, and the lists its rows are read from at
+ * `indexes`, the indexes where some list holds a non-blank point (a row of
+ * nothing but blank cells is left out). Rows are built only for the indexes
+ * the row cap keeps, so a chart that states millions of points costs its
+ * points, never its rows times its series. */
+interface Block {
+  header: string[];
+  categories: ReadonlyMap<number, string>;
+  values: readonly ReadonlyMap<number, string>[];
+  indexes: number[];
+}
+
+function blockOf(
   header: string[],
   categories: ReadonlyMap<number, string>,
   values: readonly ReadonlyMap<number, string>[],
-): string[][] {
-  // A row exists only where some list holds a point; an index no list
-  // names would be a row of empty cells, which is left out anyway.
-  const indexes = new Set<number>(categories.keys());
-  for (const v of values) {
-    for (const key of v.keys()) {
-      indexes.add(key);
+): Block {
+  const filled = new Set<number>();
+  for (const points of [categories, ...values]) {
+    for (const [i, point] of points) {
+      if (!isBlank(point)) {
+        filled.add(i);
+      }
     }
   }
-  const out = [header];
-  for (const i of [...indexes].sort((a, b) => a - b)) {
-    const cells = [categories.get(i) ?? ""];
-    for (const v of values) {
-      cells.push(v.get(i) ?? "");
-    }
-    if (!cells.every(isBlank)) {
-      out.push(cells);
-    }
-  }
-  return out;
+  return { header, categories, values, indexes: [...filled].sort((a, b) => a - b) };
+}
+
+function rowOf(block: Block, i: number): string[] {
+  return [block.categories.get(i) ?? "", ...block.values.map((v) => v.get(i) ?? "")];
 }
 
 /** The non-empty labels, by index: two lists name the same categories
@@ -403,7 +409,7 @@ export function chartText(
     (element) => pointList(element) ?? new Map<number, string>(),
   );
 
-  const blocks: string[][][] = [];
+  const blocks: Block[] = [];
   if (seriesList.length > 0) {
     // A series with no categories never splits the table: it simply sits
     // under whichever labels the others share.
@@ -426,28 +432,27 @@ export function chartText(
           ? new Map<number, string>()
           : (pointList(categoryElements[first[1]]!, valueIndexes) ??
             new Map<number, string>());
-      blocks.push(rows(["", ...names], common, values));
+      blocks.push(blockOf(["", ...names], common, values));
     } else {
       seriesList.forEach((_, i) => {
         const cats =
           pointList(categoryElements[i]!, values[i]!.keys()) ??
           new Map<number, string>();
-        blocks.push(rows(["", names[i]!], cats, [values[i]!]));
+        blocks.push(blockOf(["", names[i]!], cats, [values[i]!]));
       });
     }
   }
 
-  const totalRows = blocks.reduce((sum, block) => sum + block.length - 1, 0);
+  const totalRows = blocks.reduce((sum, block) => sum + block.indexes.length, 0);
   let keptRows = 0;
   for (const block of blocks) {
-    const header = block[0]!;
     const room = Math.max(0, maxRows - keptRows);
-    const kept = block.slice(1, 1 + room);
+    const kept = block.indexes.slice(0, room);
     keptRows += kept.length;
     // A block the cap cut entirely is left out, header and all; a named
     // series with no points still shows its name.
-    if (kept.length > 0 || (block.length === 1 && !header.every(isBlank))) {
-      lines.push(tableRow(header), ...kept.map(tableRow));
+    if (kept.length > 0 || (block.indexes.length === 0 && !block.header.every(isBlank))) {
+      lines.push(tableRow(block.header), ...kept.map((i) => tableRow(rowOf(block, i))));
     }
   }
   return { text: lines.join("\n"), totalRows, keptRows };

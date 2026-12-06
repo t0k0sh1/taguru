@@ -422,6 +422,24 @@ test("the row cap drops every table it leaves no row of", () => {
   expect(read(part, 1)).toEqual({ text: "| | p1 |\n| 1 | 1 |", totalRows: 5, keptRows: 1 });
 });
 
+test("the row cap builds only the rows it keeps", () => {
+  // 200 series sharing one table, each holding 500 points at its own
+  // indexes: 100,000 rows of 201 cells if every row were built before the
+  // cut. Only the kept row is built; the rest are counted.
+  let series = "";
+  for (let s = 0; s < 200; s += 1) {
+    let points = "";
+    for (let i = 0; i < 500; i += 1) {
+      points += `<c:pt idx="${s * 500 + i}"><c:v>${s}</c:v></c:pt>`;
+    }
+    series += `<c:ser><c:idx val="${s}"/><c:val><c:numRef><c:numCache>${points}</c:numCache></c:numRef></c:val></c:ser>`;
+  }
+  const capped = read(`<c:plotArea><c:barChart>${series}</c:barChart></c:plotArea>`, 1);
+
+  expect([capped.totalRows, capped.keptRows]).toEqual([100_000, 1]);
+  expect(capped.text.split("\n")[1]).toBe("| | 0 |" + " |".repeat(199));
+});
+
 test("a named series with no points still shows its name", () => {
   const part = "<c:plotArea><c:barChart>" + ser("s", null, []) + "</c:barChart></c:plotArea>";
 

@@ -36,7 +36,12 @@ from taguru import Locator
 
 from .._extract import MAX_PASSAGE_BYTES
 from ._chart import DEFAULT_MAX_CHART_ROWS, chart_text
-from ._structure import byte_len, decompressed_size_within, table_row
+from ._structure import (
+    byte_len,
+    decompressed_size_within,
+    sanitize_paragraph_text,
+    table_row,
+)
 from .document import (
     MAX_LOCATOR_VALUE_BYTES,
     MAX_SECTION_BYTES,
@@ -558,6 +563,10 @@ class _Workbook:
     cell_paragraphs: int = 0
     # Each chart paragraph's index and its label (`売上: chart 1`).
     charts: list[tuple[int, str]] = field(default_factory=list)
+    # The sheet (its position in the workbook) each paragraph came from, so
+    # a section whose paragraph is left out moves to the sheet's next one.
+    paragraph_sheets: list[int] = field(default_factory=list)
+    sheet: int = 0
 
 
 def _add_paragraph(
@@ -568,6 +577,7 @@ def _add_paragraph(
     first paragraph, its section."""
     index = len(workbook.paragraphs)
     workbook.paragraphs.append(text)
+    workbook.paragraph_sheets.append(workbook.sheet)
     value = _quoted_sheet(name) if reference is None else f"{_quoted_sheet(name)}!{reference}"
     # A name too long for either cap loses that marker, never the text.
     if byte_len(value) <= MAX_LOCATOR_VALUE_BYTES:
@@ -693,14 +703,25 @@ def _add_charts(
     cannot be read, holds no data, or is cut is named; the rest of the
     workbook is read."""
     number = 0
+    drawings = 0
+    unreadable = False
     for _, kind, drawing in package.relationships(sheet_part):
         if not kind.endswith(_DRAWING) or not package.has(drawing):
             continue
-        relationships = {
-            rel_id: (rel_kind, target)
-            for rel_id, rel_kind, target in package.relationships(drawing)
-        }
-        for reference, anchor in _chart_references(package.xml(drawing)):
+        drawings += 1
+        # A drawing that does not parse costs its own charts only: the
+        # sheet's cells, its other drawings and later sheets still read.
+        try:
+            relationships = {
+                rel_id: (rel_kind, target)
+                for rel_id, rel_kind, target in package.relationships(drawing)
+            }
+            references = _chart_references(package.xml(drawing))
+        except _CorruptError:
+            workbook.skipped.append(f"{name}: drawing {drawings} could not be read")
+            unreadable = True
+            continue
+        for reference, anchor in references:
             number += 1
             label = f"{name}: chart {number}"
             if reference.tag == _CX_CHART:
@@ -717,13 +738,18 @@ def _add_charts(
             except (_CorruptError, ValueError, ET.ParseError):
                 workbook.skipped.append(f"{label} could not be read")
                 continue
-            if not chart.text:
+            # One paragraph, as a deck's chart is (ADR 0059): a blank line
+            # inside, from an empty title paragraph or a value holding one,
+            # would split it in two downstream and shift every later
+            # locator and section.
+            text = sanitize_paragraph_text(chart.text)
+            if not text:
                 workbook.skipped.append(f"{label} has no readable data")
                 continue
             index = _add_paragraph(
                 workbook,
                 name,
-                chart.text,
+                text,
                 None if chartsheet else _anchor_reference(anchor),
                 first=first,
             )
@@ -733,7 +759,7 @@ def _add_charts(
                 workbook.skipped.append(
                     f"{label} truncated to {chart.kept_rows} of {chart.total_rows} rows"
                 )
-    if chartsheet and number == 0:
+    if chartsheet and number == 0 and not unreadable:
         workbook.skipped.append(f"{name}: chartsheet with no chart")
 
 
@@ -767,10 +793,22 @@ def _leave_out_charts_over_the_passage_cap(workbook: _Workbook) -> None:
         for entry in workbook.locators
         if entry.paragraph in new_index
     ]
-    workbook.sections = [
-        SectionEntry(paragraph=new_index[entry.paragraph], section=entry.section)
-        for entry in workbook.sections
-        if entry.paragraph in new_index
+    # A section stays with its sheet: when the paragraph it started at is
+    # left out, it starts at the sheet's next remaining paragraph, and is
+    # dropped only when none of the sheet's paragraphs remain.
+    sections: list[SectionEntry] = []
+    for entry in workbook.sections:
+        start = entry.paragraph
+        while start < len(workbook.paragraph_sheets) and start in left_out:
+            start += 1
+        if (
+            start < len(workbook.paragraph_sheets)
+            and workbook.paragraph_sheets[start] == workbook.paragraph_sheets[entry.paragraph]
+        ):
+            sections.append(SectionEntry(paragraph=new_index[start], section=entry.section))
+    workbook.sections = sections
+    workbook.paragraph_sheets = [
+        sheet for index, sheet in enumerate(workbook.paragraph_sheets) if index in new_index
     ]
     workbook.charts = [
         (new_index[index], label) for index, label in workbook.charts if index in new_index
@@ -830,6 +868,7 @@ def _read_workbook(
     workbook = _Workbook()
     sheets = _child(root, "sheets")
     for entry in _children(sheets, "sheet") if sheets is not None else []:
+        workbook.sheet += 1
         name = entry.get("name") or ""
         if (entry.get("state") or "visible") != "visible":
             workbook.skipped.append(f"{name}: hidden sheet")

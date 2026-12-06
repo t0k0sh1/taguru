@@ -23,6 +23,7 @@ import type { Connector } from "./protocol.js";
 import {
   byteLen,
   DecompressedSizeExceededError,
+  sanitizeParagraphText,
   tableRow,
   unzipWithinCap,
 } from "./structure.js";
@@ -840,6 +841,10 @@ interface Workbook {
   cellParagraphs: number;
   // Each chart paragraph's index and its label (`売上: chart 1`).
   charts: [number, string][];
+  // The sheet (its position in the workbook) each paragraph came from, so a
+  // section whose paragraph is left out moves to the sheet's next one.
+  paragraphSheets: number[];
+  sheet: number;
 }
 
 /** Appends one paragraph under the sheet's `sheet` locator (the range, or
@@ -854,6 +859,7 @@ function addParagraph(
 ): number {
   const index = workbook.paragraphs.length;
   workbook.paragraphs.push(text);
+  workbook.paragraphSheets.push(workbook.sheet);
   const value = reference === null ? quotedSheet(name) : `${quotedSheet(name)}!${reference}`;
   // A name too long for either cap loses that marker, never the text.
   if (byteLen(value) <= MAX_LOCATOR_VALUE_BYTES) {
@@ -974,15 +980,28 @@ function addCharts(
 ): void {
   let first = firstParagraph;
   let number = 0;
+  let drawings = 0;
+  let unreadable = false;
   for (const relationship of pkg.relationships(sheetPart)) {
     if (!relationship.type.endsWith(DRAWING) || !pkg.has(relationship.target)) {
       continue;
     }
+    drawings += 1;
+    // A drawing that does not parse costs its own charts only: the sheet's
+    // cells, its other drawings and later sheets still read.
     const drawingRelationships = new Map<string, Relationship>();
-    for (const entry of pkg.relationships(relationship.target)) {
-      drawingRelationships.set(entry.id, entry);
+    let references: [XmlNode, XmlNode | null][];
+    try {
+      for (const entry of pkg.relationships(relationship.target)) {
+        drawingRelationships.set(entry.id, entry);
+      }
+      references = chartReferences(pkg.xml(relationship.target));
+    } catch {
+      workbook.skipped.push(`${name}: drawing ${drawings} could not be read`);
+      unreadable = true;
+      continue;
     }
-    for (const [reference, anchor] of chartReferences(pkg.xml(relationship.target))) {
+    for (const [reference, anchor] of references) {
       number += 1;
       const label = `${name}: chart ${number}`;
       if (tagOf(reference) === CX_CHART) {
@@ -1006,14 +1025,18 @@ function addCharts(
         workbook.skipped.push(`${label} could not be read`);
         continue;
       }
-      if (chart.text === "") {
+      // One paragraph, as a deck's chart is (ADR 0059): a blank line inside,
+      // from an empty title paragraph or a value holding one, would split it
+      // in two downstream and shift every later locator and section.
+      const text = sanitizeParagraphText(chart.text);
+      if (text === "") {
         workbook.skipped.push(`${label} has no readable data`);
         continue;
       }
       const index = addParagraph(
         workbook,
         name,
-        chart.text,
+        text,
         chartsheet ? null : anchorReference(anchor),
         first,
       );
@@ -1024,7 +1047,7 @@ function addCharts(
       }
     }
   }
-  if (chartsheet && number === 0) {
+  if (chartsheet && number === 0 && !unreadable) {
     workbook.skipped.push(`${name}: chartsheet with no chart`);
   }
 }
@@ -1068,12 +1091,22 @@ function leaveOutChartsOverThePassageCap(workbook: Workbook): void {
       (entry) =>
         new LocatorEntry({ paragraph: newIndex.get(entry.paragraph)!, locator: entry.locator }),
     );
-  workbook.sections = workbook.sections
-    .filter((entry) => newIndex.has(entry.paragraph))
-    .map(
-      (entry) =>
-        new SectionEntry({ paragraph: newIndex.get(entry.paragraph)!, section: entry.section }),
-    );
+  // A section stays with its sheet: when the paragraph it started at is left
+  // out, it starts at the sheet's next remaining paragraph, and is dropped
+  // only when none of the sheet's paragraphs remain.
+  const sheets = workbook.paragraphSheets;
+  const sections: SectionEntry[] = [];
+  for (const entry of workbook.sections) {
+    let start = entry.paragraph;
+    while (start < sheets.length && leftOut.has(start)) {
+      start += 1;
+    }
+    if (start < sheets.length && sheets[start] === sheets[entry.paragraph]) {
+      sections.push(new SectionEntry({ paragraph: newIndex.get(start)!, section: entry.section }));
+    }
+  }
+  workbook.sections = sections;
+  workbook.paragraphSheets = sheets.filter((_, index) => newIndex.has(index));
   workbook.charts = workbook.charts
     .filter(([index]) => newIndex.has(index))
     .map(([index, label]): [number, string] => [newIndex.get(index)!, label]);
@@ -1199,9 +1232,12 @@ function readWorkbook(
     textBytes: 0,
     cellParagraphs: 0,
     charts: [],
+    paragraphSheets: [],
+    sheet: 0,
   };
   const sheets = childNamed(root, "sheets");
   for (const entry of sheets !== null ? childrenNamed(sheets, "sheet") : []) {
+    workbook.sheet += 1;
     const name = attribute(entry, "name") ?? "";
     // `||`, not `??`: an empty state reads as visible, as the Python
     // twin's `or` reads it.

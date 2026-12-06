@@ -418,6 +418,24 @@ def test_row_cap_drops_every_table_it_leaves_no_row_of() -> None:
     )
 
 
+def test_row_cap_builds_only_the_rows_it_keeps() -> None:
+    """200 series sharing one table, each holding 500 points at its own
+    indexes: 100,000 rows of 201 cells if every row were built before the
+    cut. Only the kept row is built; the rest are counted."""
+    series = "".join(
+        f'<c:ser><c:idx val="{s}"/><c:val><c:numRef><c:numCache>'
+        + "".join(f'<c:pt idx="{s * 500 + i}"><c:v>{s}</c:v></c:pt>' for i in range(500))
+        + "</c:numCache></c:numRef></c:val></c:ser>"
+        for s in range(200)
+    )
+    part = _part(f"<c:plotArea><c:barChart>{series}</c:barChart></c:plotArea>")
+
+    capped = chart_text(part, max_rows=1)
+
+    assert (capped.total_rows, capped.kept_rows) == (100_000, 1)
+    assert capped.text.split("\n")[1] == "| | 0 |" + " |" * 199
+
+
 def test_a_named_series_with_no_points_still_shows_its_name() -> None:
     part = _part("<c:plotArea><c:barChart>" + _ser("s", None, []) + "</c:barChart></c:plotArea>")
 

@@ -271,6 +271,47 @@ describe("XlsxConnector", () => {
     ]);
   });
 
+  it("moves a section to its sheet's next paragraph when its chart is left out", async () => {
+    // The chartsheet C holds two charts; the first, which starts C's
+    // section, is over the cap. The section moves to C's second chart, not
+    // away with the first.
+    const parts = partsOf(CHARTS);
+    parts["xl/drawings/drawing2.xml"] = parts["xl/drawings/drawing2.xml"]!.replace(
+      "</xdr:wsDr>",
+      '<xdr:absoluteAnchor><xdr:pos x="0" y="0"/><xdr:ext cx="1" cy="1"/>' +
+        '<xdr:graphicFrame macro=""><a:graphic>' +
+        '<a:graphicData uri="http://schemas.openxmlformats.org/drawingml/2006/chart">' +
+        '<c:chart r:id="rId2"/></a:graphicData></a:graphic></xdr:graphicFrame>' +
+        "<xdr:clientData/></xdr:absoluteAnchor></xdr:wsDr>",
+    );
+    parts["xl/drawings/_rels/drawing2.xml.rels"] = parts[
+      "xl/drawings/_rels/drawing2.xml.rels"
+    ]!.replace(
+      "</Relationships>",
+      '<Relationship Id="rId2" Type="http://schemas.openxmlformats.org/officeDocument/2006/' +
+        'relationships/chart" Target="../charts/chart3.xml"/></Relationships>',
+    );
+    parts["xl/charts/chart3.xml"] = parts["xl/charts/chart1.xml"]!;
+    parts["xl/charts/chart2.xml"] = parts["xl/charts/chart2.xml"]!.replace(
+      "<c:v>5</c:v>",
+      `<c:v>${"9".repeat(MAX_PASSAGE_BYTES)}</c:v>`,
+    );
+    const document = await readParts(parts);
+    expect(document.locators.map((e) => [e.paragraph, e.locator.value])).toEqual([
+      [0, "S!A1"],
+      [1, "S!C1:I16"],
+      [2, "'C'"],
+    ]);
+    expect(document.sections.map((e) => [e.paragraph, e.section])).toEqual([
+      [0, "S"],
+      [2, "C"],
+    ]);
+    expect(document.diagnostics.map((d) => d.message)).toEqual([
+      "not read: C: chart 1 left out: the workbook's text is over the " +
+        `${MAX_PASSAGE_BYTES}-byte passage cap`,
+    ]);
+  });
+
   it("reports a workbook of one chart over the cap as content_too_large", async () => {
     const parts = partsOf(ONLY_A_CHART);
     parts["xl/charts/chart1.xml"] = parts["xl/charts/chart1.xml"]!.replace(

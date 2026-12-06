@@ -152,7 +152,11 @@ from the file, except that a date-formatted number becomes an ISO date.**
       reference, read or not.
    2. **Where.** A worksheet's charts follow its blocks; a sheet whose
       first paragraph is a chart starts its section there. A chartsheet's
-      charts start a section named after it.
+      charts start a section named after it. A chart's text is one
+      paragraph: runs of blank lines inside it (an empty title paragraph,
+      a value holding a blank line) collapse to one line break, as a
+      deck's chart text does, so it never splits downstream and shifts the
+      paragraphs after it.
    3. **Locator.** The `sheet` locator names the cells the chart is
       anchored over: a two-cell anchor's `from` to `to` (`売上!C1:I16`), a
       one-cell anchor's `from` cell (`売上!C1`). An absolute anchor, an
@@ -167,20 +171,30 @@ from the file, except that a date-formatted number becomes an ISO date.**
       charts) is named as not read, and the rest of the workbook is read.
       Unlike a deck (ADR 0059 §2.7), a malformed chart part does not make
       the workbook `corrupt`: nothing here parses every part up front. A
-      chart that yields no text is named too, and a chartsheet with no
-      chart reference is named.
+      drawing part (or its relationships) that fails those checks is named
+      by its position among the sheet's drawings
+      (`売上: drawing 1 could not be read`); the sheet's cells, its other
+      drawings and later sheets are still read. A chart that yields no
+      text is named too, and a chartsheet with no chart reference (and no
+      drawing that failed) is named.
    5. **Bounds.** `max_chart_rows` (default 1000; `maxChartRows`) caps one
       chart's rows, and a cut is named, as in ADR 0059 §2.6. The cell
       paragraphs keep the row-by-row passage-cap check of item 10; charts
       are then left out, largest first (the earlier on a tie), until the
-      text fits, each named, with locators and sections renumbered. Charts
-      never turn a workbook whose cells read into `content_too_large`; a
-      workbook of nothing but charts that are over the cap is.
+      text fits, each named, with locators and sections renumbered. A
+      section whose paragraph is left out starts at its sheet's next
+      remaining paragraph, and is dropped only when none of the sheet's
+      paragraphs remain. Charts never turn a workbook whose cells read into
+      `content_too_large`. A workbook of nothing but charts is
+      `content_too_large` only when every chart is left out, that is, when
+      even the smallest is over the cap on its own; when only their total
+      is over, the largest are left out until the rest fit.
    6. **Diagnostics.** Each chart is named in `partial_extraction` with its
       sheet and number: `売上: chart 2 could not be read`,
       `売上: chart 1 has no readable data`,
       `売上: chart 1 truncated to 1000 of 4200 rows`,
       `売上: chart 3 is a newer chart type (chartEx), not read`,
+      `売上: drawing 2 could not be read`,
       `グラフ: chartsheet with no chart`, and, after every other part,
       `売上: chart 1 left out: the workbook's text is over the 8388608-byte
       passage cap`.
@@ -191,7 +205,9 @@ from the file, except that a date-formatted number becomes an ISO date.**
       release has shipped the connector without charts.
 10. **Title and failure.** The document title is the core properties'
     `dc:title` when present. A workbook with no value in any visible cell
-    is `ocr_required`, as an empty deck is. Text over the passage cap is
+    and no chart text (item 9) is `ocr_required`, as an empty deck is; one
+    whose only text is charts that are all over the cap is
+    `content_too_large` instead (item 9.5). Text over the passage cap is
     `content_too_large`, checked row by row as the text is built, so a
     sparse sheet whose blocks span thousands of empty columns stops at the
     cap instead of first writing them all.

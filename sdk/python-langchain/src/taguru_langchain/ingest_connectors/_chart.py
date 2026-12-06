@@ -194,19 +194,28 @@ def _labels(points: dict[int, str]) -> dict[int, str]:
     return {i: label for i, label in points.items() if label}
 
 
-def _rows(
-    header: list[str], categories: dict[int, str], values: list[dict[int, str]]
-) -> list[list[str]]:
-    # A row exists only where some list holds a point; an index no list
-    # names would be a row of empty cells, which is left out anyway.
-    indexes = sorted(set(categories).union(*values))
-    rows = [header]
-    for i in indexes:
-        cells = [categories.get(i, "")]
-        cells.extend(v.get(i, "") for v in values)
-        if not all(_is_blank(cell) for cell in cells):
-            rows.append(cells)
-    return rows
+@dataclass(frozen=True)
+class _Block:
+    """One table: its header, and the lists its rows are read from at
+    ``indexes``, the indexes where some list holds a non-blank point (a row
+    of nothing but blank cells is left out). Rows are built only for the
+    indexes the row cap keeps, so a chart that states millions of points
+    costs its points, never its rows times its series."""
+
+    header: list[str]
+    categories: dict[int, str]
+    values: list[dict[int, str]]
+    indexes: list[int]
+
+    def row(self, i: int) -> list[str]:
+        return [self.categories.get(i, ""), *(v.get(i, "") for v in self.values)]
+
+
+def _block(header: list[str], categories: dict[int, str], values: list[dict[int, str]]) -> _Block:
+    filled = {i for i, label in categories.items() if not _is_blank(label)}
+    for points in values:
+        filled.update(i for i, value in points.items() if not _is_blank(value))
+    return _Block(header, categories, values, sorted(filled))
 
 
 def chart_text(part_xml: bytes, *, max_rows: int = DEFAULT_MAX_CHART_ROWS) -> ChartText:
@@ -247,7 +256,7 @@ def chart_text(part_xml: bytes, *, max_rows: int = DEFAULT_MAX_CHART_ROWS) -> Ch
     ]
     categories = [_point_list(e) or {} for e in category_elements]
 
-    blocks: list[list[list[str]]] = []
+    blocks: list[_Block] = []
     if series_list:
         # A series with no categories never splits the table: it simply
         # sits under whichever labels the others share.
@@ -263,21 +272,20 @@ def chart_text(part_xml: bytes, *, max_rows: int = DEFAULT_MAX_CHART_ROWS) -> Ch
                 if labelled
                 else {}
             )
-            blocks.append(_rows(["", *names], common, values))
+            blocks.append(_block(["", *names], common, values))
         else:
             for name, element, vals in zip(names, category_elements, values, strict=True):
-                blocks.append(_rows(["", name], _point_list(element, vals) or {}, [vals]))
+                blocks.append(_block(["", name], _point_list(element, vals) or {}, [vals]))
 
-    total_rows = sum(len(block) - 1 for block in blocks)
+    total_rows = sum(len(block.indexes) for block in blocks)
     kept_rows = 0
     for block in blocks:
-        header, data = block[0], block[1:]
         room = max(0, max_rows - kept_rows)
-        kept = data[:room]
+        kept = block.indexes[:room]
         kept_rows += len(kept)
         # A block the cap cut entirely is left out, header and all; a
         # named series with no points still shows its name.
-        if kept or (not data and not all(_is_blank(cell) for cell in header)):
-            lines.append(table_row(header))
-            lines.extend(table_row(cells) for cells in kept)
+        if kept or (not block.indexes and not all(_is_blank(cell) for cell in block.header)):
+            lines.append(table_row(block.header))
+            lines.extend(table_row(block.row(i)) for i in kept)
     return ChartText(text="\n".join(lines), total_rows=total_rows, kept_rows=kept_rows)
