@@ -119,3 +119,14 @@ def test_every_declared_enum_only_carries_known_values(path: Path, fixture: dict
                     f"{path.name}: {path_expr} carries {value!r}, which is not "
                     "declared in shapes.json's enums"
                 )
+
+
+def test_a_passage_hit_decodes_its_section_and_locator() -> None:
+    """ADR 0060 §2.8 (#1114): the search golden pins a hit on a table row,
+    so the decoded hit names its section and its ``table`` locator."""
+    fixture = json.loads((WIRE_DIR / "http" / "sources_search.json").read_text(encoding="utf-8"))
+    page = decode(PassagePage, fixture["response"]["result"])
+    hit = page.hits[0]
+    assert hit.section == "蔵元一覧"
+    assert hit.locator is not None
+    assert (hit.locator.kind, hit.locator.value) == ("table", "1")

@@ -9,6 +9,17 @@ Entries that change an on-disk format or a response shape say so.
 
 ### Added
 
+- **Passage-search hits say where the paragraph sits** (#1114, ADR 0060
+  §2.8). A `sources/search` hit (single-context and cross-context, and a
+  passage item in an evidence package) now carries the paragraph's
+  `section` and `locator`, resolved exactly as `attributions[]` and a
+  citation resolve them — a `table` locator means the hit is a table's
+  rows. Each is left out when the paragraph has none, so this is an
+  additive response change (`http_contract` unchanged). The Python and
+  TypeScript SDKs' `PassageHit` gain both fields, and `TaguruRetriever`
+  puts them in every document's `metadata["section"]` and
+  `metadata["locator"]` (`{"kind", "value"}` or `None`), where the text
+  lane's documents used to carry `section: None` and no locator.
 - **PPTX charts become text** (#1117, ADR 0059). `PptxConnector` (Python
   and TypeScript) now reads each chart's own part and turns it into one
   paragraph on the slide's `slide` locator: the chart title, the axis

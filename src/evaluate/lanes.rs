@@ -118,6 +118,8 @@ pub(crate) fn extract_passages(
                 .and_then(Value::as_str)
                 .unwrap_or_default()
                 .to_string(),
+            section: None,
+            locator: None,
             lanes: PassageLanes {
                 bm25: None,
                 vector: None,

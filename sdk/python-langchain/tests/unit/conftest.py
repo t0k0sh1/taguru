@@ -343,7 +343,12 @@ class FakeServer:
             )
         if path.endswith("/citations"):
             return ok(
-                {"text": "杜氏は高瀬である。", "source_id": body["source_id"], "section": "人物"}
+                {
+                    "text": "杜氏は高瀬である。",
+                    "source_id": body["source_id"],
+                    "section": "人物",
+                    "locator": {"kind": "page", "value": "3"},
+                }
             )
         if path.endswith("/sources/search"):
             if self.fail_text_search:
@@ -386,6 +391,8 @@ class FakeServer:
                             "paragraph": 0,
                             "score": 1.0,
                             "text": "別の文書の段落。",
+                            "section": "比較表",
+                            "locator": {"kind": "table", "value": "2"},
                             "lanes": {"bm25": {"rank": 1, "score": 1.0}},
                         },
                     ],

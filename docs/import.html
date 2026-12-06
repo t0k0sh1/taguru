@@ -322,8 +322,9 @@ taguru import --refuse-sensitive --redact-rules rules.tsv sources/
       <code>unreachable_from</code> all resolve <code>attributions[].section</code>, or
       <code>null</code> when the locator falls in no section.
       <code>POST /contexts/{id}/citations</code> performs the same resolution for its one
-      paragraph. Passage-search hits do not read this field yet and keep omitting it regardless of
-      what is stored — a separate follow-up.
+      paragraph. A passage-search hit (<code>sources/search</code>, single-context and cross)
+      carries the same resolution as <code>section</code>, left out when the hit's paragraph
+      falls in no section.
     </p>
 
     <h3 id="locator-lines">Locator lines</h3>
@@ -345,8 +346,8 @@ taguru import --refuse-sensitive --redact-rules rules.tsv sources/
       (<code>locators_dropped</code>; same usual cause as questions/sections). The same resolution
       reaches <code>attributions[].locator</code> on <code>recall</code>, <code>query</code>,
       <code>explore</code>, <code>activate</code>, <code>unreachable_from</code>, and
-      <code>POST /contexts/{id}/citations</code>'s <code>locator</code>, exactly like
-      <code>section</code>.
+      <code>POST /contexts/{id}/citations</code>'s <code>locator</code>, and a passage-search
+      hit's <code>locator</code> (left out when absent), exactly like <code>section</code>.
     </p>
 
     <h3>Schema records</h3>

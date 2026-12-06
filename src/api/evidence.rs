@@ -724,6 +724,8 @@ mod tests {
             paragraph,
             score: 1.0,
             text: "text".to_string(),
+            section: None,
+            locator: None,
             lanes: PassageLanes {
                 bm25: bm25.then_some(LaneEvidence {
                     rank: 1,
