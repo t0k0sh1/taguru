@@ -1,0 +1,416 @@
+[
+  {
+    "name": "recovered_text_becomes_ocr_image_paragraphs",
+    "file_name": "scan.png",
+    "content_hex": "89504e470d0a1a0a0000000d49484452",
+    "options": {},
+    "adapter": {
+      "recover": "第一段落の本文です。十分な長さがあります。\n\n第二段落の本文です。",
+      "diagnostics": []
+    },
+    "expected": {
+      "text": "第一段落の本文です。十分な長さがあります。\n\n第二段落の本文です。",
+      "locators": [
+        [
+          0,
+          "ocr_image",
+          "1"
+        ],
+        [
+          1,
+          "ocr_image",
+          "1"
+        ]
+      ],
+      "content_type": "image/png",
+      "diagnostics": [],
+      "requests": [
+        {
+          "content_type": "image/png",
+          "locators": [
+            [
+              "image",
+              "1"
+            ]
+          ]
+        }
+      ]
+    }
+  },
+  {
+    "name": "an_upper_case_jpeg_suffix_is_read",
+    "file_name": "SCAN.JPEG",
+    "content_hex": "ffd8ffe000104a464946",
+    "options": {},
+    "adapter": {
+      "recover": "A receipt line with enough characters.",
+      "diagnostics": []
+    },
+    "expected": {
+      "text": "A receipt line with enough characters.",
+      "locators": [
+        [
+          0,
+          "ocr_image",
+          "1"
+        ]
+      ],
+      "content_type": "image/jpeg",
+      "diagnostics": [],
+      "requests": [
+        {
+          "content_type": "image/jpeg",
+          "locators": [
+            [
+              "image",
+              "1"
+            ]
+          ]
+        }
+      ]
+    }
+  },
+  {
+    "name": "without_an_adapter_an_image_is_ocr_required",
+    "file_name": "scan.png",
+    "content_hex": "89504e470d0a1a0a0000000d49484452",
+    "options": {},
+    "adapter": null,
+    "expected": {
+      "text": "",
+      "locators": [],
+      "content_type": "image/png",
+      "diagnostics": [
+        [
+          "ocr_required",
+          "an image has no text layer; no OCR adapter is configured"
+        ]
+      ],
+      "requests": []
+    }
+  },
+  {
+    "name": "an_adapter_that_fails_leaves_the_image_ocr_required",
+    "file_name": "scan.png",
+    "content_hex": "89504e470d0a1a0a0000000d49484452",
+    "options": {},
+    "adapter": {
+      "raise": "tesseract is not installed"
+    },
+    "expected": {
+      "text": "",
+      "locators": [],
+      "content_type": "image/png",
+      "diagnostics": [
+        [
+          "ocr_required",
+          "no text recovered from the image (OCR adapter failed: tesseract is not installed)"
+        ]
+      ],
+      "requests": [
+        {
+          "content_type": "image/png",
+          "locators": [
+            [
+              "image",
+              "1"
+            ]
+          ]
+        }
+      ]
+    }
+  },
+  {
+    "name": "text_below_the_threshold_is_not_kept",
+    "file_name": "scan.png",
+    "content_hex": "89504e470d0a1a0a0000000d49484452",
+    "options": {},
+    "adapter": {
+      "recover": "too short",
+      "diagnostics": []
+    },
+    "expected": {
+      "text": "",
+      "locators": [],
+      "content_type": "image/png",
+      "diagnostics": [
+        [
+          "ocr_required",
+          "no text recovered from the image"
+        ]
+      ],
+      "requests": [
+        {
+          "content_type": "image/png",
+          "locators": [
+            [
+              "image",
+              "1"
+            ]
+          ]
+        }
+      ]
+    }
+  },
+  {
+    "name": "a_unit_for_another_locator_is_ignored",
+    "file_name": "scan.png",
+    "content_hex": "89504e470d0a1a0a0000000d49484452",
+    "options": {},
+    "adapter": {
+      "texts": [
+        [
+          "page",
+          "1",
+          "Plenty of characters for a page that was never asked about."
+        ]
+      ]
+    },
+    "expected": {
+      "text": "",
+      "locators": [],
+      "content_type": "image/png",
+      "diagnostics": [
+        [
+          "ocr_required",
+          "no text recovered from the image"
+        ]
+      ],
+      "requests": [
+        {
+          "content_type": "image/png",
+          "locators": [
+            [
+              "image",
+              "1"
+            ]
+          ]
+        }
+      ]
+    }
+  },
+  {
+    "name": "the_threshold_counts_every_non_blank_character_alike",
+    "file_name": "scan.png",
+    "content_hex": "89504e470d0a1a0a0000000d49484452",
+    "options": {},
+    "adapter": {
+      "recover": "\ufeffaaaaaaaaaaaaaaa　\u0085",
+      "diagnostics": []
+    },
+    "expected": {
+      "text": "\ufeffaaaaaaaaaaaaaaa　\u0085",
+      "locators": [
+        [
+          0,
+          "ocr_image",
+          "1"
+        ]
+      ],
+      "content_type": "image/png",
+      "diagnostics": [],
+      "requests": [
+        {
+          "content_type": "image/png",
+          "locators": [
+            [
+              "image",
+              "1"
+            ]
+          ]
+        }
+      ]
+    }
+  },
+  {
+    "name": "one_character_short_of_the_threshold_is_not_kept",
+    "file_name": "scan.png",
+    "content_hex": "89504e470d0a1a0a0000000d49484452",
+    "options": {},
+    "adapter": {
+      "recover": "aaaaaaaaaaaaaaa　　　　",
+      "diagnostics": []
+    },
+    "expected": {
+      "text": "",
+      "locators": [],
+      "content_type": "image/png",
+      "diagnostics": [
+        [
+          "ocr_required",
+          "no text recovered from the image"
+        ]
+      ],
+      "requests": [
+        {
+          "content_type": "image/png",
+          "locators": [
+            [
+              "image",
+              "1"
+            ]
+          ]
+        }
+      ]
+    }
+  },
+  {
+    "name": "the_adapter_s_own_diagnostics_are_kept",
+    "file_name": "scan.png",
+    "content_hex": "89504e470d0a1a0a0000000d49484452",
+    "options": {},
+    "adapter": {
+      "recover": "Recovered text with plenty of characters.",
+      "diagnostics": [
+        [
+          "partial_extraction",
+          "low confidence on the image"
+        ]
+      ]
+    },
+    "expected": {
+      "text": "Recovered text with plenty of characters.",
+      "locators": [
+        [
+          0,
+          "ocr_image",
+          "1"
+        ]
+      ],
+      "content_type": "image/png",
+      "diagnostics": [
+        [
+          "partial_extraction",
+          "low confidence on the image"
+        ]
+      ],
+      "requests": [
+        {
+          "content_type": "image/png",
+          "locators": [
+            [
+              "image",
+              "1"
+            ]
+          ]
+        }
+      ]
+    }
+  },
+  {
+    "name": "a_signature_that_does_not_match_the_suffix_is_corrupt",
+    "file_name": "scan.png",
+    "content_hex": "ffd8ffe000104a464946",
+    "options": {},
+    "adapter": {
+      "recover": "never asked",
+      "diagnostics": []
+    },
+    "expected": {
+      "text": "",
+      "locators": [],
+      "content_type": "image/png",
+      "diagnostics": [
+        [
+          "corrupt",
+          "the file does not start with a .png signature"
+        ]
+      ],
+      "requests": []
+    }
+  },
+  {
+    "name": "other_image_formats_are_unsupported",
+    "file_name": "scan.gif",
+    "content_hex": "474946383961",
+    "options": {},
+    "adapter": {
+      "recover": "never asked",
+      "diagnostics": []
+    },
+    "expected": {
+      "text": "",
+      "locators": [],
+      "content_type": null,
+      "diagnostics": [
+        [
+          "unsupported_format",
+          "unsupported extension '.gif' (only .png/.jpg/.jpeg)"
+        ]
+      ],
+      "requests": []
+    }
+  },
+  {
+    "name": "a_lower_threshold_keeps_shorter_text",
+    "file_name": "scan.png",
+    "content_hex": "89504e470d0a1a0a0000000d49484452",
+    "options": {
+      "min_chars": 5
+    },
+    "adapter": {
+      "recover": "short",
+      "diagnostics": []
+    },
+    "expected": {
+      "text": "short",
+      "locators": [
+        [
+          0,
+          "ocr_image",
+          "1"
+        ]
+      ],
+      "content_type": "image/png",
+      "diagnostics": [],
+      "requests": [
+        {
+          "content_type": "image/png",
+          "locators": [
+            [
+              "image",
+              "1"
+            ]
+          ]
+        }
+      ]
+    }
+  },
+  {
+    "name": "the_adapter_s_reasons_join_the_failure_when_nothing_is_recovered",
+    "file_name": "scan.png",
+    "content_hex": "89504e470d0a1a0a0000000d49484452",
+    "options": {},
+    "adapter": {
+      "texts": [],
+      "diagnostics": [
+        [
+          "content_too_large",
+          "the image is over the pixel cap"
+        ]
+      ]
+    },
+    "expected": {
+      "text": "",
+      "locators": [],
+      "content_type": "image/png",
+      "diagnostics": [
+        [
+          "ocr_required",
+          "no text recovered from the image; the image is over the pixel cap"
+        ]
+      ],
+      "requests": [
+        {
+          "content_type": "image/png",
+          "locators": [
+            [
+              "image",
+              "1"
+            ]
+          ]
+        }
+      ]
+    }
+  }
+]

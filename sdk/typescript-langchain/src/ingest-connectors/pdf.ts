@@ -21,8 +21,8 @@
  * the whole document, and never a page this connector already extracted
  * usable text from — and each recovered page that clears the same
  * `minCharsPerPage` bar every other page's text must clear is spliced back
- * in as if this connector had extracted it itself: its own
- * `{"kind": "page", ...}` locator, its own place in the outline
+ * in as if this connector had extracted it itself, under an
+ * `{"kind": "ocr_page", ...}` locator (ADR 0062 §2.7), its own place in the outline
  * fall-forward, its own contribution to `sections`. An adapter's own
  * failure (a rejection, or simply recovering nothing) leaves the pages it
  * was asked about exactly as `ocr_required` as if no adapter had been
@@ -90,7 +90,7 @@ import type { Connector } from "./protocol.js";
 import { checkSourceId, fileSourceId } from "./sources.js";
 
 export const PARSER_NAME = "taguru-pdf-connector";
-export const PARSER_VERSION = "1.0.0";
+export const PARSER_VERSION = "1.1.0";
 
 const SUPPORTED_SUFFIXES: ReadonlySet<string> = new Set([".pdf"]);
 
@@ -719,6 +719,7 @@ export class PdfConnector implements Connector {
 
     let ocrDiagnostics: Diagnostic[] = [];
     let ocrAdapterError: string | null = null;
+    const recoveredPages = new Set<number>();
     if (this.ocrAdapter !== null) {
       // A page whose text extraction THREW is exactly as unusable to this
       // connector as one that decoded to nothing — both are offered to a
@@ -738,7 +739,11 @@ export class PdfConnector implements Connector {
         });
         pageTexts = recovered.pageTexts;
         const unrecovered = new Set(recovered.emptyPages);
-        const recoveredPages = new Set(recoveryCandidates.filter((page) => !unrecovered.has(page)));
+        for (const page of recoveryCandidates) {
+          if (!unrecovered.has(page)) {
+            recoveredPages.add(page);
+          }
+        }
         // A recovered page stops counting toward whichever diagnostic
         // (ocr_required, or corrupt/partial_extraction) it would otherwise
         // have produced; a page still unrecovered keeps its original
@@ -766,11 +771,15 @@ export class PdfConnector implements Connector {
         continue;
       }
       pageParagraphStarts[index] = paragraphs.length;
+      // A page whose text came from the OCR adapter says so in its locator
+      // kind (ADR 0062 §2.7): a citation to it shows that the text is OCR
+      // output, not the PDF's own text layer.
+      const kind = recoveredPages.has(pageNumber) ? "ocr_page" : "page";
       for (const paragraph of pageParagraphs) {
         locators.push(
           new LocatorEntry({
             paragraph: paragraphs.length,
-            locator: { kind: "page", value: String(pageNumber) },
+            locator: { kind, value: String(pageNumber) },
           }),
         );
         paragraphs.push(paragraph);
@@ -780,9 +789,13 @@ export class PdfConnector implements Connector {
     if (paragraphs.length === 0) {
       if (emptyPages.length > 0) {
         const unusable = Array.from(new Set([...emptyPages, ...failedPages])).sort((a, b) => a - b);
+        // A failure carries one diagnostic, so the adapter's own reasons
+        // (ADR 0062 §2.9) join its message.
         return failure(
           "ocr_required",
-          ocrRequiredMessage(unusable, ocrAdapterError),
+          [ocrRequiredMessage(unusable, ocrAdapterError), ...ocrDiagnostics.map((d) => d.message)].join(
+            "; ",
+          ),
           rawContentSha256,
         );
       }

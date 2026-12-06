@@ -65,6 +65,7 @@ export {
 } from "./ingest-connectors/checkpoint.js";
 export { TextFileConnector } from "./ingest-connectors/text.js";
 export { HtmlConnector, type HtmlConnectorOptions } from "./ingest-connectors/html.js";
+export { ImageConnector, type ImageConnectorOptions } from "./ingest-connectors/image.js";
 export { PdfConnector } from "./ingest-connectors/pdf.js";
 export { DocxConnector, type DocxConnectorOptions } from "./ingest-connectors/docx.js";
 export { PptxConnector, type PptxConnectorOptions } from "./ingest-connectors/pptx.js";

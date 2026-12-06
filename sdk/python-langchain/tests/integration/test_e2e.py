@@ -379,6 +379,74 @@ def test_docx_connector_document_round_trips_table_locators_to_citations(
             client.contexts.delete(leftover)
 
 
+def test_ocr_text_round_trips_its_own_locator_kinds_to_citations(
+    client: Taguru, tmp_path: Path
+) -> None:
+    """Text an OCR adapter recovered keeps its own locator kind through the
+    real server (ADR 0062 §2.7): `ocr_page` for a scanned PDF page,
+    `ocr_image` for an image file. A fake adapter stands in for the engine."""
+    pytest.importorskip("pypdf")
+    from taguru_langchain.ingest_connectors import ImageConnector, PdfConnector
+    from taguru_langchain.ingest_connectors.ocr import OcrRecoveredText, OcrRequest, OcrResult
+
+    from .._pdfs import scanned_pdf
+
+    class _Adapter:
+        name = "fake-ocr"
+        version = "1.0.0"
+
+        def recognize(self, request: OcrRequest) -> OcrResult:
+            return OcrResult(
+                texts=tuple(
+                    OcrRecoveredText(
+                        locator=locator,
+                        text=f"Recovered by OCR for {locator.kind} {locator.value}.",
+                    )
+                    for locator in request.locators
+                )
+            )
+
+    pdf_path = tmp_path / "scan.pdf"
+    pdf_path.write_bytes(scanned_pdf(1))
+    image_path = tmp_path / "receipt.png"
+    image_path.write_bytes(b"\x89PNG\r\n\x1a\npixels")
+    documents = [
+        (
+            PdfConnector(ocr_adapter=_Adapter()).read(str(pdf_path)),
+            Locator(kind="ocr_page", value="1"),
+        ),
+        (
+            ImageConnector(ocr_adapter=_Adapter()).read(str(image_path)),
+            Locator(kind="ocr_image", value="1"),
+        ),
+    ]
+    for document, _ in documents:
+        assert document.diagnostics == ()
+
+    llm = FakeListChatModel(
+        responses=[json.dumps({"associations": [], "aliases": [], "questions": []})] * 2
+    )
+    ingester = TaguruIngester(
+        context="ocr-scans",
+        llm=llm,
+        client=client,
+        create_context=True,
+        context_description="OCR locator round trip (issue #1116)",
+    )
+    try:
+        for document, locator in documents:
+            outcome = ingest_connector_document(ingester, document)
+            assert outcome.ok
+            assert outcome.locators_stored == 1
+            ctx = client.context(context_id_of(client, "ocr-scans"))
+            assert ctx.cite_passage(document.source, 0).locator == locator
+    finally:
+        leftover = try_context_id_of(client, "ocr-scans")
+
+        if leftover is not None:
+            client.contexts.delete(leftover)
+
+
 def test_xlsx_connector_document_round_trips_sheet_locators_to_citations(
     client: Taguru, tmp_path: Path
 ) -> None:

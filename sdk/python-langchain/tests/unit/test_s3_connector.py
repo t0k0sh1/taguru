@@ -20,6 +20,7 @@ from taguru import AsyncTaguru, PermissionDeniedError, Taguru
 
 from taguru_langchain import TaguruIngester
 from taguru_langchain.ingest_connectors import (
+    ImageConnector,
     ObjectNotFoundError,
     PermanentStoreError,
     S3Connector,
@@ -28,6 +29,7 @@ from taguru_langchain.ingest_connectors import (
     sync_object_storage,
 )
 from taguru_langchain.ingest_connectors.document import MAX_NAME_BYTES, MAX_TAG_BYTES
+from taguru_langchain.ingest_connectors.ocr import OcrRecoveredText, OcrRequest, OcrResult
 
 from .._s3 import FakeObjectStore
 from .conftest import FakeServer
@@ -150,6 +152,52 @@ def test_dispatches_a_workbook_object(key: str, content_type: str | None) -> Non
 
     assert document.text == "| 品目 | 数量 |\n| りんご | 10 |\n\n| 備考 |"
     assert document.fingerprint_inputs.parser == "taguru-xlsx-connector"
+
+
+@dataclasses.dataclass
+class _OneTextAdapter:
+    """Recovers the same text for every requested unit (ADR 0062)."""
+
+    name: str = "one-text-ocr"
+    version: str = "1.0.0"
+
+    def recognize(self, request: OcrRequest) -> OcrResult:
+        return OcrResult(
+            texts=tuple(
+                OcrRecoveredText(locator=locator, text="Text recovered from the scanned image.")
+                for locator in request.locators
+            )
+        )
+
+
+@pytest.mark.parametrize(
+    ("key", "content_type"),
+    [("receipt.PNG", None), ("receipt", "image/png"), ("receipt", "image/jpeg")],
+)
+def test_dispatches_an_image_to_an_image_connector_the_caller_passes(
+    key: str, content_type: str | None
+) -> None:
+    """Images are dispatched only to an ImageConnector in the caller's own
+    list (ADR 0062 §2.6), by extension or by content type."""
+    signature = b"\xff\xd8\xff" if content_type == "image/jpeg" else b"\x89PNG\r\n\x1a\n"
+    store = FakeObjectStore()
+    store.put(key, signature + b"pixels", content_type=content_type)
+    connector = S3Connector(store, connectors=[ImageConnector(ocr_adapter=_OneTextAdapter())])
+
+    document = connector.read_object(next(store.list("")))
+
+    assert document.text == "Text recovered from the scanned image."
+    assert document.fingerprint_inputs.parser == "taguru-image-connector"
+    assert [entry.locator.kind for entry in document.locators] == ["ocr_image"]
+
+
+def test_an_image_is_unsupported_under_the_default_connectors() -> None:
+    store = FakeObjectStore()
+    store.put("receipt.png", b"\x89PNG\r\n\x1a\npixels")
+
+    document = S3Connector(store).read_object(next(store.list("")))
+
+    assert [d.code for d in document.diagnostics] == ["unsupported_format"]
 
 
 def test_unsupported_extension_still_gets_one_content_type_check() -> None:

@@ -112,7 +112,7 @@ describe("OcrAdapter call-out (PdfConnector)", () => {
     expect(document.diagnostics.map((d) => d.code)).toEqual(["ocr_required"]);
   });
 
-  it("full recovery clears ocr_required and uses page locators", async () => {
+  it("full recovery clears ocr_required and uses ocr_page locators", async () => {
     const adapter = new FakeOcrAdapter({
       recovered: {
         "1": "Recovered page one text, plenty of characters.",
@@ -128,9 +128,11 @@ describe("OcrAdapter call-out (PdfConnector)", () => {
       "Recovered page one text, plenty of characters.\n\n" +
         "Recovered page two text, plenty of characters.",
     );
+    // A recovered page's paragraphs say they are OCR output (ADR 0062 §2.7);
+    // the request still names pages by their `page` locator.
     expect(document.locators.map((entry) => [entry.paragraph, entry.locator])).toEqual([
-      [0, { kind: "page", value: "1" }],
-      [1, { kind: "page", value: "2" }],
+      [0, { kind: "ocr_page", value: "1" }],
+      [1, { kind: "ocr_page", value: "2" }],
     ]);
     // The adapter was offered exactly the unusable pages, the raw bytes,
     // and this document's own source id/content type — never asked to
@@ -156,7 +158,7 @@ describe("OcrAdapter call-out (PdfConnector)", () => {
 
     expect(document.text).toBe("Recovered middle page, plenty of characters.");
     expect(document.locators.map((entry) => entry.locator)).toEqual([
-      { kind: "page", value: "2" },
+      { kind: "ocr_page", value: "2" },
     ]);
     expect(document.diagnostics.map((d) => d.code)).toEqual(["ocr_required"]);
     expect(document.diagnostics[0]!.message).toContain("page(s) 1, 3");
@@ -214,6 +216,24 @@ describe("OcrAdapter call-out (PdfConnector)", () => {
     expect(document.text).toBe("Recovered page text, plenty of characters.");
     expect(document.diagnostics.map((d) => d.code)).toEqual(["partial_extraction"]);
     expect(document.diagnostics[0]!.message).toBe("adapter skipped a region");
+  });
+
+  it("adapter diagnostics join the failure when no page is recovered", async () => {
+    // A failure carries one diagnostic, so the reason an adapter gives for
+    // recovering nothing (a bound it hit) joins the ocr_required message
+    // rather than being lost (ADR 0062 §2.9).
+    const path = write("scan.pdf", scannedPdf(1));
+    const adapter = new FakeOcrAdapter({
+      diagnostics: [
+        new Diagnostic({ code: "content_too_large", message: "page 1 is over the pixel cap", source: path }),
+      ],
+    });
+
+    const document = await new PdfConnector({ ocrAdapter: adapter }).read(path);
+
+    expect(document.diagnostics.map((d) => [d.code, d.message])).toEqual([
+      ["ocr_required", "no extractable text layer on page(s) 1; page 1 is over the pixel cap"],
+    ]);
   });
 
   it("OcrResult refuses the retired `units` key instead of returning nothing", () => {

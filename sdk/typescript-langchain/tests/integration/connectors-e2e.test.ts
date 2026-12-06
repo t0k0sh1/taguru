@@ -24,6 +24,8 @@ import { ingestConnectorDocument } from "../../src/ingest-connectors/bridge.js";
 import { ConnectorDocument, LocatorEntry } from "../../src/ingest-connectors/document.js";
 import { DocxConnector } from "../../src/ingest-connectors/docx.js";
 import { HtmlConnector } from "../../src/ingest-connectors/html.js";
+import { ImageConnector } from "../../src/ingest-connectors/image.js";
+import { type OcrAdapter, OcrRecoveredText, OcrResult } from "../../src/ingest-connectors/ocr.js";
 import { openObjectStore } from "../../src/ingest-connectors/objectstore.js";
 import { PdfConnector } from "../../src/ingest-connectors/pdf.js";
 import { PptxConnector } from "../../src/ingest-connectors/pptx.js";
@@ -34,7 +36,7 @@ import { XlsxConnector } from "../../src/ingest-connectors/xlsx.js";
 import { TaguruIngester } from "../../src/ingest.js";
 import { docxBytes, heading, para, table } from "../docx.js";
 import { serve, type Route } from "../httpd.js";
-import { textPdf } from "../pdfs.js";
+import { scannedPdf, textPdf } from "../pdfs.js";
 import { addBody, addNotes, addTitleSlide, blankPresentation, saveBytes } from "../pptx.js";
 import { writeBucket } from "../s3.js";
 
@@ -273,6 +275,57 @@ describe("ingest connectors (real server)", () => {
       expect(tableCitation.locator).toEqual({ kind: "table", value: "1" } satisfies Locator);
     } finally {
       await dropContext("pottery-studio");
+    }
+  });
+
+  it("OCR text round-trips its own locator kinds to citations (#1116)", async () => {
+    // Text an OCR adapter recovered keeps its own locator kind through the
+    // real server (ADR 0062 §2.7): `ocr_page` for a scanned PDF page,
+    // `ocr_image` for an image file. A fake adapter stands in for the engine.
+    const adapter: OcrAdapter = {
+      name: "fake-ocr",
+      version: "1.0.0",
+      recognize: async (request) =>
+        new OcrResult({
+          texts: request.locators.map(
+            (locator) =>
+              new OcrRecoveredText({
+                locator,
+                text: `Recovered by OCR for ${locator.kind} ${locator.value}.`,
+              }),
+          ),
+        }),
+    };
+    const dir = tmpSubdir("ocr-scans");
+    const pdfPath = join(dir, "scan.pdf");
+    writeFileSync(pdfPath, scannedPdf(1));
+    const imagePath = join(dir, "receipt.png");
+    writeFileSync(imagePath, new Uint8Array([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x70]));
+    const documents: [ConnectorDocument, Locator][] = [
+      [await new PdfConnector({ ocrAdapter: adapter }).read(pdfPath), { kind: "ocr_page", value: "1" }],
+      [await new ImageConnector({ ocrAdapter: adapter }).read(imagePath), { kind: "ocr_image", value: "1" }],
+    ];
+    for (const [document] of documents) {
+      expect(document.diagnostics).toHaveLength(0);
+    }
+
+    const ingester = new TaguruIngester({
+      context: "ocr-scans",
+      llm: emptyLlm(2),
+      client,
+      create_context: true,
+      context_description: "OCR locator round trip (issue #1116)",
+    });
+    try {
+      for (const [document, locator] of documents) {
+        const outcome = await ingestConnectorDocument(ingester, document);
+        expect(outcome.ok).toBe(true);
+        expect(outcome.locators_stored).toBe(1);
+        const ctx = client.context(await contextIdOf("ocr-scans"));
+        expect((await ctx.citePassage(document.source, 0)).locator).toEqual(locator);
+      }
+    } finally {
+      await dropContext("ocr-scans");
     }
   });
 

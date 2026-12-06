@@ -18,16 +18,15 @@ structural-typing convention :class:`~.protocol.Connector` and
 forced base class, no ``runtime_checkable``, nothing here needs an
 ``isinstance`` check.
 
-Only :class:`~.pdf.PdfConnector` calls out to a configured adapter today
-(§10: "#352 implements this interface and the PDF connector's call-out to
-it when configured"). The interface itself is not PDF-specific — it is
-keyed on :class:`~taguru.Locator`, the same open ``kind``/``value`` shape
-every connector's own ``locators`` already use — so a future connector
-(PPTX, DOCX, HTML) can adopt the same adapter without a shape change here.
-Wiring a second connector to it is left for a future issue; this one only
-proves the interface against the PDF connector, which already has the
-per-page granularity (§10's "the pages it recovers") an adapter call
-naturally wants.
+Two connectors call out to a configured adapter: :class:`~.pdf.PdfConnector`
+offers it the pages with no usable text layer (``page`` locators), and
+:class:`~.image.ImageConnector` (ADR 0062) the whole image (one ``image``
+locator). The interface is keyed on :class:`~taguru.Locator`, the same open
+``kind``/``value`` shape every connector's own ``locators`` already use, so
+another connector can adopt the same adapter without a shape change here.
+The connector, not the adapter, decides how the recovered text is cited:
+both give it an OCR locator kind (``ocr_page``, ``ocr_image``; ADR 0062
+§2.7).
 """
 
 from __future__ import annotations

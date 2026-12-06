@@ -5,7 +5,9 @@
 - **Issue**: #345
 - **Related**: #217, #179, #195, #211, #212, #346, #347, #348, #349, #350,
   #351, #352, #353, #354, ADR 0001 §7, ADR 0005 §4, ADR 0005 §8
-- **Supersedes**: — / **Superseded by**: —
+- **Supersedes**: — / **Superseded by**: ADR 0062 (§10 partially — an
+  optional reference OCR adapter now ships, and OCR text gets its own
+  locator kinds)
 
 Once Accepted, this document's Decision is immutable: a changed decision gets a
 new `adr/000N-*.md` that names this one in *Supersedes*, never an edit here.
