@@ -212,7 +212,10 @@ class ImageConnector:
             ),
             None,
         )
-        if recovered is None:
+        # With `min_chars` at 0 an empty or blank text clears the threshold,
+        # but it still yields no paragraph to keep.
+        paragraphs = split_paragraphs(recovered) if recovered is not None else []
+        if not paragraphs:
             # A failure carries one diagnostic, so the adapter's own reasons
             # (a bound it hit, a page it could not read) join its message.
             return failure(
@@ -224,7 +227,6 @@ class ImageConnector:
                 raw_content_sha256,
             )
 
-        paragraphs = split_paragraphs(recovered)
         text = "\n\n".join(paragraphs)
         if len(text.encode("utf-8")) > MAX_PASSAGE_BYTES:
             return failure(

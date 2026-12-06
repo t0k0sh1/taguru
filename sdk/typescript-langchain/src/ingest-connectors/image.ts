@@ -279,7 +279,10 @@ export class ImageConnector implements Connector {
         unit.locator.value === REQUEST_LOCATOR.value &&
         charCount(unit.text) >= this.minChars,
     );
-    if (recovered === undefined) {
+    // With `minChars` at 0 an empty or blank text clears the threshold, but
+    // it still yields no paragraph to keep.
+    const paragraphs = recovered !== undefined ? splitParagraphs(recovered.text) : [];
+    if (paragraphs.length === 0) {
       // A failure carries one diagnostic, so the adapter's own reasons (a
       // bound it hit, a page it could not read) join its message.
       return failure(
@@ -289,7 +292,6 @@ export class ImageConnector implements Connector {
       );
     }
 
-    const paragraphs = splitParagraphs(recovered.text);
     const text = paragraphs.join("\n\n");
     if (byteLen(text) > MAX_PASSAGE_BYTES) {
       return failure(

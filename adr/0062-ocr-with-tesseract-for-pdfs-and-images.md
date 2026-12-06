@@ -100,9 +100,11 @@ text came from. OCR text is never rebuilt into tables.**
    SDKs, since a page an existing adapter recovered changes kind.
 8. **Tables.** OCR text is not rebuilt into tables: Tesseract's layout
    analysis does not recover columns reliably. A table arrives as its
-   recognized lines. An adapter (another engine) that returns Markdown
-   pipe tables gets them treated as tables by ADR 0060's rule, because
-   the text goes through the same paragraph handling as any other.
+   recognized lines. The OCR path splits paragraphs at the blank lines
+   the adapter returns and inserts none, so a Markdown pipe table from
+   another engine is a table paragraph (ADR 0060's header repeat when it
+   is cut) only when the adapter itself puts blank lines around it;
+   `TextFileConnector`'s insertion of those lines does not apply here.
 9. **Bounds, before the work.** The adapter checks each bound before it
    renders or decodes, never after: the pixel count of an image or of a
    rendered page (DPI × page size), the number of pages one request

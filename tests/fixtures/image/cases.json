@@ -412,5 +412,71 @@
         }
       ]
     }
+  },
+  {
+    "name": "an_empty_text_at_a_zero_threshold_is_ocr_required",
+    "file_name": "scan.png",
+    "content_hex": "89504e470d0a1a0a0000000d49484452",
+    "options": {
+      "min_chars": 0
+    },
+    "adapter": {
+      "recover": ""
+    },
+    "expected": {
+      "text": "",
+      "locators": [],
+      "content_type": "image/png",
+      "diagnostics": [
+        [
+          "ocr_required",
+          "no text recovered from the image"
+        ]
+      ],
+      "requests": [
+        {
+          "content_type": "image/png",
+          "locators": [
+            [
+              "image",
+              "1"
+            ]
+          ]
+        }
+      ]
+    }
+  },
+  {
+    "name": "a_blank_text_at_a_zero_threshold_is_ocr_required",
+    "file_name": "scan.png",
+    "content_hex": "89504e470d0a1a0a0000000d49484452",
+    "options": {
+      "min_chars": 0
+    },
+    "adapter": {
+      "recover": "  \n\n  "
+    },
+    "expected": {
+      "text": "",
+      "locators": [],
+      "content_type": "image/png",
+      "diagnostics": [
+        [
+          "ocr_required",
+          "no text recovered from the image"
+        ]
+      ],
+      "requests": [
+        {
+          "content_type": "image/png",
+          "locators": [
+            [
+              "image",
+              "1"
+            ]
+          ]
+        }
+      ]
+    }
   }
 ]
