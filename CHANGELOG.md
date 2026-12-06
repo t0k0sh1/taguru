@@ -9,6 +9,19 @@ Entries that change an on-disk format or a response shape say so.
 
 ### Added
 
+- **Excel workbooks become table paragraphs** (#1115, ADR 0061). A new
+  `XlsxConnector` (Python and TypeScript) reads `.xlsx` and `.xlsm`
+  directly from their OOXML, with no new dependency, so the two produce
+  the same text. Each worksheet is cut into blocks at blank rows. Each
+  block becomes one table paragraph (`| a | b |` rows) under the sheet's
+  name as its section and a `sheet` locator naming its range
+  (`売上!A1:F30`). Values are copied as the file stores them, except that a
+  date-formatted number becomes an ISO date (`2025-01-01`); no other number
+  format is applied. Inside a cell, a line break becomes a space and `|`
+  becomes `\|`. Hidden sheets, rows and columns, formulas with no cached
+  result, and sheets holding charts (read in a later step) are named in
+  `partial_extraction`. The local-file driver's default connectors include
+  it. `.xls` and `.csv` are not read.
 - **Passage-search hits say where the paragraph sits** (#1114, ADR 0060
   §2.8). A `sources/search` hit (single-context and cross-context, and a
   passage item in an evidence package) now carries the paragraph's

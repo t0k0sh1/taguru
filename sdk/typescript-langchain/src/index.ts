@@ -68,6 +68,7 @@ export { HtmlConnector, type HtmlConnectorOptions } from "./ingest-connectors/ht
 export { PdfConnector } from "./ingest-connectors/pdf.js";
 export { DocxConnector, type DocxConnectorOptions } from "./ingest-connectors/docx.js";
 export { PptxConnector, type PptxConnectorOptions } from "./ingest-connectors/pptx.js";
+export { XlsxConnector, type XlsxConnectorOptions } from "./ingest-connectors/xlsx.js";
 export {
   type OcrAdapter,
   OcrRecoveredText,

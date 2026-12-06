@@ -80,6 +80,7 @@ import { PptxConnector } from "./pptx.js";
 import type { Connector } from "./protocol.js";
 import { SourceIdRegistry, canonicalizeUrl, checkSourceId, fileSourceId } from "./sources.js";
 import { TextFileConnector } from "./text.js";
+import { XlsxConnector } from "./xlsx.js";
 
 export const PARSER_NAME = "taguru-reference-sync";
 /** This driver's own identity in `RunReport.connector` (observability.ts) —
@@ -153,7 +154,7 @@ async function statFile(reference: string) {
 
 /**
  * The installed reference connectors, in ADR 0007's own PDF/HTML/DOCX/PPTX
- * order plus the original `.md`/`.txt` reference. See this module's own doc
+ * order plus the original `.md`/`.txt` reference and XLSX (ADR 0061). See this module's own doc
  * comment for why this never needs to catch a missing-optional-dependency
  * error the way the Python original does.
  */
@@ -164,6 +165,7 @@ export function defaultConnectors(): readonly Connector[] {
     new PdfConnector(),
     new DocxConnector(),
     new PptxConnector(),
+    new XlsxConnector(),
   ]);
 }
 
