@@ -209,10 +209,11 @@ const outcome = await ingestConnectorDocument(ingester, document);
 
 `ConnectorDocument.sections`/`.locators` round-trip losslessly through
 `/import` into `Citation.section`/`.locator` on every
-`recall`/`explore`/`activate`/`citePassage` response, and onto each
-passage-search hit — `TaguruRetriever` puts both in a document's
-`metadata.section`/`metadata.locator` (`{kind, value}`, or `null`), on the
-text and graph lanes alike. A connector's own
+`recall`/`explore`/`activate`/`citePassage` response, and onto a
+passage-search hit whose paragraph has them (a hit leaves out each key its
+paragraph lacks). `TaguruRetriever` puts them in every document's metadata,
+on the text and graph lanes alike: `metadata.section` is the section label
+or `null`, and `metadata.locator` is `{kind, value}` or `null`. A connector's own
 fetch/parse work is independently resumable via `ConnectorCheckpoint`,
 layered over the same `CheckpointStore` `checkpoint_store` already uses
 above — a distinct `namespace` keeps the two from colliding when they
