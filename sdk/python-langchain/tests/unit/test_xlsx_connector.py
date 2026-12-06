@@ -65,6 +65,22 @@ def test_a_file_that_is_not_a_zip_is_corrupt(tmp_path: Path) -> None:
     assert [d.code for d in XlsxConnector().read(str(path)).diagnostics] == ["corrupt"]
 
 
+def test_a_damaged_member_is_corrupt_not_an_exception(tmp_path: Path) -> None:
+    # A flipped byte inside a deflate stream makes zipfile raise zlib.error
+    # (or a CRC error) on reading the member: still this workbook's own
+    # structure failing to read.
+    raw = bytearray(_package(_CASES[0]["parts"]))
+    header = raw.index(b"PK\x03\x04")
+    name_length = int.from_bytes(raw[header + 26 : header + 28], "little")
+    extra_length = int.from_bytes(raw[header + 28 : header + 30], "little")
+    data = header + 30 + name_length + extra_length
+    raw[data + 2] ^= 0xFF
+    raw[data + 3] ^= 0xFF
+    path = tmp_path / "damaged.xlsx"
+    path.write_bytes(bytes(raw))
+    assert [d.code for d in XlsxConnector().read(str(path)).diagnostics] == ["corrupt"]
+
+
 def test_the_caps_report_content_too_large(tmp_path: Path) -> None:
     path = tmp_path / "book.xlsx"
     path.write_bytes(_package(_CASES[0]["parts"]))
@@ -73,6 +89,26 @@ def test_the_caps_report_content_too_large(tmp_path: Path) -> None:
     small_inflate = XlsxConnector(max_decompressed_bytes=100).read(str(path))
     assert [d.code for d in small_inflate.diagnostics] == ["content_too_large"]
     assert "decompressed-size cap" in small_inflate.diagnostics[0].message
+
+
+def test_a_sparse_sheet_wider_than_the_passage_cap_is_content_too_large(tmp_path: Path) -> None:
+    # Values only in A and XFD: each row writes 16,384 cells, ~32 KiB, so
+    # 300 rows pass the 8 MiB cap from a sheet part of a few kilobytes.
+    rows = "".join(
+        f'<row r="{row}"><c r="A{row}"><v>1</v></c><c r="XFD{row}"><v>2</v></c></row>'
+        for row in range(1, 301)
+    )
+    parts = dict(_CASES[0]["parts"])
+    parts["xl/worksheets/sheet1.xml"] = (
+        '<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">'
+        f"<sheetData>{rows}</sheetData></worksheet>"
+    )
+    path = tmp_path / "wide.xlsx"
+    path.write_bytes(_package(parts))
+    document = XlsxConnector().read(str(path))
+    assert [d.code for d in document.diagnostics] == ["content_too_large"]
+    assert "passage cap" in document.diagnostics[0].message
+    assert document.text == ""
 
 
 def test_only_xlsx_and_xlsm_are_supported(tmp_path: Path) -> None:

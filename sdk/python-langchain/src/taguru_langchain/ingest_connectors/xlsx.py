@@ -26,6 +26,7 @@ import posixpath
 import re
 import xml.etree.ElementTree as ET
 import zipfile
+from bisect import bisect_left, bisect_right
 from dataclasses import dataclass, field
 from datetime import date, timedelta
 from pathlib import Path
@@ -36,6 +37,7 @@ from taguru import Locator
 from .._extract import MAX_PASSAGE_BYTES
 from ._structure import byte_len, decompressed_size_within, table_row
 from .document import (
+    MAX_LOCATOR_VALUE_BYTES,
     MAX_SECTION_BYTES,
     ConnectorDocument,
     ConnectorMetadata,
@@ -82,9 +84,25 @@ _SHARED_STRINGS: Final = "/sharedStrings"
 _STYLES: Final = "/styles"
 _DRAWING: Final = "/drawing"
 _CHART: Final = "/chart"
+_CHART_EX: Final = "/chartEx"
 
-_DTD_RE: Final = re.compile(rb"<!DOCTYPE", re.IGNORECASE)
+# Excel's own grid: a hidden-column range is clamped to it, so a few bytes
+# of `<col max="2000000000">` cannot demand billions of entries.
+_LAST_COLUMN: Final = 16384
+# The encodings an OOXML part may declare; any other is refused, so both
+# twins read the same characters.
+_XML_ENCODINGS: Final = frozenset({"utf-8", "utf8", "utf-16"})
+_DECLARED_ENCODING_RE: Final = re.compile(r"""^﻿?\s*<\?xml[^>]*?encoding\s*=\s*["']([^"']*)["']""")
+# A sheet name Excel quotes even without special characters: one that
+# starts with a digit, or reads as an A1 or R1C1 cell reference.
+_A1_LIKE_RE: Final = re.compile(r"^[A-Za-z]{1,3}[0-9]+$")
+_R1C1_LIKE_RE: Final = re.compile(r"^([Rr][0-9]*)?([Cc][0-9]*)?$")
+
+# What may come before a document's root element besides a DTD: white
+# space, the XML declaration and other processing instructions, comments.
+_PROLOG_ITEM_RE: Final = re.compile(r"\s+|<\?.*?\?>|<!--.*?-->", re.DOTALL)
 _ESCAPE_RE: Final = re.compile(r"_x([0-9A-Fa-f]{4})_")
+_PIPE_RE: Final = re.compile(r"(\\*)\|")
 _CELL_REF_RE: Final = re.compile(r"^\$?([A-Za-z]{1,3})\$?([0-9]+)$")
 _NUMBER_RE: Final = re.compile(r"^-?[0-9]+(\.[0-9]+)?([eE][-+]?[0-9]+)?$")
 _DIGITS_RE: Final = re.compile(r"^[0-9]+$")
@@ -103,6 +121,10 @@ _LAST_DATE: Final = date(9999, 12, 31)
 
 class _CorruptError(Exception):
     """The package is not a workbook this connector can read."""
+
+
+class _TooLargeError(Exception):
+    """The text being built has passed the passage cap."""
 
 
 @dataclass(frozen=True, slots=True)
@@ -141,6 +163,16 @@ def _is_digits(value: str | None) -> bool:
     return value is not None and _DIGITS_RE.match(value) is not None
 
 
+def _declares_dtd(text: str) -> bool:
+    """Whether the document's prolog holds a ``<!DOCTYPE``. A DTD may stand
+    only there, so the same characters inside a comment, a CDATA section or
+    a cell's text are content, not a declaration."""
+    position = 1 if text.startswith("﻿") else 0
+    while (item := _PROLOG_ITEM_RE.match(text, position)) is not None:
+        position = item.end()
+    return text[position : position + 9].upper() == "<!DOCTYPE"
+
+
 def _is_true(value: str | None) -> bool:
     return value in ("1", "true")
 
@@ -166,8 +198,12 @@ class _Package:
 
     def xml(self, part: str) -> ET.Element:
         data = self.read(part)
-        if _DTD_RE.search(_xml_text(data).encode("utf-8")):
+        text = _xml_text(data)
+        if _declares_dtd(text):
             raise _CorruptError(f"part {part} declares a DTD")
+        declared = _DECLARED_ENCODING_RE.match(text)
+        if declared is not None and declared.group(1).lower() not in _XML_ENCODINGS:
+            raise _CorruptError(f"part {part} declares encoding {declared.group(1)!r}")
         try:
             return ET.fromstring(data)
         except ET.ParseError as error:
@@ -223,7 +259,11 @@ def _xml_text(data: bytes) -> str:
 
 
 def _decode_escapes(text: str) -> str:
-    return _ESCAPE_RE.sub(lambda match: chr(int(match.group(1), 16)), text)
+    """OOXML's ``_xHHHH_`` escapes decoded. An escaped surrogate pair joins
+    into its one character and a lone surrogate becomes U+FFFD, as the
+    TypeScript twin's UTF-16 string ends up."""
+    decoded = _ESCAPE_RE.sub(lambda match: chr(int(match.group(1), 16)), text)
+    return decoded.encode("utf-16", "surrogatepass").decode("utf-16", errors="replace")
 
 
 def _string_item(item: ET.Element) -> str:
@@ -320,9 +360,12 @@ def _day_from(epoch: date, days: int) -> str | None:
 def _cell_text(text: str) -> str:
     """ADR 0061 §2.7.6: a line break becomes a space and ``|`` becomes
     ``\\|``, so a cell never reads as more rows or columns; spaces and tabs
-    at the edges are trimmed."""
+    at the edges are trimmed. Backslashes standing right before a ``|`` are
+    doubled first, so the cell's own ``\\|`` cannot leave the pipe bare
+    (ADR 0060's table rule reads a backslash as escaping the next
+    character)."""
     text = text.replace("\r\n", " ").replace("\r", " ").replace("\n", " ")
-    return text.replace("|", "\\|").strip(" \t")
+    return _PIPE_RE.sub(lambda match: match.group(1) * 2 + "\\|", text).strip(" \t")
 
 
 @dataclass(slots=True)
@@ -368,6 +411,9 @@ class _Sheet:
     hidden_columns: set[int] = field(default_factory=set)
     hidden_row_values: set[int] = field(default_factory=set)
     hidden_column_values: set[int] = field(default_factory=set)
+    # Visible rows whose only values sit in hidden columns: no output of
+    # their own, but not blank either, so they never cut a block.
+    occupied_rows: set[int] = field(default_factory=set)
     uncached_formulas: int = 0
 
 
@@ -379,7 +425,7 @@ def _hidden_columns(root: ET.Element) -> set[int]:
                 continue
             low, high = column.get("min") or "", column.get("max") or ""
             if _is_digits(low) and _is_digits(high):
-                hidden.update(range(int(low), int(high) + 1))
+                hidden.update(range(max(int(low), 1), min(int(high), _LAST_COLUMN) + 1))
     return hidden
 
 
@@ -407,6 +453,7 @@ def _read_sheet(root: ET.Element, shared: list[str], styles: _Styles, date1904: 
                 continue
             if column in sheet.hidden_columns:
                 sheet.hidden_column_values.add(column)
+                sheet.occupied_rows.add(row_number)
                 continue
             sheet.cells.setdefault(row_number, {})[column] = value
     return sheet
@@ -422,7 +469,11 @@ def _cell_value(
         inline = _child(cell, "is")
         return _cell_text(_string_item(inline)) if inline is not None else ""
     if raw is None:
-        if _child(cell, "f") is not None:
+        # An empty `<v></v>` under a string result is a cached empty
+        # string (`=IF(…,"")`); with no `<v>`, or an empty one otherwise
+        # (how openpyxl leaves an uncomputed formula), nothing is cached.
+        cached_empty = value_element is not None and kind == "str"
+        if not cached_empty and _child(cell, "f") is not None:
             sheet.uncached_formulas += 1
         return ""
     if kind == "s":
@@ -434,24 +485,40 @@ def _cell_value(
     elif kind in ("str", "e", "d"):
         text = _decode_escapes(raw) if kind == "str" else raw
     else:
-        date_kind = styles.kind(cell.get("s"))
+        # An absent `s` is style 0, the workbook's first cell format.
+        date_kind = styles.kind(cell.get("s", "0"))
         text = _date_text(raw, date_kind, date1904) if date_kind is not None else raw
     return _cell_text(text)
 
 
 def _quoted_sheet(name: str) -> str:
-    plain = all(not char.isascii() or char.isalnum() or char in "_." for char in name)
+    """The sheet name as an A1 reference writes it: in single quotes, a
+    quote inside it doubled, when it holds an ASCII character other than a
+    letter, digit, ``_`` or ``.``, starts with a digit, is empty, or reads as
+    a cell reference itself (``A1``, ``R1C1``)."""
+    plain = (
+        all(not char.isascii() or char.isalnum() or char in "_." for char in name)
+        and not _is_digits(name[:1])
+        and _A1_LIKE_RE.match(name) is None
+        and _R1C1_LIKE_RE.match(name) is None
+    )
     return name if plain else "'" + name.replace("'", "''") + "'"
 
 
 def _blocks(sheet: _Sheet) -> list[list[int]]:
     """ADR 0061 §2.4: the visible rows holding a value, cut where a visible
     row between two of them is missing or empty."""
+    # A row between two of them keeps them together when it is hidden or
+    # holds values only in hidden columns. Counted, never walked, so a gap
+    # of a billion row numbers costs nothing.
+    transparent = sorted(sheet.hidden_rows | sheet.occupied_rows)
     blocks: list[list[int]] = []
     previous: int | None = None
     for row in sorted(sheet.cells):
-        joined = previous is not None and all(
-            between in sheet.hidden_rows for between in range(previous + 1, row)
+        joined = (
+            previous is not None
+            and bisect_left(transparent, row) - bisect_right(transparent, previous)
+            == row - previous - 1
         )
         if joined:
             blocks[-1].append(row)
@@ -467,6 +534,9 @@ class _Workbook:
     locators: list[LocatorEntry] = field(default_factory=list)
     sections: list[SectionEntry] = field(default_factory=list)
     skipped: list[str] = field(default_factory=list)
+    # UTF-8 bytes of the paragraphs joined by blank lines, kept as they are
+    # built so a sparse sheet's empty cells never grow past the passage cap.
+    text_bytes: int = 0
 
 
 def _add_sheet(workbook: _Workbook, name: str, sheet: _Sheet) -> None:
@@ -475,21 +545,27 @@ def _add_sheet(workbook: _Workbook, name: str, sheet: _Sheet) -> None:
         columns = sorted({column for row in rows for column in sheet.cells[row]})
         low, high = columns[0], columns[-1]
         visible = [column for column in range(low, high + 1) if column not in sheet.hidden_columns]
-        lines = [
-            table_row([sheet.cells[row].get(column, "") for column in visible]) for row in rows
-        ]
+        used = workbook.text_bytes + (2 if workbook.paragraphs else 0)
+        lines: list[str] = []
+        for row in rows:
+            line = table_row([sheet.cells[row].get(column, "") for column in visible])
+            used += byte_len(line) + (1 if lines else 0)
+            if used > MAX_PASSAGE_BYTES:
+                raise _TooLargeError
+            lines.append(line)
+        workbook.text_bytes = used
         start = f"{_column_letters(low)}{rows[0]}"
         end = f"{_column_letters(high)}{rows[-1]}"
         reference = start if start == end else f"{start}:{end}"
         index = len(workbook.paragraphs)
         workbook.paragraphs.append("\n".join(lines))
-        workbook.locators.append(
-            LocatorEntry(
-                paragraph=index,
-                locator=Locator(kind="sheet", value=f"{_quoted_sheet(name)}!{reference}"),
+        value = f"{_quoted_sheet(name)}!{reference}"
+        # A name too long for either cap loses that marker, never the text.
+        if byte_len(value) <= MAX_LOCATOR_VALUE_BYTES:
+            workbook.locators.append(
+                LocatorEntry(paragraph=index, locator=Locator(kind="sheet", value=value))
             )
-        )
-        if first and byte_len(name) <= MAX_SECTION_BYTES:
+        if first and name and byte_len(name) <= MAX_SECTION_BYTES:
             workbook.sections.append(SectionEntry(paragraph=index, section=name))
         first = False
 
@@ -498,7 +574,8 @@ def _drawing_has_chart(package: _Package, sheet_part: str) -> bool:
     for _, kind, drawing in package.relationships(sheet_part):
         if kind.endswith(_DRAWING) and package.has(drawing):
             if any(
-                chart_kind.endswith(_CHART) for _, chart_kind, _ in package.relationships(drawing)
+                chart_kind.endswith((_CHART, _CHART_EX))
+                for _, chart_kind, _ in package.relationships(drawing)
             ):
                 return True
     return False
@@ -646,19 +723,18 @@ class XlsxConnector:
                 "unsupported_format", f"unsupported extension {path.suffix!r} (only .xlsx/.xlsm)"
             )
 
+        # One read capped at a byte past the limit: a size checked first and
+        # read after could change in between.
         try:
-            size = path.stat().st_size
+            with path.open("rb") as handle:
+                raw = handle.read(self._max_file_bytes + 1)
         except OSError as error:
             return failure("unreadable", str(error))
-        if size > self._max_file_bytes:
+        if len(raw) > self._max_file_bytes:
             return failure(
                 "content_too_large",
-                f"{size} bytes exceeds the {self._max_file_bytes}-byte file cap",
+                f"the file exceeds the {self._max_file_bytes}-byte file cap",
             )
-        try:
-            raw = path.read_bytes()
-        except OSError as error:
-            return failure("unreadable", str(error))
         # The raw bytes, before parsing (ADR 0007 §6.2).
         raw_content_sha256 = hashlib.sha256(raw).hexdigest()
 
@@ -678,7 +754,17 @@ class XlsxConnector:
             )
         try:
             workbook, title = _read_workbook(_Package(raw))
-        except (_CorruptError, zipfile.BadZipFile, KeyError, ValueError, OSError) as error:
+        except _TooLargeError:
+            return failure(
+                "content_too_large",
+                f"the extracted text exceeds the {MAX_PASSAGE_BYTES}-byte passage cap",
+                raw_content_sha256,
+            )
+        except Exception as error:  # noqa: BLE001 - a damaged zip member raises
+            # zlib.error, EOFError, RuntimeError or NotImplementedError, an
+            # odd part KeyError or ValueError: every such failure is the
+            # workbook's own structure failing to read, as the TypeScript
+            # twin reports it.
             return failure("corrupt", str(error), raw_content_sha256)
 
         if not workbook.paragraphs:
@@ -693,13 +779,6 @@ class XlsxConnector:
                 raw_content_sha256,
             )
         text = "\n\n".join(workbook.paragraphs)
-        if byte_len(text) > MAX_PASSAGE_BYTES:
-            return failure(
-                "content_too_large",
-                f"{byte_len(text)} bytes of extracted text exceeds the "
-                f"{MAX_PASSAGE_BYTES}-byte passage cap",
-                raw_content_sha256,
-            )
         diagnostics: tuple[Diagnostic, ...] = ()
         if workbook.skipped:
             diagnostics = (

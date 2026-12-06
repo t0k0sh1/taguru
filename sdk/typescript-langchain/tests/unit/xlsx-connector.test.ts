@@ -99,6 +99,19 @@ describe("XlsxConnector", () => {
     expect(document.diagnostics.map((d) => d.code)).toEqual(["corrupt"]);
   });
 
+  it("reports a damaged member as corrupt, not an exception", async () => {
+    const raw = packageOf(CASES[0]!.parts);
+    const nameLength = raw[26]! | (raw[27]! << 8);
+    const extraLength = raw[28]! | (raw[29]! << 8);
+    const data = 30 + nameLength + extraLength;
+    raw[data + 2] = raw[data + 2]! ^ 0xff;
+    raw[data + 3] = raw[data + 3]! ^ 0xff;
+    const path = join(dir, "damaged.xlsx");
+    writeFileSync(path, raw);
+    const document = await new XlsxConnector().read(path);
+    expect(document.diagnostics.map((d) => d.code)).toEqual(["corrupt"]);
+  });
+
   it("reports the caps as content_too_large", async () => {
     const path = join(dir, "book.xlsx");
     writeFileSync(path, packageOf(CASES[0]!.parts));
@@ -106,6 +119,27 @@ describe("XlsxConnector", () => {
     expect(smallFile.diagnostics.map((d) => d.code)).toEqual(["content_too_large"]);
     const smallInflate = await new XlsxConnector({ maxDecompressedBytes: 100 }).read(path);
     expect(smallInflate.diagnostics.map((d) => d.code)).toEqual(["content_too_large"]);
+  });
+
+  it("reports a sparse sheet wider than the passage cap as content_too_large", async () => {
+    // Values only in A and XFD: each row writes 16,384 cells, ~32 KiB, so
+    // 300 rows pass the 8 MiB cap from a sheet part of a few kilobytes.
+    let rows = "";
+    for (let row = 1; row <= 300; row += 1) {
+      rows += `<row r="${row}"><c r="A${row}"><v>1</v></c><c r="XFD${row}"><v>2</v></c></row>`;
+    }
+    const parts = {
+      ...CASES[0]!.parts,
+      "xl/worksheets/sheet1.xml":
+        '<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">' +
+        `<sheetData>${rows}</sheetData></worksheet>`,
+    };
+    const path = join(dir, "wide.xlsx");
+    writeFileSync(path, packageOf(parts));
+    const document = await new XlsxConnector().read(path);
+    expect(document.diagnostics.map((d) => d.code)).toEqual(["content_too_large"]);
+    expect(document.diagnostics[0]!.message).toContain("passage cap");
+    expect(document.text).toBe("");
   });
 
   it("supports only .xlsx and .xlsm", async () => {

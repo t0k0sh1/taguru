@@ -49,18 +49,30 @@ from the file, except that a date-formatted number becomes an ISO date.**
    conformance workbook reads the same. No new dependency. A password-
    protected workbook (an OLE2/CFB container) is `encrypted`; a file that
    is not a readable package, or whose XML does not parse, is `corrupt`.
-   The file is capped at 64 MiB and its decompressed parts at 256 MiB
-   (`content_too_large`), measured by real decompression as the other
-   OOXML connectors do. A part declaring a DTD is `corrupt`.
+   The file is capped at 64 MiB, enforced by the read itself (a size
+   checked first and read after could change in between), and its
+   decompressed parts at 256 MiB (`content_too_large`), measured by real
+   decompression as the other OOXML connectors do. A part whose prolog
+   declares a DTD (the same characters in a comment or a cell's text are
+   content, not a declaration), declaring an encoding
+   other than UTF-8 or UTF-16, holding bytes its encoding cannot decode,
+   or using a namespace prefix it never binds is `corrupt`, as is a member
+   whose compressed data does not inflate; both languages refuse the same
+   parts, so neither reads text the other cannot.
 3. **Which sheets, rows and columns.** Worksheets in workbook order. A
    hidden or very hidden sheet, a hidden row and a hidden column are not
    read; each sheet, and the count of hidden rows and columns that hold a
-   value, is named in one `partial_extraction` diagnostic. A chartsheet
+   value, is named in one `partial_extraction` diagnostic. A hidden column
+   range is clamped to the sheet's last column (XFD, 16384), so a
+   declared range costs no more than the sheet can hold. A chartsheet
    and a worksheet's charts are left to the next step (item 9).
 4. **Blocks.** Only cells holding a value count; formatting alone never
    extends a sheet. Rows are walked in order, skipping hidden ones. Two
    visible rows belong to the same block when no visible row between them
    is missing or empty, so a blank row (or a run of them) ends a block. A
+   row whose only values sit in hidden columns is not blank: it is left
+   out of the block but does not split it. The rows between two blocks
+   are counted, not walked, so a gap of a billion rows costs nothing. A
    block's columns run from its leftmost to its rightmost value, hidden
    columns left out, and every row in it writes every such column, empty
    cells included, so the columns line up.
@@ -73,12 +85,17 @@ from the file, except that a date-formatted number becomes an ISO date.**
    locator whose value is the block's range in A1 notation with its sheet,
    `売上!A1:F30` — the sheet name in single quotes, a quote inside it
    doubled, when it holds an ASCII character other than a letter, a digit,
-   `_` or `.`. A sheet's first block also starts a section named after the
-   sheet, which covers the sheet's later blocks.
+   `_` or `.`, is empty, starts with a digit, or reads as an A1 or R1C1
+   cell reference (`A1`, `RC`), as Excel itself quotes it. A sheet's first
+   block also starts a section named after the sheet, which covers the
+   sheet's later blocks. A locator over ADR 0007's locator cap, and a
+   section that is empty or over the section cap, is left off; the
+   paragraph's text is kept.
 7. **Cell values.**
    1. A shared string or an inline string is its text: the text runs in
       order, without the phonetic guide (`rPh`) Japanese workbooks carry,
-      and with OOXML's `_xHHHH_` escapes decoded.
+      and with OOXML's `_xHHHH_` escapes decoded: an escaped surrogate
+      pair joins into its character, and a lone surrogate becomes U+FFFD.
    2. A number is the `<v>` text exactly as written — never parsed and
       formatted again, so `1` stays `1` and `0.1` stays `0.1` in both
       languages. A boolean is `TRUE` or `FALSE`; an error is its code
@@ -87,14 +104,20 @@ from the file, except that a date-formatted number becomes an ISO date.**
       written as an ISO date (`2025-01-01`), date and time
       (`2025-01-01 09:30:00`), or time (`09:30:00`), by the rules in
       item 8. Every other number format (thousands separators, percents,
-      currencies) is not applied.
+      currencies) is not applied. A cell with no `s` attribute has style
+      0, the workbook's first cell format, as OOXML defines.
    4. A formula with no cached result is empty, and the count of such
-      cells is named in `partial_extraction`.
+      cells is named in `partial_extraction`. A string formula whose
+      cached result is the empty string (`t="str"` with an empty `<v>`)
+      has a result, and is not counted.
    5. A merged range's value is the top-left cell's, as the file stores
       it; the range's other cells are empty.
    6. Inside a cell, a line break becomes a space and `|` becomes `\|`,
       so a cell can never read as more rows or more columns (ADR 0060's
-      table rule does not split at `\|`). Spaces and tabs at a cell's
+      table rule does not split at `\|`). Backslashes standing right
+      before a `|` are doubled first, since that rule reads a backslash
+      as escaping the next character: the cell `a\|b` is written
+      `a\\\|b`, not `a\\|b`. Spaces and tabs at a cell's
       edges are trimmed. Only this connector does this; the DOCX, PPTX and
       HTML connectors keep writing a cell as it is.
 8. **Dates.**
@@ -116,13 +139,16 @@ from the file, except that a date-formatted number becomes an ISO date.**
    5. A value that is not a number, is negative, falls after 9999-12-31,
       or is a time-only format's value of a day or more is written as the
       raw `<v>` text instead.
-9. **Charts** are not read in this step; a sheet that holds one is named
-   in `partial_extraction`. The next pull request reads them in ADR 0059's
+9. **Charts** are not read in this step; a sheet that holds one (a
+   classic chart or a newer `chartEx` one) is named in
+   `partial_extraction`. The next pull request reads them in ADR 0059's
    format, reusing `_chart.py` and `chart.ts`.
 10. **Title and failure.** The document title is the core properties'
     `dc:title` when present. A workbook with no value in any visible cell
     is `ocr_required`, as an empty deck is. Text over the passage cap is
-    `content_too_large`.
+    `content_too_large`, checked row by row as the text is built, so a
+    sparse sheet whose blocks span thousands of empty columns stops at the
+    cap instead of first writing them all.
 11. **Parity.** A shared fixture file (`tests/fixtures/xlsx/cases.json`)
     holds each case's package parts as XML text and the expected text,
     locators, sections and diagnostics; both languages build the zip from
@@ -148,6 +174,9 @@ from the file, except that a date-formatted number becomes an ISO date.**
 
 ## 4. Rollout
 
-1. Items 1–8, 10, 11: the connector in Python and TypeScript.
+1. Items 1–8, 10, 11: the connector in Python and TypeScript. It joins the
+   default connector list, which the object-storage sync shares, so the
+   same step adds the workbook content types to that sync's content-type
+   fallback.
 2. Item 9: charts.
-3. Object-storage dispatch (`S3Connector` and the object stores), docs.
+3. Docs.

@@ -34,10 +34,12 @@ import {
   type DiagnosticCode,
   FingerprintInputs,
   LocatorEntry,
+  MAX_LOCATOR_VALUE_BYTES,
   MAX_SECTION_BYTES,
   optionsDigest,
   SectionEntry,
 } from "./document.js";
+import { canonicalNames } from "./xml-names.js";
 
 export const PARSER_NAME = "taguru-xlsx-connector";
 export const PARSER_VERSION = "1.0.0";
@@ -68,9 +70,26 @@ const SHARED_STRINGS = "/sharedStrings";
 const STYLES = "/styles";
 const DRAWING = "/drawing";
 const CHART = "/chart";
+const CHART_EX = "/chartEx";
 
-const DTD_RE = /<!DOCTYPE/i;
+// Excel's own grid: a hidden-column range is clamped to it, so a few bytes
+// of `<col max="2000000000">` cannot demand billions of entries.
+const LAST_COLUMN = 16384;
+// The encodings an OOXML part may declare; any other is refused, so both
+// twins read the same characters.
+const XML_ENCODINGS: ReadonlySet<string> = new Set(["utf-8", "utf8", "utf-16"]);
+const DECLARED_ENCODING_RE = /^﻿?\s*<\?xml[^>]*?encoding\s*=\s*["']([^"']*)["']/;
+// A sheet name Excel quotes even without special characters: one that
+// starts with a digit, or reads as an A1 or R1C1 cell reference.
+const A1_LIKE_RE = /^[A-Za-z]{1,3}[0-9]+$/;
+const R1C1_LIKE_RE = /^([Rr][0-9]*)?([Cc][0-9]*)?$/;
+const LONE_SURROGATE_RE = /[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/g;
+
+// What may come before a document's root element besides a DTD: white
+// space, the XML declaration and other processing instructions, comments.
+const PROLOG_ITEM_RE = /\s+|<\?[\s\S]*?\?>|<!--[\s\S]*?-->/y;
 const ESCAPE_RE = /_x([0-9A-Fa-f]{4})_/g;
+const PIPE_RE = /(\\*)\|/g;
 const CELL_REF_RE = /^\$?([A-Za-z]{1,3})\$?([0-9]+)$/;
 const NUMBER_RE = /^-?[0-9]+(\.[0-9]+)?([eE][-+]?[0-9]+)?$/;
 const DIGITS_RE = /^[0-9]+$/;
@@ -90,6 +109,57 @@ const LAST_DATE_MS = Date.UTC(9999, 11, 31);
 /** The package is not a workbook this connector can read. */
 class CorruptError extends Error {}
 
+/** The text being built has passed the passage cap. */
+class TooLargeError extends Error {}
+
+/** The file's bytes, or `null` once more than `cap` of them are read: one
+ * capped read, since a size checked first and read after could change in
+ * between. */
+async function readCapped(path: string, cap: number): Promise<Uint8Array | null> {
+  const { open } = await import("node:fs/promises");
+  const handle = await open(path, "r");
+  try {
+    const chunks: Uint8Array[] = [];
+    let total = 0;
+    for (;;) {
+      const chunk = new Uint8Array(Math.min(1 << 20, cap + 1 - total));
+      const { bytesRead } = await handle.read(chunk, 0, chunk.length, null);
+      if (bytesRead === 0) {
+        break;
+      }
+      chunks.push(chunk.subarray(0, bytesRead));
+      total += bytesRead;
+      if (total > cap) {
+        return null;
+      }
+    }
+    const raw = new Uint8Array(total);
+    let offset = 0;
+    for (const chunk of chunks) {
+      raw.set(chunk, offset);
+      offset += chunk.length;
+    }
+    return raw;
+  } finally {
+    await handle.close();
+  }
+}
+
+/** Whether the document's prolog holds a `<!DOCTYPE`. A DTD may stand only
+ * there, so the same characters inside a comment, a CDATA section or a
+ * cell's text are content, not a declaration. */
+function declaresDtd(text: string): boolean {
+  let position = text.startsWith("﻿") ? 1 : 0;
+  for (;;) {
+    PROLOG_ITEM_RE.lastIndex = position;
+    if (PROLOG_ITEM_RE.exec(text) === null) {
+      break;
+    }
+    position = PROLOG_ITEM_RE.lastIndex;
+  }
+  return text.slice(position, position + 9).toUpperCase() === "<!DOCTYPE";
+}
+
 interface DateKind {
   hasDate: boolean;
   hasTime: boolean;
@@ -103,9 +173,14 @@ function isXmlRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
 }
 
+/** A name's local part, whether written `prefix:local` or, as
+ * `canonicalNames` rewrites a namespace it has no prefix for,
+ * `{uri}local`. */
 function localName(name: string): string {
-  const colon = name.lastIndexOf(":");
-  return colon < 0 ? name : name.slice(colon + 1);
+  const brace = name.lastIndexOf("}");
+  const unbraced = brace < 0 ? name : name.slice(brace + 1);
+  const colon = unbraced.lastIndexOf(":");
+  return colon < 0 ? unbraced : unbraced.slice(colon + 1);
 }
 
 function tagOf(node: XmlNode): string | null {
@@ -179,15 +254,16 @@ function isDigits(value: string | null): value is string {
 }
 
 /** A part's XML text: UTF-16 after a UTF-16 byte order mark, UTF-8
- * otherwise. */
+ * otherwise. Invalid bytes throw (so the part is corrupt), as the Python
+ * twin's XML parser refuses them. */
 function decodeXml(bytes: Uint8Array): string {
   if (bytes[0] === 0xff && bytes[1] === 0xfe) {
-    return new TextDecoder("utf-16le").decode(bytes);
+    return new TextDecoder("utf-16le", { fatal: true }).decode(bytes);
   }
   if (bytes[0] === 0xfe && bytes[1] === 0xff) {
-    return new TextDecoder("utf-16be").decode(bytes);
+    return new TextDecoder("utf-16be", { fatal: true }).decode(bytes);
   }
-  return new TextDecoder("utf-8").decode(bytes);
+  return new TextDecoder("utf-8", { fatal: true }).decode(bytes);
 }
 
 // -- the package -------------------------------------------------------------
@@ -284,8 +360,12 @@ class Package {
       return cached;
     }
     const text = decodeXml(this.read(part));
-    if (DTD_RE.test(text)) {
+    if (declaresDtd(text)) {
       throw new CorruptError(`part ${part} declares a DTD`);
+    }
+    const declared = DECLARED_ENCODING_RE.exec(text);
+    if (declared !== null && !XML_ENCODINGS.has(declared[1]!.toLowerCase())) {
+      throw new CorruptError(`part ${part} declares encoding ${JSON.stringify(declared[1])}`);
     }
     const validation = this.deps.XMLValidator.validate(text);
     if (validation !== true) {
@@ -301,7 +381,11 @@ class Package {
       parseTagValue: false,
       parseAttributeValue: false,
     });
-    const root = rootElement(parser.parse(text) as XmlNode[]);
+    // Resolving every prefix refuses an unbound one (and an attribute given
+    // twice in one namespace), as the Python twin's namespace-aware parser
+    // does; names stay matched by local part below.
+    const nodes = canonicalNames(parser.parse(text) as XmlNode[]);
+    const root = rootElement(nodes);
     this.parsed.set(part.toLowerCase(), root);
     return root;
   }
@@ -363,10 +447,13 @@ class Package {
 
 // -- values ------------------------------------------------------------------
 
+/** OOXML's `_xHHHH_` escapes decoded. An escaped surrogate pair joins into
+ * its one character and a lone surrogate becomes U+FFFD, as the Python twin
+ * makes it. */
 function decodeEscapes(text: string): string {
-  return text.replace(ESCAPE_RE, (_match, hex: string) =>
-    String.fromCharCode(Number.parseInt(hex, 16)),
-  );
+  return text
+    .replace(ESCAPE_RE, (_match, hex: string) => String.fromCharCode(Number.parseInt(hex, 16)))
+    .replace(LONE_SURROGATE_RE, "�");
 }
 
 /** A shared or inline string's text: its runs in order, the phonetic guide
@@ -491,11 +578,13 @@ function dateText(raw: string, kind: DateKind, date1904: boolean): string {
 
 /** ADR 0061 §2.7.6: a line break becomes a space and `|` becomes `\|`, so a
  * cell never reads as more rows or columns; spaces and tabs at the edges are
- * trimmed. */
+ * trimmed. Backslashes standing right before a `|` are doubled first, so the
+ * cell's own `\|` cannot leave the pipe bare (ADR 0060's table rule reads a
+ * backslash as escaping the next character). */
 function cellText(text: string): string {
   return text
     .replace(/\r\n|\r|\n/g, " ")
-    .replace(/\|/g, "\\|")
+    .replace(PIPE_RE, (_match, backslashes: string) => `${backslashes.repeat(2)}\\|`)
     .replace(/^[ \t]+|[ \t]+$/g, "");
 }
 
@@ -547,6 +636,9 @@ class Sheet {
   hiddenColumns = new Set<number>();
   readonly hiddenRowValues = new Set<number>();
   readonly hiddenColumnValues = new Set<number>();
+  // Visible rows whose only values sit in hidden columns: no output of
+  // their own, but not blank either, so they never cut a block.
+  readonly occupiedRows = new Set<number>();
   uncachedFormulas = 0;
 }
 
@@ -560,7 +652,8 @@ function hiddenColumnsOf(root: XmlNode): Set<number> {
       const low = attribute(column, "min");
       const high = attribute(column, "max");
       if (isDigits(low) && isDigits(high)) {
-        for (let index = Number(low); index <= Number(high); index += 1) {
+        const last = Math.min(Number(high), LAST_COLUMN);
+        for (let index = Math.max(Number(low), 1); index <= last; index += 1) {
           hidden.add(index);
         }
       }
@@ -598,6 +691,7 @@ function readSheet(root: XmlNode, shared: string[], styles: Styles, date1904: bo
       }
       if (sheet.hiddenColumns.has(column)) {
         sheet.hiddenColumnValues.add(column);
+        sheet.occupiedRows.add(rowNumber);
         continue;
       }
       let cells = sheet.cells.get(rowNumber);
@@ -629,7 +723,11 @@ function cellValue(
     return inline !== null ? cellText(stringItem(inline)) : "";
   }
   if (raw === null) {
-    if (childNamed(cell, "f") !== null) {
+    // An empty `<v></v>` under a string result is a cached empty string
+    // (`=IF(…,"")`); with no `<v>`, or an empty one otherwise (how openpyxl
+    // leaves an uncomputed formula), nothing is cached.
+    const cachedEmpty = valueElement !== null && kind === "str";
+    if (!cachedEmpty && childNamed(cell, "f") !== null) {
       sheet.uncachedFormulas += 1;
     }
     return "";
@@ -645,34 +743,58 @@ function cellValue(
   } else if (kind === "str" || kind === "e" || kind === "d") {
     text = kind === "str" ? decodeEscapes(raw) : raw;
   } else {
-    const dateKind = styles.kind(attribute(cell, "s"));
+    // An absent `s` is style 0, the workbook's first cell format.
+    const dateKind = styles.kind(attribute(cell, "s") ?? "0");
     text = dateKind !== null ? dateText(raw, dateKind, date1904) : raw;
   }
   return cellText(text);
 }
 
+/** The sheet name as an A1 reference writes it: in single quotes, a quote
+ * inside it doubled, when it holds an ASCII character other than a letter,
+ * digit, `_` or `.`, starts with a digit, is empty, or reads as a cell
+ * reference itself (`A1`, `R1C1`). */
 function quotedSheet(name: string): string {
-  const plain = [...name].every(
-    (char) => char.codePointAt(0)! > 0x7f || /[A-Za-z0-9_.]/.test(char),
-  );
+  const plain =
+    [...name].every((char) => char.codePointAt(0)! > 0x7f || /[A-Za-z0-9_.]/.test(char)) &&
+    !/^[0-9]/.test(name) &&
+    !A1_LIKE_RE.test(name) &&
+    !R1C1_LIKE_RE.test(name);
   return plain ? name : `'${name.replace(/'/g, "''")}'`;
+}
+
+/** How many of the sorted `values` lie strictly between `low` and `high`. */
+function countBetween(values: readonly number[], low: number, high: number): number {
+  const firstAtOrAbove = (target: number): number => {
+    let start = 0;
+    let end = values.length;
+    while (start < end) {
+      const middle = (start + end) >>> 1;
+      if (values[middle]! < target) {
+        start = middle + 1;
+      } else {
+        end = middle;
+      }
+    }
+    return start;
+  };
+  return firstAtOrAbove(high) - firstAtOrAbove(low + 1);
 }
 
 /** ADR 0061 §2.4: the visible rows holding a value, cut where a visible row
  * between two of them is missing or empty. */
 function blocksOf(sheet: Sheet): number[][] {
+  // A row between two of them keeps them together when it is hidden or holds
+  // values only in hidden columns. Counted, never walked, so a gap of a
+  // billion row numbers costs nothing.
+  const transparent = [...new Set([...sheet.hiddenRows, ...sheet.occupiedRows])].sort(
+    (a, b) => a - b,
+  );
   const blocks: number[][] = [];
   let previous: number | null = null;
   for (const row of [...sheet.cells.keys()].sort((a, b) => a - b)) {
-    let joined = previous !== null;
-    if (previous !== null) {
-      for (let between = previous + 1; between < row; between += 1) {
-        if (!sheet.hiddenRows.has(between)) {
-          joined = false;
-          break;
-        }
-      }
-    }
+    const joined =
+      previous !== null && countBetween(transparent, previous, row) === row - previous - 1;
     if (joined) {
       blocks[blocks.length - 1]!.push(row);
     } else {
@@ -688,6 +810,9 @@ interface Workbook {
   locators: LocatorEntry[];
   sections: SectionEntry[];
   skipped: string[];
+  // UTF-8 bytes of the paragraphs joined by blank lines, kept as they are
+  // built so a sparse sheet's empty cells never grow past the passage cap.
+  textBytes: number;
 }
 
 function addSheet(workbook: Workbook, name: string, sheet: Sheet): void {
@@ -708,17 +833,28 @@ function addSheet(workbook: Workbook, name: string, sheet: Sheet): void {
         visible.push(column);
       }
     }
-    const lines = rows.map((row) =>
-      tableRow(visible.map((column) => sheet.cells.get(row)!.get(column) ?? "")),
-    );
+    let used = workbook.textBytes + (workbook.paragraphs.length > 0 ? 2 : 0);
+    const lines: string[] = [];
+    for (const row of rows) {
+      const line = tableRow(visible.map((column) => sheet.cells.get(row)!.get(column) ?? ""));
+      used += byteLen(line) + (lines.length > 0 ? 1 : 0);
+      if (used > MAX_PASSAGE_BYTES) {
+        throw new TooLargeError();
+      }
+      lines.push(line);
+    }
+    workbook.textBytes = used;
     const start = `${columnLetters(low)}${rows[0]}`;
     const end = `${columnLetters(high)}${rows[rows.length - 1]}`;
     const reference = start === end ? start : `${start}:${end}`;
     const index = workbook.paragraphs.length;
     workbook.paragraphs.push(lines.join("\n"));
     const locator: Locator = { kind: "sheet", value: `${quotedSheet(name)}!${reference}` };
-    workbook.locators.push(new LocatorEntry({ paragraph: index, locator }));
-    if (first && byteLen(name) <= MAX_SECTION_BYTES) {
+    // A name too long for either cap loses that marker, never the text.
+    if (byteLen(locator.value) <= MAX_LOCATOR_VALUE_BYTES) {
+      workbook.locators.push(new LocatorEntry({ paragraph: index, locator }));
+    }
+    if (first && name !== "" && byteLen(name) <= MAX_SECTION_BYTES) {
       workbook.sections.push(new SectionEntry({ paragraph: index, section: name }));
     }
     first = false;
@@ -728,7 +864,8 @@ function addSheet(workbook: Workbook, name: string, sheet: Sheet): void {
 function drawingHasChart(pkg: Package, sheetPart: string): boolean {
   for (const relationship of pkg.relationships(sheetPart)) {
     if (relationship.type.endsWith(DRAWING) && pkg.has(relationship.target)) {
-      if (pkg.relationships(relationship.target).some((chart) => chart.type.endsWith(CHART))) {
+      const charts = pkg.relationships(relationship.target);
+      if (charts.some((chart) => chart.type.endsWith(CHART) || chart.type.endsWith(CHART_EX))) {
         return true;
       }
     }
@@ -773,7 +910,13 @@ function readWorkbook(pkg: Package): { workbook: Workbook; title: string | null 
     }
   }
 
-  const workbook: Workbook = { paragraphs: [], locators: [], sections: [], skipped: [] };
+  const workbook: Workbook = {
+    paragraphs: [],
+    locators: [],
+    sections: [],
+    skipped: [],
+    textBytes: 0,
+  };
   const sheets = childNamed(root, "sheets");
   for (const entry of sheets !== null ? childrenNamed(sheets, "sheet") : []) {
     const name = attribute(entry, "name") ?? "";
@@ -922,24 +1065,14 @@ export class XlsxConnector implements Connector {
       );
     }
 
-    const { stat, readFile } = await import("node:fs/promises");
-    let size: number;
+    let raw: Uint8Array | null;
     try {
-      size = (await stat(reference)).size;
+      raw = await readCapped(reference, this.maxFileBytes);
     } catch (error) {
       return failure("unreadable", String(error));
     }
-    if (size > this.maxFileBytes) {
-      return failure(
-        "content_too_large",
-        `${size} bytes exceeds the ${this.maxFileBytes}-byte file cap`,
-      );
-    }
-    let raw: Uint8Array;
-    try {
-      raw = new Uint8Array(await readFile(reference));
-    } catch (error) {
-      return failure("unreadable", String(error));
+    if (raw === null) {
+      return failure("content_too_large", `the file exceeds the ${this.maxFileBytes}-byte file cap`);
     }
     // The raw bytes, before parsing (ADR 0007 §6.2).
     const rawContentSha256 = await sha256HexBytes(raw);
@@ -961,6 +1094,13 @@ export class XlsxConnector implements Connector {
       if (error instanceof DecompressedSizeExceededError) {
         return failure("content_too_large", error.message, rawContentSha256);
       }
+      if (error instanceof TooLargeError) {
+        return failure(
+          "content_too_large",
+          `the extracted text exceeds the ${MAX_PASSAGE_BYTES}-byte passage cap`,
+          rawContentSha256,
+        );
+      }
       return failure("corrupt", String(error), rawContentSha256);
     }
 
@@ -975,13 +1115,6 @@ export class XlsxConnector implements Connector {
       );
     }
     const text = workbook.paragraphs.join("\n\n");
-    if (byteLen(text) > MAX_PASSAGE_BYTES) {
-      return failure(
-        "content_too_large",
-        `${byteLen(text)} bytes of extracted text exceeds the ${MAX_PASSAGE_BYTES}-byte passage cap`,
-        rawContentSha256,
-      );
-    }
     const diagnostics =
       workbook.skipped.length > 0
         ? [
