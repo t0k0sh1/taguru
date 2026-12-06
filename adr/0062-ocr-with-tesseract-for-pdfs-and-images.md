@@ -62,10 +62,13 @@ text came from. OCR text is never rebuilt into tables.**
    depend on what a machine happens to have. The adapter's `name` and
    `version` enter the connector's options digest, as ADR 0007 §10.1
    already says. `version` names the engine's version (the `tesseract`
-   program's in Python, `tesseract.js`'s and its data's in TypeScript), the
-   languages, the DPI and the bounds of §2.9, since each changes what is
-   recovered. It never raises: when the engine is missing it says
-   `unavailable`, and the call reports why.
+   program's in Python; in TypeScript `tesseract.js`'s, its WebAssembly
+   core's and each language data package's), the languages, the DPI and
+   the bounds of §2.9, since each changes what is recovered, and whatever
+   the adapter needs but cannot find (a package, the program, a language).
+   So installing what was missing changes the digest, and a document left
+   `ocr_required` for want of it is read again. It never raises: when the
+   engine is missing it says `unavailable`, and the call reports why.
 3. **The interface does not change.** `OcrAdapter`, `OcrRequest` and
    `OcrResult` (§10.1) stay as they are. The adapter receives the raw bytes
    and their content type and renders or decodes them itself, which §10
@@ -123,7 +126,11 @@ text came from. OCR text is never rebuilt into tables.**
    renders or decodes, never after: the pixel count of an image or of a
    rendered page (DPI × page size), the number of pages one request
    renders, and a time limit per page (pytesseract's `timeout` ends the
-   `tesseract` process; the TypeScript adapter terminates its worker). A
+   `tesseract` process; the TypeScript adapter terminates its worker). The
+   time limit covers recognition (in TypeScript, tesseract.js's job, which
+   decodes an image itself); rendering a page, and decoding an image in
+   Python, are bounded by the pixel limit instead. Both SDKs take a time
+   limit of at most 2,147,483 seconds, the longest a Node timer holds. A
    request past a bound yields no text for those units and a diagnostic,
    and the connector reports them as it reports any unrecovered page:
    when nothing is recovered, the adapter's diagnostics join the
@@ -134,9 +141,9 @@ text came from. OCR text is never rebuilt into tables.**
     adapter's call, not the read: the connector names the adapter failure
     in its `ocr_required` message, as ADR 0007 §10.1 already does for an
     adapter that raises. A unit the engine cannot use (an image it cannot
-    decode, a page past a bound or out of time, a locator the document has
-    no unit for) is a diagnostic instead, and the other units are still
-    read. Content that is neither PDF, PNG nor JPEG is
+    decode, a page that will not load, a page the engine fails on, a page
+    past a bound or out of time, a locator the document has no unit for)
+    is a diagnostic instead, and the other units are still read. Content that is neither PDF, PNG nor JPEG is
     `unsupported_format`; content that does not open is `corrupt`.
 11. **Parity.** Both SDKs share this ADR, the request and locator shapes,
     the CJK-space rule and the bounds, and the handling around the engine

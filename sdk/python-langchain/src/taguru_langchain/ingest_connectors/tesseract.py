@@ -17,8 +17,10 @@ Each bound is checked before the work it limits (§2.9): an image's pixel
 count is read from its header before it is decoded, a PDF page's from its
 size and the DPI before it is rendered, and only the first ``max_pages``
 pages a request names are rendered. ``page_timeout`` seconds ends the
-``tesseract`` process for one unit. A unit past a bound yields no text and a
-``partial_extraction`` diagnostic.
+``tesseract`` process for one unit; decoding an image and rendering a page
+are bounded by the pixel limit, not timed. A unit past a bound, or one the
+engine fails on, yields no text and a ``partial_extraction`` diagnostic, and
+the other units are still read.
 
 The text keeps Tesseract's lines and blank lines; :func:`normalize_ocr_text`
 removes a space between two CJK characters and little else (§2.4). The
@@ -30,6 +32,7 @@ differently (§2.11).
 
 from __future__ import annotations
 
+import importlib.util
 import io
 import math
 import re
@@ -52,6 +55,12 @@ _DEFAULT_DPI: Final = 300
 _DEFAULT_MAX_PIXELS: Final = 40_000_000
 _DEFAULT_MAX_PAGES: Final = 100
 _DEFAULT_PAGE_TIMEOUT: Final = 60.0
+# The longest timeout both SDKs can keep: Node's timers hold at most 2^31 - 1
+# milliseconds and fire at once past it.
+_MAX_PAGE_TIMEOUT: Final = 2_147_483
+# What tesseract says when it cannot start at all, as opposed to failing on
+# one image: a language's data is missing or unreadable.
+_ENGINE_FAILURES: Final = ("Failed loading language", "Error opening data file")
 # How many skipped pages a diagnostic names before it counts the rest.
 _MAX_LISTED_PAGES: Final = 10
 
@@ -64,9 +73,22 @@ _LANGUAGES: Final = re.compile(r"[A-Za-z0-9_]+(?:\+[A-Za-z0-9_]+)*")
 _PAGE_NUMBER: Final = re.compile(r"[0-9]{1,9}")
 
 # Han (with its radicals, extensions and compatibility block), kana, CJK
-# punctuation and the half-width/full-width forms (ADR 0062 §2.4). Written
-# as escapes so the ranges read the same here and in tesseract.ts.
-_CJK: Final = "⺀-⿟　-〿぀-ゟ゠-ヿㇰ-ㇿ㐀-䶿一-鿿豈-﫿＀-￯\U00020000-\U0003ffff"
+# punctuation and the half-width/full-width forms (ADR 0062 §2.4). Given as
+# code points, so they read the same here and in tesseract.ts and no tool
+# can turn them into the characters themselves.
+_CJK_RANGES: Final = (
+    (0x2E80, 0x2FDF),
+    (0x3000, 0x303F),
+    (0x3040, 0x309F),
+    (0x30A0, 0x30FF),
+    (0x31F0, 0x31FF),
+    (0x3400, 0x4DBF),
+    (0x4E00, 0x9FFF),
+    (0xF900, 0xFAFF),
+    (0xFF00, 0xFFEF),
+    (0x20000, 0x3FFFF),
+)
+_CJK: Final = "".join(f"{chr(first)}-{chr(last)}" for first, last in _CJK_RANGES)
 _CJK_SPACES: Final = re.compile(f"(?<=[{_CJK}]) +(?=[{_CJK}])")
 _TRAILING_SPACES: Final = re.compile(r"[ \t]+$", re.MULTILINE)
 
@@ -83,6 +105,14 @@ def normalize_ocr_text(text: str) -> str:
     text = _TRAILING_SPACES.sub("", text)
     text = _CJK_SPACES.sub("", text)
     return text.strip("\n")
+
+
+def _importable(module: str) -> bool:
+    try:
+        return importlib.util.find_spec(module) is not None
+    except (ImportError, ValueError):
+        # A module set to None in sys.modules, or one with no spec.
+        return False
 
 
 def _list(pages: list[int]) -> str:
@@ -148,14 +178,17 @@ class TesseractOcrAdapter:
     ) -> None:
         if _LANGUAGES.fullmatch(languages) is None:
             raise ValueError(f"languages must be codes joined by '+', got {languages!r}")
-        if dpi <= 0 or max_pixels <= 0 or max_pages <= 0 or page_timeout <= 0:
+        # Written so that NaN fails it too, as in tesseract.ts.
+        if not all(value > 0 for value in (dpi, max_pixels, max_pages, page_timeout)):
             raise ValueError("dpi, max_pixels, max_pages and page_timeout must be positive")
+        if not page_timeout <= _MAX_PAGE_TIMEOUT:
+            raise ValueError(f"page_timeout must be at most {_MAX_PAGE_TIMEOUT} seconds")
         self._languages = languages
         self._dpi = dpi
         self._max_pixels = max_pixels
         self._max_pages = max_pages
         self._page_timeout = page_timeout
-        self._engine_version: str | None = None
+        self._complete_version: str | None = None
 
     @property
     def name(self) -> str:
@@ -163,28 +196,37 @@ class TesseractOcrAdapter:
 
     @property
     def version(self) -> str:
-        """The installed Tesseract's version and every option that changes
-        the recovered text, so that upgrading Tesseract or changing an
-        option re-reads what it recovered (ADR 0007 §10.1). Never raises: a
+        """The installed Tesseract's version, every option that changes the
+        recovered text, and whatever the adapter needs but cannot find, so
+        that upgrading Tesseract, changing an option or installing what was
+        missing re-reads what it recovered (ADR 0007 §10.1). Never raises: a
         connector reads it for its options digest, outside the adapter call,
-        and a missing program is reported by :meth:`recognize` instead."""
-        return (
-            f"tesseract {self._tesseract_version()}; lang={self._languages}; dpi={self._dpi}; "
+        and :meth:`recognize` reports why something is missing. Cached once
+        nothing is missing."""
+        if self._complete_version is not None:
+            return self._complete_version
+        engine = "unavailable"
+        missing = [module for module in ("pypdfium2", "PIL") if not _importable(module)]
+        try:
+            pytesseract = self._pytesseract()
+            engine = str(pytesseract.get_tesseract_version())
+            installed = set(pytesseract.get_languages(config=""))
+            missing += [code for code in self._languages.split("+") if code not in installed]
+        # pytesseract raises SystemExit, not an Exception, for a version it
+        # cannot parse.
+        except (Exception, SystemExit):  # noqa: BLE001 - recognize() reports the cause
+            engine = "unavailable"
+        version = (
+            f"tesseract {engine}; lang={self._languages}; dpi={self._dpi}; "
             f"max_pixels={self._max_pixels}; max_pages={self._max_pages}; "
             f"page_timeout={self._page_timeout:g}"
         )
-
-    def _tesseract_version(self) -> str:
-        if self._engine_version is None:
-            try:
-                self._engine_version = str(self._pytesseract().get_tesseract_version())
-            # pytesseract raises SystemExit, not an Exception, for a version
-            # it cannot parse.
-            except (Exception, SystemExit):  # noqa: BLE001 - recognize() reports the cause
-                # Not cached: once the program is installed the version, and
-                # with it the digest, becomes the real one.
-                return "unavailable"
-        return self._engine_version
+        if engine == "unavailable" or missing:
+            # Not cached: once it is installed the version, and with it the
+            # digest, changes.
+            return version + (f"; missing={','.join(missing)}" if missing else "")
+        self._complete_version = version
+        return version
 
     def _pytesseract(self) -> Any:
         try:
@@ -244,15 +286,24 @@ class TesseractOcrAdapter:
             raw = pytesseract.image_to_string(
                 image, lang=self._languages, timeout=self._page_timeout
             )
+        except pytesseract.TesseractNotFoundError:
+            raise
+        except pytesseract.TesseractError as error:
+            if any(failure in str(error) for failure in _ENGINE_FAILURES):
+                raise
+            diagnose("partial_extraction", f"OCR failed on {unit.label}: {error}")
+            return ""
         except RuntimeError as error:
-            # pytesseract's own timeout is a bare RuntimeError; its other
-            # failures (TesseractError, a missing program) are not this.
+            # pytesseract's own timeout is a bare RuntimeError.
             if str(error) != "Tesseract process timeout":
                 raise
             diagnose(
                 "partial_extraction",
                 f"OCR gave up on {unit.label} after {self._page_timeout:g} seconds",
             )
+            return ""
+        except Exception as error:  # noqa: BLE001 - pytesseract writing this image out
+            diagnose("partial_extraction", f"OCR failed on {unit.label}: {error}")
             return ""
         return normalize_ocr_text(str(raw))
 
@@ -284,7 +335,11 @@ class TesseractOcrAdapter:
         scale = self._dpi / 72
         units: list[_Unit] = []
         for number in wanted:
-            page = document[number - 1]
+            try:
+                page = document[number - 1]
+            except pypdfium2.PdfiumError as error:
+                diagnose("partial_extraction", f"OCR could not open page {number}: {error}")
+                continue
             stack.callback(page.close)
             width, height = page.get_size()
             pixels = math.ceil(width * scale) * math.ceil(height * scale)

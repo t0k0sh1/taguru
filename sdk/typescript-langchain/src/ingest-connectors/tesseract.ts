@@ -25,8 +25,10 @@
  * page's from its size and the DPI before it is rendered, and only the
  * first `maxPages` pages a request names are rendered. A unit that takes
  * longer than `pageTimeout` seconds has its worker terminated; the next unit
- * gets a new one. A unit past a bound yields no text and a
- * `partial_extraction` diagnostic.
+ * gets a new one. The timeout covers tesseract.js's job, which decodes an
+ * image itself; rendering a PDF page is bounded by the pixel limit, not
+ * timed. A unit past a bound, or one the engine fails on, yields no text and
+ * a `partial_extraction` diagnostic, and the other units are still read.
  *
  * tesseract.js with its Japanese data puts a space between nearly every CJK
  * word, which `normalizeOcrText` removes (§2.4). The operating system's
@@ -57,6 +59,9 @@ const DEFAULT_DPI = 300;
 const DEFAULT_MAX_PIXELS = 40_000_000;
 const DEFAULT_MAX_PAGES = 100;
 const DEFAULT_PAGE_TIMEOUT = 60;
+// Node's timers hold at most 2^31 - 1 milliseconds and fire at once past it;
+// the Python twin refuses the same values.
+const MAX_PAGE_TIMEOUT = 2_147_483;
 // How many skipped pages a diagnostic names before it counts the rest.
 const MAX_LISTED_PAGES = 10;
 // The data each `@tesseract.js-data/<lang>` package carries that this
@@ -74,10 +79,20 @@ const PDF_SIGNATURE = [0x25, 0x50, 0x44, 0x46, 0x2d]; // "%PDF-"
 
 // Han (with its radicals, extensions and compatibility block), kana, CJK
 // punctuation and the half-width/full-width forms (ADR 0062 §2.4); the same
-// ranges as tesseract.py.
-const CJK =
-  "\\u2e80-\\u2fdf\\u3000-\\u303f\\u3040-\\u309f\\u30a0-\\u30ff\\u31f0-\\u31ff" +
-  "\\u3400-\\u4dbf\\u4e00-\\u9fff\\uf900-\\ufaff\\uff00-\\uffef\\u{20000}-\\u{3ffff}";
+// code points as tesseract.py.
+const CJK_RANGES: readonly (readonly [number, number])[] = [
+  [0x2e80, 0x2fdf],
+  [0x3000, 0x303f],
+  [0x3040, 0x309f],
+  [0x30a0, 0x30ff],
+  [0x31f0, 0x31ff],
+  [0x3400, 0x4dbf],
+  [0x4e00, 0x9fff],
+  [0xf900, 0xfaff],
+  [0xff00, 0xffef],
+  [0x20000, 0x3ffff],
+];
+const CJK = CJK_RANGES.map(([first, last]) => `\\u{${first.toString(16)}}-\\u{${last.toString(16)}}`).join("");
 const CJK_SPACES = new RegExp(`(?<=[${CJK}]) +(?=[${CJK}])`, "gu");
 // Not the `m` flag: JavaScript's `$` would then also end a line at U+2028
 // and U+2029, which Python's does not.
@@ -187,15 +202,22 @@ export interface TesseractOcrAdapterOptions {
   pageTimeout?: number;
 }
 
-function tesseractJsVersion(): string {
+/** An installed package's version, or `null` when it cannot be found
+ * (recognize() reports why). `from` resolves a dependency of another
+ * package, as tesseract.js-core is of tesseract.js. */
+function packageVersion(name: string, from?: string): string | null {
   try {
-    const manifest = nodeRequire("tesseract.js/package.json") as { version?: unknown };
+    const resolver = from === undefined ? nodeRequire : createRequire(nodeRequire.resolve(`${from}/package.json`));
+    const manifest = resolver(`${name}/package.json`) as { version?: unknown };
     return typeof manifest.version === "string" ? manifest.version : "unknown";
   } catch {
-    // recognize() reports the missing package.
-    return "unavailable";
+    return null;
   }
 }
+
+/** What each language's data loads with it, by data file, so a worker
+ * does not decompress the same file again for every request. */
+const sublanguagesByFile = new Map<string, readonly string[]>();
 
 async function loadTesseract(): Promise<typeof Tesseract> {
   try {
@@ -288,7 +310,12 @@ async function languageFolder(languages: string): Promise<{ folder: string; work
     if (files.has(code)) continue;
     const file = languageFile(code);
     files.set(code, file);
-    for (const extra of sublanguages(gunzipSync(await readFile(file)))) {
+    let extras = sublanguagesByFile.get(file);
+    if (extras === undefined) {
+      extras = sublanguages(gunzipSync(await readFile(file)));
+      sublanguagesByFile.set(file, extras);
+    }
+    for (const extra of extras) {
       if (!codes.includes(extra)) codes.push(extra);
     }
   }
@@ -330,19 +357,39 @@ export class TesseractOcrAdapter implements OcrAdapter {
     if (![this.dpi, this.maxPixels, this.maxPages, this.pageTimeout].every((value) => value > 0)) {
       throw new RangeError("dpi, maxPixels, maxPages and pageTimeout must be positive");
     }
+    if (!(this.pageTimeout <= MAX_PAGE_TIMEOUT)) {
+      throw new RangeError(`pageTimeout must be at most ${MAX_PAGE_TIMEOUT} seconds`);
+    }
   }
 
   /**
-   * The installed tesseract.js's version, its language data, and every
-   * option that changes the recovered text, so that upgrading it or
-   * changing an option re-reads what it recovered (ADR 0007 §10.1). Never
-   * throws: a connector reads it for its options digest, outside the
-   * adapter call, and a missing package is reported by `recognize` instead.
+   * The installed tesseract.js's version and its WebAssembly core's, each
+   * language data package's, every option that changes the recovered text,
+   * and whatever the adapter needs but cannot find, so that upgrading any of
+   * them, changing an option or installing what was missing re-reads what it
+   * recovered (ADR 0007 §10.1). Never throws: a connector reads it for its
+   * options digest, outside the adapter call, and `recognize` reports why
+   * something is missing.
    */
   get version(): string {
+    const missing: string[] = [];
+    const versionOf = (name: string, from?: string) => {
+      const found = packageVersion(name, from);
+      if (found === null) missing.push(name);
+      return found ?? "unavailable";
+    };
+    const engine = `tesseract.js ${versionOf("tesseract.js")} (core ${versionOf("tesseract.js-core", "tesseract.js")})`;
+    const data = this.languages
+      .split("+")
+      .map((code) => `${code} ${versionOf(`@tesseract.js-data/${code}`)}`)
+      .join(", ");
+    for (const name of ["pdfjs-dist", "@napi-rs/canvas"]) {
+      if (packageVersion(name) === null) missing.push(name);
+    }
     return (
-      `tesseract.js ${tesseractJsVersion()} (${LANGUAGE_DATA}); lang=${this.languages}; dpi=${this.dpi}; ` +
-      `max_pixels=${this.maxPixels}; max_pages=${this.maxPages}; page_timeout=${this.pageTimeout}`
+      `${engine}; data=${LANGUAGE_DATA} (${data}); lang=${this.languages}; dpi=${this.dpi}; ` +
+      `max_pixels=${this.maxPixels}; max_pages=${this.maxPages}; page_timeout=${this.pageTimeout}` +
+      (missing.length > 0 ? `; missing=${missing.join(",")}` : "")
     );
   }
 
@@ -501,7 +548,13 @@ export class TesseractOcrAdapter implements OcrAdapter {
     const scale = this.dpi / 72;
     const units: Unit[] = [];
     for (const number of wanted) {
-      const page = await document.getPage(number);
+      let page: PdfjsLib.PDFPageProxy;
+      try {
+        page = await document.getPage(number);
+      } catch (error) {
+        diagnose("partial_extraction", `OCR could not open page ${number}: ${String(error)}`);
+        continue;
+      }
       const viewport = page.getViewport({ scale });
       const width = Math.ceil(viewport.width);
       const height = Math.ceil(viewport.height);

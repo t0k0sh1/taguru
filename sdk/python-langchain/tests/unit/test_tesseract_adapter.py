@@ -106,8 +106,27 @@ def test_bounds_must_be_positive(option: dict[str, Any]) -> None:
         TesseractOcrAdapter(**option)
 
 
-def test_version_names_every_option_that_changes_the_text(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_a_timeout_that_is_not_a_number_is_refused() -> None:
+    with pytest.raises(ValueError, match="positive"):
+        TesseractOcrAdapter(page_timeout=float("nan"))
+
+
+@pytest.mark.parametrize("page_timeout", [2_147_483.5, float("inf")])
+def test_the_timeout_must_fit_both_sdks(page_timeout: float) -> None:
+    with pytest.raises(ValueError, match="at most 2147483 seconds"):
+        TesseractOcrAdapter(page_timeout=page_timeout)
+    TesseractOcrAdapter(page_timeout=2_147_483)
+
+
+@pytest.fixture
+def installed(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Tesseract 5.5.5 with jpn and eng, whatever this machine has."""
     monkeypatch.setattr(pytesseract, "get_tesseract_version", lambda: "5.5.5")
+    monkeypatch.setattr(pytesseract, "get_languages", lambda config="": ["eng", "jpn", "osd"])
+
+
+@pytest.mark.usefixtures("installed")
+def test_version_names_every_option_that_changes_the_text() -> None:
     adapter = TesseractOcrAdapter(
         languages="eng", dpi=200, max_pixels=1000, max_pages=3, page_timeout=1.5
     )
@@ -128,7 +147,25 @@ def test_version_never_raises_without_the_program_and_does_not_cache_that(
     adapter = TesseractOcrAdapter()
     assert adapter.version.startswith("tesseract unavailable; ")
     monkeypatch.setattr(pytesseract, "get_tesseract_version", lambda: "5.5.5")
+    monkeypatch.setattr(pytesseract, "get_languages", lambda config="": ["eng", "jpn"])
     assert adapter.version.startswith("tesseract 5.5.5; ")
+
+
+def test_version_names_what_is_missing_until_it_is_installed(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(pytesseract, "get_tesseract_version", lambda: "5.5.5")
+    monkeypatch.setattr(pytesseract, "get_languages", lambda config="": ["eng"])
+    monkeypatch.setitem(sys.modules, "pypdfium2", None)
+    adapter = TesseractOcrAdapter()
+    assert adapter.version.endswith("; page_timeout=60; missing=pypdfium2,jpn")
+    monkeypatch.delitem(sys.modules, "pypdfium2")
+    monkeypatch.setattr(pytesseract, "get_languages", lambda config="": ["eng", "jpn"])
+    complete = adapter.version
+    assert complete.endswith("; page_timeout=60")
+    # Cached once complete: the engine is not asked again.
+    monkeypatch.setattr(pytesseract, "get_languages", lambda config="": [])
+    assert adapter.version == complete
 
 
 def test_version_survives_a_version_pytesseract_cannot_parse(
@@ -375,13 +412,66 @@ def test_a_unit_that_times_out_is_a_diagnostic_and_the_next_one_runs(
     assert timeouts == [2.5, 2.5]
 
 
-def test_an_engine_failure_that_is_not_a_timeout_raises(monkeypatch: pytest.MonkeyPatch) -> None:
+@pytest.mark.parametrize(
+    "message",
+    [
+        "Failed loading language 'xyz'",
+        "Error opening data file /usr/share/tessdata/xyz.traineddata",
+    ],
+)
+def test_an_engine_that_cannot_start_fails_the_call(
+    message: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
     def image_to_string(*_: Any, **__: Any) -> str:
-        raise pytesseract.TesseractError(1, "Failed loading language 'xyz'")
+        raise pytesseract.TesseractError(1, message)
 
     monkeypatch.setattr(pytesseract, "image_to_string", image_to_string)
     with pytest.raises(pytesseract.TesseractError):
         TesseractOcrAdapter().recognize(_request(_PNG, "image/png"))
+
+
+@pytest.mark.parametrize(
+    ("error", "shown"),
+    [
+        (pytesseract.TesseractError(1, "Image too small to scale!!"), "Image too small"),
+        (OSError("cannot write mode P as JPEG"), "cannot write mode P"),
+    ],
+)
+def test_a_page_the_engine_fails_on_is_a_diagnostic_and_the_next_one_runs(
+    error: Exception, shown: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    calls: list[int] = []
+
+    def image_to_string(*_: Any, **__: Any) -> str:
+        calls.append(1)
+        if len(calls) == 1:
+            raise error
+        return "二 ページ 目"
+
+    monkeypatch.setattr(pytesseract, "image_to_string", image_to_string)
+    result = TesseractOcrAdapter().recognize(_request(_PDF, "application/pdf"))
+    assert [(t.locator, t.text) for t in result.texts] == [(_page(2), "二ページ目")]
+    assert [d.code for d in result.diagnostics] == ["partial_extraction"]
+    assert result.diagnostics[0].message.startswith("OCR failed on page 1: ")
+    assert shown in result.diagnostics[0].message
+
+
+def test_a_page_that_will_not_load_is_a_diagnostic_and_the_next_one_runs(
+    engine: list[Any], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    get_item = pypdfium2.PdfDocument.__getitem__
+
+    def failing_get_item(document: Any, index: int) -> Any:
+        if index == 0:
+            raise pypdfium2.PdfiumError("Failed to load page.")
+        return get_item(document, index)
+
+    monkeypatch.setattr(pypdfium2.PdfDocument, "__getitem__", failing_get_item)
+    result = TesseractOcrAdapter().recognize(_request(_PDF, "application/pdf"))
+    assert [t.locator for t in result.texts] == [_page(2)]
+    assert [(d.code, d.message) for d in result.diagnostics] == [
+        ("partial_extraction", "OCR could not open page 1: Failed to load page.")
+    ]
 
 
 def test_a_missing_program_fails_the_call_and_the_connector_names_it(

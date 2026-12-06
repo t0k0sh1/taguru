@@ -36,7 +36,32 @@ const fake = vi.hoisted(() => ({
   // What each recognize() call does, in call order; the last one repeats.
   answers: [] as (() => Promise<{ data: { text: string } }>)[],
   canvases: 0,
+  // Pages whose getPage() rejects, as pdfjs-dist does for a broken page.
+  brokenPages: new Set<number>(),
 }));
+
+vi.mock("pdfjs-dist/legacy/build/pdf.mjs", async (importOriginal) => {
+  const real = await importOriginal<typeof import("pdfjs-dist/legacy/build/pdf.mjs")>();
+  return {
+    ...real,
+    getDocument: (source: Parameters<typeof real.getDocument>[0]) => {
+      const task = real.getDocument(source);
+      const promise = task.promise.then((document) => {
+        const getPage = document.getPage.bind(document);
+        document.getPage = (number: number) =>
+          fake.brokenPages.has(number) ? Promise.reject(new Error("Invalid page request.")) : getPage(number);
+        return document;
+      });
+      return new Proxy(task, {
+        get(target, property) {
+          if (property === "promise") return promise;
+          const value: unknown = Reflect.get(target, property, target);
+          return typeof value === "function" ? (value as (...args: unknown[]) => unknown).bind(target) : value;
+        },
+      });
+    },
+  };
+});
 
 vi.mock("tesseract.js", () => {
   const createWorker = vi.fn(async (langs: string, _oem: number, options: unknown) => {
@@ -142,11 +167,31 @@ describe("options and identity", () => {
     });
     expect(adapter.name).toBe("taguru-tesseract");
     expect(adapter.version).toBe(
-      "tesseract.js 7.0.0 (4.0.0_best_int); lang=eng; dpi=200; max_pixels=1000; max_pages=3; page_timeout=1.5",
+      "tesseract.js 7.0.0 (core 7.0.0); data=4.0.0_best_int (eng 1.0.0); lang=eng; dpi=200; " +
+        "max_pixels=1000; max_pages=3; page_timeout=1.5",
     );
     expect(new TesseractOcrAdapter().version).toBe(
-      "tesseract.js 7.0.0 (4.0.0_best_int); lang=jpn+eng; dpi=300; max_pixels=40000000; max_pages=100; page_timeout=60",
+      "tesseract.js 7.0.0 (core 7.0.0); data=4.0.0_best_int (jpn 1.0.0, eng 1.0.0); lang=jpn+eng; dpi=300; " +
+        "max_pixels=40000000; max_pages=100; page_timeout=60",
     );
+  });
+
+  it("names what is missing in its version, without throwing", () => {
+    expect(new TesseractOcrAdapter({ languages: "jpn+xyz" }).version).toMatch(
+      /\(jpn 1\.0\.0, xyz unavailable\);.*; page_timeout=60; missing=@tesseract\.js-data\/xyz$/,
+    );
+  });
+
+  it.each([2_147_483.5, Infinity])("refuses a pageTimeout of %s, which a timer cannot hold", (pageTimeout) => {
+    expect(() => new TesseractOcrAdapter({ pageTimeout })).toThrow(/at most 2147483 seconds/);
+  });
+
+  it("refuses a pageTimeout that is not a number", () => {
+    expect(() => new TesseractOcrAdapter({ pageTimeout: NaN })).toThrow(/positive/);
+  });
+
+  it("takes the longest pageTimeout a timer can hold", () => {
+    expect(() => new TesseractOcrAdapter({ pageTimeout: 2_147_483 })).not.toThrow();
   });
 });
 
@@ -297,6 +342,19 @@ describe("dispatch", () => {
     ]);
     expect(fake.workers).toHaveLength(2);
     expect(fake.workers[0]!.terminate).toHaveBeenCalled();
+  });
+
+  it("reports a page that will not load, and still reads the next one", async () => {
+    fake.brokenPages.add(1);
+    try {
+      const result = await new TesseractOcrAdapter().recognize(request(PDF, "application/pdf"));
+      expect(result.texts.map((t) => t.locator)).toEqual([page(2)]);
+      expect(diagnosticsOf(result)).toEqual([
+        ["partial_extraction", "OCR could not open page 1: Error: Invalid page request."],
+      ]);
+    } finally {
+      fake.brokenPages.clear();
+    }
   });
 
   it("returns no text for a blank recognition", async () => {
