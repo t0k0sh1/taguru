@@ -2,11 +2,26 @@
 
 from __future__ import annotations
 
+from collections.abc import AsyncIterator
+from typing import Any
+
 import pytest
 from langchain_core.retrievers import BaseRetriever
 from langchain_tests.integration_tests.retrievers import RetrieversIntegrationTests
 
 from taguru_langchain import TaguruRetriever
+
+_built: list[TaguruRetriever] = []
+
+
+class _ClosedTaguruRetriever(TaguruRetriever):
+    """A TaguruRetriever that records itself, so the test that built it
+    closes the HTTP clients it opened. The suite constructs retrievers
+    itself and never closes them."""
+
+    def __init__(self, **kwargs: Any) -> None:
+        super().__init__(**kwargs)
+        _built.append(self)
 
 
 class TestTaguruRetrieverStandard(RetrieversIntegrationTests):
@@ -20,9 +35,15 @@ class TestTaguruRetrieverStandard(RetrieversIntegrationTests):
         # session-scoped fixture returns the seeded context's.
         self._context_id = seeded
 
+    @pytest.fixture(autouse=True)
+    async def _close_built_retrievers(self) -> AsyncIterator[None]:
+        yield
+        while _built:
+            await _built.pop().aclose()
+
     @property
     def retriever_constructor(self) -> type[BaseRetriever]:
-        return TaguruRetriever
+        return _ClosedTaguruRetriever
 
     @property
     def retriever_constructor_params(self) -> dict[str, object]:

@@ -46,15 +46,16 @@ def test_retriever_serves_both_lanes_from_the_seeded_context(
 
 
 async def test_retriever_async_lane(client: Taguru, seeded: str) -> None:
-    retriever = TaguruRetriever(context_id=seeded, k=4)  # env-based connection
-    documents = await retriever.ainvoke("青嶺酒造")
+    # env-based connection; the retriever owns its clients, so it closes them
+    async with TaguruRetriever(context_id=seeded, k=4) as retriever:
+        documents = await retriever.ainvoke("青嶺酒造")
     assert documents
     assert len(documents) <= 4
 
 
 def test_retriever_text_lane_catches_answer_shaped_queries(client: Taguru, seeded: str) -> None:
-    retriever = TaguruRetriever(context_id=seeded, include_graph=False, k=3)
-    documents = retriever.invoke("1907年に創業した")
+    with TaguruRetriever(context_id=seeded, include_graph=False, k=3) as retriever:
+        documents = retriever.invoke("1907年に創業した")
     assert documents
     assert documents[0].metadata["lane"] == "text"
     assert "1907年" in documents[0].page_content
