@@ -184,10 +184,11 @@ function connectorForSuffix(connectors: readonly Connector[], suffix: string): C
 }
 
 /**
- * A document that never reached a delegate connector at all
- * (`source_id_too_long`/`content_too_large`/`unsupported_format`) — its
- * `fingerprintInputs.parser` is `S3Connector`'s own identity, since no
- * format connector was ever chosen to attribute it to.
+ * A document no delegate connector produced: one that never reached a
+ * connector (`source_id_too_long`/`content_too_large`/`unsupported_format`),
+ * or whose connector threw (`unreadable`) — its `fingerprintInputs.parser`
+ * is `S3Connector`'s own identity, since no format connector returned a
+ * document to attribute it to.
  */
 function failureDocument(
   source: string,
@@ -521,7 +522,22 @@ export class S3Connector implements Connector {
     );
     try {
       await fsp.writeFile(staged, fetched.body, { flag: "wx" });
-      let document = await connector.read(staged);
+      let document: ConnectorDocument;
+      try {
+        document = await connector.read(staged);
+      } catch (error) {
+        // A connector that throws (a bug, or an optional package it cannot
+        // load) fails this object alone, as syncReferences records a
+        // throwing connector for a local file (issue #1151).
+        return failureDocument(
+          source,
+          displayName,
+          "unreadable",
+          errorMessage(error) || (error instanceof Error ? error.name : "connector failed"),
+          await sha256HexBytes(fetched.body),
+          fetched.contentType,
+        );
+      }
       document = reidentify(document, { source, displayName, contentType: fetched.contentType });
       if (tags.length > 0) {
         document = withTags(document, tags);

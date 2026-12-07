@@ -8,6 +8,7 @@ bridge test in this suite already uses."""
 from __future__ import annotations
 
 import dataclasses
+import hashlib
 import io
 import json
 import zipfile
@@ -26,6 +27,7 @@ from taguru_langchain.ingest_connectors import (
     S3Connector,
     S3ObjectCheckpoint,
     TransientStoreError,
+    default_connectors,
     sync_object_storage,
 )
 from taguru_langchain.ingest_connectors.document import MAX_NAME_BYTES, MAX_TAG_BYTES
@@ -674,6 +676,72 @@ def test_a_permanent_fetch_failure_fails_only_that_object(
 
     assert report.failed == 1
     assert report.imported == 1
+
+
+class _MissingDependencyConnector:
+    """A `.pdf` connector whose optional package cannot load — what the
+    TypeScript PdfConnector does without pdfjs-dist (issue #1151)."""
+
+    parser = "missing-dependency"
+    parser_version = "1.0.0"
+
+    def parse_options_digest(self) -> str:
+        return ""
+
+    def supports(self, reference: str) -> bool:
+        return reference.endswith(".pdf")
+
+    def read(self, reference: str) -> object:
+        raise ImportError("PdfConnector requires pypdf — install with pip install pypdf")
+
+
+def test_a_raising_connector_fails_only_that_object(
+    sync_client: Taguru, async_client: AsyncTaguru, fake_server: FakeServer
+) -> None:
+    store = FakeObjectStore("reports")
+    store.put("a.pdf", b"%PDF-1.7 scanned")
+    store.put("b.md", b"beta")
+    checkpoints = RecordingCheckpointStore()
+    connectors = [_MissingDependencyConnector(), *default_connectors()]
+    connector = S3Connector(store, connectors=connectors)  # type: ignore[list-item]
+
+    report = sync_object_storage(
+        store,
+        "",
+        ingester=_ingester(sync_client, async_client),
+        checkpoints=checkpoints,
+        connector=connector,
+    )
+
+    assert report.failed == 1
+    assert report.imported == 1
+    failed = [event for event in report.events if event.phase == "failed"]
+    assert [event.source for event in failed] == ["s3://reports/a.pdf"]
+    assert failed[0].diagnostic is not None
+    assert failed[0].diagnostic.code == "unreadable"
+    assert failed[0].diagnostic.message == (
+        "PdfConnector requires pypdf — install with pip install pypdf"
+    )
+    # Not remembered: installing the package reads it on the next pass.
+    assert S3ObjectCheckpoint(checkpoints).load("s3://reports/a.pdf") is None
+
+
+def test_a_raising_connector_yields_an_unreadable_document_from_read() -> None:
+    store = FakeObjectStore()
+    store.put("a.pdf", b"%PDF-1.7 scanned", content_type="application/pdf")
+    connector = S3Connector(store, connectors=[_MissingDependencyConnector()])  # type: ignore[list-item]
+
+    document = connector.read_object(next(store.list("")))
+
+    assert document.text == ""
+    assert [(d.code, d.message) for d in document.diagnostics] == [
+        ("unreadable", "PdfConnector requires pypdf — install with pip install pypdf")
+    ]
+    assert document.metadata.content_type == "application/pdf"
+    assert document.fingerprint_inputs.parser == "taguru-s3-connector"
+    assert document.fingerprint_inputs.raw_content_sha256 == (
+        hashlib.sha256(b"%PDF-1.7 scanned").hexdigest()
+    )
 
 
 def test_a_vanished_object_is_skipped_not_failed(
