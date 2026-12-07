@@ -306,12 +306,18 @@ const photo = await new ImageConnector({ ocrAdapter: ocr }).read("scans/receipt.
 
 `maxPixels` (default 40 million) per image or rendered page and
 `maxPages` (default 100) per document are checked before anything is
-rendered or decoded; `pageTimeout` (default 60 seconds) terminates the
-worker when recognition of one page runs too long, so a document can take
-up to `maxPages` times that. A page past a bound, or one the engine fails on, is named in
-`partial_extraction` and the rest are still read; a missing package or
-language fails the adapter's call, which the connector names in its
-`ocr_required` message. A space between two CJK characters is removed
+rendered or decoded, and the pages past `maxPages` are not read at all;
+`pageTimeout` (default 60 seconds) terminates the worker when recognition
+of one page takes too long, and does not cover rendering or starting the
+worker, so it is no limit on a whole document. A page past a bound, or
+one the engine fails on, is named in a `partial_extraction` diagnostic
+and the other pages are still read; when no page yields text, the
+document is `ocr_required` and those reasons join its message. A missing
+package or language fails the adapter's call, which the connector names
+in its `ocr_required` message — except for a PDF whose every page failed
+text extraction rather than being empty, which is `corrupt` without the
+adapter's reasons. A space between two Han, kana or CJK-punctuation
+characters (full-width forms included; not Hangul) is removed
 (tesseract.js puts one between nearly every Japanese word); tables are
 not rebuilt. The Python twin runs the operating system's Tesseract, so the
 two SDKs can read the same scan slightly differently (ADR 0062).

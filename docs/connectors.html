@@ -580,10 +580,13 @@ cached = checkpoint.load(source, fresh_fingerprint)  <span class="c"># None on a
     <p>
       An adapter's own failure (an exception, or recovering nothing) leaves the pages it was
       asked about <code>ocr_required</code>, as if none had been passed, and the failure is named
-      in that <code>ocr_required</code> message. The diagnostics the adapter returned are
-      reported beside it as their own <code>partial_extraction</code> entries, or, when the
-      document yields no text at all, joined to the <code>ocr_required</code> failure's message,
-      since a failure carries one diagnostic.
+      in that <code>ocr_required</code> message. The diagnostics the adapter returned keep their
+      own codes (<code>TesseractOcrAdapter</code>'s are <code>partial_extraction</code>, or
+      <code>corrupt</code> for a PDF it cannot open) and are reported beside it; when the
+      document yields no text at all they are joined to the <code>ocr_required</code> failure's
+      message instead, since a failure carries one diagnostic. A PDF whose every page failed
+      text extraction, rather than being empty, and that the adapter does not recover, is
+      <code>corrupt</code>, and that message does not name the adapter's reasons.
       Images inside DOCX and PPTX files, and TIFF files, are not read.
     </p>
 
@@ -640,13 +643,17 @@ report = sync_references(
     <ul>
       <li><b>Past a bound, or failed.</b> A page or image past a bound, out of time, that will
         not load, or that the engine fails on yields no text and a
-        <code>partial_extraction</code> diagnostic; the other pages are still read. A missing
+        <code>partial_extraction</code> diagnostic, and the pages past <code>max_pages</code> are
+        not read at all; the other pages are still read. When no page yields text, the document
+        is <code>ocr_required</code> and those reasons join its message (see <a
+        href="#ocr">above</a> for a PDF whose pages failed text extraction). A missing
         package, program or language fails the adapter's call instead, and the connector names
         it in its <code>ocr_required</code> message rather than failing the read. Both adapters
         check the language data before any work, since neither engine reports a problem with it
         on its own (the <code>tesseract</code> program skips a language it has no data for).</li>
       <li><b>The text.</b> Tesseract's lines are kept and its blank lines separate paragraphs.
-        A run of spaces between two CJK characters is removed — tesseract.js puts one between
+        A run of spaces between two Han, kana or CJK-punctuation characters (full-width forms
+        included; not Hangul) is removed — tesseract.js puts one between
         nearly every Japanese word (<code>請求 書 の 合計</code>) — as are spaces at a line's end;
         nothing else is rewritten.</li>
       <li><b>Tables are not rebuilt.</b> Tesseract does not recover columns reliably, so a
@@ -658,12 +665,15 @@ report = sync_references(
         same file does not always give the same text. Recognition is usable on clean scans and
         weak on small, vertical or low-contrast text; pass any other <code>OcrAdapter</code> for
         better.</li>
-      <li><b>Re-reading.</b> The adapter's <code>version</code> names the engine and data
-        versions, every option above, and anything it needs but cannot find, and it enters the
+      <li><b>Re-reading.</b> The adapter's <code>version</code> names the engine's version
+        (in TypeScript also each <code>@tesseract.js-data</code> package's), every option above,
+        and anything it needs but cannot find, and it enters the
         connector's <code>parse_options_digest</code> (see <a
         href="#checkpoints">checkpoints</a>). Upgrading Tesseract, changing an option, or
         installing a missing language therefore re-reads every document that connector reads,
-        including PDFs whose own text layer never needed OCR.</li>
+        including PDFs whose own text layer never needed OCR. In Python the version does not
+        cover the language data files themselves: after updating only those, clear the
+        checkpoints of the documents to read again.</li>
     </ul>
 
     <h3 id="ocr-adapter">Another engine</h3>

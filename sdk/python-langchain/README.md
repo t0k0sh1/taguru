@@ -320,13 +320,18 @@ photo = ImageConnector(ocr_adapter=ocr).read("scans/receipt.jpg")
 
 `max_pixels` (default 40 million) per image or rendered page and
 `max_pages` (default 100) per document are checked before anything is
-rendered or decoded; `page_timeout` (default 60 seconds) ends recognition
-of one page that runs too long, so a document can take up to `max_pages`
-times that. A page past a bound, or one the
-engine fails on, is named in `partial_extraction` and the rest are still
-read; a missing package, program or language fails the adapter's call,
-which the connector names in its `ocr_required` message. A space between
-two CJK characters is removed; tables are not rebuilt. The TypeScript
+rendered or decoded, and the pages past `max_pages` are not read at all;
+`page_timeout` (default 60 seconds) ends the `tesseract` run on one page
+that takes too long, and does not cover rendering or decoding, so it is no
+limit on a whole document. A page past a bound, or one the engine fails
+on, is named in a `partial_extraction` diagnostic and the other pages are
+still read; when no page yields text, the document is `ocr_required` and
+those reasons join its message. A missing package, program or language
+fails the adapter's call, which the connector names in its `ocr_required`
+message — except for a PDF whose every page failed text extraction rather
+than being empty, which is `corrupt` without the adapter's reasons. A
+space between two Han, kana or CJK-punctuation characters (full-width
+forms included; not Hangul) is removed; tables are not rebuilt. The TypeScript
 twin runs tesseract.js, so the two SDKs can read the same scan slightly
 differently.
 
