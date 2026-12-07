@@ -935,7 +935,10 @@ def test_a_checkpoint_delete_failure_is_silently_ignored(
     outcome = ingester.ingest_text(DOC_TEXT, source="docs/aomine.md")
     assert outcome.ok
     assert len(fake_server.imported) == 1
-    assert not recwarn.list
+    # Each warning's category, text and origin, so a failure says which.
+    assert [
+        f"{w.category.__name__}: {w.message} ({w.filename}:{w.lineno})" for w in recwarn.list
+    ] == []
 
 
 def test_a_checkpoint_load_failure_warns_and_starts_without_any_cached_chunks(
