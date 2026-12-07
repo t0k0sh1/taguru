@@ -279,15 +279,48 @@ never pays for a PDF parser:
 No connector runs an OCR engine itself (ADR 0007 §10):
 `OcrAdapter` is the external boundary `PdfConnector` calls out to when one
 is configured (`ocrAdapter`), offered exactly the pages its own threshold
-found unusable; an adapter's failure leaves those pages `ocr_required`, as
+found unusable and the pages whose text could not be extracted; an adapter's failure leaves those pages `ocr_required`, as
 if none had been configured. A recovered page is cited by
 `{"kind": "ocr_page", ...}` rather than `page` (ADR 0062).
-`ImageConnector` reads `.png`/`.jpg` files only through an adapter, citing
-their text by `ocr_image`; it is not in the default connector list.
-`TesseractOcrAdapter` (optional peers `tesseract.js`,
-`@tesseract.js-data/<lang>` — `jpn` also needs `jpn_vert` — and for PDFs `pdfjs-dist` with
-`@napi-rs/canvas`) is the reference adapter, used only when passed
-(ADR 0062).
+`ImageConnector` reads `.png`/`.jpg`/`.jpeg` files only through an
+adapter, citing their text by `ocr_image`; it is not in the default
+connector list, so add it to the list you pass.
+
+`TesseractOcrAdapter` is the reference adapter, used only when passed. It
+runs tesseract.js offline, reading its language data from the installed
+`@tesseract.js-data/<lang>` packages, never downloading it; `jpn`'s data
+loads `jpn_vert` with it, so install both. PDFs also need `pdfjs-dist` and
+`@napi-rs/canvas`:
+
+```sh
+npm install tesseract.js @tesseract.js-data/jpn @tesseract.js-data/jpn_vert @tesseract.js-data/eng pdfjs-dist @napi-rs/canvas
+```
+
+```ts
+import { ImageConnector, PdfConnector, TesseractOcrAdapter } from "langchain-taguru";
+
+const ocr = new TesseractOcrAdapter(); // languages "jpn+eng", dpi 300
+const scan = await new PdfConnector({ ocrAdapter: ocr }).read("scans/invoice.pdf");
+const photo = await new ImageConnector({ ocrAdapter: ocr }).read("scans/receipt.jpg");
+```
+
+`maxPixels` (default 40 million) per image or rendered page and
+`maxPages` (default 100) per document are checked before anything is
+rendered or decoded, and the pages past `maxPages` are not read at all;
+`pageTimeout` (default 60 seconds) terminates the worker when recognition
+of one page takes too long, and does not cover rendering or starting the
+worker, so it is no limit on a whole document. A page past a bound, or
+one the engine fails on, is named in a `partial_extraction` diagnostic
+and the other pages are still read; when no page yields text, the
+document is `ocr_required` and those reasons join its message. A missing
+package or language fails the adapter's call, which the connector names
+in its `ocr_required` message — except for a PDF whose every page failed
+text extraction rather than being empty, which is `corrupt` without the
+adapter's reasons. A space between two Han, kana or CJK-punctuation
+characters (full-width forms included; not Hangul) is removed
+(tesseract.js puts one between nearly every Japanese word); tables are
+not rebuilt. The Python twin runs the operating system's Tesseract, so the
+two SDKs can read the same scan slightly differently (ADR 0062).
 
 Object storage (issues #351/#414) mirrors `src/ship.rs`'s scheme set:
 `openObjectStore("s3://...")`/`"gs://..."`/`"az://..."`/`"file://..."`

@@ -296,8 +296,11 @@ The server never holds model credentials; `TAGURU_EXTRACT_*` lives in
 the offline producer's environment only, and local or bridged models
 (Ollama, LiteLLM in front of Bedrock) work the same way.
 
-`taguru extract` reads `.md`/`.txt` only. For PDF, HTML, DOCX, PPTX, XLSX, or
-objects in cloud storage (S3-compatible, GCS, Azure Blob), the Python SDK's
+`taguru extract` reads `.md`/`.txt` only. For PDF, HTML, DOCX, PPTX, XLSX,
+PNG/JPEG images and scanned PDFs (through an OCR adapter, Tesseract or your
+own, which you pass to `PdfConnector` and to an `ImageConnector` you add to
+the connector list yourself, since the default list reads no images — see
+[OCR](https://t0k0sh1.github.io/taguru/connectors.html#ocr)), or objects in cloud storage (S3-compatible, GCS, Azure Blob), the Python SDK's
 `taguru_langchain.ingest_connectors` module is the producer instead —
 same normalized document shape, same source-file contract, and its own
 checkpoint discipline (no separate manifest file — see

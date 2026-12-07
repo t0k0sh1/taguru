@@ -1,6 +1,6 @@
 # 0062. OCR: a Tesseract adapter for scanned PDFs and image files
 
-- **Status**: Proposed
+- **Status**: Accepted
 - **Date**: 2026-12-06
 - **Issue**: #1116
 - **Related**: ADR 0007 §7 (citation locators), §8 (diagnostics), §10.1 (the
