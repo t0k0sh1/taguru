@@ -109,6 +109,7 @@ import {
   SectionEntry,
 } from "./document.js";
 import { canonicalNames, countElements } from "./xml-names.js";
+import { resolveReferences } from "./xml-references.js";
 
 export const PARSER_NAME = "taguru-docx-connector";
 // 1.1.0: table rows are closed by a pipe at both ends (`| a | b |`), and
@@ -128,7 +129,10 @@ export const PARSER_NAME = "taguru-docx-connector";
 // 1.7.0: the whole package is checked as python-docx checks it on opening
 // it, so an untyped, missing or broken XML part, or a broken `.rels`, in a
 // part this connector never reads is corrupt too (issue #1141).
-export const PARSER_VERSION = "1.7.0";
+// 1.8.0: numeric character references (`&#26376;`) are decoded, as python-docx
+// decodes them, and a part holding a reference XML forbids (an undefined
+// entity such as `&nbsp;`, or `&#0;`) is corrupt (issue #1152).
+export const PARSER_VERSION = "1.8.0";
 
 const SUPPORTED_SUFFIXES: ReadonlySet<string> = new Set([".docx"]);
 const CONTENT_TYPE =
@@ -355,8 +359,17 @@ function xmlFirstChildNamed(node: XmlNode, tag: string): XmlNode | null {
 /** A `w:t`-shaped node's own text content ("" for a self-closing/empty
  * element) — mirrors the `.text` python-docx gives a `w:t` element. */
 function xmlTextOf(node: XmlNode): string {
-  const textNode = xmlChildren(node).find((child) => "#text" in child);
-  return textNode ? String((textNode as Record<string, unknown>)["#text"]) : "";
+  // The text before the first child, as lxml's `.text` gives it: a CDATA
+  // section is its own text node here, joined to the text around it, and a
+  // processing instruction ends it, as in the Python twin (issue #1152).
+  let text = "";
+  for (const child of xmlChildren(node)) {
+    if (!("#text" in child)) {
+      break;
+    }
+    text += String((child as Record<string, unknown>)["#text"]);
+  }
+  return text;
 }
 
 /** A part's XML text: UTF-16 when it opens with a UTF-16 byte order mark,
@@ -474,7 +487,13 @@ function parseXmlPart(
   if (validation !== true) {
     throw new Error(`malformed XML in ${partName}: ${validation.err.msg}`);
   }
-  const nodes = newXmlParser(deps).parse(text) as XmlNode[];
+  // Numeric references (`&#26376;`) are decoded here, and the ones XML
+  // forbids refused, as the Python twin's parser does (issue #1152).
+  const resolved = resolveReferences(text);
+  if ("error" in resolved) {
+    throw new Error(`malformed XML in ${partName}: ${resolved.error}`);
+  }
+  const nodes = newXmlParser(deps).parse(resolved.text) as XmlNode[];
   // Elements and prefixed attributes are renamed by namespace, so every
   // prefixed lookup in this module (`w:p`, `@_w:val`) matches a part
   // written with a default namespace or another prefix, as the Python

@@ -44,10 +44,14 @@ import {
   SectionEntry,
 } from "./document.js";
 import { canonicalNames } from "./xml-names.js";
+import { resolveReferences } from "./xml-references.js";
 import { type ChartText, DEFAULT_MAX_CHART_ROWS, chartText } from "./chart.js";
 
 export const PARSER_NAME = "taguru-xlsx-connector";
-export const PARSER_VERSION = "1.0.0";
+// 1.1.0: numeric character references (`&#26376;`) are decoded, as the
+// Python twin decodes them, and a part holding a reference XML forbids (an
+// undefined entity such as `&nbsp;`, or `&#0;`) is corrupt (issue #1152).
+export const PARSER_VERSION = "1.1.0";
 
 const CONTENT_TYPES: ReadonlyMap<string, string> = new Map([
   [".xlsx", "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"],
@@ -394,6 +398,12 @@ class Package {
     if (validation !== true) {
       throw new CorruptError(`part ${part} is not well-formed XML: ${validation.err.msg}`);
     }
+    // Numeric references (`&#26376;`) are decoded here, and the ones XML
+    // forbids refused, as the Python twin's parser does (issue #1152).
+    const resolved = resolveReferences(text);
+    if ("error" in resolved) {
+      throw new CorruptError(`part ${part} is not well-formed XML: ${resolved.error}`);
+    }
     const parser = new this.deps.XMLParser({
       preserveOrder: true,
       ignoreAttributes: false,
@@ -407,7 +417,7 @@ class Package {
     // Resolving every prefix refuses an unbound one (and an attribute given
     // twice in one namespace), as the Python twin's namespace-aware parser
     // does; names stay matched by local part below.
-    const nodes = canonicalNames(parser.parse(text) as XmlNode[]);
+    const nodes = canonicalNames(parser.parse(resolved.text) as XmlNode[]);
     rootElement(nodes);
     this.parsed.set(part.toLowerCase(), nodes);
     return nodes;

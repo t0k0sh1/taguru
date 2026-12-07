@@ -991,3 +991,38 @@ def test_missing_python_docx_raises_a_clear_error_at_construction(
     monkeypatch.setattr(docx_module, "_DocxDocument", None)
     with pytest.raises(ImportError, match="python-docx"):
         DocxConnector()
+
+
+@pytest.mark.parametrize(
+    ("written", "text"),
+    [
+        ("&#26376;&#x6708;", "月月"),
+        ("&#x1F600; &#65;", "😀 A"),
+        # Decoded once: the escaped `&` stays.
+        ("&amp;#26376; &#38;lt;", "&#26376; &lt;"),
+        ("&#38;amp; &#x26;amp;", "&amp; &amp;"),
+        ("&#x" + "0" * 40 + "41;", "A"),
+        # A CDATA section holds no references, and joins the text after it.
+        ("<![CDATA[&nbsp;&#0;]]>&#26376;", "&nbsp;&#0;月"),
+    ],
+)
+def test_character_references_read_as_the_text_they_stand_for(
+    tmp_path: Path, written: str, text: str
+) -> None:
+    # Issue #1152: the TypeScript twin has the same cases.
+    body = f'<w:p><w:r><w:t xml:space="preserve">{written}</w:t></w:r></w:p>'
+    document = DocxConnector().read(str(_write(tmp_path, "refs.docx", docx_bytes(body))))
+
+    assert document.text == text
+    assert document.diagnostics == ()
+
+
+@pytest.mark.parametrize("written", ["&nbsp;", "&foo;", "&#0;", "&#xD800;", "&#x110000;"])
+def test_a_reference_xml_forbids_makes_the_document_corrupt(tmp_path: Path, written: str) -> None:
+    # Issue #1152: lxml refuses the part; the TypeScript twin has the same
+    # cases.
+    body = f"<w:p><w:r><w:t>{written}</w:t></w:r></w:p>"
+    document = DocxConnector().read(str(_write(tmp_path, "refs.docx", docx_bytes(body))))
+
+    assert document.text == ""
+    assert [diagnostic.code for diagnostic in document.diagnostics] == ["corrupt"]

@@ -235,6 +235,30 @@ def test_chart_only_deck_is_no_longer_ocr_required(tmp_path: Path) -> None:
     assert document.diagnostics == ()
 
 
+@pytest.mark.parametrize(
+    "value",
+    [b"4<?keep x?>2", b"4<![CDATA[2]]>"],
+    ids=["a processing instruction", "a CDATA section"],
+)
+def test_a_chart_value_split_by_markup_reads_whole(tmp_path: Path, value: bytes) -> None:
+    # Issue #1152: ElementTree drops the processing instruction and joins
+    # the CDATA section to the text around it. The TypeScript twin has the
+    # same cases.
+    presentation = _pptx.blank_presentation()
+    _pptx.add_chart(_pptx.add_title_slide(presentation, None))
+    raw = _pptx.save_bytes(presentation)
+    with zipfile.ZipFile(io.BytesIO(raw)) as archive:
+        name = next(part for part in archive.namelist() if part.startswith("ppt/charts/"))
+        xml = archive.read(name)
+    assert b"<c:v>1</c:v>" in xml
+    changed = xml.replace(b"<c:v>1</c:v>", b"<c:v>" + value + b"</c:v>")
+    path = _write(tmp_path, "deck.pptx", _pptx.replace_part(raw, name, changed))
+    document = PptxConnector().read(str(path))
+
+    assert document.text == "| | Series 1 |\n| a | 42 |\n| b | 2 |"
+    assert document.diagnostics == ()
+
+
 def test_extract_charts_false_names_the_chart_as_before(tmp_path: Path) -> None:
     raw = _pptx.pptx_bytes(bodies=["Body."], chart=True)
     path = _write(tmp_path, "deck.pptx", raw)
@@ -571,6 +595,46 @@ def test_a_prefix_matches_by_its_namespace(
     else:
         assert [diagnostic.code for diagnostic in document.diagnostics] == ["corrupt"]
         assert error in document.diagnostics[0].message
+
+
+@pytest.mark.parametrize(
+    ("written", "text"),
+    [
+        (b"&#26376;&#x6708;", "月月"),
+        # Decoded once: the escaped `&` stays.
+        (b"&amp;#26376; &#38;lt;", "&#26376; &lt;"),
+        # A CDATA section holds no references, and joins the text after it.
+        (b"<![CDATA[&nbsp;&#0;]]>&#26376;", "&nbsp;&#0;月"),
+        (b"&nbsp;", None),
+        (b"&#0;", None),
+        (b"&#x110000;", None),
+    ],
+)
+def test_a_title_written_with_character_references(
+    tmp_path: Path, written: bytes, text: str | None
+) -> None:
+    # Issue #1152: numeric references are decoded and those XML forbids
+    # make the deck corrupt (lxml refuses the part). The TypeScript twin has
+    # the same cases.
+    raw = _pptx.pptx_bytes(title="Title")
+    with zipfile.ZipFile(io.BytesIO(raw)) as archive:
+        xml = archive.read("ppt/slides/slide1.xml")
+    assert b">Title<" in xml
+    path = _write(
+        tmp_path,
+        "deck.pptx",
+        _pptx.replace_part(
+            raw, "ppt/slides/slide1.xml", xml.replace(b">Title<", b">" + written + b"<")
+        ),
+    )
+    document = PptxConnector().read(str(path))
+
+    if text is not None:
+        assert document.text == text
+        assert document.diagnostics == ()
+    else:
+        assert document.text == ""
+        assert [diagnostic.code for diagnostic in document.diagnostics] == ["corrupt"]
 
 
 @pytest.mark.parametrize(

@@ -149,6 +149,20 @@ Entries that change an on-disk format or a response shape say so.
 
 ### Fixed
 
+- **TypeScript DOCX, PPTX and XLSX read character references** (#1152).
+  `DocxConnector`, `PptxConnector` and `XlsxConnector` in TypeScript left
+  `&#26376;` and `&#x6708;` as written, where the Python twins read `月`.
+  openpyxl writes every non-ASCII shared string this way, so a Japanese
+  workbook it saved read as reference text. Numeric references are now
+  decoded, once (`&amp;#26376;` stays `&#26376;`), and a part holding a
+  reference XML forbids (an undefined entity such as `&nbsp;`, or a
+  reference to an invalid character such as `&#0;`) is `corrupt`, as in
+  Python. In DOCX and PPTX text and chart values, text split by a CDATA
+  section is joined as Python joins it, where TypeScript kept only its
+  first piece, and a chart value split by a processing instruction reads
+  whole, as Python's ElementTree reads it. The TypeScript
+  connectors' parser versions move (DOCX 1.8.0, PPTX 1.9.0, XLSX 1.1.0),
+  so a checkpointed file is read again.
 - **One object's connector failure no longer stops the object-storage
   sync** (#1151). In TypeScript, `PdfConnector`, `DocxConnector`,
   `PptxConnector` and `XlsxConnector` load their optional packages when

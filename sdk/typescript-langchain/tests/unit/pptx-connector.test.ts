@@ -283,6 +283,23 @@ test("a chart-only deck is no longer ocr_required", async () => {
   expect(document.diagnostics).toEqual([]);
 });
 
+test.each([
+  ["a processing instruction", "4<?keep x?>2"],
+  ["a CDATA section", "4<![CDATA[2]]>"],
+])("a chart value split by %s reads whole, as ElementTree reads it (#1152)", async (_label, value) => {
+  const presentation = blankPresentation();
+  addChart(addTitleSlide(presentation, null));
+  const raw = saveBytes(presentation);
+  const name = Object.keys(unzipSync(raw)).find((part) => part.startsWith("ppt/charts/"))!;
+  const xml = new TextDecoder().decode(unzipSync(raw)[name]);
+  expect(xml).toContain("<c:v>1</c:v>");
+  const path = await write("deck.pptx", replacePart(raw, name, xml.replace("<c:v>1</c:v>", `<c:v>${value}</c:v>`)));
+  const document = await new PptxConnector().read(path);
+
+  expect(document.text).toBe("| | Series 1 |\n| a | 42 |\n| b | 2 |");
+  expect(document.diagnostics).toEqual([]);
+});
+
 test("extractCharts: false names the chart as before", async () => {
   const raw = pptxBytes({ bodies: ["Body."], chart: true });
   const path = await write("deck.pptx", raw);
@@ -664,6 +681,37 @@ describe("parts written with other namespace prefixes (issue #1119)", () => {
 
     expect(document.metadata.title).toBe("Title");
     expect(document.text).toContain("body one");
+  });
+
+  test.each([
+    ["&#26376;&#x6708;", "月月", null],
+    // Decoded once, as the Python twin decodes it: the escaped `&` stays.
+    ["&amp;#26376; &#38;lt;", "&#26376; &lt;", null],
+    // A CDATA section holds no references, and joins the text after it.
+    ["<![CDATA[&nbsp;&#0;]]>&#26376;", "&nbsp;&#0;月", null],
+    ["&nbsp;", null, "undefined entity &nbsp;"],
+    ["&#0;", null, "reference to invalid character &#0;"],
+    ["&#x110000;", null, "reference to invalid character &#x110000;"],
+  ])("a title written %s (#1152)", async (written, text, error) => {
+    // lxml decodes numeric references and refuses those XML forbids, so the
+    // Python twin reads, or fails, the deck the same way.
+    const raw = pptxBytes({ title: "Title" });
+    const xml = new TextDecoder().decode(unzipSync(raw)["ppt/slides/slide1.xml"]);
+    expect(xml).toContain(">Title<");
+    const path = await write(
+      "deck.pptx",
+      replacePart(raw, "ppt/slides/slide1.xml", xml.replace(">Title<", `>${written}<`)),
+    );
+    const document = await new PptxConnector().read(path);
+
+    if (error === null) {
+      expect(document.text).toBe(text);
+      expect(document.diagnostics).toEqual([]);
+    } else {
+      expect(
+        document.diagnostics.map((diagnostic) => [diagnostic.code, diagnostic.message]),
+      ).toEqual([["corrupt", `Error: malformed XML in ppt/slides/slide1.xml: ${error}`]]);
+    }
   });
 
   test.each([
@@ -1084,7 +1132,7 @@ describe("parts the connector never reads (issue #1141)", () => {
   });
 });
 
-test("the parser version moved when the other parts' content types began to be checked", () => {
+test("the parser version moved when character references began to be decoded", () => {
   // 1.1.0 read charts (ADR 0059 §2.9); 1.2.0 reads a part written with
   // another prefix (issue #1119); 1.3.0 names unread content under another
   // prefix (issue #1122); 1.4.0 counts a walked chart frame by the chart
@@ -1093,10 +1141,11 @@ test("the parser version moved when the other parts' content types began to be c
   // 1.6.0 refuses a presentation part whose content type is not a
   // presentation's (issue #1129); 1.7.0 reads no slide, notes or core
   // properties from a part of another type (issue #1140); 1.8.0 checks the
-  // whole package as python-pptx does on opening it (issue #1141). A
-  // checkpoint recorded under any of them must not skip re-reading the
-  // deck.
-  expect(new PptxConnector().parserVersion).toBe("1.8.0");
+  // whole package as python-pptx does on opening it (issue #1141); 1.9.0
+  // decodes numeric character references and refuses the references XML
+  // forbids (issue #1152). A checkpoint recorded under any of them must not
+  // skip re-reading the deck.
+  expect(new PptxConnector().parserVersion).toBe("1.9.0");
 });
 
 test("numeric-looking slide and table text is kept verbatim", async () => {
