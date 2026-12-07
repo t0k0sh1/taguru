@@ -44,10 +44,14 @@ import {
   SectionEntry,
 } from "./document.js";
 import { canonicalNames } from "./xml-names.js";
+import { invalidReference } from "./xml-references.js";
 import { type ChartText, DEFAULT_MAX_CHART_ROWS, chartText } from "./chart.js";
 
 export const PARSER_NAME = "taguru-xlsx-connector";
-export const PARSER_VERSION = "1.0.0";
+// 1.1.0: numeric character references (`&#26376;`) are decoded, as the
+// Python twin decodes them, and a part holding a reference XML forbids (an
+// undefined entity such as `&nbsp;`, or `&#0;`) is corrupt (issue #1152).
+export const PARSER_VERSION = "1.1.0";
 
 const CONTENT_TYPES: ReadonlyMap<string, string> = new Map([
   [".xlsx", "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"],
@@ -394,6 +398,10 @@ class Package {
     if (validation !== true) {
       throw new CorruptError(`part ${part} is not well-formed XML: ${validation.err.msg}`);
     }
+    const reference = invalidReference(text);
+    if (reference !== null) {
+      throw new CorruptError(`part ${part} is not well-formed XML: ${reference}`);
+    }
     const parser = new this.deps.XMLParser({
       preserveOrder: true,
       ignoreAttributes: false,
@@ -403,6 +411,9 @@ class Package {
       // A value stays the string the part holds: "1" must not become 1.
       parseTagValue: false,
       parseAttributeValue: false,
+      // Decodes numeric references (`&#26376;`) as the Python twin does,
+      // once every reference XML forbids is refused above (#1152).
+      htmlEntities: true,
     });
     // Resolving every prefix refuses an unbound one (and an attribute given
     // twice in one namespace), as the Python twin's namespace-aware parser

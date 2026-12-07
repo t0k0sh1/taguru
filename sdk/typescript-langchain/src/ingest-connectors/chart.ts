@@ -93,8 +93,17 @@ function firstChildNamed(node: XmlNode | null, tag: string): XmlNode | null {
 }
 
 function textOf(node: XmlNode): string {
-  const textNode = children(node).find((child) => "#text" in child);
-  return textNode ? String((textNode as Record<string, unknown>)["#text"]) : "";
+  // The text before the first child element, as ElementTree's and lxml's
+  // `.text` give it: a CDATA section is its own text node here, joined to
+  // the text around it as the Python twin joins it (issue #1152).
+  let text = "";
+  for (const child of children(node)) {
+    if (!("#text" in child)) {
+      break;
+    }
+    text += String((child as Record<string, unknown>)["#text"]);
+  }
+  return text;
 }
 
 /** An `idx` is usable when it is plain ASCII decimal digits (ASCII

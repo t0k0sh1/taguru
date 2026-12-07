@@ -310,6 +310,54 @@ describe("parts written with other namespace prefixes (issue #1119)", () => {
   });
 
   test.each([
+    ["&#26376;&#x6708;", "月月"],
+    ["&#x1F600; &#65;", "😀 A"],
+    // Decoded once, as the Python twin decodes it: the escaped `&` stays.
+    ["&amp;#26376; &#38;lt;", "&#26376; &lt;"],
+  ])("character references %s read as the text they stand for (#1152)", async (written, text) => {
+    const entries = unzipSync(docxBytes(para("hello")));
+    const xml = new TextDecoder().decode(entries["word/document.xml"]);
+    entries["word/document.xml"] = strToU8(xml.replace(">hello<", `>${written}<`));
+    const read = await new DocxConnector().read(await write("refs.docx", zipSync(entries)));
+
+    expect(read.text).toBe(text);
+    expect(read.diagnostics).toEqual([]);
+  });
+
+  test.each([
+    ["&nbsp;", "undefined entity &nbsp;"],
+    ["&foo;", "undefined entity &foo;"],
+    ["&#0;", "reference to invalid character &#0;"],
+    ["&#xD800;", "reference to invalid character &#xD800;"],
+    ["&#x110000;", "reference to invalid character &#x110000;"],
+  ])("a reference XML forbids (%s) makes the document corrupt (#1152)", async (written, error) => {
+    // lxml refuses such a part, so the Python twin fails it the same way.
+    const entries = unzipSync(docxBytes(para("hello")));
+    const xml = new TextDecoder().decode(entries["word/document.xml"]);
+    entries["word/document.xml"] = strToU8(xml.replace(">hello<", `>${written}<`));
+    const read = await new DocxConnector().read(await write("refs.docx", zipSync(entries)));
+
+    expect(read.text).toBe("");
+    expect(read.diagnostics.map((diagnostic) => [diagnostic.code, diagnostic.message])).toEqual([
+      ["corrupt", `Error: malformed XML in word/document.xml: ${error}`],
+    ]);
+  });
+
+  test("a reference inside a CDATA section or a comment is not read as one (#1152)", async () => {
+    const entries = unzipSync(docxBytes(para("hello")));
+    const xml = new TextDecoder().decode(entries["word/document.xml"]);
+    entries["word/document.xml"] = strToU8(
+      xml
+        .replace(">hello<", "><![CDATA[&nbsp;&#0;]]>&#26376;<")
+        .replace("<w:body>", "<w:body><!-- &nbsp; -->"),
+    );
+    const read = await new DocxConnector().read(await write("refs.docx", zipSync(entries)));
+
+    expect(read.text).toBe("&nbsp;&#0;月");
+    expect(read.diagnostics).toEqual([]);
+  });
+
+  test.each([
     [
       "an ISO Strict namespace",
       (xml: string) =>
@@ -845,7 +893,7 @@ describe("parts the connector never reads (issue #1141)", () => {
   });
 });
 
-test("the parser version moved when the other parts' content types began to be checked", () => {
+test("the parser version moved when character references began to be decoded", () => {
   // 1.1.0 changed the table row format and stopped coercing numeric text;
   // 1.2.0 reads a part written with another prefix (issue #1119); 1.3.0
   // names unread content under another prefix (issue #1122); 1.4.0 finds
@@ -854,9 +902,10 @@ test("the parser version moved when the other parts' content types began to be c
   // content type is not a Word document's (issue #1129); 1.6.0 reads no
   // styles or core properties from a part of another type (issue #1140);
   // 1.7.0 checks the whole package as python-docx does on opening it
-  // (issue #1141). A checkpoint recorded under any of them must not skip
-  // re-reading the file.
-  expect(new DocxConnector().parserVersion).toBe("1.7.0");
+  // (issue #1141); 1.8.0 decodes numeric character references and refuses
+  // the references XML forbids (issue #1152). A checkpoint recorded under
+  // any of them must not skip re-reading the file.
+  expect(new DocxConnector().parserVersion).toBe("1.8.0");
 });
 
 describe("parts off the usual paths (issue #1125)", () => {

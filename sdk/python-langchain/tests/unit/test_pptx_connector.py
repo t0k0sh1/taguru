@@ -574,6 +574,46 @@ def test_a_prefix_matches_by_its_namespace(
 
 
 @pytest.mark.parametrize(
+    ("written", "text"),
+    [
+        (b"&#26376;&#x6708;", "月月"),
+        # Decoded once: the escaped `&` stays.
+        (b"&amp;#26376; &#38;lt;", "&#26376; &lt;"),
+        # A CDATA section holds no references, and joins the text after it.
+        (b"<![CDATA[&nbsp;&#0;]]>&#26376;", "&nbsp;&#0;月"),
+        (b"&nbsp;", None),
+        (b"&#0;", None),
+        (b"&#x110000;", None),
+    ],
+)
+def test_a_title_written_with_character_references(
+    tmp_path: Path, written: bytes, text: str | None
+) -> None:
+    # Issue #1152: numeric references are decoded and those XML forbids
+    # make the deck corrupt (lxml refuses the part). The TypeScript twin has
+    # the same cases.
+    raw = _pptx.pptx_bytes(title="Title")
+    with zipfile.ZipFile(io.BytesIO(raw)) as archive:
+        xml = archive.read("ppt/slides/slide1.xml")
+    assert b">Title<" in xml
+    path = _write(
+        tmp_path,
+        "deck.pptx",
+        _pptx.replace_part(
+            raw, "ppt/slides/slide1.xml", xml.replace(b">Title<", b">" + written + b"<")
+        ),
+    )
+    document = PptxConnector().read(str(path))
+
+    if text is not None:
+        assert document.text == text
+        assert document.diagnostics == ()
+    else:
+        assert document.text == ""
+        assert [diagnostic.code for diagnostic in document.diagnostics] == ["corrupt"]
+
+
+@pytest.mark.parametrize(
     "rels_name", ["ppt/_rels/presentation.xml.rels", "ppt/slides/_rels/slide1.xml.rels"]
 )
 def test_a_relationships_part_in_another_namespace_makes_the_deck_corrupt(

@@ -105,6 +105,7 @@ import {
   SectionEntry,
 } from "./document.js";
 import { canonicalNames, countElements } from "./xml-names.js";
+import { invalidReference } from "./xml-references.js";
 
 export const PARSER_NAME = "taguru-pptx-connector";
 // 1.1.0: charts become table-shaped paragraphs (ADR 0059).
@@ -125,7 +126,10 @@ export const PARSER_NAME = "taguru-pptx-connector";
 // 1.8.0: the whole package is checked as python-pptx checks it on opening
 // it, so an untyped part, a broken XML part or a broken `.rels` in a part
 // this connector never reads is corrupt too (issue #1141).
-export const PARSER_VERSION = "1.8.0";
+// 1.9.0: numeric character references (`&#26376;`) are decoded, as python-pptx
+// decodes them, and a part holding a reference XML forbids (an undefined
+// entity such as `&nbsp;`, or `&#0;`) is corrupt (issue #1152).
+export const PARSER_VERSION = "1.9.0";
 
 const SUPPORTED_SUFFIXES: ReadonlySet<string> = new Set([".pptx"]);
 const CONTENT_TYPE =
@@ -233,8 +237,17 @@ function xmlFirstChildNamed(node: XmlNode, tag: string): XmlNode | null {
 }
 
 function xmlTextOf(node: XmlNode): string {
-  const textNode = xmlChildren(node).find((child) => "#text" in child);
-  return textNode ? String((textNode as Record<string, unknown>)["#text"]) : "";
+  // The text before the first child element, as ElementTree's and lxml's
+  // `.text` give it: a CDATA section is its own text node here, joined to
+  // the text around it as the Python twin joins it (issue #1152).
+  let text = "";
+  for (const child of xmlChildren(node)) {
+    if (!("#text" in child)) {
+      break;
+    }
+    text += String((child as Record<string, unknown>)["#text"]);
+  }
+  return text;
 }
 
 /** A part's XML text: UTF-16 when it opens with a UTF-16 byte order mark,
@@ -325,6 +338,9 @@ function newXmlParser(
     // Text stays the string the part holds: "007" and "1.0E+3" must not
     // become 7 and 1000, or the text diverges from the Python twin.
     parseTagValue: false,
+    // Decodes numeric references (`&#26376;`) as the Python twin does;
+    // `parseXmlPart` refuses every reference XML forbids first (#1152).
+    htmlEntities: true,
   });
 }
 
@@ -336,6 +352,10 @@ function parseXmlPart(
   const validation = deps.XMLValidator.validate(text);
   if (validation !== true) {
     throw new Error(`malformed XML in ${partName}: ${validation.err.msg}`);
+  }
+  const reference = invalidReference(text);
+  if (reference !== null) {
+    throw new Error(`malformed XML in ${partName}: ${reference}`);
   }
   const nodes = newXmlParser(deps).parse(text) as XmlNode[];
   // Elements and prefixed attributes are renamed by namespace, so every
