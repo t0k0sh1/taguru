@@ -105,7 +105,7 @@ import {
   SectionEntry,
 } from "./document.js";
 import { canonicalNames, countElements } from "./xml-names.js";
-import { invalidReference } from "./xml-references.js";
+import { resolveReferences } from "./xml-references.js";
 
 export const PARSER_NAME = "taguru-pptx-connector";
 // 1.1.0: charts become table-shaped paragraphs (ADR 0059).
@@ -237,9 +237,9 @@ function xmlFirstChildNamed(node: XmlNode, tag: string): XmlNode | null {
 }
 
 function xmlTextOf(node: XmlNode): string {
-  // The text before the first child element, as ElementTree's and lxml's
-  // `.text` give it: a CDATA section is its own text node here, joined to
-  // the text around it as the Python twin joins it (issue #1152).
+  // The text before the first child, as lxml's `.text` gives it: a CDATA
+  // section is its own text node here, joined to the text around it, and a
+  // processing instruction ends it, as in the Python twin (issue #1152).
   let text = "";
   for (const child of xmlChildren(node)) {
     if (!("#text" in child)) {
@@ -338,9 +338,6 @@ function newXmlParser(
     // Text stays the string the part holds: "007" and "1.0E+3" must not
     // become 7 and 1000, or the text diverges from the Python twin.
     parseTagValue: false,
-    // Decodes numeric references (`&#26376;`) as the Python twin does;
-    // `parseXmlPart` refuses every reference XML forbids first (#1152).
-    htmlEntities: true,
   });
 }
 
@@ -353,11 +350,13 @@ function parseXmlPart(
   if (validation !== true) {
     throw new Error(`malformed XML in ${partName}: ${validation.err.msg}`);
   }
-  const reference = invalidReference(text);
-  if (reference !== null) {
-    throw new Error(`malformed XML in ${partName}: ${reference}`);
+  // Numeric references (`&#26376;`) are decoded here, and the ones XML
+  // forbids refused, as the Python twin's parser does (issue #1152).
+  const resolved = resolveReferences(text);
+  if ("error" in resolved) {
+    throw new Error(`malformed XML in ${partName}: ${resolved.error}`);
   }
-  const nodes = newXmlParser(deps).parse(text) as XmlNode[];
+  const nodes = newXmlParser(deps).parse(resolved.text) as XmlNode[];
   // Elements and prefixed attributes are renamed by namespace, so every
   // prefixed lookup in this module (`p:sp`, `@_r:id`) matches a part
   // written with a default namespace or another prefix, as the Python

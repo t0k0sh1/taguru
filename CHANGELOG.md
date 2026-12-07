@@ -159,7 +159,8 @@ Entries that change an on-disk format or a response shape say so.
   reference to an invalid character such as `&#0;`) is `corrupt`, as in
   Python. In DOCX and PPTX text and chart values, text split by a CDATA
   section is joined as Python joins it, where TypeScript kept only its
-  first piece. The TypeScript
+  first piece, and a chart value split by a processing instruction reads
+  whole, as Python's ElementTree reads it. The TypeScript
   connectors' parser versions move (DOCX 1.8.0, PPTX 1.9.0, XLSX 1.1.0),
   so a checkpointed file is read again.
 - **One object's connector failure no longer stops the object-storage

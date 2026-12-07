@@ -235,6 +235,30 @@ def test_chart_only_deck_is_no_longer_ocr_required(tmp_path: Path) -> None:
     assert document.diagnostics == ()
 
 
+@pytest.mark.parametrize(
+    "value",
+    [b"4<?keep x?>2", b"4<![CDATA[2]]>"],
+    ids=["a processing instruction", "a CDATA section"],
+)
+def test_a_chart_value_split_by_markup_reads_whole(tmp_path: Path, value: bytes) -> None:
+    # Issue #1152: ElementTree drops the processing instruction and joins
+    # the CDATA section to the text around it. The TypeScript twin has the
+    # same cases.
+    presentation = _pptx.blank_presentation()
+    _pptx.add_chart(_pptx.add_title_slide(presentation, None))
+    raw = _pptx.save_bytes(presentation)
+    with zipfile.ZipFile(io.BytesIO(raw)) as archive:
+        name = next(part for part in archive.namelist() if part.startswith("ppt/charts/"))
+        xml = archive.read(name)
+    assert b"<c:v>1</c:v>" in xml
+    changed = xml.replace(b"<c:v>1</c:v>", b"<c:v>" + value + b"</c:v>")
+    path = _write(tmp_path, "deck.pptx", _pptx.replace_part(raw, name, changed))
+    document = PptxConnector().read(str(path))
+
+    assert document.text == "| | Series 1 |\n| a | 42 |\n| b | 2 |"
+    assert document.diagnostics == ()
+
+
 def test_extract_charts_false_names_the_chart_as_before(tmp_path: Path) -> None:
     raw = _pptx.pptx_bytes(bodies=["Body."], chart=True)
     path = _write(tmp_path, "deck.pptx", raw)

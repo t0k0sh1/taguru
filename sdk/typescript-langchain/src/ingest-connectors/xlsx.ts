@@ -44,7 +44,7 @@ import {
   SectionEntry,
 } from "./document.js";
 import { canonicalNames } from "./xml-names.js";
-import { invalidReference } from "./xml-references.js";
+import { resolveReferences } from "./xml-references.js";
 import { type ChartText, DEFAULT_MAX_CHART_ROWS, chartText } from "./chart.js";
 
 export const PARSER_NAME = "taguru-xlsx-connector";
@@ -398,9 +398,11 @@ class Package {
     if (validation !== true) {
       throw new CorruptError(`part ${part} is not well-formed XML: ${validation.err.msg}`);
     }
-    const reference = invalidReference(text);
-    if (reference !== null) {
-      throw new CorruptError(`part ${part} is not well-formed XML: ${reference}`);
+    // Numeric references (`&#26376;`) are decoded here, and the ones XML
+    // forbids refused, as the Python twin's parser does (issue #1152).
+    const resolved = resolveReferences(text);
+    if ("error" in resolved) {
+      throw new CorruptError(`part ${part} is not well-formed XML: ${resolved.error}`);
     }
     const parser = new this.deps.XMLParser({
       preserveOrder: true,
@@ -411,14 +413,11 @@ class Package {
       // A value stays the string the part holds: "1" must not become 1.
       parseTagValue: false,
       parseAttributeValue: false,
-      // Decodes numeric references (`&#26376;`) as the Python twin does,
-      // once every reference XML forbids is refused above (#1152).
-      htmlEntities: true,
     });
     // Resolving every prefix refuses an unbound one (and an attribute given
     // twice in one namespace), as the Python twin's namespace-aware parser
     // does; names stay matched by local part below.
-    const nodes = canonicalNames(parser.parse(text) as XmlNode[]);
+    const nodes = canonicalNames(parser.parse(resolved.text) as XmlNode[]);
     rootElement(nodes);
     this.parsed.set(part.toLowerCase(), nodes);
     return nodes;

@@ -93,15 +93,17 @@ function firstChildNamed(node: XmlNode | null, tag: string): XmlNode | null {
 }
 
 function textOf(node: XmlNode): string {
-  // The text before the first child element, as ElementTree's and lxml's
-  // `.text` give it: a CDATA section is its own text node here, joined to
-  // the text around it as the Python twin joins it (issue #1152).
+  // The text before the first child element, as ElementTree's `.text`
+  // gives it: a CDATA section is its own text node here, and ElementTree
+  // drops processing instructions (`?name` nodes here), so both join the
+  // text around them as the Python twin joins it (issue #1152).
   let text = "";
   for (const child of children(node)) {
-    if (!("#text" in child)) {
+    if ("#text" in child) {
+      text += String((child as Record<string, unknown>)["#text"]);
+    } else if (!Object.keys(child).some((key) => key.startsWith("?"))) {
       break;
     }
-    text += String((child as Record<string, unknown>)["#text"]);
   }
   return text;
 }

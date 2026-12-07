@@ -1000,6 +1000,8 @@ def test_missing_python_docx_raises_a_clear_error_at_construction(
         ("&#x1F600; &#65;", "😀 A"),
         # Decoded once: the escaped `&` stays.
         ("&amp;#26376; &#38;lt;", "&#26376; &lt;"),
+        ("&#38;amp; &#x26;amp;", "&amp; &amp;"),
+        ("&#x" + "0" * 40 + "41;", "A"),
         # A CDATA section holds no references, and joins the text after it.
         ("<![CDATA[&nbsp;&#0;]]>&#26376;", "&nbsp;&#0;月"),
     ],

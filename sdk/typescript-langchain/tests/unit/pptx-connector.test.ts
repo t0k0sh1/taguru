@@ -283,6 +283,23 @@ test("a chart-only deck is no longer ocr_required", async () => {
   expect(document.diagnostics).toEqual([]);
 });
 
+test.each([
+  ["a processing instruction", "4<?keep x?>2"],
+  ["a CDATA section", "4<![CDATA[2]]>"],
+])("a chart value split by %s reads whole, as ElementTree reads it (#1152)", async (_label, value) => {
+  const presentation = blankPresentation();
+  addChart(addTitleSlide(presentation, null));
+  const raw = saveBytes(presentation);
+  const name = Object.keys(unzipSync(raw)).find((part) => part.startsWith("ppt/charts/"))!;
+  const xml = new TextDecoder().decode(unzipSync(raw)[name]);
+  expect(xml).toContain("<c:v>1</c:v>");
+  const path = await write("deck.pptx", replacePart(raw, name, xml.replace("<c:v>1</c:v>", `<c:v>${value}</c:v>`)));
+  const document = await new PptxConnector().read(path);
+
+  expect(document.text).toBe("| | Series 1 |\n| a | 42 |\n| b | 2 |");
+  expect(document.diagnostics).toEqual([]);
+});
+
 test("extractCharts: false names the chart as before", async () => {
   const raw = pptxBytes({ bodies: ["Body."], chart: true });
   const path = await write("deck.pptx", raw);

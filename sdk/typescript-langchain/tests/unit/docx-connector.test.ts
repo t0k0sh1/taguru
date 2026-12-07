@@ -314,6 +314,8 @@ describe("parts written with other namespace prefixes (issue #1119)", () => {
     ["&#x1F600; &#65;", "😀 A"],
     // Decoded once, as the Python twin decodes it: the escaped `&` stays.
     ["&amp;#26376; &#38;lt;", "&#26376; &lt;"],
+    ["&#38;amp; &#x26;amp;", "&amp; &amp;"],
+    [`&#x${"0".repeat(40)}41;`, "A"],
   ])("character references %s read as the text they stand for (#1152)", async (written, text) => {
     const entries = unzipSync(docxBytes(para("hello")));
     const xml = new TextDecoder().decode(entries["word/document.xml"]);
