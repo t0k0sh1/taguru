@@ -298,16 +298,41 @@ when one is configured — given the raw document bytes and the locators
 naming which pages are unusable, an adapter returns whatever text it
 could recover for them, each tagged with the locator it was asked about.
 `PdfConnector` (`ocr_adapter=`) offers it exactly the pages its own
-`min_chars_per_page` threshold found unusable, never the whole document,
-and cites a recovered page by `{"kind": "ocr_page", ...}` rather than
-`page` (ADR 0062). `ImageConnector` reads `.png`/`.jpg` files only through
-an adapter, citing their text by `ocr_image`; it is not in the default
-connector list. `TesseractOcrAdapter` (the `ocr` extra, plus the
-`tesseract` program and its language data from the operating system) is
-the reference adapter, used only when passed (ADR 0062).
+`min_chars_per_page` threshold found unusable and the pages whose text
+could not be extracted, never the whole document, and cites a recovered page by `{"kind": "ocr_page", ...}` rather than
+`page` (ADR 0062). `ImageConnector` reads `.png`/`.jpg`/`.jpeg` files only
+through an adapter, citing their text by `ocr_image`; it is not in the
+default connector list, so add it to the list you pass.
+
+`TesseractOcrAdapter` is the reference adapter, used only when passed:
+`pip install "langchain-taguru[ocr,pdf]"` (`pytesseract`, `pypdfium2`,
+`Pillow`, and `pypdf` for `PdfConnector` itself), plus the `tesseract` program and its language data from the
+operating system (`apt install tesseract-ocr tesseract-ocr-jpn`, or `brew
+install tesseract tesseract-lang`):
+
+```python
+from taguru_langchain.ingest_connectors import ImageConnector, PdfConnector, TesseractOcrAdapter
+
+ocr = TesseractOcrAdapter()  # languages="jpn+eng", dpi=300
+scan = PdfConnector(ocr_adapter=ocr).read("scans/invoice.pdf")
+photo = ImageConnector(ocr_adapter=ocr).read("scans/receipt.jpg")
+```
+
+`max_pixels` (default 40 million) per image or rendered page and
+`max_pages` (default 100) per document are checked before anything is
+rendered or decoded; `page_timeout` (default 60 seconds) ends recognition
+of one page that runs too long, so a document can take up to `max_pages`
+times that. A page past a bound, or one the
+engine fails on, is named in `partial_extraction` and the rest are still
+read; a missing package, program or language fails the adapter's call,
+which the connector names in its `ocr_required` message. A space between
+two CJK characters is removed; tables are not rebuilt. The TypeScript
+twin runs tesseract.js, so the two SDKs can read the same scan slightly
+differently.
+
 An adapter's own failure — an exception, or simply recovering nothing for
 a page — leaves that page exactly `ocr_required`, as if no adapter had
-been configured at all:
+been configured at all. Any other engine plugs in the same way:
 
 ```python
 from taguru_langchain.ingest_connectors import OcrRecoveredText, OcrRequest, OcrResult

@@ -4,7 +4,7 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>Ingest connectors — Taguru</title>
-  <meta name="description" content="The reference for taguru_langchain.ingest_connectors: PDF, HTML, DOCX, PPTX, XLSX, and S3 into the source-file contract. The Python shape, the credential boundary, what a connector produces, work items and checkpoints, observability, and OCR as a boundary.">
+  <meta name="description" content="The reference for taguru_langchain.ingest_connectors: PDF, HTML, DOCX, PPTX, XLSX, images, and S3 into the source-file contract. The Python shape, the credential boundary, what a connector produces, work items and checkpoints, observability, and OCR with Tesseract or your own engine.">
   <link rel="icon" type="image/png" href="favicon.png">
   <link rel="stylesheet" href="style.css">
   <script src="site.js"></script>
@@ -76,9 +76,11 @@
     <h1>Ingest connectors — <code>taguru_langchain.ingest_connectors</code></h1>
     <p class="lede">
       <code>taguru extract</code> reads <code>.md</code>/<code>.txt</code> only — everything else
-      (PDF, HTML, DOCX, PPTX, XLSX, and objects in S3-compatible storage) goes through this Python
+      (PDF, HTML, DOCX, PPTX, XLSX, PNG/JPEG images and scanned PDFs through OCR, and objects in
+      S3-compatible storage) goes through this Python
       SDK module instead. A connector normalizes a source document — plain text plus
-      paragraph-indexed section headings and typed citation locators (page/slide/sheet/table/fragment)
+      paragraph-indexed section headings and typed citation locators (page/slide/sheet/table/fragment,
+      and ocr_page/ocr_image for OCR text)
       — into the one <code>ConnectorDocument</code> shape <code>TaguruIngester</code> consumes, so
       every format lands in the same source-file contract as <a href="extract.html"><code>taguru
       extract</code></a>'s own output (ADR
@@ -131,11 +133,12 @@ print(report.to_dict())  <span class="c"># one JSON object: counts, duration_ms,
         <thead><tr><th>Class</th><th>Reads</th><th>Locator <code>kind</code></th><th>Install</th></tr></thead>
         <tbody>
           <tr><td><code>TextFileConnector</code></td><td><code>.md</code> <code>.txt</code></td><td><code>table</code> (<code>.md</code> only)</td><td>always available</td></tr>
-          <tr><td><code>PdfConnector</code></td><td><code>.pdf</code></td><td><code>page</code></td><td><code>pip install "langchain-taguru[pdf]"</code></td></tr>
+          <tr><td><code>PdfConnector</code></td><td><code>.pdf</code></td><td><code>page</code>, or <code>ocr_page</code> for a page an OCR adapter recovered</td><td><code>pip install "langchain-taguru[pdf]"</code></td></tr>
           <tr><td><code>HtmlConnector</code></td><td><code>.html</code>/<code>.htm</code>/<code>.xhtml</code>, <code>http(s)://</code></td><td><code>fragment</code></td><td>always available (stdlib <code>html.parser</code>)</td></tr>
           <tr><td><code>DocxConnector</code></td><td><code>.docx</code></td><td><code>table</code></td><td><code>pip install "langchain-taguru[docx]"</code></td></tr>
           <tr><td><code>PptxConnector</code></td><td><code>.pptx</code></td><td><code>slide</code> / <code>speaker_notes</code></td><td><code>pip install "langchain-taguru[pptx]"</code></td></tr>
           <tr><td><code>XlsxConnector</code></td><td><code>.xlsx</code> <code>.xlsm</code></td><td><code>sheet</code></td><td>always available (stdlib <code>zipfile</code>/<code>xml.etree</code>)</td></tr>
+          <tr><td><code>ImageConnector</code></td><td><code>.png</code> <code>.jpg</code> <code>.jpeg</code>, through an <a href="#ocr">OCR adapter</a>; not in the default list</td><td><code>ocr_image</code></td><td>always available; the adapter brings its own (<code>pip install "langchain-taguru[ocr]"</code> for <code>TesseractOcrAdapter</code>)</td></tr>
           <tr><td><code>S3Connector</code></td><td><code>s3://</code> objects (dispatches to the rows above by extension, then content-type)</td><td>the delegate's own</td><td><code>pip install "langchain-taguru[s3]"</code></td></tr>
           <tr><td><code>GCSObjectStore</code></td><td><code>gs://</code> objects (the same dispatch, through <code>sync_object_storage</code>)</td><td>the delegate's own</td><td><code>pip install "langchain-taguru[gcs]"</code></td></tr>
           <tr><td><code>AzureBlobObjectStore</code></td><td><code>az://</code> objects (the same dispatch, through <code>sync_object_storage</code>)</td><td>the delegate's own</td><td><code>pip install "langchain-taguru[azure]"</code></td></tr>
@@ -165,7 +168,8 @@ print(report.to_dict())  <span class="c"># one JSON object: counts, duration_ms,
         paragraph, derived from the PDF's own page boundaries; its outline (bookmarks), if any,
         becomes <code>sections</code> and the document <code>title</code>. A page whose extracted
         text has fewer than <code>min_chars_per_page</code> (default 16) non-whitespace characters
-        is <code>ocr_required</code> rather than silently passed through as low-quality text.
+        is <code>ocr_required</code> rather than silently passed through as low-quality text,
+        unless an <a href="#ocr">OCR adapter</a> passed to the connector recovers it.
         Encrypted and corrupt PDFs are reported the same structured way, never a raised
         exception.</li>
       <li><b><code>HtmlConnector</code>.</b> Boilerplate (script/style/nav/aside, and a page's own
@@ -247,6 +251,21 @@ print(report.to_dict())  <span class="c"># one JSON object: counts, duration_ms,
         <code>encrypted</code>; the decompressed parts are capped at 256 MiB
         (<code>max_decompressed_bytes</code>). <code>.xls</code> and <code>.csv</code> are
         <code>unsupported_format</code>.</li>
+      <li><b><code>ImageConnector</code>.</b> An image has no text layer, so this connector reads
+        one only through the <a href="#ocr">OCR adapter</a> it is given
+        (<code>ocr_adapter=</code>, <code>ocrAdapter</code>). It checks the file's size
+        (<code>max_file_bytes</code> / <code>maxFileBytes</code>, default 64 MiB) and that its bytes start with the
+        signature its extension promises — a mismatch is <code>corrupt</code> — then asks the
+        adapter for the whole image as one <code>{"kind": "image", "value": "1"}</code> unit.
+        The recovered text is kept if it has at least <code>min_chars</code> / <code>minChars</code> (default 16)
+        non-whitespace characters, and every paragraph of it carries
+        <code>{"kind": "ocr_image", "value": "1"}</code>. Without an adapter, or when nothing
+        usable comes back, the file is <code>ocr_required</code>. It is <b>not</b> in the
+        default connector list — without an adapter every photo in a synced bucket or watched
+        directory would become a failure — so add <code>ImageConnector(ocr_adapter=...)</code>
+        to the list you pass; the object-storage sync then dispatches <code>image/png</code> and
+        <code>image/jpeg</code> objects without an extension too. TIFF and other image formats
+        are not read.</li>
       <li><b><code>S3Connector</code>/<code>sync_object_storage</code>.</b> Lists a bucket/prefix and
         dispatches each object to whichever connector above its extension (or, failing that, its
         content-type) names, then re-stamps the delegate's <code>source</code>/
@@ -536,25 +555,134 @@ cached = checkpoint.load(source, fresh_fingerprint)  <span class="c"># None on a
   </section>
 
   <section id="ocr">
-    <h2>OCR is a boundary, not an engine</h2>
+    <h2>OCR: scanned PDFs and images</h2>
     <p>
-      No connector runs an OCR engine itself (ADR 0007 §10). <code>OcrAdapter</code>
-      is the external boundary a connector calls out to when one is configured — given the raw
-      document bytes and the locators naming which pages/slides are unusable, an adapter returns
-      whatever text it could recover, each text tagged with the locator it was asked about.
-      <code>PdfConnector</code> (<code>ocr_adapter=</code>) calls an adapter only for the exact
-      pages its own <code>min_chars_per_page</code> threshold found unusable — never the whole
-      document — and cites a recovered page by <code>{"kind": "ocr_page", …}</code> rather than
-      <code>page</code>. <code>ImageConnector</code> reads <code>.png</code>/<code>.jpg</code>
-      files only through an adapter, citing their text by <code>ocr_image</code>; it is not in
-      the default connector list (<a
+      No connector runs an OCR engine itself (ADR 0007 §10). <code>OcrAdapter</code> is the
+      boundary a connector calls out to when one is passed: given the raw document bytes and the
+      locators naming what has no usable text, an adapter returns whatever text it could
+      recover, each tagged with the locator it was asked about. Two connectors call one (<a
       href="https://github.com/t0k0sh1/taguru/blob/main/adr/0062-ocr-with-tesseract-for-pdfs-and-images.md">ADR
-      0062</a>). <code>TesseractOcrAdapter</code> is the reference adapter, used only when passed.
-      An adapter's own failure (an exception,
-      or simply recovering nothing) leaves that page exactly <code>ocr_required</code>, as if no
-      adapter had been configured at all.
+      0062</a>):
     </p>
-    <pre><code><span class="k">from</span> taguru_langchain.ingest_connectors <span class="k">import</span> PdfConnector
+    <ul>
+      <li><b><code>PdfConnector</code></b> (<code>ocr_adapter=</code>, <code>ocrAdapter</code> in
+        TypeScript) offers the adapter only the pages its own <code>min_chars_per_page</code>
+        threshold found unusable and the pages whose text could not be extracted — never the
+        whole document — and keeps a recovered page only if
+        its text clears the same threshold. A recovered page is cited by
+        <code>{"kind": "ocr_page", "value": "N"}</code> rather than <code>page</code>, so a
+        citation shows its text is OCR output and may hold recognition errors; pages read from
+        the PDF's own text layer keep <code>page</code>.</li>
+      <li><b><code>ImageConnector</code></b> reads <code>.png</code>, <code>.jpg</code> and
+        <code>.jpeg</code> only through an adapter, as described <a href="#connectors">above</a>,
+        citing the text by <code>{"kind": "ocr_image", "value": "1"}</code>.</li>
+    </ul>
+    <p>
+      An adapter's own failure (an exception, or recovering nothing) leaves the pages it was
+      asked about <code>ocr_required</code>, as if none had been passed, and the failure is named
+      in that <code>ocr_required</code> message. The diagnostics the adapter returned are
+      reported beside it as their own <code>partial_extraction</code> entries, or, when the
+      document yields no text at all, joined to the <code>ocr_required</code> failure's message,
+      since a failure carries one diagnostic.
+      Images inside DOCX and PPTX files, and TIFF files, are not read.
+    </p>
+
+    <h3 id="tesseract">The Tesseract adapter</h3>
+    <p>
+      <code>TesseractOcrAdapter</code> is the reference adapter in both SDKs: offline, free, and
+      used only when passed — installing it changes nothing on its own, so a document's text
+      never depends on what a machine happens to have.
+    </p>
+    <div class="tbl">
+      <table>
+        <thead><tr><th></th><th>Python</th><th>TypeScript</th></tr></thead>
+        <tbody>
+          <tr><td>Engine</td><td>the <code>tesseract</code> program, through <code>pytesseract</code></td><td><code>tesseract.js</code> (Tesseract compiled to WebAssembly)</td></tr>
+          <tr><td>Install</td><td><code>pip install "langchain-taguru[ocr,pdf]"</code> (<code>pytesseract</code>, <code>pypdfium2</code>, <code>Pillow</code>, and <code>pypdf</code> for <code>PdfConnector</code> itself), plus the program and its language data from the operating system: <code>apt install tesseract-ocr tesseract-ocr-jpn</code>, or <code>brew install tesseract tesseract-lang</code></td><td><code>npm install tesseract.js @tesseract.js-data/jpn @tesseract.js-data/jpn_vert @tesseract.js-data/eng</code>, plus <code>pdfjs-dist</code> (which <code>PdfConnector</code> itself needs) and <code>@napi-rs/canvas</code> for PDFs</td></tr>
+          <tr><td>Language data</td><td>what the operating system installed</td><td>read from the <code>@tesseract.js-data/&lt;lang&gt;</code> packages (their <code>4.0.0_best_int</code> data), never downloaded; <code>jpn</code>'s data loads <code>jpn_vert</code> with it, so both are needed</td></tr>
+          <tr><td>PDF pages rendered by</td><td><code>pypdfium2</code></td><td><code>pdfjs-dist</code> on <code>@napi-rs/canvas</code></td></tr>
+        </tbody>
+      </table>
+    </div>
+    <pre><code><span class="k">from</span> taguru_langchain <span class="k">import</span> FilesystemCheckpointStore
+<span class="k">from</span> taguru_langchain.ingest_connectors <span class="k">import</span> (
+    ImageConnector, PdfConnector, TesseractOcrAdapter, default_connectors, sync_references,
+)
+
+ocr = TesseractOcrAdapter()  <span class="c"># jpn+eng, 300 DPI</span>
+connectors = [
+    PdfConnector(ocr_adapter=ocr) <span class="k">if</span> isinstance(c, PdfConnector) <span class="k">else</span> c
+    <span class="k">for</span> c <span class="k">in</span> default_connectors()
+] + [ImageConnector(ocr_adapter=ocr)]
+report = sync_references(
+    [<span class="s">"scans/invoice.pdf"</span>, <span class="s">"scans/receipt.jpg"</span>],
+    ingester=ingester,
+    checkpoints=FilesystemCheckpointStore(<span class="s">".taguru-checkpoints"</span>),
+    connectors=connectors,
+)</code></pre>
+    <pre><code><span class="k">import</span> { ImageConnector, PdfConnector, TesseractOcrAdapter } <span class="k">from</span> <span class="s">"langchain-taguru"</span>;
+
+<span class="k">const</span> ocr = <span class="k">new</span> TesseractOcrAdapter({ languages: <span class="s">"jpn+eng"</span> });
+<span class="k">const</span> page = <span class="k">await new</span> PdfConnector({ ocrAdapter: ocr }).read(<span class="s">"scans/invoice.pdf"</span>);
+<span class="k">const</span> photo = <span class="k">await new</span> ImageConnector({ ocrAdapter: ocr }).read(<span class="s">"scans/receipt.jpg"</span>);</code></pre>
+    <div class="tbl">
+      <table>
+        <thead><tr><th>Option (Python / TypeScript)</th><th>Default</th><th>What it does</th></tr></thead>
+        <tbody>
+          <tr><td><code>languages</code></td><td><code>"jpn+eng"</code></td><td>Tesseract's language codes, joined by <code>+</code></td></tr>
+          <tr><td><code>dpi</code></td><td><code>300</code></td><td>the resolution PDF pages are rendered at</td></tr>
+          <tr><td><code>max_pixels</code> / <code>maxPixels</code></td><td>40 million</td><td>caps one image or rendered page, read from the image's header or the page's size before anything is decoded or rendered</td></tr>
+          <tr><td><code>max_pages</code> / <code>maxPages</code></td><td><code>100</code></td><td>caps the pages one document renders; the first ones asked for are read</td></tr>
+          <tr><td><code>page_timeout</code> / <code>pageTimeout</code></td><td>60 seconds</td><td>the time recognition gets per page or image (at most 2,147,483); Python ends the <code>tesseract</code> process, TypeScript terminates its worker</td></tr>
+        </tbody>
+      </table>
+    </div>
+    <ul>
+      <li><b>Past a bound, or failed.</b> A page or image past a bound, out of time, that will
+        not load, or that the engine fails on yields no text and a
+        <code>partial_extraction</code> diagnostic; the other pages are still read. A missing
+        package, program or language fails the adapter's call instead, and the connector names
+        it in its <code>ocr_required</code> message rather than failing the read. Both adapters
+        check the language data before any work, since neither engine reports a problem with it
+        on its own (the <code>tesseract</code> program skips a language it has no data for).</li>
+      <li><b>The text.</b> Tesseract's lines are kept and its blank lines separate paragraphs.
+        A run of spaces between two CJK characters is removed — tesseract.js puts one between
+        nearly every Japanese word (<code>請求 書 の 合計</code>) — as are spaces at a line's end;
+        nothing else is rewritten.</li>
+      <li><b>Tables are not rebuilt.</b> Tesseract does not recover columns reliably, so a
+        scanned table arrives as its recognized lines, not as a <code>| a | b |</code> table
+        paragraph.</li>
+      <li><b>Python and TypeScript can differ.</b> The operating system's Tesseract and the one
+        inside tesseract.js are different builds with different language data, so the two SDKs
+        can read the same scan into slightly different text — the one connector path where the
+        same file does not always give the same text. Recognition is usable on clean scans and
+        weak on small, vertical or low-contrast text; pass any other <code>OcrAdapter</code> for
+        better.</li>
+      <li><b>Re-reading.</b> The adapter's <code>version</code> names the engine and data
+        versions, every option above, and anything it needs but cannot find, and it enters the
+        connector's <code>parse_options_digest</code> (see <a
+        href="#checkpoints">checkpoints</a>). Upgrading Tesseract, changing an option, or
+        installing a missing language therefore re-reads every document that connector reads,
+        including PDFs whose own text layer never needed OCR.</li>
+    </ul>
+
+    <h3 id="ocr-adapter">Another engine</h3>
+    <p>
+      Any object with <code>name</code>, <code>version</code> and <code>recognize</code> is an
+      adapter; nothing else is required:
+    </p>
+    <pre><code><span class="k">from</span> taguru_langchain.ingest_connectors <span class="k">import</span> OcrRecoveredText, OcrRequest, OcrResult, PdfConnector
+
+<span class="k">class</span> MyOcrAdapter:
+    name = <span class="s">"my-ocr-engine"</span>
+    version = <span class="s">"1.0"</span>
+
+    <span class="k">def</span> recognize(self, request: OcrRequest) -&gt; OcrResult:
+        texts = tuple(
+            OcrRecoveredText(locator=locator, text=my_engine.recognize(request.content, locator))
+            <span class="k">for</span> locator <span class="k">in</span> request.locators
+        )
+        <span class="k">return</span> OcrResult(texts=texts)
 
 document = PdfConnector(ocr_adapter=MyOcrAdapter()).read(<span class="s">"docs/scanned.pdf"</span>)</code></pre>
   </section>

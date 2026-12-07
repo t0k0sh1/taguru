@@ -334,7 +334,8 @@ taguru import --refuse-sensitive --redact-rules rules.tsv sources/
       <code>section</code> and stored alongside it (0-based, same split convention as
       questions/sections; refused without a passage line). <code>kind</code> is an open string;
       the standard <a href="connectors.html">ingest connectors</a> populate it as
-      <code>"page"</code> (<code>PdfConnector</code>), <code>"fragment"</code>
+      <code>"page"</code> (<code>PdfConnector</code>), <code>"ocr_page"</code>/<code>"ocr_image"</code>
+      (text an OCR adapter recovered, by <code>PdfConnector</code> and <code>ImageConnector</code>), <code>"fragment"</code>
       (<code>HtmlConnector</code>), <code>"table"</code> (<code>DocxConnector</code>, and
       <code>TextFileConnector</code> and <code>taguru extract</code> for a Markdown table),
       <code>"slide"</code>/<code>"speaker_notes"</code> (<code>PptxConnector</code>), and
