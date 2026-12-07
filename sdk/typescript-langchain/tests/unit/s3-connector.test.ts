@@ -34,6 +34,7 @@
  *   proves the same `try`/`finally` guarantee.
  */
 
+import { createHash } from "node:crypto";
 import { mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
@@ -58,6 +59,8 @@ import {
   PermanentStoreError,
   TransientStoreError,
 } from "../../src/ingest-connectors/objectstore.js";
+import type { Connector } from "../../src/ingest-connectors/protocol.js";
+import { defaultConnectors } from "../../src/ingest-connectors/references.js";
 import { S3ObjectStore, type S3ClientLike, type S3ObjectLike } from "../../src/ingest-connectors/objectstore-s3.js";
 import * as observability from "../../src/ingest-connectors/observability.js";
 import { RunRecorder } from "../../src/ingest-connectors/observability.js";
@@ -71,6 +74,21 @@ import {
 } from "../../src/ingest-connectors/s3.js";
 import { textPdf } from "../pdfs.js";
 import { RecordingCheckpointStore } from "./checkpoints.test.js";
+
+const MISSING_DEPENDENCY = "PdfConnector requires pdfjs-dist — install with npm install pdfjs-dist";
+
+/** A `.pdf` connector whose optional package cannot load (issue #1151). */
+function missingDependencyConnector(): Connector {
+  return {
+    parser: "missing-dependency",
+    parserVersion: "1.0.0",
+    parseOptionsDigest: async () => "",
+    supports: (reference) => reference.endsWith(".pdf"),
+    read: async () => {
+      throw new Error(MISSING_DEPENDENCY);
+    },
+  };
+}
 
 const EMPTY_ANSWER = JSON.stringify({ associations: [], aliases: [], questions: [] });
 
@@ -788,6 +806,46 @@ describe("syncObjectStorage", () => {
 
     expect(report.failed).toBe(1);
     expect(report.imported).toBe(1);
+  });
+
+  test("a throwing connector fails only that object", async () => {
+    // What PdfConnector does without pdfjs-dist (issue #1151): the error
+    // must fail "a.pdf" alone, and "b.md" is still read and imported.
+    const server = new FakeServer();
+    const store = new FakeObjectStore("reports");
+    store.put("a.pdf", enc("%PDF-1.7 scanned"));
+    store.put("b.md", enc("beta"));
+    const checkpoints = new RecordingCheckpointStore();
+    const connector = new S3Connector(store, {
+      connectors: [missingDependencyConnector(), ...defaultConnectors()],
+    });
+
+    const report = await syncObjectStorage(store, "", { ingester: ingester(server), checkpoints, connector });
+
+    expect(report.failed).toBe(1);
+    expect(report.imported).toBe(1);
+    const failed = report.events.filter((event) => event.phase === "failed");
+    expect(failed.map((event) => event.source)).toEqual(["s3://reports/a.pdf"]);
+    expect(failed[0]!.diagnostic?.code).toBe("unreadable");
+    expect(failed[0]!.diagnostic?.message).toBe(MISSING_DEPENDENCY);
+    // Not remembered: installing the package reads it on the next pass.
+    expect(await new S3ObjectCheckpoint(checkpoints).load("s3://reports/a.pdf")).toBeNull();
+  });
+
+  test("a throwing connector yields an unreadable document from readObject", async () => {
+    const store = new FakeObjectStore();
+    store.put("a.pdf", enc("%PDF-1.7 scanned"), { contentType: "application/pdf" });
+    const connector = new S3Connector(store, { connectors: [missingDependencyConnector()] });
+
+    const document = await connector.readObject(await firstMeta(store, ""));
+
+    expect(document.text).toBe("");
+    expect(document.diagnostics.map((d) => [d.code, d.message])).toEqual([["unreadable", MISSING_DEPENDENCY]]);
+    expect(document.metadata.contentType).toBe("application/pdf");
+    expect(document.fingerprintInputs.parser).toBe("taguru-s3-connector");
+    expect(document.fingerprintInputs.rawContentSha256).toBe(
+      createHash("sha256").update("%PDF-1.7 scanned").digest("hex"),
+    );
   });
 
   test("a vanished object is skipped, not failed", async () => {

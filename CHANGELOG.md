@@ -149,6 +149,17 @@ Entries that change an on-disk format or a response shape say so.
 
 ### Fixed
 
+- **One object's connector failure no longer stops the object-storage
+  sync** (#1151). In TypeScript, `PdfConnector`, `DocxConnector`,
+  `PptxConnector` and `XlsxConnector` load their optional packages when
+  they read, so a bucket holding a `.pdf` without `pdfjs-dist` installed
+  ended `syncObjectStorage` (and the directory watch built on it) at that
+  object, and the objects after it were never read. Now an object whose
+  connector throws, in either SDK, fails alone: it is reported `failed`
+  with an `unreadable` diagnostic carrying the connector's message (which
+  names the missing package), is not remembered as read, so it is read
+  again on the next pass, and the sync moves on. The local-file driver
+  already handled a connector that throws this way.
 - **A chart's row cap no longer builds the rows it cuts** (#1115). The
   shared chart reader behind `PptxConnector` and `XlsxConnector` (Python
   and TypeScript) built every data row of a chart, each as wide as its

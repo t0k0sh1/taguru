@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import asyncio
 import fcntl
+import gc
 import json
 from pathlib import Path
 from typing import Any
@@ -924,6 +925,11 @@ def test_a_checkpoint_save_failure_warns_but_the_unit_still_counts_this_run(
 def test_a_checkpoint_delete_failure_is_silently_ignored(
     sync_client: Taguru, async_client: AsyncTaguru, fake_server: FakeServer, recwarn: Any
 ) -> None:
+    # Only this test's own warnings count. An earlier test's unclosed HTTP
+    # client (the integration tests' env-built retrievers) can be collected,
+    # and warn ResourceWarning, at any later point; collect it here first.
+    gc.collect()
+    recwarn.clear()
     store = FailingDeleteStore()
     ingester, _llm = make_ingester(
         sync_client,
@@ -935,7 +941,10 @@ def test_a_checkpoint_delete_failure_is_silently_ignored(
     outcome = ingester.ingest_text(DOC_TEXT, source="docs/aomine.md")
     assert outcome.ok
     assert len(fake_server.imported) == 1
-    assert not recwarn.list
+    # Each warning's category, text and origin, so a failure says which.
+    assert [
+        f"{w.category.__name__}: {w.message} ({w.filename}:{w.lineno})" for w in recwarn.list
+    ] == []
 
 
 def test_a_checkpoint_load_failure_warns_and_starts_without_any_cached_chunks(

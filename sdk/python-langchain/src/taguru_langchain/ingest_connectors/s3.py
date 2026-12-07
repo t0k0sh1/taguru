@@ -136,11 +136,12 @@ def _failure_document(
     *,
     content_type: str | None = None,
 ) -> ConnectorDocument:
-    """A document that never reached a delegate connector at all
-    (``source_id_too_long``/``content_too_large``/``unsupported_format``) —
+    """A document no delegate connector produced: one that never reached
+    a connector (``source_id_too_long``/``content_too_large``/
+    ``unsupported_format``), or whose connector raised (``unreadable``) —
     its ``fingerprint_inputs.parser`` is :class:`S3Connector`'s own
-    identity, since no format connector was ever chosen to attribute it
-    to."""
+    identity, since no format connector returned a document to attribute
+    it to."""
     return ConnectorDocument(
         source=source,
         text="",
@@ -393,6 +394,18 @@ class S3Connector:
             with os.fdopen(fd, "wb") as handle:
                 handle.write(fetched.body)
             document = connector.read(str(staged))
+        except Exception as error:  # noqa: BLE001 - one object's connector must not abort the sync
+            # A connector that raises (a bug, or an optional package it
+            # cannot load) fails this object alone, as sync_references
+            # records a raising connector for a local file (issue #1151).
+            return _failure_document(
+                source,
+                display_name,
+                "unreadable",
+                str(error) or type(error).__name__,
+                hashlib.sha256(fetched.body).hexdigest(),
+                content_type=fetched.content_type,
+            )
         finally:
             staged.unlink(missing_ok=True)
         document = _reidentify(
