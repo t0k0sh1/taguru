@@ -90,6 +90,7 @@ import { flowText } from "./flow.js";
 import type { Connector } from "./protocol.js";
 import {
   byteLen,
+  checkXmlDepth,
   DecompressedSizeExceededError,
   MAX_NESTED_TAGS,
   sanitizeParagraphText,
@@ -367,6 +368,7 @@ function parseXmlPart(
     throw new Error(`malformed XML in ${partName}: ${resolved.error}`);
   }
   const nodes = newXmlParser(deps).parse(resolved.text) as XmlNode[];
+  checkXmlDepth(nodes);
   // Elements and prefixed attributes are renamed by namespace, so every
   // prefixed lookup in this module (`p:sp`, `@_r:id`) matches a part
   // written with a default namespace or another prefix, as the Python

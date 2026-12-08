@@ -29,6 +29,7 @@ import { MAX_PASSAGE_BYTES } from "../extract.js";
 import type { Connector } from "./protocol.js";
 import {
   byteLen,
+  checkXmlDepth,
   DecompressedSizeExceededError,
   escapePipes,
   MAX_NESTED_TAGS,
@@ -438,7 +439,9 @@ class Package {
     // Resolving every prefix refuses an unbound one (and an attribute given
     // twice in one namespace), as the Python twin's namespace-aware parser
     // does; names stay matched by local part below.
-    const nodes = canonicalNames(parser.parse(resolved.text) as XmlNode[]);
+    const parsed = parser.parse(resolved.text) as XmlNode[];
+    checkXmlDepth(parsed);
+    const nodes = canonicalNames(parsed);
     rootElement(nodes);
     this.parsed.set(part.toLowerCase(), nodes);
     return nodes;

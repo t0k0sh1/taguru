@@ -69,6 +69,27 @@ export const MAX_XML_DEPTH = 256;
  * an element once that many are already open, one fewer than the depth. */
 export const MAX_NESTED_TAGS = MAX_XML_DEPTH - 1;
 
+/** Throws when `nodes` (fast-xml-parser's `preserveOrder` output) nest
+ * deeper than {@link MAX_XML_DEPTH}: `maxNestedTags` does not count a
+ * self-closing element, so `<leaf/>` under 256 open elements gets past it. */
+export function checkXmlDepth(nodes: readonly Record<string, unknown>[]): void {
+  const pending: [readonly Record<string, unknown>[], number][] = [[nodes, 1]];
+  while (pending.length > 0) {
+    const [level, depth] = pending.pop()!;
+    for (const node of level) {
+      for (const [key, children] of Object.entries(node)) {
+        if (key === ":@" || !Array.isArray(children)) {
+          continue;
+        }
+        if (depth > MAX_XML_DEPTH) {
+          throw new Error(`elements nested deeper than ${MAX_XML_DEPTH}`);
+        }
+        pending.push([children as Record<string, unknown>[], depth + 1]);
+      }
+    }
+  }
+}
+
 /**
  * A zip package whose entries decompress past the caller's cap — the
  * decompression-bomb refusal `unzipWithinCap` throws, mapped by the

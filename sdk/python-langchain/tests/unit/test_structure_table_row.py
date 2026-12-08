@@ -82,3 +82,7 @@ def test_parse_xml_reads_256_elements_deep_and_refuses_257() -> None:
     assert parse_xml(("<a>" * 256 + "</a>" * 256).encode()).tag == "a"
     with pytest.raises(ET.ParseError, match="nested deeper than 256"):
         parse_xml(("<a>" * 257 + "</a>" * 257).encode())
+    assert parse_xml(("<a>" * 255 + "<leaf/>" + "</a>" * 255).encode()).tag == "a"
+    for leaf in ("<leaf/>", "<leaf></leaf>"):
+        with pytest.raises(ET.ParseError, match="nested deeper than 256"):
+            parse_xml(("<a>" * 256 + leaf + "</a>" * 256).encode())

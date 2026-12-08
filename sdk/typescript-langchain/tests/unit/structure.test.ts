@@ -14,6 +14,7 @@ import { splitParagraphs } from "../../src/extract.js";
 
 import {
   DecompressedSizeExceededError,
+  checkXmlDepth,
   escapePipes,
   MAX_NESTED_TAGS,
   MAX_XML_DEPTH,
@@ -146,3 +147,27 @@ describe("MAX_NESTED_TAGS", () => {
     );
   });
 });
+
+describe("checkXmlDepth", () => {
+  const parse = (xml: string) =>
+    new XMLParser({ preserveOrder: true, maxNestedTags: MAX_NESTED_TAGS }).parse(xml) as Record<
+      string,
+      unknown
+    >[];
+
+  it("passes 256 elements deep, an empty element at the bottom included", () => {
+    expect(() => checkXmlDepth(parse("<a>".repeat(256) + "</a>".repeat(256)))).not.toThrow();
+    expect(() =>
+      checkXmlDepth(parse("<a>".repeat(255) + "<leaf/>" + "</a>".repeat(255))),
+    ).not.toThrow();
+  });
+
+  it("refuses a self-closing element 257 deep, which maxNestedTags lets through", () => {
+    const nodes = parse("<a>".repeat(256) + "<leaf/>" + "</a>".repeat(256));
+    expect(() => checkXmlDepth(nodes)).toThrow("elements nested deeper than 256");
+    expect(() => parse("<a>".repeat(256) + "<leaf></leaf>" + "</a>".repeat(256))).toThrow(
+      "Maximum nested tags exceeded",
+    );
+  });
+});
+

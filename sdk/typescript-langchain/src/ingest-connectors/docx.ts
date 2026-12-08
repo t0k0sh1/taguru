@@ -90,6 +90,7 @@ import { MAX_PASSAGE_BYTES } from "../extract.js";
 import type { Connector } from "./protocol.js";
 import {
   byteLen,
+  checkXmlDepth,
   DecompressedSizeExceededError,
   MAX_NESTED_TAGS,
   fitBreadcrumb,
@@ -500,6 +501,7 @@ function parseXmlPart(
     throw new Error(`malformed XML in ${partName}: ${resolved.error}`);
   }
   const nodes = newXmlParser(deps).parse(resolved.text) as XmlNode[];
+  checkXmlDepth(nodes);
   // Elements and prefixed attributes are renamed by namespace, so every
   // prefixed lookup in this module (`w:p`, `@_w:val`) matches a part
   // written with a default namespace or another prefix, as the Python
