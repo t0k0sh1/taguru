@@ -101,6 +101,46 @@ pub(super) fn table_header(paragraph: &str) -> Option<&str> {
         .then(|| &paragraph[..first_length])
 }
 
+/// Every cell of every table header line in `segment`, the labeled text
+/// the model reads (ADR 0063, #1147): a line opening a block (`[N] `)
+/// whose content is a row closed by `|` at both ends, or a header
+/// directly followed by its delimiter line. A piece of a cut table
+/// repeats its header under the same label (ADR 0060 §2.6), so every
+/// piece names its headers. Cells are trimmed of spaces and tabs; empty
+/// ones are left out.
+pub(super) fn header_cells(segment: &str) -> std::collections::HashSet<String> {
+    let lines = lines(segment);
+    let mut headers = std::collections::HashSet::new();
+    for (index, line) in lines.iter().enumerate() {
+        let Some(content) = strip_block_label(line.content) else {
+            continue;
+        };
+        let closed = content.len() > 1 && content.starts_with('|') && content.ends_with('|');
+        let delimited = lines
+            .get(index + 1)
+            .is_some_and(|next| starts_table(content, next.content));
+        if closed || delimited {
+            headers.extend(
+                cells(content)
+                    .into_iter()
+                    .map(trim_spaces)
+                    .filter(|cell| !cell.is_empty())
+                    .map(str::to_string),
+            );
+        }
+    }
+    headers
+}
+
+/// The line's content after a block label (`[12] `), or `None` when the
+/// line does not open a block.
+fn strip_block_label(content: &str) -> Option<&str> {
+    let rest = content.strip_prefix('[')?;
+    let close = rest.find("] ")?;
+    let digits = &rest[..close];
+    (!digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit())).then(|| &rest[close + 2..])
+}
+
 /// One line of the text: its content, and the terminator after it
 /// (`"\r\n"`, `"\n"`, or `""` for a last line with no newline).
 struct Line<'a> {
@@ -295,6 +335,24 @@ mod tests {
             "/tests/fixtures/markdown_tables/cases.json"
         );
         serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap()
+    }
+
+    #[test]
+    fn header_cells_reads_only_the_header_line_of_each_labeled_block() {
+        let segment = "[0] 部品 | 幅\n--- | ---\nQuill | 12 mm\n\n\
+                       [1] |  色 |\t| 重 |\n| 赤 | 3 |\n\n\
+                       [x] | 偽 |\n\n[] | 無 |\n\n\
+                       [2] |\n\n\
+                       | 外 |\n\n\
+                       [3] 本文 | 中";
+        let mut cells: Vec<String> = header_cells(segment).into_iter().collect();
+        cells.sort();
+        // [0]: a header followed by its delimiter, no outer pipes. [1]: a
+        // connector row, trimmed of spaces and tabs, its empty cell left
+        // out; its data row (`赤`) is not a header. `[x]`, `[]` and an
+        // unlabeled line open no block; a lone `|` is no row; prose with
+        // a pipe and no delimiter is no table.
+        assert_eq!(cells, ["幅", "色", "部品", "重"]);
     }
 
     #[test]

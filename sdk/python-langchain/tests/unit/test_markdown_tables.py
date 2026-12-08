@@ -7,7 +7,7 @@ import json
 from pathlib import Path
 
 from taguru_langchain._extract import labeled_document
-from taguru_langchain._markdown_tables import separate_tables, table_paragraphs
+from taguru_langchain._markdown_tables import header_cells, separate_tables, table_paragraphs
 
 _REPO = Path(__file__).resolve().parents[4]
 _FIXTURES = _REPO / "tests" / "fixtures" / "markdown_tables"
@@ -29,3 +29,16 @@ def test_the_shared_header_repeat_cases_label_as_written() -> None:
     assert len(cases) >= 7, "the fixture file lost its cases"
     for case in cases:
         assert labeled_document(case["text"], case["cap"]) == case["labeled"], case["name"]
+
+
+def test_header_cells_reads_only_the_header_line_of_each_labeled_block() -> None:
+    """Port of tables.rs header_cells_reads_only_the_header_line_of_each_labeled_block."""
+    segment = (
+        "[0] 部品 | 幅\n--- | ---\nQuill | 12 mm\n\n"
+        "[1] |  色 |\t| 重 |\n| 赤 | 3 |\n\n"
+        "[x] | 偽 |\n\n[] | 無 |\n\n"
+        "[2] |\n\n"
+        "| 外 |\n\n"
+        "[3] 本文 | 中"
+    )
+    assert sorted(header_cells(segment)) == sorted(["幅", "色", "部品", "重"])

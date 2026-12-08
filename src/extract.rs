@@ -558,7 +558,12 @@ Contract and discipline: docs/extract.html.
 /// its header at the top of each — what the model reads changed, so an
 /// answer cached under 8 is not reused.
 ///
-pub(crate) const PROMPT_VERSION: u32 = 9;
+/// 10 (#1147, ADR 0060 §2.7): the discipline gains the table rule — each
+/// cell one fact, row as subject, column header as label, the cell as
+/// written as object, a symbol kept with weight 1.0 — with a one-row
+/// worked example. An answer cached under 9 is not reused.
+///
+pub(crate) const PROMPT_VERSION: u32 = 10;
 
 /// #851: extract variables renamed so `context` names only the Taguru
 /// `context`, as `(retired, current)` — refused at startup if set.

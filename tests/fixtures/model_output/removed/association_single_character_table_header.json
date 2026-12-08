@@ -1,0 +1,38 @@
+{
+  "rules": {
+    "paragraph_count": 3,
+    "questions_cap": 0
+  },
+  "segment": "[0] | 部品 | 幅 |\n|---|---|\n| Quill | 12 mm |\n\n[1] | 部品 | 色 |\n| Quill | 赤 |\n\n[2] Quill の重さは 3 kg。",
+  "answer": {
+    "associations": [
+      {
+        "subject": "Quill",
+        "label": "幅",
+        "object": "12 mm"
+      },
+      {
+        "subject": "Quill",
+        "label": "色",
+        "object": "赤"
+      },
+      {
+        "subject": "Quill",
+        "label": "赤",
+        "object": "色"
+      },
+      {
+        "subject": "Quill",
+        "label": "の",
+        "object": "3 kg"
+      }
+    ],
+    "aliases": []
+  },
+  "removed": [
+    "associations[2]: label \"赤\" is a single character — too generic to be a relation",
+    "associations[3]: label \"の\" is a single character — too generic to be a relation"
+  ],
+  "surviving_associations": 2,
+  "surviving_aliases": 0
+}

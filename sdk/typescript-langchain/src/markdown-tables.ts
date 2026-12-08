@@ -90,6 +90,49 @@ export function tableHeader(paragraph: string): string | null {
   return null;
 }
 
+/** Every cell of every table header line in `segment`, the labeled text the
+ * model reads (ADR 0063, #1147): a line opening a block (`[N] `) whose
+ * content is a row closed by `|` at both ends, or a header directly followed
+ * by its delimiter line. A piece of a cut table repeats its header under the
+ * same label (ADR 0060 §2.6). Cells are trimmed of spaces and tabs; empty
+ * ones are left out. The mirror of tables.rs `header_cells`. */
+export function headerCells(segment: string): Set<string> {
+  const lines = splitLines(segment);
+  const headers = new Set<string>();
+  lines.forEach((line, index) => {
+    const content = stripBlockLabel(line.content);
+    if (content === null) {
+      return;
+    }
+    const closed = content.length > 1 && content.startsWith("|") && content.endsWith("|");
+    const next = lines[index + 1];
+    const delimited = next !== undefined && startsTable(content, next.content);
+    if (closed || delimited) {
+      for (const cell of cells(content)) {
+        const trimmed = trimSpaces(cell);
+        if (trimmed !== "") {
+          headers.add(trimmed);
+        }
+      }
+    }
+  });
+  return headers;
+}
+
+/** The line's content after a block label (`[12] `), or `null` when the
+ * line does not open a block. */
+function stripBlockLabel(content: string): string | null {
+  if (!content.startsWith("[")) {
+    return null;
+  }
+  const close = content.indexOf("] ", 1);
+  const digits = close === -1 ? "" : content.slice(1, close);
+  if (digits === "" || ![...digits].every((char) => char >= "0" && char <= "9")) {
+    return null;
+  }
+  return content.slice(close + 2);
+}
+
 /** Each line's content and terminator, read the way `splitParagraphs` reads
  * lines: the `\n`, and a `\r` before it, are the terminator (a last line
  * with no `\n` sheds a final `\r` too). */

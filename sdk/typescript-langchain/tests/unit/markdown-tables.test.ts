@@ -10,7 +10,7 @@ import { fileURLToPath } from "node:url";
 import { describe, expect, it } from "vitest";
 
 import { isBlankLine, labeledDocument, splitParagraphs } from "../../src/extract.js";
-import { separateTables, tableParagraphs } from "../../src/markdown-tables.js";
+import { headerCells, separateTables, tableParagraphs } from "../../src/markdown-tables.js";
 
 interface Case {
   name: string;
@@ -77,5 +77,19 @@ describe("isBlankLine", () => {
     expect(isBlankLine("")).toBe(true);
     expect(splitParagraphs("a\n\u0085\nb")).toEqual(["a", "b"]);
     expect(splitParagraphs("a\n﻿\nb")).toEqual(["a\n﻿\nb"]);
+  });
+});
+
+describe("headerCells", () => {
+  // Port of tables.rs header_cells_reads_only_the_header_line_of_each_labeled_block.
+  it("reads only the header line of each labeled block", () => {
+    const segment =
+      "[0] 部品 | 幅\n--- | ---\nQuill | 12 mm\n\n" +
+      "[1] |  色 |\t| 重 |\n| 赤 | 3 |\n\n" +
+      "[x] | 偽 |\n\n[] | 無 |\n\n" +
+      "[2] |\n\n" +
+      "| 外 |\n\n" +
+      "[3] 本文 | 中";
+    expect([...headerCells(segment)].sort()).toEqual(["幅", "色", "部品", "重"].sort());
   });
 });

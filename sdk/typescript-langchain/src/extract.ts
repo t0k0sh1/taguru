@@ -23,7 +23,7 @@
 import type { LocatorSpec, SchemaDocument, SectionSpec, TypeDef } from "taguru";
 
 import { JIS_X0208_IDEOGRAPHS } from "./jis-x0208.js";
-import { tableHeader } from "./markdown-tables.js";
+import { headerCells, tableHeader } from "./markdown-tables.js";
 import { ALPHABETIC_RANGES, ALPHANUMERIC_RANGES, LOWERCASE } from "./unicode-tables.js";
 
 // Kept equal to src/extract.rs's PROMPT_VERSION. 3 (ADR 0009 §11.1):
@@ -38,11 +38,12 @@ import { ALPHABETIC_RANGES, ALPHANUMERIC_RANGES, LOWERCASE } from "./unicode-tab
 // (formerly "Chunk context") opens with "Chunk briefing (" — this port has
 // no such block, so its own wording is unchanged; the number tracks
 // extract.rs. 9 (#1114, ADR 0060): a table cut into pieces repeats its
-// header on each (labeledDocument). A schema DOCUMENT's own content changing without a
+// header on each (labeledDocument). 10 (#1147, ADR 0060 §2.7): the
+// discipline gains the table rule and its one-row worked example. A schema DOCUMENT's own content changing without a
 // prompt revision is instead covered by the checkpoint's schema digest
 // (checkpoints.ts) — the same division fact_budget (a computation input)
 // and PROMPT_VERSION (the prompt's wording) already draw.
-export const PROMPT_VERSION = 9;
+export const PROMPT_VERSION = 10;
 // The file-format revision every record this module writes is stamped
 // with (taguru ADR 0042; src/format.rs FORMAT_VERSION): a date, in the
 // record's `version` column beside its `type`.
@@ -558,6 +559,14 @@ export function systemPrompt(
     "something is, add that edge.\n" +
     "- Ordered procedures: chain the steps with ONE next-step label, mark the first " +
     "step, and tie every step to the procedure with a membership label.\n" +
+    "- Tables: every cell of a row is one fact — the row's name as subject, the " +
+    "column's header as label, the cell as the table writes it as object. A symbol " +
+    "stays the symbol (or its legend word) with weight 1.0, even one that means no. " +
+    'With the legend "● fitted, ◇ not fitted", the header "| Part | Mass | Mk1 | Mk2 |" ' +
+    'and the row "| Quill | 12 kg | ● | ◇ |" state ' +
+    '{"subject": "Quill", "label": "Mass", "object": "12 kg", "weight": 1.0}, ' +
+    '{"subject": "Quill", "label": "Mk1", "object": "●", "weight": 1.0} and ' +
+    '{"subject": "Quill", "label": "Mk2", "object": "◇", "weight": 1.0}.\n' +
     "- aliases: alternate spellings the segment uses for one referent (kind " +
     '"concept") or one relation (kind "label"). The canonical must be a spelling ' +
     "your associations use.\n" +
@@ -1751,6 +1760,7 @@ function associationMechanically(
   index: number,
   item: unknown,
   haystack: string,
+  headers: Set<string>,
   issues: string[],
   removed: Removal[],
 ): ModelAssociation | null {
@@ -1776,8 +1786,9 @@ function associationMechanically(
   // A single character (a bare Japanese particle, most often) functions as
   // no relation at all, and a survivor would be offered back to every later
   // chunk through the label vocabulary. Counted in code points, as Rust's
-  // chars().count() does — not UTF-16 units.
-  if ([...label].length < 2) {
+  // chars().count() does — not UTF-16 units. A table's own column header is
+  // the exception (ADR 0063, #1147): the prompt asks for it as the label.
+  if ([...label].length < 2 && !headers.has(label)) {
     removed.push({
       path,
       reason:
@@ -1909,6 +1920,7 @@ export function mechanicalInterpret(
   segment: string,
 ): { output: ModelOutput; removed: Removal[]; issues: string[] } {
   const haystack = normalizeForOccurrence(segment);
+  const headers = headerCells(segment);
   const issues: string[] = [];
   const removed: Removal[] = [];
   const obj = isPlainObject(value) ? value : {};
@@ -1917,7 +1929,7 @@ export function mechanicalInterpret(
   const rawAssociations = getPresent(obj, "associations");
   if (Array.isArray(rawAssociations)) {
     rawAssociations.forEach((item, index) => {
-      const parsed = associationMechanically(index, item, haystack, issues, removed);
+      const parsed = associationMechanically(index, item, haystack, headers, issues, removed);
       if (parsed !== null) {
         associations.push(parsed);
       }

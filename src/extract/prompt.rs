@@ -78,6 +78,14 @@ pub(super) fn system_prompt(
          something is, add that edge.\n\
          - Ordered procedures: chain the steps with ONE next-step label, mark the first \
          step, and tie every step to the procedure with a membership label.\n\
+         - Tables: every cell of a row is one fact — the row's name as subject, the \
+         column's header as label, the cell as the table writes it as object. A symbol \
+         stays the symbol (or its legend word) with weight 1.0, even one that means no. \
+         With the legend \"● fitted, ◇ not fitted\", the header \"| Part | Mass | Mk1 | Mk2 |\" \
+         and the row \"| Quill | 12 kg | ● | ◇ |\" state \
+         {\"subject\": \"Quill\", \"label\": \"Mass\", \"object\": \"12 kg\", \"weight\": 1.0}, \
+         {\"subject\": \"Quill\", \"label\": \"Mk1\", \"object\": \"●\", \"weight\": 1.0} and \
+         {\"subject\": \"Quill\", \"label\": \"Mk2\", \"object\": \"◇\", \"weight\": 1.0}.\n\
          - aliases: alternate spellings the segment uses for one referent (kind \
          \"concept\") or one relation (kind \"label\"). The canonical must be a spelling \
          your associations use.\n\

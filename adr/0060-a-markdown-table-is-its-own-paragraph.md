@@ -8,7 +8,8 @@
   ADR 0013 (the occurrence check), ADR 0059 (the `| a | b |` row shape
   connector tables and charts already write), #1115 (the Excel connector,
   which builds on this decision)
-- **Supersedes**: — / **Superseded by**: —
+- **Supersedes**: — / **Superseded by**: ADR 0063 (§2.7 only — a prompt rule
+  for table cells is now added)
 
 Once Accepted, this document's Decision is immutable: a changed decision gets a
 new `adr/000N-*.md` that names this one in *Supersedes*, never an edit here.

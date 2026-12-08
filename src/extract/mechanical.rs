@@ -128,6 +128,7 @@ pub(super) fn mechanical_interpret(
     vocabulary: &HashSet<String>,
 ) -> MechanicalEvaluation {
     let haystack = normalize_for_occurrence(segment);
+    let headers = super::tables::header_cells(segment);
     let mut issues = Vec::new();
     let mut removed: Vec<Removal> = Vec::new();
     let empty_map = serde_json::Map::new();
@@ -143,6 +144,7 @@ pub(super) fn mechanical_interpret(
                     index,
                     item,
                     &haystack,
+                    &headers,
                     vocabulary,
                     &mut issues,
                     &mut removed,
@@ -201,6 +203,7 @@ fn association_mechanically(
     index: usize,
     item: &serde_json::Value,
     haystack: &str,
+    headers: &HashSet<String>,
     vocabulary: &HashSet<String>,
     issues: &mut Vec<String>,
     removed: &mut Vec<Removal>,
@@ -235,11 +238,14 @@ fn association_mechanically(
     // gets suggested back to every later chunk, snowballing into every
     // association sharing one meaningless label. Same anchor-nothing
     // judgment as a single-character candidate name (`candidates.rs`).
+    // A table's own column header is the exception (ADR 0063, #1147):
+    // the prompt asks for it as the label, and `幅` heading a column is
+    // a relation the segment itself names.
     let label = parsed
         .label
         .as_deref()
         .expect("no absence and no issue means the field parsed");
-    if label.chars().count() < 2 {
+    if label.chars().count() < 2 && !headers.contains(label) {
         removed.push(Removal::new(
             &path,
             format!(
