@@ -14,7 +14,8 @@ range (``売上!A1:F30``), and a sheet's first block starts a section named
 after the sheet. Values are copied verbatim from the file, except that a
 date-formatted number becomes an ISO date. Each chart, on a worksheet or a
 chartsheet, becomes one paragraph in ADR 0059's format (read by
-``_chart.py``), its ``sheet`` locator naming the cells it is drawn over.
+``_chart.py``), its ``sheet`` locator naming the cells it is drawn over; a
+shape's text becomes paragraphs under the same kind of locator (ADR 0064).
 Hidden sheets, and hidden rows and columns that hold values, are not read
 and are named in ``partial_extraction``, as are formulas with no cached
 result and charts or drawings that cannot be read.
@@ -60,7 +61,8 @@ from .document import (
 from .sources import check_source_id, file_source_id
 
 PARSER_NAME: Final = "taguru-xlsx-connector"
-PARSER_VERSION: Final = "1.0.0"
+# 1.1.0: a worksheet's shapes are read for their text (ADR 0064 §2.1).
+PARSER_VERSION: Final = "1.1.0"
 
 _CONTENT_TYPES: Final = {
     ".xlsx": "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
@@ -106,6 +108,14 @@ _C_CHARTS: Final = frozenset(f"{{{namespace}}}chart" for namespace in _CHART_NAM
 _CX_CHART: Final = "{http://schemas.microsoft.com/office/drawing/2014/chartex}chart"
 _MC_FALLBACK: Final = "{http://schemas.openxmlformats.org/markup-compatibility/2006}Fallback"
 _ANCHORS: Final = frozenset({"twoCellAnchor", "oneCellAnchor", "absoluteAnchor"})
+# A drawing's shapes (ADR 0064 §2.1), in the Transitional or the Strict
+# spreadsheet-drawing namespace.
+_SHAPES: Final = frozenset(
+    {
+        "{http://schemas.openxmlformats.org/drawingml/2006/spreadsheetDrawing}sp",
+        "{http://purl.oclc.org/ooxml/drawingml/spreadsheetDrawing}sp",
+    }
+)
 
 # Excel's own grid: a hidden-column range is clamped to it, so a few bytes
 # of `<col max="2000000000">` cannot demand billions of entries.
@@ -558,12 +568,12 @@ class _Workbook:
     locators: list[LocatorEntry] = field(default_factory=list)
     sections: list[SectionEntry] = field(default_factory=list)
     skipped: list[str] = field(default_factory=list)
-    # UTF-8 bytes of the cell paragraphs joined by blank lines, kept as they
-    # are built so a sparse sheet's empty cells never grow past the passage
-    # cap. Charts are not counted here: they are left out, not refused,
-    # when the text is over the cap (ADR 0061 §2.9).
+    # UTF-8 bytes of the cell and shape paragraphs joined by blank lines,
+    # kept as they are built so a sparse sheet's empty cells never grow past
+    # the passage cap. Charts are not counted here: they are left out, not
+    # refused, when the text is over the cap (ADR 0061 §2.9).
     text_bytes: int = 0
-    cell_paragraphs: int = 0
+    counted_paragraphs: int = 0
     # Each chart paragraph's index and its label (`売上: chart 1`).
     charts: list[tuple[int, str]] = field(default_factory=list)
     # The sheet (its position in the workbook) each paragraph came from, so
@@ -599,7 +609,7 @@ def _add_sheet(workbook: _Workbook, name: str, sheet: _Sheet) -> bool:
         columns = sorted({column for row in rows for column in sheet.cells[row]})
         low, high = columns[0], columns[-1]
         visible = [column for column in range(low, high + 1) if column not in sheet.hidden_columns]
-        used = workbook.text_bytes + (2 if workbook.cell_paragraphs else 0)
+        used = workbook.text_bytes + (2 if workbook.counted_paragraphs else 0)
         lines: list[str] = []
         for row in rows:
             values = [sheet.cells[row].get(column, "") for column in visible]
@@ -614,7 +624,7 @@ def _add_sheet(workbook: _Workbook, name: str, sheet: _Sheet) -> bool:
                     raise _TooLargeError
             lines.append(table_row(values))
         workbook.text_bytes = used
-        workbook.cell_paragraphs += 1
+        workbook.counted_paragraphs += 1
         _add_paragraph(
             workbook,
             name,
@@ -669,29 +679,77 @@ def _anchor_reference(anchor: ET.Element | None) -> str | None:
     )
 
 
-def _chart_references(drawing: ET.Element) -> list[tuple[ET.Element, ET.Element | None]]:
-    """Every chart reference in a drawing (`c:chart`, or a newer `cx:chart`)
-    in document order, with the anchor it sits in. Group shapes and
-    `mc:Choice` are entered, `mc:Fallback` is not (it repeats a choice).
-    Walked with a stack, so nesting depth costs no recursion."""
-    found: list[tuple[ET.Element, ET.Element | None]] = []
-    stack: list[tuple[ET.Element, ET.Element | None]] = [
-        (child, None) for child in reversed(list(drawing))
+def _is_hidden(shape: ET.Element) -> bool:
+    """Whether a shape or a group is hidden in its drawing: its
+    non-visual properties' ``cNvPr hidden``."""
+    for child in shape:
+        if _local(child.tag).startswith("nv"):
+            properties = _child(child, "cNvPr")
+            return properties is not None and _is_true(properties.get("hidden"))
+    return False
+
+
+def _drawing_items(
+    drawing: ET.Element,
+) -> list[tuple[ET.Element, ET.Element | None, bool]]:
+    """Every chart reference (`c:chart`, or a newer `cx:chart`) and every
+    shape (`xdr:sp`) in a drawing, in document order, each with the anchor
+    it sits in and whether it is a hidden shape or inside a hidden group
+    (ADR 0061 §2.9, ADR 0064 §2.1). Group shapes and `mc:Choice` are
+    entered, `mc:Fallback` is not (it repeats a choice). Walked with a
+    stack, so nesting depth costs no recursion."""
+    found: list[tuple[ET.Element, ET.Element | None, bool]] = []
+    stack: list[tuple[ET.Element, ET.Element | None, bool]] = [
+        (child, None, False) for child in reversed(list(drawing))
     ]
     while stack:
-        element, anchor = stack.pop()
+        element, anchor, hidden = stack.pop()
+        if element.tag in _SHAPES:
+            found.append((element, anchor, hidden or _is_hidden(element)))
+            continue
         if element.tag in _C_CHARTS or element.tag == _CX_CHART:
-            found.append((element, anchor))
+            found.append((element, anchor, hidden))
             continue
         if element.tag == _MC_FALLBACK:
             continue
         if _local(element.tag) in _ANCHORS:
             anchor = element
-        stack.extend((child, anchor) for child in reversed(list(element)))
+        elif _local(element.tag) == "grpSp":
+            hidden = hidden or _is_hidden(element)
+        stack.extend((child, anchor, hidden) for child in reversed(list(element)))
     return found
 
 
-def _add_charts(
+def _shape_text(shape: ET.Element) -> str:
+    """ADR 0064 §2.1: a shape's text as one paragraph, its `a:p` one line
+    each, a line holding its runs' and fields' text in order and a line
+    break (`a:br`) as a line break; empty lines are dropped."""
+    body = _child(shape, "txBody")
+    lines: list[str] = []
+    for paragraph in _children(body, "p") if body is not None else []:
+        for child in paragraph:
+            name = _local(child.tag)
+            if name in ("r", "fld"):
+                run = _child(child, "t")
+                lines.append((run.text or "") if run is not None else "")
+            elif name == "br":
+                lines.append("\n")
+        lines.append("\n")
+    return sanitize_paragraph_text("".join(lines))
+
+
+def _count_text(workbook: _Workbook, text: str) -> None:
+    """Adds a counted paragraph's bytes (and the blank line before it) to
+    the workbook's text, refusing the workbook once it passes the passage
+    cap (ADR 0061 §2.5, ADR 0064 §2.1)."""
+    used = workbook.text_bytes + (2 if workbook.counted_paragraphs else 0) + byte_len(text)
+    if used > MAX_PASSAGE_BYTES:
+        raise _TooLargeError
+    workbook.text_bytes = used
+    workbook.counted_paragraphs += 1
+
+
+def _add_drawings(
     workbook: _Workbook,
     package: _Package,
     name: str,
@@ -699,38 +757,54 @@ def _add_charts(
     *,
     chartsheet: bool,
     first: bool,
+    extract_charts: bool,
     max_chart_rows: int,
 ) -> None:
-    """ADR 0061 §2.9: each chart a sheet's drawings hold becomes one
-    paragraph (ADR 0059's format), after the sheet's blocks. A chart that
-    cannot be read, holds no data, or is cut is named; the rest of the
-    workbook is read."""
+    """A sheet's drawings, after its blocks, in document order: each shape's
+    text as paragraphs (ADR 0064 §2.1) and, with ``extract_charts``, each
+    chart as one paragraph in ADR 0059's format (ADR 0061 §2.9). A chart
+    that cannot be read, holds no data, or is cut is named, as is a drawing
+    that does not parse; the rest of the workbook is read."""
     number = 0
     drawings = 0
+    hidden_shapes = 0
     unreadable = False
     for _, kind, drawing in package.relationships(sheet_part):
         if not kind.endswith(_DRAWING) or not package.has(drawing):
             continue
         drawings += 1
-        # A drawing that does not parse costs its own charts only: the
-        # sheet's cells, its other drawings and later sheets still read.
+        # A drawing that does not parse costs its own shapes and charts
+        # only: the sheet's cells, its other drawings and later sheets
+        # still read.
         try:
             relationships = {
                 rel_id: (rel_kind, target)
                 for rel_id, rel_kind, target in package.relationships(drawing)
             }
-            references = _chart_references(package.xml(drawing))
+            items = _drawing_items(package.xml(drawing))
         except _CorruptError:
             workbook.skipped.append(f"{name}: drawing {drawings} could not be read")
             unreadable = True
             continue
-        for reference, anchor in references:
+        for item, anchor, hidden in items:
+            reference = None if chartsheet else _anchor_reference(anchor)
+            if item.tag in _SHAPES:
+                text = _shape_text(item)
+                if hidden:
+                    hidden_shapes += 1 if text else 0
+                elif text:
+                    _count_text(workbook, text)
+                    _add_paragraph(workbook, name, text, reference, first=first)
+                    first = False
+                continue
+            if not extract_charts:
+                continue
             number += 1
             label = f"{name}: chart {number}"
-            if reference.tag == _CX_CHART:
+            if item.tag == _CX_CHART:
                 workbook.skipped.append(f"{label} is a newer chart type (chartEx), not read")
                 continue
-            rel_kind, target = relationships.get(_attribute(reference, "id") or "", ("", ""))
+            rel_kind, target = relationships.get(_attribute(item, "id") or "", ("", ""))
             try:
                 if not rel_kind.endswith(_CHART) or not package.has(target):
                     raise ValueError("no chart part")
@@ -749,19 +823,15 @@ def _add_charts(
             if not text:
                 workbook.skipped.append(f"{label} has no readable data")
                 continue
-            index = _add_paragraph(
-                workbook,
-                name,
-                text,
-                None if chartsheet else _anchor_reference(anchor),
-                first=first,
-            )
+            index = _add_paragraph(workbook, name, text, reference, first=first)
             first = False
             workbook.charts.append((index, label))
             if chart.truncated:
                 workbook.skipped.append(
                     f"{label} truncated to {chart.kept_rows} of {chart.total_rows} rows"
                 )
+    if hidden_shapes:
+        workbook.skipped.append(f"{name}: {hidden_shapes} hidden shape(s)")
     if chartsheet and number == 0 and not unreadable:
         workbook.skipped.append(f"{name}: chartsheet with no chart")
 
@@ -770,8 +840,8 @@ def _leave_out_charts_over_the_passage_cap(workbook: _Workbook) -> None:
     """Leaves chart paragraphs out, largest first (the earlier one on a
     tie), until the workbook's text fits ``MAX_PASSAGE_BYTES``, as ADR 0059
     §2.6 does for a deck. Each is named; locators and sections are
-    renumbered. The cell paragraphs alone always fit: they were refused
-    while being built otherwise."""
+    renumbered. The cell and shape paragraphs alone always fit: they were
+    refused while being built otherwise."""
     sizes = [byte_len(paragraph) for paragraph in workbook.paragraphs]
     count = len(sizes)
     total = sum(sizes) + 2 * max(count - 1, 0)
@@ -881,13 +951,14 @@ def _read_workbook(
             if not extract_charts or not package.has(target):
                 workbook.skipped.append(f"{name}: chartsheet")
             else:
-                _add_charts(
+                _add_drawings(
                     workbook,
                     package,
                     name,
                     target,
                     chartsheet=True,
                     first=True,
+                    extract_charts=True,
                     max_chart_rows=max_chart_rows,
                 )
             continue
@@ -904,17 +975,17 @@ def _read_workbook(
             workbook.skipped.append(
                 f"{name}: {sheet.uncached_formulas} formula cell(s) with no cached value"
             )
-        if extract_charts:
-            _add_charts(
-                workbook,
-                package,
-                name,
-                target,
-                chartsheet=False,
-                first=not has_blocks,
-                max_chart_rows=max_chart_rows,
-            )
-        elif _drawing_has_chart(package, target):
+        _add_drawings(
+            workbook,
+            package,
+            name,
+            target,
+            chartsheet=False,
+            first=not has_blocks,
+            extract_charts=extract_charts,
+            max_chart_rows=max_chart_rows,
+        )
+        if not extract_charts and _drawing_has_chart(package, target):
             workbook.skipped.append(f"{name}: chart(s)")
 
     title: str | None = None

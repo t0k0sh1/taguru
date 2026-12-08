@@ -33,6 +33,17 @@ Entries that change an on-disk format or a response shape say so.
   local-file driver and of the object-storage sync include it, and that
   sync's content-type fallback knows the workbook types. `.xls` and `.csv`
   are not read.
+- **Text in Excel shapes is read** (#1118, ADR 0064). `XlsxConnector`
+  (Python and TypeScript) now reads the text of a worksheet's shapes (text
+  boxes, flowchart boxes and the like, inside groups too), which it used to
+  drop without naming. Each shape's text becomes one paragraph, a line per
+  paragraph inside the shape, after the sheet's cell blocks, in the drawing's order together
+  with its charts, with a `sheet` locator naming the cells the shape is
+  drawn over. Shape text counts toward the passage cap as cell text does.
+  This reads with `extract_charts=False` too, and a drawing that cannot be
+  read is now named in that case as well. A hidden shape is not read and
+  is counted in `partial_extraction`, as hidden rows and columns are. Text
+  in legacy VML drawings (comments, form controls) is still not read.
 - **Passage-search hits say where the paragraph sits** (#1114, ADR 0060
   §2.8). A `sources/search` hit (single-context and cross-context, and a
   passage item in an evidence package) now carries the paragraph's
@@ -164,8 +175,9 @@ Entries that change an on-disk format or a response shape say so.
   ingesting the file again replaces the source as any edit does. A `.txt`
   file is read as before.
 - **Parser versions.** With the changes in this release, the connectors
-  record these parser versions: PPTX `1.8.0` in TypeScript and `1.3.0`
-  in Python, DOCX `1.7.0` in TypeScript and `1.2.0` in Python, HTML
+  record these parser versions: PPTX `1.9.0` in TypeScript and `1.3.0`
+  in Python, DOCX `1.8.0` in TypeScript and `1.2.0` in Python, XLSX
+  `1.2.0` in TypeScript and `1.1.0` in Python, HTML
   `1.1.0` in both, text `1.1.0` in both, PDF `1.1.0` in both. A connector
   checkpoint written by an earlier release re-reads every PPTX, DOCX,
   HTML, PDF and Markdown or text file.
