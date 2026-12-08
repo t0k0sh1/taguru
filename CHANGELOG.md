@@ -98,6 +98,20 @@ Entries that change an on-disk format or a response shape say so.
 
 ### Changed
 
+- **Breaking (re-extraction) — each table cell is extracted as one fact,
+  symbols kept** (#1147, ADR 0063). The extraction prompt, in
+  `taguru extract` and both LangChain SDKs, now asks for one association
+  per table cell: the row's name as subject, the column's header as label,
+  and the cell as the table writes it as object. A symbol (`○`, `×`, `✓`)
+  stays the symbol or its legend's word, with weight 1.0, even when it
+  means no. A one-row example shows the form. Before, models rewrote
+  symbols as `yes`/`no`, which the occurrence check removes, or dropped
+  the column a cell sits under. On a support matrix, most cells were lost.
+  With `--vocabulary` labels from other documents, some models still put
+  a vocabulary label on a symbol table and drop its column.
+  `PROMPT_VERSION` 9 → 10, so every already-extracted segment
+  re-extracts on its next run.
+
 - **OCR text is cited as OCR text** (#1116, ADR 0062). A PDF page whose
   text came from the configured `ocr_adapter` now carries an
   `{"kind": "ocr_page", "value": "N"}` locator instead of `page`, so a

@@ -4143,9 +4143,27 @@ fn split_labeled_piece_repeats_a_tables_header_on_every_piece() {
 }
 
 #[test]
-fn the_prompt_version_is_the_table_header_revision() {
-    // #1114 (ADR 0060 §2.6): a table cut into pieces repeats its header.
-    assert_eq!(PROMPT_VERSION, 9);
+fn the_prompt_version_is_the_table_cell_revision() {
+    // #1147 (ADR 0060 §2.7): the discipline gains the table rule.
+    assert_eq!(PROMPT_VERSION, 10);
+}
+
+#[test]
+fn the_system_prompt_states_the_table_cell_rule_with_its_example() {
+    // #1147: unconditional, like the other ground rules. A symbol stays a
+    // symbol with weight 1.0 — a negative weight on a symbol that already
+    // means no is the double negation the measurement found — and the
+    // example shows a plain value and a "no" symbol side by side.
+    let prompt = system_prompt(&BTreeMap::new(), 0, 0, None, &[], &[]);
+    for wording in [
+        "every cell of a row is one fact",
+        "the column's header as label",
+        "with weight 1.0, even one that means no",
+        "\"| Quill | 12 kg | ● | ◇ |\"",
+        "{\"subject\": \"Quill\", \"label\": \"Mk2\", \"object\": \"◇\", \"weight\": 1.0}",
+    ] {
+        assert!(prompt.contains(wording), "{wording}: {prompt}");
+    }
 }
 
 #[test]

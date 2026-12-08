@@ -49,12 +49,13 @@ from ._unicode_tables import ALPHABETIC_RANGES, ALPHANUMERIC_RANGES, LOWERCASE
 # context") opens with "Chunk briefing (" — this port has no such block,
 # so its own wording is unchanged; the number tracks extract.rs. 9 (#1114,
 # ADR 0060): a table cut into pieces repeats its header on each
-# (labeled_document). A schema
+# (labeled_document). 10 (#1147, ADR 0060 §2.7): the discipline gains the
+# table rule and its one-row worked example. A schema
 # DOCUMENT's own content changing without a prompt
 # revision is instead covered by the checkpoint's schema digest
 # (checkpoints.py) — the same division --fact-budget (a computation input)
 # and PROMPT_VERSION (the prompt's wording) already draw.
-PROMPT_VERSION = 9
+PROMPT_VERSION = 10
 # The file-format revision every record this module writes is stamped
 # with (taguru ADR 0042; src/format.rs FORMAT_VERSION): a date, in the
 # record's ``version`` column beside its ``type``.
@@ -510,6 +511,14 @@ def system_prompt(
         "something is, add that edge.\n"
         "- Ordered procedures: chain the steps with ONE next-step label, mark the first "
         "step, and tie every step to the procedure with a membership label.\n"
+        "- Tables: every cell of a row is one fact — the row's name as subject, the "
+        "column's header as label, the cell as the table writes it as object. A symbol "
+        "stays the symbol (or its legend word) with weight 1.0, even one that means no. "
+        'With the legend "● fitted, ◇ not fitted", the header "| Part | Mass | Mk1 | Mk2 |" '
+        'and the row "| Quill | 12 kg | ● | ◇ |" state '
+        '{"subject": "Quill", "label": "Mass", "object": "12 kg", "weight": 1.0}, '
+        '{"subject": "Quill", "label": "Mk1", "object": "●", "weight": 1.0} and '
+        '{"subject": "Quill", "label": "Mk2", "object": "◇", "weight": 1.0}.\n'
         "- aliases: alternate spellings the segment uses for one referent (kind "
         '"concept") or one relation (kind "label"). The canonical must be a spelling '
         "your associations use.\n"
