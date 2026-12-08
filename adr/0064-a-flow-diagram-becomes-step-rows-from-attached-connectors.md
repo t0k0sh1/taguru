@@ -1,6 +1,6 @@
 # 0064. A flow diagram becomes step rows, read from attached connectors
 
-- **Status**: Proposed
+- **Status**: Accepted
 - **Date**: 2026-12-08
 - **Issue**: #1118
 - **Related**: ADR 0007 (ingest connectors; §7's one locator per

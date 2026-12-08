@@ -15,7 +15,10 @@ after the sheet. Values are copied verbatim from the file, except that a
 date-formatted number becomes an ISO date. Each chart, on a worksheet or a
 chartsheet, becomes one paragraph in ADR 0059's format (read by
 ``_chart.py``), its ``sheet`` locator naming the cells it is drawn over; a
-shape's text becomes paragraphs under the same kind of locator (ADR 0064).
+shape's text becomes paragraphs under the same kind of locator, and the
+arrowed connectors glued to two steps in a drawing become one
+``| Step | Next step |`` paragraph after the drawing's shapes and charts
+(ADR 0064, read by ``_flow.py``).
 Hidden sheets, and hidden rows and columns that hold values, are not read
 and are named in ``partial_extraction``, as are formulas with no cached
 result and charts or drawings that cannot be read.

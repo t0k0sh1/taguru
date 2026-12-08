@@ -211,7 +211,33 @@ print(report.to_dict())  <span class="c"># one JSON object: counts, duration_ms,
         <code>max_chart_rows</code> (default 1000; <code>maxChartRows</code> in TypeScript), is
         named in <code>partial_extraction</code>, as is a chart left out, largest first, to keep
         the deck's text under the passage cap; <code>extract_charts=False</code>
-        (<code>extractCharts: false</code>) only names charts, as before. SmartArt and
+        (<code>extractCharts: false</code>) only names charts, as before. A flow diagram drawn
+        with shapes and arrows becomes one paragraph per slide, after the slide's body and before
+        its speaker notes, on the same <code>slide</code> locator
+        (<a href="https://github.com/t0k0sh1/taguru/blob/main/adr/0064-a-flow-diagram-becomes-step-rows-from-attached-connectors.md">ADR 0064</a>):
+        a table headed <code>| Step | Next step |</code> and <code>| --- | --- |</code>, then one
+        row per step and the step an arrow leads to from it
+        (<code>| 届書受付 | 内容確認 |</code>), written once however many arrows join the same
+        two steps the same way. An arrow becomes a row only when it
+        is a connector glued to a shape at both ends, with an arrowhead set on the line itself
+        (one that comes only from the theme's line style is not seen); an arrowhead at both
+        ends gives a row each way. Each end is named by the glued shape's text (its lines
+        joined by a space, or by nothing between two CJK characters, so a label wrapped as
+        <code>届書データ</code> / <code>の抽出</code> reads <code>届書データの抽出</code>), or,
+        for a shape with no text such as a frame or an icon, by the one shape with text in the
+        nearest group around it, and steps are matched by that name, so two shapes with the
+        same text are one step. No position is read, so a line that only lies near a shape is
+        not a row, and branch labels
+        (<code>はい</code>/<code>いいえ</code>) and swimlanes are not tied to the steps; their
+        text is still read as the shapes' own paragraphs. The lines that are not rows —
+        connectors not glued at both ends, with no arrowhead, or with an end that names no single
+        shape, and shapes drawn as a line — are
+        counted in <code>partial_extraction</code>
+        (<code>12 of 30 line(s) on slide 3 not read as flow steps</code>), except on a slide
+        where no connector is glued at either end, whose lines are dividers or borders. Like a
+        chart, a flow paragraph is left out, largest first, to keep the deck under the passage
+        cap, and named; <code>extract_flows=False</code> (<code>extractFlows: false</code>)
+        neither writes the rows nor counts the lines. SmartArt and
         embedded/linked OLE objects are named in a single <code>partial_extraction</code>
         diagnostic. Only <code>.pptx</code> is read;
         <code>.ppt</code> and <code>.pptm</code> are both <code>unsupported_format</code>.</li>
@@ -235,15 +261,26 @@ print(report.to_dict())  <span class="c"># one JSON object: counts, duration_ms,
         thousands separators are not applied. A formula reads as its cached result; a merged
         range's value sits in its top-left cell. Inside a cell a line break becomes a space and
         <code>|</code> becomes <code>\|</code>, so a cell never reads as more rows or columns.
-        Each chart, on a worksheet or a chartsheet, becomes one paragraph in the PPTX chart
-        format above, after its sheet's blocks. A chart anchored to cells carries a
+        After its sheet's blocks come the sheet's drawings, in order: the text of each shape
+        (text boxes, flowchart boxes and the like, inside groups too) becomes one paragraph, a
+        line per paragraph inside the shape, and each chart, on a worksheet or a chartsheet,
+        becomes one paragraph in the PPTX chart format above. A chart anchored to cells carries a
         <code>sheet</code> locator naming the cells it is drawn over (<code>売上!C1:I16</code>);
         a chart on a chartsheet, or one placed absolutely or past the grid, names the sheet
-        alone (<code>売上</code>), as the <a href="#locators">locator table</a> shows;
-        <code>extract_charts</code> and
-        <code>max_chart_rows</code> work as they do for a deck, and charts are left out, largest
-        first, rather than pushing a workbook over the passage cap; only a workbook of nothing
-        but charts, every one of them over the cap on its own, is
+        alone (<code>売上</code>), as the <a href="#locators">locator table</a> shows; a shape's
+        paragraph names the cells it is drawn over in the same way. A worksheet's shapes are
+        read whether charts are or not; a chartsheet, its shapes included, only when charts
+        are. Shape text counts toward the passage cap as cell text does. A hidden shape
+        is not read and is counted in <code>partial_extraction</code>
+        (<code>業務: 2 hidden shape(s)</code>); text in legacy VML drawings (comments, form
+        controls) is not read. Each drawing's connectors become one flow paragraph after its
+        shapes and charts, in the PPTX flow format above, carrying the sheet's name alone
+        (<code>業務</code>), and the lines that are not rows are counted per sheet
+        (<code>業務: 12 of 30 line(s) not read as flow steps</code>).
+        <code>extract_charts</code>, <code>max_chart_rows</code> and
+        <code>extract_flows</code> work as they do for a deck, and charts and flows are left
+        out, largest first, rather than pushing a workbook over the passage cap; only a workbook
+        of nothing but charts, every one of them over the cap on its own, is
         <code>content_too_large</code>. Hidden sheets, hidden rows
         and columns that hold values, formulas with no cached result, and each chart or drawing
         that cannot be read (including the newer chartEx kinds) are named in a single
@@ -380,7 +417,7 @@ print(report.to_dict())  <span class="c"># one JSON object: counts, duration_ms,
           <tr><td><code>table</code></td><td><code>TextFileConnector</code> (<code>.md</code>)</td><td>1-based position among the file's Markdown tables, e.g. <code>"2"</code></td></tr>
           <tr><td><code>slide</code></td><td><code>PptxConnector</code></td><td>1-based slide number</td></tr>
           <tr><td><code>speaker_notes</code></td><td><code>PptxConnector</code></td><td>1-based slide number the notes belong to</td></tr>
-          <tr><td><code>sheet</code></td><td><code>XlsxConnector</code></td><td>a block's range with its sheet, <code>"売上!A1:F30"</code>; a chart's anchored cells, <code>"売上!C1:I16"</code>, or its top-left cell for a one-cell anchor, <code>"売上!C1"</code>; the sheet alone, <code>"売上"</code>, for a chart on a chartsheet, an absolutely placed chart, or one anchored past the grid</td></tr>
+          <tr><td><code>sheet</code></td><td><code>XlsxConnector</code></td><td>a block's range with its sheet, <code>"売上!A1:F30"</code>; a chart's or a shape's anchored cells, <code>"売上!C1:I16"</code>, or its top-left cell for a one-cell anchor, <code>"売上!C1"</code>; the sheet alone, <code>"売上"</code>, for a chart on a chartsheet, an absolutely placed chart or shape, one anchored past the grid, or a flow paragraph</td></tr>
         </tbody>
       </table>
     </div>
@@ -392,8 +429,8 @@ print(report.to_dict())  <span class="c"># one JSON object: counts, duration_ms,
       rather than to tables. A workbook is the other way round from a DOCX: almost every
       paragraph is a table, so every paragraph carries a <code>sheet</code> locator (unless
       the sheet's name makes it longer than the locator cap), and its value is usually a cell
-      range a reader can go straight to; a chart on a chartsheet or with no cell anchor names
-      the sheet alone.
+      range a reader can go straight to; a chart on a chartsheet or with no cell anchor, and a
+      flow paragraph, name the sheet alone.
     </p>
   </section>
 

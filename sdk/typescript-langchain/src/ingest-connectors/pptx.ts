@@ -60,7 +60,9 @@
  * connector opens and turns into one table-shaped paragraph carrying the
  * slide's `slide` locator (ADR 0059, issue #1117; see `chart.ts`) — a
  * chart that cannot be read, or whose rows pass `maxChartRows`, is named
- * in `partial_extraction` instead of failing the deck. A SmartArt
+ * in `partial_extraction` instead of failing the deck. The arrowed
+ * connectors glued to two steps on a slide become one `| Step | Next step |`
+ * paragraph after its body (ADR 0064; see `flow.ts`). A SmartArt
  * diagram's own text lives in a separate diagram data part, and an
  * embedded/linked OLE object's content is opaque entirely — neither
  * reachable through this connector's own shape walk. A slide referencing
