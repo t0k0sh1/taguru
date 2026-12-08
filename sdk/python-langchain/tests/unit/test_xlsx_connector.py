@@ -233,8 +233,9 @@ def test_the_chart_options_enter_the_options_digest() -> None:
         XlsxConnector().parse_options_digest,
         XlsxConnector(extract_charts=False).parse_options_digest,
         XlsxConnector(max_chart_rows=5).parse_options_digest,
+        XlsxConnector(extract_flows=False).parse_options_digest,
     }
-    assert len(digests) == 3
+    assert len(digests) == 4
 
 
 def test_a_chart_over_the_passage_cap_is_left_out_and_named(tmp_path: Path) -> None:
@@ -308,7 +309,8 @@ def test_shapes_are_read_with_charts_off(tmp_path: Path) -> None:
     document = _read(tmp_path, _parts(_SHAPES), extract_charts=False)
     assert document.text == (
         "| a |\n\n届書\nの受領\n受付 | 1\nA B & 月\n\n内容 確認\n\n審査"
-        "\n\n選択\n\n見える\n\n代替のみ"
+        "\n\n選択\n\n見える\n\n代替のみ\n\n| Step | Next step |\n| --- | --- |\n"
+        "| 届書の受領受付 \\| 1 A B & 月 | 内容 確認 |"
     )
     assert [[d.code, d.message] for d in document.diagnostics] == [
         ["partial_extraction", "not read: S: 2 hidden shape(s); S: chart(s); C: chartsheet"]
@@ -352,6 +354,30 @@ def test_shape_text_counts_toward_the_passage_cap_exactly(
         assert [d.code for d in document.diagnostics] == ["content_too_large"]
 
 
+_FLOW = "connectors_become_a_flow_paragraph_after_the_drawing"
+
+
+def test_flows_off_write_no_flow_paragraph_and_count_no_lines(tmp_path: Path) -> None:
+    document = _read(tmp_path, _parts(_FLOW), extract_flows=False)
+    assert document.text == "| a |\n\n受付\n\n審査\n\n| | |\n| 1月 | 5 |"
+    assert document.diagnostics == ()
+
+
+def test_a_flow_over_the_passage_cap_is_left_out_and_named(tmp_path: Path) -> None:
+    # A step name of ~55% of the cap: the shape fits, the flow repeating
+    # it does not, and is left out rather than refusing the file.
+    parts = _parts(_FLOW)
+    long_name = "x" * (MAX_PASSAGE_BYTES * 11 // 20)
+    parts["xl/drawings/drawing1.xml"] = parts["xl/drawings/drawing1.xml"].replace("受付", long_name)
+    document = _read(tmp_path, parts)
+    assert "| Step | Next step |" not in document.text
+    assert [e.locator.value for e in document.locators] == ["S!A1", "S!B3:C4", "S!B6:C7", "'C'"]
+    assert [d.message for d in document.diagnostics] == [
+        "not read: S: 1 of 2 line(s) not read as flow steps; S: flow 1 left out: the "
+        f"workbook's text is over the {MAX_PASSAGE_BYTES}-byte passage cap"
+    ]
+
+
 def test_anchor_digits_with_leading_zeros_name_the_same_cells(tmp_path: Path) -> None:
     parts = _parts(_ONLY_A_CHART)
     parts["xl/drawings/drawing1.xml"] = parts["xl/drawings/drawing1.xml"].replace(
@@ -375,4 +401,4 @@ def test_the_parser_identity_is_stamped_into_the_fingerprint(tmp_path: Path) -> 
     path.write_bytes(_package(_CASES[0]["parts"]))
     document = XlsxConnector().read(str(path))
     assert document.fingerprint_inputs.parser == "taguru-xlsx-connector"
-    assert document.fingerprint_inputs.parser_version == PARSER_VERSION == "1.1.0"
+    assert document.fingerprint_inputs.parser_version == PARSER_VERSION == "1.2.0"

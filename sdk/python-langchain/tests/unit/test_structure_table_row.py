@@ -3,7 +3,11 @@ from __future__ import annotations
 import pytest
 
 from taguru_langchain._extract import split_paragraphs
-from taguru_langchain.ingest_connectors._structure import sanitize_paragraph_text, table_row
+from taguru_langchain.ingest_connectors._structure import (
+    escape_pipes,
+    sanitize_paragraph_text,
+    table_row,
+)
 
 
 def test_table_row_closes_both_ends_and_marks_empty_cells() -> None:
@@ -41,3 +45,29 @@ def test_sanitize_drops_the_lines_the_paragraph_splitter_reads_as_blank(
     assert sanitize_paragraph_text(text) == expected
     # What it returns is always one paragraph to the splitter, or none.
     assert split_paragraphs(sanitize_paragraph_text(text)) == ([expected] if expected else [])
+
+
+@pytest.mark.parametrize(
+    ("text", "expected"),
+    [
+        ("a|b", "a\\|b"),
+        ("a\\|b", "a\\\\\\|b"),
+        ("a\\\\|b", "a\\\\\\\\\\|b"),
+        ("a\\b", "a\\b"),
+        ("\\\\", "\\\\"),
+        ("||", "\\|\\|"),
+        ("\\a|", "\\a\\|"),
+        ("", ""),
+    ],
+)
+def test_escape_pipes_doubles_only_the_backslashes_before_a_pipe(text: str, expected: str) -> None:
+    assert escape_pipes(text) == expected
+
+
+def test_escape_pipes_reads_a_long_backslash_run_once() -> None:
+    # A million backslashes with no pipe after them: the old pattern retried
+    # the run from each backslash (quadratic, minutes here); one pass is
+    # instant.
+    run = "\\" * 1_000_000
+    assert escape_pipes(run + "a") == run + "a"
+    assert escape_pipes(run + "|") == run * 2 + "\\|"

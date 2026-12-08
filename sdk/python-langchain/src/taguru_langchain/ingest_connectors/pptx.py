@@ -101,6 +101,7 @@ else:
 
 from .._extract import MAX_PASSAGE_BYTES
 from ._chart import DEFAULT_MAX_CHART_ROWS, chart_text
+from ._flow import flow_text
 from ._structure import (
     byte_len,
     decompressed_size_within,
@@ -129,7 +130,8 @@ PARSER_NAME: Final = "taguru-pptx-connector"
 # chart (issue #1124).
 # 1.4.0: blank lines and a paragraph's edges are judged by Unicode's
 # White_Space, as the paragraph splitter judges them (PR #1163).
-PARSER_VERSION: Final = "1.4.0"
+# 1.5.0: connectors glued to two steps become a flow paragraph (ADR 0064).
+PARSER_VERSION: Final = "1.5.0"
 
 _SUPPORTED_SUFFIXES: Final = frozenset({".pptx"})
 _CHART_RELATIONSHIP_SUFFIX: Final = "/chart"
@@ -283,6 +285,7 @@ def _build_slide(
     extract_speaker_notes: bool,
     extract_tables: bool,
     extract_charts: bool,
+    extract_flows: bool,
     max_chart_rows: int,
 ) -> None:
     body_locator = Locator(kind="slide", value=str(slide_number))
@@ -366,6 +369,25 @@ def _build_slide(
     for shape in slide.shapes:
         handle_shape(shape)
 
+    if extract_flows:
+        # ADR 0064 §2.5: the slide's flow steps, after its body and before
+        # its notes. python-pptx cannot say what a connector is glued to,
+        # so the slide part's own XML is read; it parsed when the deck did.
+        flow = flow_text(slide.part.blob, max_bytes=MAX_PASSAGE_BYTES)
+        index = commit(flow.text, body_locator)
+        if flow.oversized:
+            result.chart_issues.append(
+                f"flow on slide {slide_number} left out: the deck's text is over the "
+                f"{MAX_PASSAGE_BYTES}-byte passage cap"
+            )
+        if index is not None:
+            result.chart_paragraphs.append((index, f"flow on slide {slide_number}"))
+        if flow.unread:
+            result.chart_issues.append(
+                f"{flow.unread} of {flow.lines} line(s) on slide {slide_number} "
+                "not read as flow steps"
+            )
+
     if title_index is not None and title_label is not None:
         result.sections.append(SectionEntry(paragraph=title_index, section=title_label))
         if result.first_title is None:
@@ -399,6 +421,7 @@ def _build_presentation(
     extract_speaker_notes: bool,
     extract_tables: bool,
     extract_charts: bool,
+    extract_flows: bool,
     max_chart_rows: int,
 ) -> _BodyResult:
     result = _BodyResult()
@@ -411,6 +434,7 @@ def _build_presentation(
             extract_speaker_notes=extract_speaker_notes,
             extract_tables=extract_tables,
             extract_charts=extract_charts,
+            extract_flows=extract_flows,
             max_chart_rows=max_chart_rows,
         )
     return result
@@ -529,6 +553,10 @@ class PptxConnector:
     only named in ``partial_extraction``, as before #1117.
     ``max_chart_rows`` (default 1000) caps one chart's data rows; rows past
     it are dropped and the cut is named in ``partial_extraction``.
+    ``extract_flows`` (default ``True``) reads each slide's connectors glued
+    to two steps as one ``| Step | Next step |`` paragraph after the
+    slide's body, and counts the lines that are not (ADR 0064); like a
+    chart, it is left out first when the deck is over the passage cap.
     ``max_file_bytes`` (default 64 MiB) caps the raw (compressed) file size
     checked before any parsing. ``max_decompressed_bytes`` (default 8x
     ``max_file_bytes``) separately caps the SUM of every zip entry's own
@@ -547,6 +575,7 @@ class PptxConnector:
         max_chart_rows: int = DEFAULT_MAX_CHART_ROWS,
         max_file_bytes: int = _DEFAULT_MAX_FILE_BYTES,
         max_decompressed_bytes: int = _DEFAULT_MAX_DECOMPRESSED_BYTES,
+        extract_flows: bool = True,
     ) -> None:
         if _Presentation is None:
             raise ImportError(
@@ -557,6 +586,7 @@ class PptxConnector:
         self._extract_speaker_notes = extract_speaker_notes
         self._extract_tables = extract_tables
         self._extract_charts = extract_charts
+        self._extract_flows = extract_flows
         if isinstance(max_chart_rows, bool) or not isinstance(max_chart_rows, int):
             raise TypeError(f"max_chart_rows must be an int, not {type(max_chart_rows).__name__}")
         if max_chart_rows < 0:
@@ -596,6 +626,7 @@ class PptxConnector:
                 "max_chart_rows": self._max_chart_rows,
                 "max_file_bytes": self._max_file_bytes,
                 "max_decompressed_bytes": self._max_decompressed_bytes,
+                "extract_flows": self._extract_flows,
             }
         )
 
@@ -716,6 +747,7 @@ class PptxConnector:
                 extract_speaker_notes=self._extract_speaker_notes,
                 extract_tables=self._extract_tables,
                 extract_charts=self._extract_charts,
+                extract_flows=self._extract_flows,
                 max_chart_rows=self._max_chart_rows,
             )
         except Exception as error:  # noqa: BLE001 - python-pptx raises a

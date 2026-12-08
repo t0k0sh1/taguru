@@ -33,6 +33,23 @@ Entries that change an on-disk format or a response shape say so.
   local-file driver and of the object-storage sync include it, and that
   sync's content-type fallback knows the workbook types. `.xls` and `.csv`
   are not read.
+- **Flow diagrams become step rows** (#1118, ADR 0064). `XlsxConnector`
+  and `PptxConnector` (Python and TypeScript) read the arrows of a flow
+  diagram drawn with shapes. A connector glued to a shape at both ends,
+  with an arrowhead, becomes a row of one `| Step | Next step |` table
+  paragraph per drawing (Excel) or slide (PowerPoint). Each end is named
+  by the glued shape's text, or, for a textless frame or icon, by the one
+  text shape in the group around it. The paragraph follows the drawing's
+  shapes and charts, with the sheet's `sheet` locator, or the slide's body
+  before its speaker notes. No position is used: lines only drawn near
+  shapes, lines with no arrowhead, and ends that name no single step are
+  counted in `partial_extraction` (`業務: 12 of 30 line(s) not read as flow
+  steps`), except in a drawing or slide where no connector is glued at all
+  (dividers, borders). Branch labels and swimlanes are not tied to steps. Like a
+  chart, a flow paragraph is left out first when the text is over the
+  passage cap. `extract_flows=False` (`extractFlows: false`) turns it
+  off. In two public business-flow workbooks, 7% and 13% of the lines
+  were glued and named this way.
 - **Text in Excel shapes is read** (#1118, ADR 0064). `XlsxConnector`
   (Python and TypeScript) now reads the text of a worksheet's shapes (text
   boxes, flowchart boxes and the like, inside groups too), which it used to
@@ -178,9 +195,9 @@ Entries that change an on-disk format or a response shape say so.
   ingesting the file again replaces the source as any edit does. A `.txt`
   file is read as before.
 - **Parser versions.** With the changes in this release, the connectors
-  record these parser versions: PPTX `1.10.0` in TypeScript and `1.4.0`
+  record these parser versions: PPTX `1.11.0` in TypeScript and `1.5.0`
   in Python, DOCX `1.9.0` in TypeScript and `1.3.0` in Python, XLSX
-  `1.2.0` in TypeScript and `1.1.0` in Python, HTML
+  `1.3.0` in TypeScript and `1.2.0` in Python, HTML
   `1.2.0` in both, text `1.1.0` in both, PDF `1.1.0` in both. A connector
   checkpoint written by an earlier release re-reads every PPTX, DOCX,
   HTML, PDF and Markdown or text file.
@@ -197,6 +214,11 @@ Entries that change an on-disk format or a response shape say so.
   information separator (U+001C–U+001F) was dropped although the splitter
   keeps it. Both languages now use the splitter's rule, and write the same
   text. The four connectors' parser versions move up.
+- **Excel cells with long runs of backslashes are read in linear time**
+  (PR #1165). Escaping a cell's `|` retried a run of backslashes from each
+  of its backslashes, so a cell of 16,000 backslashes took most of a
+  second and the time grew with the square of the run. Each run is now
+  read once, in Python and TypeScript; the text written is unchanged.
 - **TypeScript DOCX, PPTX and XLSX read character references** (#1152).
   `DocxConnector`, `PptxConnector` and `XlsxConnector` in TypeScript left
   `&#26376;` and `&#x6708;` as written, where the Python twins read `月`.

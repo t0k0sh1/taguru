@@ -97,21 +97,36 @@ other line is counted in `partial_extraction`. No coordinates are used.**
 4. **Naming an end.** The glued id must name exactly one shape in the
    same drawing part or slide, among the alternatives item 1 reads; a
    missing or repeated id names nothing, and so does a hidden shape or a
-   shape inside a hidden group, whose text item 1 does not read. The shape's own text, its `a:p` joined by one space,
-   is its name. A shape with no text takes the text of the nearest group
-   around it that holds exactly one shape with text; a group holding two
-   or more names nothing, and a group with none passes the question to
+   shape inside a hidden group, whose text item 1 does not read. The
+   shape's own text is its name: its lines (each `a:p`, split again at a
+   line break) trimmed of white space, blank ones dropped, and joined by
+   one space, or by nothing when the characters on both sides of the
+   break are CJK (kana, ideographs, CJK punctuation and full-width forms,
+   by code point range; Hangul is not), as CSS Text 3 §4.1.3 drops a
+   segment break between East Asian wide characters, so a label wrapped
+   as 届書データ / の抽出 is the step 届書データの抽出. In the row, `|` is
+   written `\|` and a backslash before it doubled, as ADR 0061 §2.7.6
+   writes a cell. A shape with no text takes the text of the nearest
+   group around it that holds exactly one shape with text; a group holding
+   two or more names nothing, and a group with none passes the question to
    the group around it; a hidden shape's text does not count there
-   either. A connector with an end that names nothing is not
-   a row. Junction circles and other textless symbols are not followed
+   either. A connector with an end that names nothing is not a row, nor
+   is one whose two ends name the same step (a frame glued to its own
+   label). Junction circles and other textless symbols are not followed
    through.
 5. **The paragraph.** One per drawing part (XLSX) or slide (PPTX) that
-   has at least one row: the header `| Step | Next step |` and one row per
-   step in connector document order, written by the shared `table_row`,
-   with a repeated row left out. The table form was chosen from the
-   measurement in §1: both models read every edge, ADR 0063 already
-   states how a table row becomes facts, and the paragraph does not
-   depend on the document's language. In a workbook it follows the
+   has at least one row: the header `| Step | Next step |`, the delimiter
+   row `| --- | --- |`, and one row per step in connector document order,
+   written by the shared `table_row`, with a repeated row left out. The
+   table form was chosen from the measurement in §1: both models read
+   every edge, ADR 0063 already states how a table row becomes facts, and
+   the paragraph does not depend on the document's language. The
+   delimiter row is there because, without it, `qwen3:30b-a3b-instruct`
+   still read the six steps but added seven facts the rows do not state
+   (`内容確認 | procedure | 1`, the `1` taken from the heading); with it, it
+   added none. Read in context, as the connector writes one 国民年金 sheet
+   (its 42 shape paragraphs, then the flow paragraph), both models stated
+   all four of that sheet's steps. In a workbook it follows the
    drawing's shapes and charts and carries the sheet's `sheet` locator
    with no range; in a deck it follows the slide's body paragraphs,
    before its speaker notes, and carries the slide's `slide` locator.
@@ -119,12 +134,17 @@ other line is counted in `partial_extraction`. No coordinates are used.**
    counted in one `partial_extraction` part: connectors not glued at both
    ends, connectors with no arrowhead, connectors with an end that names
    nothing, and line shapes (`sp` drawn as a line or a connector
-   geometry), e.g. `業務: 12 of 30 line(s) not read as flow steps`.
+   geometry), e.g. `業務: 12 of 30 line(s) not read as flow steps`, or
+   `12 of 30 line(s) on slide 3 not read as flow steps` in a deck. Hidden
+   lines are not counted, and neither are the lines of a drawing part or
+   slide where no connector is glued at either end: that is not a flow
+   but dividers or borders (the 人口動態 cover sheet drew six such
+   lines), and naming them would be noise.
 7. **Options and the cap.** Both connectors take `extract_flows`
    (`extractFlows`), default on; off, no rows are written and no lines
    are counted. A flow paragraph is left out over the passage cap as a
    chart is (ADR 0059 §2.6), largest first, and named
-   (`業務: flow 1 left out: …`).
+   (`業務: flow 1 left out: …`, `flow on slide 3 left out: …`).
 8. **One reader.** The rows are read from the part's XML by a shared
    module in each language (`_flow.py`, `flow.ts`), as charts are
    (`_chart.py`, `chart.ts`). `python-pptx` has no way to read a
@@ -133,14 +153,18 @@ other line is counted in `partial_extraction`. No coordinates are used.**
    file, checked by a shared fixture.
 9. **Versions.** Each connector's parser version takes its next minor
    version with each step: XLSX shape text is 1.1.0 in Python and 1.2.0
-   in TypeScript (whose 1.1.0 was #1152); flows take XLSX and PPTX one
-   further. A source read by an older version is re-read.
+   in TypeScript (whose 1.1.0 was #1152); flows take XLSX to 1.2.0 and
+   1.3.0, and PPTX to 1.5.0 in Python and 1.11.0 in TypeScript (after the
+   shared blank-line fix took them to 1.4.0 and 1.10.0). A source read by
+   an older version is re-read.
 
 ## 3. Consequences
 
 - In the measured workbooks only 7% and 13% of lines become rows. Every
-  row is an arrow the author glued to both steps, so a row is never a
-  guess; the rest are counted, not silently lost.
+  row is an arrow the author glued to both steps: no row is inferred from
+  where lines lie. The rest are counted, not silently lost.
+- Steps are matched by name within a drawing or slide: two boxes with
+  the same text are one step in the rows.
 - Branch labels (はい/いいえ) and swimlanes are not read as such: tying a
   label to a connector, or a step to a lane, needs coordinates. Their
   text is still read as shape paragraphs.

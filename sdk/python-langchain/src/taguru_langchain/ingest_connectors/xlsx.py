@@ -40,9 +40,11 @@ from taguru import Locator
 
 from .._extract import MAX_PASSAGE_BYTES
 from ._chart import DEFAULT_MAX_CHART_ROWS, chart_text
+from ._flow import flow_text
 from ._structure import (
     byte_len,
     decompressed_size_within,
+    escape_pipes,
     sanitize_paragraph_text,
     table_row,
 )
@@ -62,7 +64,8 @@ from .sources import check_source_id, file_source_id
 
 PARSER_NAME: Final = "taguru-xlsx-connector"
 # 1.1.0: a worksheet's shapes are read for their text (ADR 0064 §2.1).
-PARSER_VERSION: Final = "1.1.0"
+# 1.2.0: connectors glued to two steps become a flow paragraph (ADR 0064).
+PARSER_VERSION: Final = "1.2.0"
 
 _CONTENT_TYPES: Final = {
     ".xlsx": "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
@@ -138,7 +141,6 @@ _R1C1_LIKE_RE: Final = re.compile(r"^([Rr][0-9]*)?([Cc][0-9]*)?$")
 # space, the XML declaration and other processing instructions, comments.
 _PROLOG_ITEM_RE: Final = re.compile(r"\s+|<\?.*?\?>|<!--.*?-->", re.DOTALL)
 _ESCAPE_RE: Final = re.compile(r"_x([0-9A-Fa-f]{4})_")
-_PIPE_RE: Final = re.compile(r"(\\*)\|")
 _CELL_REF_RE: Final = re.compile(r"^\$?([A-Za-z]{1,3})\$?([0-9]+)$")
 _NUMBER_RE: Final = re.compile(r"^-?[0-9]+(\.[0-9]+)?([eE][-+]?[0-9]+)?$")
 _DIGITS_RE: Final = re.compile(r"^[0-9]+$")
@@ -401,7 +403,7 @@ def _cell_text(text: str) -> str:
     (ADR 0060's table rule reads a backslash as escaping the next
     character)."""
     text = text.replace("\r\n", " ").replace("\r", " ").replace("\n", " ")
-    return _PIPE_RE.sub(lambda match: match.group(1) * 2 + "\\|", text).strip(" \t")
+    return escape_pipes(text).strip(" \t")
 
 
 @dataclass(slots=True)
@@ -578,7 +580,8 @@ class _Workbook:
     # refused, when the text is over the cap (ADR 0061 §2.9).
     text_bytes: int = 0
     counted_paragraphs: int = 0
-    # Each chart paragraph's index and its label (`売上: chart 1`).
+    # Each chart or flow paragraph's index and its label (`売上: chart 1`,
+    # `業務: flow 1`): the paragraphs left out over the passage cap.
     charts: list[tuple[int, str]] = field(default_factory=list)
     # The sheet (its position in the workbook) each paragraph came from, so
     # a section whose paragraph is left out moves to the sheet's next one.
@@ -767,15 +770,21 @@ def _add_drawings(
     chartsheet: bool,
     first: bool,
     extract_charts: bool,
+    extract_flows: bool,
     max_chart_rows: int,
 ) -> None:
     """A sheet's drawings, after its blocks, in document order: each shape's
-    text as paragraphs (ADR 0064 §2.1) and, with ``extract_charts``, each
-    chart as one paragraph in ADR 0059's format (ADR 0061 §2.9). A chart
-    that cannot be read, holds no data, or is cut is named, as is a drawing
-    that does not parse; the rest of the workbook is read."""
+    text as a paragraph (ADR 0064 §2.1), with ``extract_charts`` each chart
+    as one paragraph in ADR 0059's format (ADR 0061 §2.9), and with
+    ``extract_flows`` each drawing's flow steps as one paragraph after its
+    shapes and charts (ADR 0064 §2.5). A chart that cannot be read, holds no
+    data, or is cut is named, as is a drawing that does not parse and the
+    lines not read as steps; the rest of the workbook is read."""
     number = 0
     drawings = 0
+    flows = 0
+    lines = 0
+    unread = 0
     hidden_shapes = 0
     unreadable = False
     for _, kind, drawing in package.relationships(sheet_part):
@@ -839,6 +848,25 @@ def _add_drawings(
                 workbook.skipped.append(
                     f"{label} truncated to {chart.kept_rows} of {chart.total_rows} rows"
                 )
+        if not extract_flows:
+            continue
+        # The drawing already parsed with the workbook's own checks above.
+        flow = flow_text(package.read(drawing), max_bytes=MAX_PASSAGE_BYTES)
+        lines += flow.lines
+        unread += flow.unread
+        if flow.oversized:
+            flows += 1
+            workbook.skipped.append(
+                f"{name}: flow {flows} left out: the workbook's text is over the "
+                f"{MAX_PASSAGE_BYTES}-byte passage cap"
+            )
+        elif flow.text:
+            flows += 1
+            index = _add_paragraph(workbook, name, flow.text, None, first=first)
+            first = False
+            workbook.charts.append((index, f"{name}: flow {flows}"))
+    if unread:
+        workbook.skipped.append(f"{name}: {unread} of {lines} line(s) not read as flow steps")
     if hidden_shapes:
         workbook.skipped.append(f"{name}: {hidden_shapes} hidden shape(s)")
     if chartsheet and number == 0 and not unreadable:
@@ -846,7 +874,7 @@ def _add_drawings(
 
 
 def _leave_out_charts_over_the_passage_cap(workbook: _Workbook) -> None:
-    """Leaves chart paragraphs out, largest first (the earlier one on a
+    """Leaves chart and flow paragraphs out, largest first (the earlier one on a
     tie), until the workbook's text fits ``MAX_PASSAGE_BYTES``, as ADR 0059
     §2.6 does for a deck. Each is named; locators and sections are
     renumbered. The cell and shape paragraphs alone always fit: they were
@@ -914,7 +942,7 @@ def _drawing_has_chart(package: _Package, sheet_part: str) -> bool:
 
 
 def _read_workbook(
-    package: _Package, *, extract_charts: bool, max_chart_rows: int
+    package: _Package, *, extract_charts: bool, extract_flows: bool, max_chart_rows: int
 ) -> tuple[_Workbook, str | None]:
     document_part: str | None = None
     core_part: str | None = None
@@ -968,6 +996,7 @@ def _read_workbook(
                     chartsheet=True,
                     first=True,
                     extract_charts=True,
+                    extract_flows=extract_flows,
                     max_chart_rows=max_chart_rows,
                 )
             continue
@@ -992,6 +1021,7 @@ def _read_workbook(
             chartsheet=False,
             first=not has_blocks,
             extract_charts=extract_charts,
+            extract_flows=extract_flows,
             max_chart_rows=max_chart_rows,
         )
         if not extract_charts and _drawing_has_chart(package, target):
@@ -1015,7 +1045,10 @@ class XlsxConnector:
     ``extract_charts`` (default ``True``) reads each chart, on a worksheet or
     a chartsheet, as one paragraph in ADR 0059's format; off, a sheet holding
     charts is only named in ``partial_extraction``. ``max_chart_rows``
-    (default 1000) caps one chart's data rows, as in ``PptxConnector``."""
+    (default 1000) caps one chart's data rows, as in ``PptxConnector``.
+    ``extract_flows`` (default ``True``) reads each drawing's connectors
+    glued to two steps as one ``| Step | Next step |`` paragraph and counts
+    the lines that are not (ADR 0064)."""
 
     def __init__(
         self,
@@ -1024,10 +1057,12 @@ class XlsxConnector:
         max_decompressed_bytes: int = _DEFAULT_MAX_DECOMPRESSED_BYTES,
         extract_charts: bool = True,
         max_chart_rows: int = DEFAULT_MAX_CHART_ROWS,
+        extract_flows: bool = True,
     ) -> None:
         self._max_file_bytes = max_file_bytes
         self._max_decompressed_bytes = max_decompressed_bytes
         self._extract_charts = extract_charts
+        self._extract_flows = extract_flows
         if isinstance(max_chart_rows, bool) or not isinstance(max_chart_rows, int):
             raise TypeError(f"max_chart_rows must be an int, not {type(max_chart_rows).__name__}")
         if max_chart_rows < 0:
@@ -1059,6 +1094,7 @@ class XlsxConnector:
                 "max_decompressed_bytes": self._max_decompressed_bytes,
                 "extract_charts": self._extract_charts,
                 "max_chart_rows": self._max_chart_rows,
+                "extract_flows": self._extract_flows,
             }
         )
 
@@ -1132,6 +1168,7 @@ class XlsxConnector:
             workbook, title = _read_workbook(
                 _Package(raw),
                 extract_charts=self._extract_charts,
+                extract_flows=self._extract_flows,
                 max_chart_rows=self._max_chart_rows,
             )
         except _TooLargeError:

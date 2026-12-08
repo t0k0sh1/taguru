@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import io
+import json
 import re
 import zipfile
 from pathlib import Path
@@ -526,7 +527,7 @@ def test_parser_version_moved_when_walked_charts_began_to_count_by_reference() -
     another prefix (issue #1122); 1.3.0 counts a walked chart frame by the
     chart references it holds (issue #1124). A checkpoint recorded under
     any of them must not skip re-reading the deck."""
-    assert PptxConnector().parser_version == "1.4.0"
+    assert PptxConnector().parser_version == "1.5.0"
 
 
 def _namespace_deck() -> bytes:
@@ -1459,3 +1460,39 @@ def test_missing_python_pptx_raises_a_clear_error_at_construction(
     monkeypatch.setattr(pptx_module, "_Presentation", None)
     with pytest.raises(ImportError, match="python-pptx"):
         PptxConnector()
+
+
+def _flow_slide() -> bytes:
+    """The slide part of the shared flow fixture (ADR 0064): 申請 → 承認, and
+    one connector glued to nothing."""
+    repo = Path(__file__).resolve().parents[4]
+    cases = json.loads((repo / "tests" / "fixtures" / "flow" / "cases.json").read_text("utf-8"))
+    part = next(case["part"] for case in cases if case["name"] == "a_slide_part_reads_the_same")
+    return part.encode("utf-8")
+
+
+def test_a_slide_s_flow_follows_its_body_and_precedes_its_notes(tmp_path: Path) -> None:
+    raw = _pptx.replace_part(
+        _pptx.pptx_bytes(notes=["メモ"]), "ppt/slides/slide1.xml", _flow_slide()
+    )
+    document = PptxConnector().read(str(_write(tmp_path, "deck.pptx", raw)))
+    assert document.text == (
+        "申請\n\n承認\n\n| Step | Next step |\n| --- | --- |\n| 申請 | 承認 |\n\nメモ"
+    )
+    assert [(entry.paragraph, entry.locator.kind) for entry in document.locators] == [
+        (0, "slide"),
+        (1, "slide"),
+        (2, "slide"),
+        (3, "speaker_notes"),
+    ]
+    assert [(d.code, d.message) for d in document.diagnostics] == [
+        ("partial_extraction", "1 of 2 line(s) on slide 1 not read as flow steps")
+    ]
+
+
+def test_flows_off_read_no_flow_and_count_no_lines(tmp_path: Path) -> None:
+    raw = _pptx.replace_part(_pptx.pptx_bytes(), "ppt/slides/slide1.xml", _flow_slide())
+    document = PptxConnector(extract_flows=False).read(str(_write(tmp_path, "deck.pptx", raw)))
+    assert document.text == "申請\n\n承認"
+    assert document.diagnostics == ()
+    assert document.fingerprint_inputs.parse_options_digest != PptxConnector().parse_options_digest

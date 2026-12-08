@@ -1,9 +1,11 @@
 /** PptxConnector — the .pptx connector (ADR 0007 §5/§7/§8/§10, issue
  * #352; TypeScript parity: issue #415). */
 
+import { readFileSync } from "node:fs";
 import { mkdtemp, open, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
+import { fileURLToPath } from "node:url";
 
 import { strToU8, unzipSync, zipSync } from "fflate";
 import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
@@ -1145,7 +1147,7 @@ test("the parser version moved when character references began to be decoded", (
   // decodes numeric character references and refuses the references XML
   // forbids (issue #1152). A checkpoint recorded under any of them must not
   // skip re-reading the deck.
-  expect(new PptxConnector().parserVersion).toBe("1.10.0");
+  expect(new PptxConnector().parserVersion).toBe("1.11.0");
 });
 
 test("numeric-looking slide and table text is kept verbatim", async () => {
@@ -1426,4 +1428,45 @@ test("a real zip bomb is refused content_too_large by measured inflation (issue 
   expect(document.diagnostics.map((diagnostic) => diagnostic.code)).toEqual([
     "content_too_large",
   ]);
+});
+
+/** The slide part of the shared flow fixture (ADR 0064): 申請 → 承認, and one
+ * connector glued to nothing. */
+function flowSlide(): string {
+  const cases = JSON.parse(
+    readFileSync(
+      join(dirname(fileURLToPath(import.meta.url)), "../../../../tests/fixtures/flow/cases.json"),
+      "utf-8",
+    ),
+  ) as { name: string; part: string }[];
+  return cases.find((testCase) => testCase.name === "a_slide_part_reads_the_same")!.part;
+}
+
+test("a slide's flow follows its body and precedes its notes", async () => {
+  const raw = replacePart(pptxBytes({ notes: ["メモ"] }), "ppt/slides/slide1.xml", flowSlide());
+  const document = await new PptxConnector().read(await write("deck.pptx", raw));
+  expect(document.text).toBe(
+    "申請\n\n承認\n\n| Step | Next step |\n| --- | --- |\n| 申請 | 承認 |\n\nメモ",
+  );
+  expect(document.locators.map((entry) => [entry.paragraph, entry.locator.kind])).toEqual([
+    [0, "slide"],
+    [1, "slide"],
+    [2, "slide"],
+    [3, "speaker_notes"],
+  ]);
+  expect(document.diagnostics.map((d) => [d.code, d.message])).toEqual([
+    ["partial_extraction", "1 of 2 line(s) on slide 1 not read as flow steps"],
+  ]);
+});
+
+test("with flows off, no flow is read and no line counted", async () => {
+  const raw = replacePart(pptxBytes(), "ppt/slides/slide1.xml", flowSlide());
+  const document = await new PptxConnector({ extractFlows: false }).read(
+    await write("deck.pptx", raw),
+  );
+  expect(document.text).toBe("申請\n\n承認");
+  expect(document.diagnostics).toEqual([]);
+  expect(document.fingerprintInputs.parseOptionsDigest).not.toBe(
+    await new PptxConnector().parseOptionsDigest(),
+  );
 });
