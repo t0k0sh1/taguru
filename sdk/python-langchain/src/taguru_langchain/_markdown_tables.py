@@ -72,6 +72,41 @@ def table_header(paragraph: str) -> str | None:
     return None
 
 
+def header_cells(segment: str) -> set[str]:
+    """Every cell of every table header line in ``segment``, the labeled text
+    the model reads (ADR 0063, issue #1147): a line opening a block
+    (``[N] ``) whose content is a row closed by ``|`` at both ends, or a
+    header directly followed by its delimiter line. A piece of a cut table
+    repeats its header under the same label (ADR 0060 §2.6). Cells are
+    trimmed of spaces and tabs; empty ones are left out. The mirror of
+    tables.rs ``header_cells``."""
+    lines = _lines(segment)
+    headers: set[str] = set()
+    for index, (line, _) in enumerate(lines):
+        content = _strip_block_label(line)
+        if content is None:
+            continue
+        closed = len(content) > 1 and content.startswith("|") and content.endswith("|")
+        delimited = index + 1 < len(lines) and _starts_table(content, lines[index + 1][0])
+        if closed or delimited:
+            headers.update(
+                cell for cell in (_trim_spaces(cell) for cell in _cells(content)) if cell
+            )
+    return headers
+
+
+def _strip_block_label(content: str) -> str | None:
+    """The line's content after a block label (``[12] ``), or ``None`` when
+    the line does not open a block."""
+    if not content.startswith("["):
+        return None
+    close = content.find("] ", 1)
+    digits = content[1:close] if close != -1 else ""
+    if not digits or any(char not in "0123456789" for char in digits):
+        return None
+    return content[close + 2 :]
+
+
 def _lines(text: str) -> list[tuple[str, str]]:
     """Each line's content and terminator, read the way ``split_paragraphs``
     reads lines: the ``\\n``, and a ``\\r`` before it, are the terminator (a

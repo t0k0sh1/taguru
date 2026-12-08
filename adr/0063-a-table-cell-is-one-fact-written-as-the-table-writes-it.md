@@ -80,6 +80,15 @@ worked example, in all three producers.**
 4. `PROMPT_VERSION` goes from 9 to 10 in all three producers.
 5. The occurrence check is unchanged: a symbol found verbatim in the
    segment passes (ADR 0013).
+6. A one-character label is removed mechanically as too generic (#759),
+   unless it is one of the segment's own table headers: a cell of a line
+   that opens a block (`[N] `) and is a row closed by `|` at both ends, or
+   a header followed by its delimiter line. The rule asks for the column's
+   header as the label, and a header such as `幅` names a relation the
+   segment itself states. A one-character label found anywhere else,
+   including a table's data cells, is still removed. All three producers
+   apply this, pinned by one shared fixture
+   (`tests/fixtures/model_output/removed/association_single_character_table_header.json`).
 
 ## 3. Consequences
 
@@ -101,12 +110,19 @@ worked example, in all three producers.**
   relations (`is upper model of`). With the rule it kept each cell whole
   and filed the note under the label `備考`. Its labels without the rule
   were English, against the discipline's "keep the segment's language".
-- Every segment is extracted again: the prompt revision invalidates
-  cached answers.
+- `taguru extract` extracts every segment again: the prompt revision
+  invalidates cached answers. An SDK connector sync does not: its
+  connector checkpoint matches on the object's bytes, parser and parser
+  options, so an unchanged object keeps its earlier extraction.
+- A one-character column header now survives as a label and joins the
+  run's label vocabulary, which later chunks are offered.
 
 ## 4. Rollout
 
-One pull request: the rule and example in `src/extract/prompt.rs`,
-`sdk/python-langchain/src/taguru_langchain/_extract.py` and
-`sdk/typescript-langchain/src/extract.ts`, `PROMPT_VERSION` 10, and the
-tests that pin the version and the wording.
+One pull request, in all three producers (`taguru extract` and both
+LangChain SDKs):
+
+- the rule and example in the system prompt, and `PROMPT_VERSION` 10;
+- the header exception to the one-character label check, with a header
+  reader beside each producer's table code;
+- the tests that pin the version, the wording and the shared fixture.

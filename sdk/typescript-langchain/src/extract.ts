@@ -23,7 +23,7 @@
 import type { LocatorSpec, SchemaDocument, SectionSpec, TypeDef } from "taguru";
 
 import { JIS_X0208_IDEOGRAPHS } from "./jis-x0208.js";
-import { tableHeader } from "./markdown-tables.js";
+import { headerCells, tableHeader } from "./markdown-tables.js";
 import { ALPHABETIC_RANGES, ALPHANUMERIC_RANGES, LOWERCASE } from "./unicode-tables.js";
 
 // Kept equal to src/extract.rs's PROMPT_VERSION. 3 (ADR 0009 §11.1):
@@ -1760,6 +1760,7 @@ function associationMechanically(
   index: number,
   item: unknown,
   haystack: string,
+  headers: Set<string>,
   issues: string[],
   removed: Removal[],
 ): ModelAssociation | null {
@@ -1785,8 +1786,9 @@ function associationMechanically(
   // A single character (a bare Japanese particle, most often) functions as
   // no relation at all, and a survivor would be offered back to every later
   // chunk through the label vocabulary. Counted in code points, as Rust's
-  // chars().count() does — not UTF-16 units.
-  if ([...label].length < 2) {
+  // chars().count() does — not UTF-16 units. A table's own column header is
+  // the exception (ADR 0063, #1147): the prompt asks for it as the label.
+  if ([...label].length < 2 && !headers.has(label)) {
     removed.push({
       path,
       reason:
@@ -1918,6 +1920,7 @@ export function mechanicalInterpret(
   segment: string,
 ): { output: ModelOutput; removed: Removal[]; issues: string[] } {
   const haystack = normalizeForOccurrence(segment);
+  const headers = headerCells(segment);
   const issues: string[] = [];
   const removed: Removal[] = [];
   const obj = isPlainObject(value) ? value : {};
@@ -1926,7 +1929,7 @@ export function mechanicalInterpret(
   const rawAssociations = getPresent(obj, "associations");
   if (Array.isArray(rawAssociations)) {
     rawAssociations.forEach((item, index) => {
-      const parsed = associationMechanically(index, item, haystack, issues, removed);
+      const parsed = associationMechanically(index, item, haystack, headers, issues, removed);
       if (parsed !== null) {
         associations.push(parsed);
       }

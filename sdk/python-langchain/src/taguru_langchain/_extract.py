@@ -1559,7 +1559,12 @@ def _absent_fields(obj: dict[str, Any], keys: tuple[str, ...]) -> list[str]:
 
 
 def _association_mechanically(
-    index: int, item: Any, haystack: str, issues: list[str], removed: list[Removal]
+    index: int,
+    item: Any,
+    haystack: str,
+    headers: set[str],
+    issues: list[str],
+    removed: list[Removal],
 ) -> ModelAssociation | None:
     path = f"associations[{index}]"
     if not isinstance(item, dict):
@@ -1581,8 +1586,9 @@ def _association_mechanically(
     # A single character (a bare Japanese particle, most often) functions as
     # no relation at all, and a survivor would be offered back to every
     # later chunk through the label vocabulary. Counted in code points, as
-    # Rust's chars().count() does.
-    if len(parsed.label) < 2:
+    # Rust's chars().count() does. A table's own column header is the
+    # exception (ADR 0063, #1147): the prompt asks for it as the label.
+    if len(parsed.label) < 2 and parsed.label not in headers:
         removed.append(
             Removal(
                 path,
@@ -1691,7 +1697,11 @@ def mechanical_interpret(
     ``segment`` is the chunk text the model was shown, without the user
     turn's preamble. Lossy mode never calls this — its contract stays the
     plain lenient walk."""
+    # Imported here: _markdown_tables reads this module's whitespace rule.
+    from ._markdown_tables import header_cells
+
     haystack = normalize_for_occurrence(segment)
+    headers = header_cells(segment)
     issues: list[str] = []
     removed: list[Removal] = []
     obj = value if isinstance(value, dict) else {}
@@ -1700,7 +1710,9 @@ def mechanical_interpret(
     raw = _get_present(obj, "associations")
     if isinstance(raw, list):
         for index, item in enumerate(raw):
-            parsed_association = _association_mechanically(index, item, haystack, issues, removed)
+            parsed_association = _association_mechanically(
+                index, item, haystack, headers, issues, removed
+            )
             if parsed_association is not None:
                 associations.append(parsed_association)
     elif raw is not None:

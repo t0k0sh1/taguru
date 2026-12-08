@@ -109,8 +109,14 @@ Entries that change an on-disk format or a response shape say so.
   the column a cell sits under. On a support matrix, most cells were lost.
   With `--vocabulary` labels from other documents, some models still put
   a vocabulary label on a symbol table and drop its column.
-  `PROMPT_VERSION` 9 → 10, so every already-extracted segment
-  re-extracts on its next run.
+  A one-character label survives the mechanical check when it is one of
+  the segment's own column headers (`幅`); any other one-character label
+  is still removed.
+  `PROMPT_VERSION` 9 → 10. `taguru extract` re-extracts every
+  already-extracted segment on its next run. An SDK connector sync does
+  not: it skips an object whose connector checkpoint still matches its
+  raw bytes, parser and parser options, so that object keeps its earlier
+  extraction until it changes.
 
 - **OCR text is cited as OCR text** (#1116, ADR 0062). A PDF page whose
   text came from the configured `ocr_adapter` now carries an
@@ -130,8 +136,11 @@ Entries that change an on-disk format or a response shape say so.
   LangChain SDKs. Before, only the first piece carried the column names.
   A header taking half a piece's room or more is not repeated, and those
   pieces carry no header.
-  `PROMPT_VERSION` 8 → 9, so every already-extracted segment
-  re-extracts on its next run.
+  `PROMPT_VERSION` 8 → 9. `taguru extract` re-extracts every
+  already-extracted segment on its next run. An SDK connector sync skips
+  an object whose connector checkpoint still matches its raw bytes,
+  parser and parser options, so that object keeps its earlier
+  extraction until it changes.
 - **Table rows are closed by a pipe at both ends** (#1117, ADR 0059). The
   DOCX, PPTX and HTML connectors (Python and TypeScript) now write a
   table row as `| a | b |` instead of `a | b`. Before, a table whose first
