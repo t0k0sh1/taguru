@@ -195,15 +195,26 @@ Entries that change an on-disk format or a response shape say so.
   ingesting the file again replaces the source as any edit does. A `.txt`
   file is read as before.
 - **Parser versions.** With the changes in this release, the connectors
-  record these parser versions: PPTX `1.11.0` in TypeScript and `1.5.0`
-  in Python, DOCX `1.9.0` in TypeScript and `1.3.0` in Python, XLSX
-  `1.3.0` in TypeScript and `1.2.0` in Python, HTML
+  record these parser versions: PPTX `1.12.0` in TypeScript and `1.5.0`
+  in Python, DOCX `1.10.0` in TypeScript and `1.3.0` in Python, XLSX
+  `1.4.0` in TypeScript and `1.3.0` in Python, HTML
   `1.2.0` in both, text `1.1.0` in both, PDF `1.1.0` in both. A connector
   checkpoint written by an earlier release re-reads every PPTX, DOCX,
   HTML, PDF and Markdown or text file.
 
 ### Fixed
 
+- **Office parts nested 101 to 256 elements deep read in TypeScript**
+  (#1164). `DocxConnector`, `PptxConnector` and `XlsxConnector` in
+  TypeScript refused any XML part nested deeper than 100 elements (the
+  default of `fast-xml-parser`'s `maxNestedTags`): a deck or document was
+  `corrupt`, a workbook drawing named as unreadable, where the Python
+  twins read it. Every part now reads up to 256 elements deep in both
+  languages, the limit python-docx and python-pptx already parse under;
+  a deeper part fails the same way in both (Python's XLSX connector, which
+  read any depth, refuses one too). The `fast-xml-parser` peer range
+  becomes `>=4.5.5 <5.0.0 || >=5.3.8 <6.0.0`, the releases that honor the
+  limit.
 - **A connector paragraph no longer splits on a line of U+0085** (PR #1163).
   The HTML, DOCX, PPTX and XLSX connectors drop blank lines inside a
   paragraph and trim its edges, so that the paragraph splitter downstream

@@ -25,7 +25,7 @@ from collections.abc import Iterable
 from dataclasses import dataclass
 from typing import Final
 
-from ._structure import table_row
+from ._structure import parse_xml, table_row
 
 _C: Final = "{http://schemas.openxmlformats.org/drawingml/2006/chart}"
 _A: Final = "{http://schemas.openxmlformats.org/drawingml/2006/main}"
@@ -222,7 +222,7 @@ def chart_text(part_xml: bytes, *, max_rows: int = DEFAULT_MAX_CHART_ROWS) -> Ch
     """The paragraph ADR 0059 §2 defines for one chart part. Raises
     ``ET.ParseError`` (or ``ValueError``) for XML that is not a chart part;
     the caller names that chart in ``partial_extraction``."""
-    root = ET.fromstring(part_xml)
+    root = parse_xml(part_xml)
     if root.tag != f"{_C}chartSpace":
         raise ValueError(f"not a chart part (root element {root.tag!r})")
     chart = root.find(f"{_C}chart")

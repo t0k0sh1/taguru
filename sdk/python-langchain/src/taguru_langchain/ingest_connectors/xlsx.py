@@ -48,6 +48,7 @@ from ._structure import (
     byte_len,
     decompressed_size_within,
     escape_pipes,
+    parse_xml,
     sanitize_paragraph_text,
     table_row,
 )
@@ -68,7 +69,9 @@ from .sources import check_source_id, file_source_id
 PARSER_NAME: Final = "taguru-xlsx-connector"
 # 1.1.0: a worksheet's shapes are read for their text (ADR 0064 §2.1).
 # 1.2.0: connectors glued to two steps become a flow paragraph (ADR 0064).
-PARSER_VERSION: Final = "1.2.0"
+# 1.3.0: a part nested deeper than 256 elements is refused, as python-docx
+# and python-pptx refuse theirs (issue #1164).
+PARSER_VERSION: Final = "1.3.0"
 
 _CONTENT_TYPES: Final = {
     ".xlsx": "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
@@ -246,7 +249,7 @@ class _Package:
         if declared is not None and declared.group(1).lower() not in _XML_ENCODINGS:
             raise _CorruptError(f"part {part} declares encoding {declared.group(1)!r}")
         try:
-            return ET.fromstring(data)
+            return parse_xml(data)
         except ET.ParseError as error:
             raise _CorruptError(f"part {part} is not well-formed XML: {error}") from error
 

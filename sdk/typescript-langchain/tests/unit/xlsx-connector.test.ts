@@ -432,6 +432,6 @@ describe("XlsxConnector", () => {
     expect(document.fingerprintInputs.parser).toBe("taguru-xlsx-connector");
     expect(document.fingerprintInputs.parserVersion).toBe(PARSER_VERSION);
     // 1.1.0 decodes numeric character references (issue #1152).
-    expect(PARSER_VERSION).toBe("1.3.0");
+    expect(PARSER_VERSION).toBe("1.4.0");
   });
 });

@@ -7,6 +7,7 @@
  */
 
 import { Unzip, UnzipInflate, zipSync } from "fflate";
+import { XMLParser } from "fast-xml-parser";
 import { describe, expect, it } from "vitest";
 
 import { splitParagraphs } from "../../src/extract.js";
@@ -14,6 +15,8 @@ import { splitParagraphs } from "../../src/extract.js";
 import {
   DecompressedSizeExceededError,
   escapePipes,
+  MAX_NESTED_TAGS,
+  MAX_XML_DEPTH,
   sanitizeParagraphText,
   tableRow,
   unzipWithinCap,
@@ -130,5 +133,16 @@ describe("escapePipes", () => {
     const run = "\\".repeat(1_000_000);
     expect(escapePipes(`${run}a`)).toBe(`${run}a`);
     expect(escapePipes(`${run}|`)).toBe(`${run}${run}\\|`);
+  });
+});
+
+describe("MAX_NESTED_TAGS", () => {
+  it("lets fast-xml-parser read 256 elements deep and refuse 257", () => {
+    expect(MAX_XML_DEPTH).toBe(256);
+    const parser = new XMLParser({ preserveOrder: true, maxNestedTags: MAX_NESTED_TAGS });
+    expect(() => parser.parse("<a>".repeat(256) + "</a>".repeat(256))).not.toThrow();
+    expect(() => parser.parse("<a>".repeat(257) + "</a>".repeat(257))).toThrow(
+      "Maximum nested tags exceeded",
+    );
   });
 });

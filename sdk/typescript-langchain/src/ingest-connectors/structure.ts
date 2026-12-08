@@ -60,6 +60,15 @@ export function escapePipes(text: string): string {
   );
 }
 
+/** How deep a part's elements may nest: the libxml2 limit the Python twins'
+ * python-docx and python-pptx parse under, so every part reads to the same
+ * depth in both languages (#1164). */
+export const MAX_XML_DEPTH = 256;
+
+/** `fast-xml-parser`'s `maxNestedTags` for {@link MAX_XML_DEPTH}: it refuses
+ * an element once that many are already open, one fewer than the depth. */
+export const MAX_NESTED_TAGS = MAX_XML_DEPTH - 1;
+
 /**
  * A zip package whose entries decompress past the caller's cap — the
  * decompression-bomb refusal `unzipWithinCap` throws, mapped by the

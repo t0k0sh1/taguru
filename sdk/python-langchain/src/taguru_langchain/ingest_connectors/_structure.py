@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import io
 import re
+import xml.etree.ElementTree as ET
 import zipfile
 import zlib
 from collections.abc import Sequence
@@ -77,6 +78,24 @@ def _escape_pipe_run(match: re.Match[str]) -> str:
     if not run.endswith("|"):
         return run
     return run[:-1] * 2 + "\\|"
+
+
+MAX_XML_DEPTH: Final = 256
+
+
+def parse_xml(data: bytes) -> ET.Element:
+    """``data`` parsed, refused with ``ET.ParseError`` when its elements nest
+    deeper than :data:`MAX_XML_DEPTH`: the libxml2 limit python-docx and
+    python-pptx parse under, so every part reads to the same depth in both
+    languages (#1164)."""
+    root = ET.fromstring(data)
+    pending = [(root, 1)]
+    while pending:
+        element, depth = pending.pop()
+        if depth > MAX_XML_DEPTH:
+            raise ET.ParseError(f"elements nested deeper than {MAX_XML_DEPTH}")
+        pending.extend((child, depth + 1) for child in element)
+    return root
 
 
 def fit_breadcrumb(crumbs: list[str], *, separator: str, max_bytes: int) -> str | None:

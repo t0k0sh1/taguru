@@ -91,6 +91,7 @@ import type { Connector } from "./protocol.js";
 import {
   byteLen,
   DecompressedSizeExceededError,
+  MAX_NESTED_TAGS,
   sanitizeParagraphText,
   tableRow,
   unzipWithinCap,
@@ -135,7 +136,9 @@ export const PARSER_NAME = "taguru-pptx-connector";
 // 1.10.0: blank lines and a paragraph's edges are judged by Unicode's
 // White_Space, as the paragraph splitter judges them (PR #1163).
 // 1.11.0: connectors glued to two steps become a flow paragraph (ADR 0064).
-export const PARSER_VERSION = "1.11.0";
+// 1.12.0: a part reads up to 256 elements deep, as python-pptx reads it
+// (issue #1164).
+export const PARSER_VERSION = "1.12.0";
 
 const SUPPORTED_SUFFIXES: ReadonlySet<string> = new Set([".pptx"]);
 const CONTENT_TYPE =
@@ -337,6 +340,7 @@ function newXmlParser(
 ): InstanceType<typeof import("fast-xml-parser").XMLParser> {
   return new deps.XMLParser({
     preserveOrder: true,
+    maxNestedTags: MAX_NESTED_TAGS,
     ignoreAttributes: false,
     attributeNamePrefix: "@_",
     trimValues: false,
