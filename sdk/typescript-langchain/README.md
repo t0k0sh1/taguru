@@ -262,7 +262,8 @@ never pays for a PDF parser:
   passage cap is named in `partial_extraction`. A flow diagram becomes
   one paragraph per slide, after its body (ADR 0064): a
   `| Step | Next step |` table with a row per connector glued to a shape
-  at both ends and carrying an arrowhead, each end named by the glued
+  at both ends and carrying an arrowhead (a second arrow between the same
+  two steps the same way adds none), each end named by the glued
   shape's text, or, for a textless frame or icon, by the one shape with
   text in the group around it. No position is read; the lines that are
   not rows are counted in `partial_extraction`, except on a slide where

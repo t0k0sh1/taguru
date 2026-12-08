@@ -216,7 +216,9 @@ print(report.to_dict())  <span class="c"># one JSON object: counts, duration_ms,
         its speaker notes, on the same <code>slide</code> locator
         (<a href="https://github.com/t0k0sh1/taguru/blob/main/adr/0064-a-flow-diagram-becomes-step-rows-from-attached-connectors.md">ADR 0064</a>):
         a table headed <code>| Step | Next step |</code> and <code>| --- | --- |</code>, then one
-        row per arrow (<code>| 届書受付 | 内容確認 |</code>). An arrow becomes a row only when it
+        row per step and the step an arrow leads to from it
+        (<code>| 届書受付 | 内容確認 |</code>), written once however many arrows join the same
+        two steps the same way. An arrow becomes a row only when it
         is a connector glued to a shape at both ends, with an arrowhead set on the line itself
         (one that comes only from the theme's line style is not seen); an arrowhead at both
         ends gives a row each way. Each end is named by the glued shape's text (its lines
@@ -266,8 +268,9 @@ print(report.to_dict())  <span class="c"># one JSON object: counts, duration_ms,
         <code>sheet</code> locator naming the cells it is drawn over (<code>売上!C1:I16</code>);
         a chart on a chartsheet, or one placed absolutely or past the grid, names the sheet
         alone (<code>売上</code>), as the <a href="#locators">locator table</a> shows; a shape's
-        paragraph names the cells it is drawn over in the same way. Shape text is read whether
-        charts are or not, and counts toward the passage cap as cell text does. A hidden shape
+        paragraph names the cells it is drawn over in the same way. A worksheet's shapes are
+        read whether charts are or not; a chartsheet, its shapes included, only when charts
+        are. Shape text counts toward the passage cap as cell text does. A hidden shape
         is not read and is counted in <code>partial_extraction</code>
         (<code>業務: 2 hidden shape(s)</code>); text in legacy VML drawings (comments, form
         controls) is not read. Each drawing's connectors become one flow paragraph after its

@@ -256,7 +256,8 @@ cannot be read, holds no data, is cut, or is left out to keep the deck under
 the passage cap is named in `partial_extraction`. A flow diagram drawn with
 shapes and arrows becomes one paragraph per slide, after the slide's body
 and before its notes (ADR 0064): a `| Step | Next step |` table with one row
-per connector glued to a shape at both ends and carrying an arrowhead, each
+per connector glued to a shape at both ends and carrying an arrowhead (a
+second arrow between the same two steps the same way adds none), each
 end named by the glued shape's text, or, for a textless frame or icon, by
 the one shape with text in the group around it. Steps are matched by
 name, so two shapes with the same text are one step, and no position is
