@@ -245,8 +245,9 @@ describe("XlsxConnector", () => {
       await new XlsxConnector().parseOptionsDigest(),
       await new XlsxConnector({ extractCharts: false }).parseOptionsDigest(),
       await new XlsxConnector({ maxChartRows: 5 }).parseOptionsDigest(),
+      await new XlsxConnector({ extractFlows: false }).parseOptionsDigest(),
     ]);
-    expect(digests.size).toBe(3);
+    expect(digests.size).toBe(4);
   });
 
   it("leaves a chart over the passage cap out and names it", async () => {
@@ -328,7 +329,8 @@ describe("XlsxConnector", () => {
   it("reads shapes with charts off", async () => {
     const document = await readParts(partsOf(SHAPES), { extractCharts: false });
     expect(document.text).toBe(
-      "| a |\n\n届書\nの受領\n受付 | 1\nA B & 月\n\n内容 確認\n\n審査\n\n選択\n\n見える\n\n代替のみ",
+      "| a |\n\n届書\nの受領\n受付 | 1\nA B & 月\n\n内容 確認\n\n審査\n\n選択\n\n見える\n\n代替のみ" +
+        "\n\n| Step | Next step |\n| --- | --- |\n| 届書の受領受付 \\| 1 A B & 月 | 内容 確認 |",
     );
     expect(document.diagnostics.map((d) => [d.code, d.message])).toEqual([
       ["partial_extraction", "not read: S: 2 hidden shape(s); S: chart(s); C: chartsheet"],
@@ -376,6 +378,34 @@ describe("XlsxConnector", () => {
     },
   );
 
+  const FLOW = "connectors_become_a_flow_paragraph_after_the_drawing";
+
+  it("with flows off, writes no flow paragraph and counts no lines", async () => {
+    const document = await readParts(partsOf(FLOW), { extractFlows: false });
+    expect(document.text).toBe("| a |\n\n受付\n\n審査\n\n| | |\n| 1月 | 5 |");
+    expect(document.diagnostics).toEqual([]);
+  });
+
+  it("leaves a flow over the passage cap out and names it", async () => {
+    // A step name of ~55% of the cap: the shape fits, the flow repeating
+    // it does not, and is left out rather than refusing the file.
+    const parts = partsOf(FLOW);
+    const longName = "x".repeat(Math.floor((MAX_PASSAGE_BYTES * 11) / 20));
+    parts["xl/drawings/drawing1.xml"] = parts["xl/drawings/drawing1.xml"]!.replace("受付", longName);
+    const document = await readParts(parts);
+    expect(document.text).not.toContain("| Step | Next step |");
+    expect(document.locators.map((e) => e.locator.value)).toEqual([
+      "S!A1",
+      "S!B3:C4",
+      "S!B6:C7",
+      "'C'",
+    ]);
+    expect(document.diagnostics.map((d) => d.message)).toEqual([
+      "not read: S: 1 of 2 line(s) not read as flow steps; S: flow 1 left out: the " +
+        `workbook's text is over the ${MAX_PASSAGE_BYTES}-byte passage cap`,
+    ]);
+  });
+
   it("reads anchor digits with leading zeros as the same cells", async () => {
     const parts = partsOf(ONLY_A_CHART);
     parts["xl/drawings/drawing1.xml"] = parts["xl/drawings/drawing1.xml"]!.replace(
@@ -402,6 +432,6 @@ describe("XlsxConnector", () => {
     expect(document.fingerprintInputs.parser).toBe("taguru-xlsx-connector");
     expect(document.fingerprintInputs.parserVersion).toBe(PARSER_VERSION);
     // 1.1.0 decodes numeric character references (issue #1152).
-    expect(PARSER_VERSION).toBe("1.2.0");
+    expect(PARSER_VERSION).toBe("1.3.0");
   });
 });

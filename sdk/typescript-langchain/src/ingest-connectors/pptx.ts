@@ -84,6 +84,7 @@ import {
   chartText,
   DEFAULT_MAX_CHART_ROWS,
 } from "./chart.js";
+import { flowText } from "./flow.js";
 import type { Connector } from "./protocol.js";
 import {
   byteLen,
@@ -131,7 +132,8 @@ export const PARSER_NAME = "taguru-pptx-connector";
 // entity such as `&nbsp;`, or `&#0;`) is corrupt (issue #1152).
 // 1.10.0: blank lines and a paragraph's edges are judged by Unicode's
 // White_Space, as the paragraph splitter judges them (PR #1163).
-export const PARSER_VERSION = "1.10.0";
+// 1.11.0: connectors glued to two steps become a flow paragraph (ADR 0064).
+export const PARSER_VERSION = "1.11.0";
 
 const SUPPORTED_SUFFIXES: ReadonlySet<string> = new Set([".pptx"]);
 const CONTENT_TYPE =
@@ -931,6 +933,7 @@ interface BuildOptions {
   extractSpeakerNotes: boolean;
   extractTables: boolean;
   extractCharts: boolean;
+  extractFlows: boolean;
   maxChartRows: number;
 }
 
@@ -1123,6 +1126,27 @@ function buildSlide(
       if (tag !== null && SHAPE_TAGS.has(tag)) {
         handleShape(shape);
       }
+    }
+  }
+
+  if (options.extractFlows) {
+    // ADR 0064 §2.5: the slide's flow steps, after its body and before its
+    // notes, read from the slide part already parsed above.
+    const flow = flowText(slideRoot, MAX_PASSAGE_BYTES);
+    const index = commit(flow.text, bodyLocator);
+    if (flow.oversized) {
+      result.chartIssues.push(
+        `flow on slide ${slideNumber} left out: the deck's text is over the ` +
+          `${MAX_PASSAGE_BYTES}-byte passage cap`,
+      );
+    }
+    if (index !== null) {
+      result.chartParagraphs.push([index, `flow on slide ${slideNumber}`]);
+    }
+    if (flow.unread > 0) {
+      result.chartIssues.push(
+        `${flow.unread} of ${flow.lines} line(s) on slide ${slideNumber} not read as flow steps`,
+      );
     }
   }
 
@@ -1366,6 +1390,11 @@ export interface PptxConnectorOptions {
   maxChartRows?: number;
   /** Caps the raw file size checked before any parsing. Default 64 MiB. */
   maxFileBytes?: number;
+  /** Read each slide's connectors glued to two steps as one
+   * `| Step | Next step |` paragraph after the slide's body, and count the
+   * lines that are not (ADR 0064); like a chart, it is left out first when
+   * the deck is over the passage cap. Default `true`. */
+  extractFlows?: boolean;
 }
 
 /** Reference connector for `.pptx` files (issue #352). */
@@ -1379,6 +1408,7 @@ export class PptxConnector implements Connector {
   private readonly extractCharts: boolean;
   private readonly maxChartRows: number;
   private readonly maxFileBytes: number;
+  private readonly extractFlows: boolean;
 
   constructor(options: PptxConnectorOptions = {}) {
     this.extractTitles = options.extractTitles ?? true;
@@ -1394,6 +1424,7 @@ export class PptxConnector implements Connector {
     }
     this.maxChartRows = maxChartRows;
     this.maxFileBytes = options.maxFileBytes ?? DEFAULT_MAX_FILE_BYTES;
+    this.extractFlows = options.extractFlows ?? true;
   }
 
   supports(reference: string): boolean {
@@ -1408,6 +1439,7 @@ export class PptxConnector implements Connector {
       extract_charts: this.extractCharts,
       max_chart_rows: this.maxChartRows,
       max_file_bytes: this.maxFileBytes,
+      extract_flows: this.extractFlows,
     });
   }
 
@@ -1543,6 +1575,7 @@ export class PptxConnector implements Connector {
         extractTables: this.extractTables,
         extractCharts: this.extractCharts,
         maxChartRows: this.maxChartRows,
+        extractFlows: this.extractFlows,
       });
       coreTitle = readCoreTitle(deps, entries, contentTypeOf);
       checkPackageAsLoaded(deps, entries, contentTypeOf);

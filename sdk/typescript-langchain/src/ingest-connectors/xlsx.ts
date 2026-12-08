@@ -47,13 +47,15 @@ import {
 import { canonicalNames } from "./xml-names.js";
 import { resolveReferences } from "./xml-references.js";
 import { type ChartText, DEFAULT_MAX_CHART_ROWS, chartText } from "./chart.js";
+import { flowText } from "./flow.js";
 
 export const PARSER_NAME = "taguru-xlsx-connector";
 // 1.1.0: numeric character references (`&#26376;`) are decoded, as the
 // Python twin decodes them, and a part holding a reference XML forbids (an
 // undefined entity such as `&nbsp;`, or `&#0;`) is corrupt (issue #1152).
 // 1.2.0: a worksheet's shapes are read for their text (ADR 0064 §2.1).
-export const PARSER_VERSION = "1.2.0";
+// 1.3.0: connectors glued to two steps become a flow paragraph (ADR 0064).
+export const PARSER_VERSION = "1.3.0";
 
 const CONTENT_TYPES: ReadonlyMap<string, string> = new Map([
   [".xlsx", "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"],
@@ -864,7 +866,8 @@ interface Workbook {
   // refused, when the text is over the cap (ADR 0061 §2.9).
   textBytes: number;
   countedParagraphs: number;
-  // Each chart paragraph's index and its label (`売上: chart 1`).
+  // Each chart or flow paragraph's index and its label (`売上: chart 1`,
+  // `業務: flow 1`): the paragraphs left out over the passage cap.
   charts: [number, string][];
   // The sheet (its position in the workbook) each paragraph came from, so a
   // section whose paragraph is left out moves to the sheet's next one.
@@ -1055,7 +1058,9 @@ function countText(workbook: Workbook, text: string): void {
 }
 
 /** A sheet's drawings, after its blocks, in document order: each shape's
- * text as paragraphs (ADR 0064 §2.1) and, with `extractCharts`, each chart
+ * text as a paragraph (ADR 0064 §2.1), with `extractFlows` each drawing's
+ * flow steps as one paragraph after its shapes and charts (ADR 0064 §2.5),
+ * and, with `extractCharts`, each chart
  * as one paragraph in ADR 0059's format (ADR 0061 §2.9). A chart that
  * cannot be read, holds no data, or is cut is named, as is a drawing that
  * does not parse; the rest of the workbook is read. */
@@ -1067,11 +1072,15 @@ function addDrawings(
   chartsheet: boolean,
   firstParagraph: boolean,
   extractCharts: boolean,
+  extractFlows: boolean,
   maxChartRows: number,
 ): void {
   let first = firstParagraph;
   let number = 0;
   let drawings = 0;
+  let flows = 0;
+  let lines = 0;
+  let unread = 0;
   let hiddenShapes = 0;
   let unreadable = false;
   for (const relationship of pkg.relationships(sheetPart)) {
@@ -1147,6 +1156,28 @@ function addDrawings(
         workbook.skipped.push(`${label} truncated to ${chart.keptRows} of ${chart.totalRows} rows`);
       }
     }
+    if (!extractFlows) {
+      continue;
+    }
+    // The drawing already parsed with the workbook's own checks above.
+    const flow = flowText(pkg.nodes(relationship.target), MAX_PASSAGE_BYTES);
+    lines += flow.lines;
+    unread += flow.unread;
+    if (flow.oversized) {
+      flows += 1;
+      workbook.skipped.push(
+        `${name}: flow ${flows} left out: the workbook's text is over the ` +
+          `${MAX_PASSAGE_BYTES}-byte passage cap`,
+      );
+    } else if (flow.text !== "") {
+      flows += 1;
+      const index = addParagraph(workbook, name, flow.text, null, first);
+      first = false;
+      workbook.charts.push([index, `${name}: flow ${flows}`]);
+    }
+  }
+  if (unread > 0) {
+    workbook.skipped.push(`${name}: ${unread} of ${lines} line(s) not read as flow steps`);
   }
   if (hiddenShapes > 0) {
     workbook.skipped.push(`${name}: ${hiddenShapes} hidden shape(s)`);
@@ -1156,7 +1187,7 @@ function addDrawings(
   }
 }
 
-/** Leaves chart paragraphs out, largest first (the earlier one on a tie),
+/** Leaves chart and flow paragraphs out, largest first (the earlier one on a tie),
  * until the workbook's text fits `MAX_PASSAGE_BYTES`, as ADR 0059 §2.6 does
  * for a deck. Each is named; locators and sections are renumbered. The cell
  * and shape paragraphs alone always fit: they were refused while being
@@ -1286,6 +1317,7 @@ function drawingHasChart(pkg: Package, sheetPart: string): boolean {
 function readWorkbook(
   pkg: Package,
   extractCharts: boolean,
+  extractFlows: boolean,
   maxChartRows: number,
 ): { workbook: Workbook; title: string | null } {
   let documentPart: string | null = null;
@@ -1356,7 +1388,7 @@ function readWorkbook(
       if (!extractCharts || !pkg.has(target)) {
         workbook.skipped.push(`${name}: chartsheet`);
       } else {
-        addDrawings(workbook, pkg, name, target, true, true, true, maxChartRows);
+        addDrawings(workbook, pkg, name, target, true, true, true, extractFlows, maxChartRows);
       }
       continue;
     }
@@ -1377,7 +1409,17 @@ function readWorkbook(
         `${name}: ${sheet.uncachedFormulas} formula cell(s) with no cached value`,
       );
     }
-    addDrawings(workbook, pkg, name, target, false, !hasBlocks, extractCharts, maxChartRows);
+    addDrawings(
+      workbook,
+      pkg,
+      name,
+      target,
+      false,
+      !hasBlocks,
+      extractCharts,
+      extractFlows,
+      maxChartRows,
+    );
     if (!extractCharts && drawingHasChart(pkg, target)) {
       workbook.skipped.push(`${name}: chart(s)`);
     }
@@ -1427,6 +1469,10 @@ export interface XlsxConnectorOptions {
   extractCharts?: boolean;
   /** Caps one chart's data rows (default 1000), as in `PptxConnector`. */
   maxChartRows?: number;
+  /** Read each drawing's connectors glued to two steps as one
+   * `| Step | Next step |` paragraph and count the lines that are not
+   * (ADR 0064; default true). */
+  extractFlows?: boolean;
 }
 
 /** `.xlsx`/`.xlsm` workbooks (ADR 0061). */
@@ -1438,6 +1484,7 @@ export class XlsxConnector implements Connector {
   private readonly maxDecompressedBytes: number;
   private readonly extractCharts: boolean;
   private readonly maxChartRows: number;
+  private readonly extractFlows: boolean;
 
   constructor(options: XlsxConnectorOptions = {}) {
     this.maxFileBytes = options.maxFileBytes ?? DEFAULT_MAX_FILE_BYTES;
@@ -1448,6 +1495,7 @@ export class XlsxConnector implements Connector {
       throw new RangeError(`maxChartRows must be a non-negative integer, got ${maxChartRows}`);
     }
     this.maxChartRows = maxChartRows;
+    this.extractFlows = options.extractFlows ?? true;
   }
 
   supports(reference: string): boolean {
@@ -1460,6 +1508,7 @@ export class XlsxConnector implements Connector {
       max_decompressed_bytes: this.maxDecompressedBytes,
       extract_charts: this.extractCharts,
       max_chart_rows: this.maxChartRows,
+      extract_flows: this.extractFlows,
     });
   }
 
@@ -1536,6 +1585,7 @@ export class XlsxConnector implements Connector {
       ({ workbook, title } = readWorkbook(
         new Package(deps, entries),
         this.extractCharts,
+        this.extractFlows,
         this.maxChartRows,
       ));
     } catch (error) {
