@@ -44,6 +44,22 @@ export function tableRow(cells: readonly string[]): string {
   return "|" + cells.map((cell) => (cell ? ` ${cell} |` : " |")).join("");
 }
 
+// A whole backslash run, with the `|` after it if there is one, or a bare
+// `|`: each run is one match, so the scan stays linear however long a run
+// with no pipe after it is (`(\\*)\|` retried it from every backslash).
+const PIPE_RUN_RE = /\\+\|?|\|/g;
+
+/** `text` with each `|` written `\|` and the backslashes right before it
+ * doubled, so text in a table cell cannot end the cell (ADR 0060's table
+ * rule reads a backslash as escaping the next character). Backslashes with
+ * no `|` after them stay as they are. Mirrors Python's
+ * `_structure.escape_pipes`. */
+export function escapePipes(text: string): string {
+  return text.replace(PIPE_RUN_RE, (run) =>
+    run.endsWith("|") ? `${run.slice(0, -1).repeat(2)}\\|` : run,
+  );
+}
+
 /**
  * A zip package whose entries decompress past the caller's cap — the
  * decompression-bomb refusal `unzipWithinCap` throws, mapped by the

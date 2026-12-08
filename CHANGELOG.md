@@ -214,6 +214,11 @@ Entries that change an on-disk format or a response shape say so.
   information separator (U+001C–U+001F) was dropped although the splitter
   keeps it. Both languages now use the splitter's rule, and write the same
   text. The four connectors' parser versions move up.
+- **Excel cells with long runs of backslashes are read in linear time**
+  (PR #1165). Escaping a cell's `|` retried a run of backslashes from each
+  of its backslashes, so a cell of 16,000 backslashes took most of a
+  second and the time grew with the square of the run. Each run is now
+  read once, in Python and TypeScript; the text written is unchanged.
 - **TypeScript DOCX, PPTX and XLSX read character references** (#1152).
   `DocxConnector`, `PptxConnector` and `XlsxConnector` in TypeScript left
   `&#26376;` and `&#x6708;` as written, where the Python twins read `月`.

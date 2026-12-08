@@ -22,7 +22,7 @@ from dataclasses import dataclass
 from typing import Final
 
 from .._extract import _is_unicode_whitespace
-from ._structure import table_row
+from ._structure import escape_pipes, table_row
 
 _MC: Final = "{http://schemas.openxmlformats.org/markup-compatibility/2006}"
 _MC_ALTERNATE: Final = f"{_MC}AlternateContent"
@@ -49,7 +49,6 @@ _LINE_GEOMETRIES: Final = frozenset(
 
 HEADER: Final = ("Step", "Next step")
 _DELIMITER: Final = ("---", "---")
-_PIPE_RE: Final = re.compile(r"(\\*)\|")
 _LINE_BREAK_RE: Final = re.compile(r"\r\n|\r|\n")
 
 
@@ -150,7 +149,7 @@ def _name(shape: ET.Element) -> str:
         if index and not (_no_space(lines[index - 1][-1]) and _no_space(line[0])):
             pieces.append(" ")
         pieces.append(line)
-    return _PIPE_RE.sub(lambda match: match.group(1) * 2 + "\\|", "".join(pieces))
+    return escape_pipes("".join(pieces))
 
 
 def _arrow(connector: ET.Element) -> tuple[bool, bool]:

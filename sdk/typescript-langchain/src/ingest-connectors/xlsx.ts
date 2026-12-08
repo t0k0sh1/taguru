@@ -27,6 +27,7 @@ import type { Connector } from "./protocol.js";
 import {
   byteLen,
   DecompressedSizeExceededError,
+  escapePipes,
   sanitizeParagraphText,
   tableRow,
   unzipWithinCap,
@@ -125,7 +126,6 @@ const LONE_SURROGATE_RE = /[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF
 // space, the XML declaration and other processing instructions, comments.
 const PROLOG_ITEM_RE = /\s+|<\?[\s\S]*?\?>|<!--[\s\S]*?-->/y;
 const ESCAPE_RE = /_x([0-9A-Fa-f]{4})_/g;
-const PIPE_RE = /(\\*)\|/g;
 const CELL_REF_RE = /^\$?([A-Za-z]{1,3})\$?([0-9]+)$/;
 const NUMBER_RE = /^-?[0-9]+(\.[0-9]+)?([eE][-+]?[0-9]+)?$/;
 const DIGITS_RE = /^[0-9]+$/;
@@ -629,10 +629,7 @@ function dateText(raw: string, kind: DateKind, date1904: boolean): string {
  * cell's own `\|` cannot leave the pipe bare (ADR 0060's table rule reads a
  * backslash as escaping the next character). */
 function cellText(text: string): string {
-  return text
-    .replace(/\r\n|\r|\n/g, " ")
-    .replace(PIPE_RE, (_match, backslashes: string) => `${backslashes.repeat(2)}\\|`)
-    .replace(/^[ \t]+|[ \t]+$/g, "");
+  return escapePipes(text.replace(/\r\n|\r|\n/g, " ")).replace(/^[ \t]+|[ \t]+$/g, "");
 }
 
 class Styles {

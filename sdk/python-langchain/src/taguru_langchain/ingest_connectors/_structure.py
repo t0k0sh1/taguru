@@ -8,6 +8,7 @@ protocol (`protocol.py`) — purely internal plumbing.
 from __future__ import annotations
 
 import io
+import re
 import zipfile
 import zlib
 from collections.abc import Sequence
@@ -55,6 +56,27 @@ def table_row(cells: Sequence[str]) -> str:
     table- and chart-shaped paragraph (DOCX, PPTX, HTML tables; ADR 0059
     charts)."""
     return "|" + "".join(f" {cell} |" if cell else " |" for cell in cells)
+
+
+# A whole backslash run, with the ``|`` after it if there is one, or a bare
+# ``|``: each run is one match, so the scan stays linear however long a run
+# with no pipe after it is (``(\\*)\|`` retried it from every backslash).
+_PIPE_RUN_RE: Final = re.compile(r"\\+\|?|\|")
+
+
+def escape_pipes(text: str) -> str:
+    """``text`` with each ``|`` written ``\\|`` and the backslashes right
+    before it doubled, so text in a table cell cannot end the cell (ADR
+    0060's table rule reads a backslash as escaping the next character).
+    Backslashes with no ``|`` after them stay as they are."""
+    return _PIPE_RUN_RE.sub(_escape_pipe_run, text)
+
+
+def _escape_pipe_run(match: re.Match[str]) -> str:
+    run = match.group()
+    if not run.endswith("|"):
+        return run
+    return run[:-1] * 2 + "\\|"
 
 
 def fit_breadcrumb(crumbs: list[str], *, separator: str, max_bytes: int) -> str | None:

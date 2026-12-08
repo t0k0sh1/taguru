@@ -16,7 +16,7 @@
  * read.
  */
 
-import { tableRow } from "./structure.js";
+import { escapePipes, tableRow } from "./structure.js";
 
 type XmlNode = Record<string, unknown>;
 
@@ -62,7 +62,6 @@ const NO_SPACE_RANGES: readonly [number, number][] = [
 
 const WHITE_SPACE = /^\p{White_Space}$/u;
 const LINE_BREAK_RE = /\r\n|\r|\n/;
-const PIPE_RE = /(\\*)\|/g;
 
 /** The paragraph (`""` when no connector is a step, or when it would pass
  * the byte cap), how many lines
@@ -218,7 +217,7 @@ function nameOf(shape: XmlNode): string {
         ? String.fromCodePoint(line.codePointAt(line.length - 2)!)
         : String.fromCodePoint(tail);
   }
-  return pieces.join("").replace(PIPE_RE, (_, slashes: string) => `${slashes}${slashes}\\|`);
+  return escapePipes(pieces.join(""));
 }
 
 /** Whether the connector's own line has an arrowhead at its start

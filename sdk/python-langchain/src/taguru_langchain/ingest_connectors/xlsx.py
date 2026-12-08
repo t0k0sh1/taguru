@@ -44,6 +44,7 @@ from ._flow import flow_text
 from ._structure import (
     byte_len,
     decompressed_size_within,
+    escape_pipes,
     sanitize_paragraph_text,
     table_row,
 )
@@ -140,7 +141,6 @@ _R1C1_LIKE_RE: Final = re.compile(r"^([Rr][0-9]*)?([Cc][0-9]*)?$")
 # space, the XML declaration and other processing instructions, comments.
 _PROLOG_ITEM_RE: Final = re.compile(r"\s+|<\?.*?\?>|<!--.*?-->", re.DOTALL)
 _ESCAPE_RE: Final = re.compile(r"_x([0-9A-Fa-f]{4})_")
-_PIPE_RE: Final = re.compile(r"(\\*)\|")
 _CELL_REF_RE: Final = re.compile(r"^\$?([A-Za-z]{1,3})\$?([0-9]+)$")
 _NUMBER_RE: Final = re.compile(r"^-?[0-9]+(\.[0-9]+)?([eE][-+]?[0-9]+)?$")
 _DIGITS_RE: Final = re.compile(r"^[0-9]+$")
@@ -403,7 +403,7 @@ def _cell_text(text: str) -> str:
     (ADR 0060's table rule reads a backslash as escaping the next
     character)."""
     text = text.replace("\r\n", " ").replace("\r", " ").replace("\n", " ")
-    return _PIPE_RE.sub(lambda match: match.group(1) * 2 + "\\|", text).strip(" \t")
+    return escape_pipes(text).strip(" \t")
 
 
 @dataclass(slots=True)

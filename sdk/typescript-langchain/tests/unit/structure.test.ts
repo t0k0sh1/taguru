@@ -13,6 +13,7 @@ import { splitParagraphs } from "../../src/extract.js";
 
 import {
   DecompressedSizeExceededError,
+  escapePipes,
   sanitizeParagraphText,
   tableRow,
   unzipWithinCap,
@@ -105,5 +106,29 @@ describe("unzipWithinCap", () => {
     const garbage = new TextEncoder().encode("this is not a zip archive at all");
     expect(() => unzipWithinCap(deps, garbage, 1024)).toThrow();
     expect(() => unzipWithinCap(deps, garbage, 1024)).not.toThrow(DecompressedSizeExceededError);
+  });
+});
+
+describe("escapePipes", () => {
+  it.each([
+    ["a|b", "a\\|b"],
+    ["a\\|b", "a\\\\\\|b"],
+    ["a\\\\|b", "a\\\\\\\\\\|b"],
+    ["a\\b", "a\\b"],
+    ["\\\\", "\\\\"],
+    ["||", "\\|\\|"],
+    ["\\a|", "\\a\\|"],
+    ["", ""],
+  ])("doubles only the backslashes before a pipe: %j", (text, expected) => {
+    expect(escapePipes(text)).toBe(expected);
+  });
+
+  it("reads a long backslash run once", () => {
+    // A million backslashes with no pipe after them: the old pattern retried
+    // the run from each backslash (quadratic, minutes here); one pass is
+    // instant.
+    const run = "\\".repeat(1_000_000);
+    expect(escapePipes(`${run}a`)).toBe(`${run}a`);
+    expect(escapePipes(`${run}|`)).toBe(`${run}${run}\\|`);
   });
 });
