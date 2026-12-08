@@ -322,6 +322,60 @@ describe("XlsxConnector", () => {
     expect(document.diagnostics.map((d) => d.code)).toEqual(["content_too_large"]);
   });
 
+  const SHAPES = "shapes_are_read_with_charts_in_drawing_order";
+  const ONLY_SHAPES = "a_sheet_of_only_shapes_starts_its_section_at_its_first_shape";
+
+  it("reads shapes with charts off", async () => {
+    const document = await readParts(partsOf(SHAPES), { extractCharts: false });
+    expect(document.text).toBe(
+      "| a |\n\n届書\nの受領\n受付 | 1\nA B & 月\n\n内容 確認\n\n審査\n\n選択\n\n見える\n\n代替のみ",
+    );
+    expect(document.diagnostics.map((d) => [d.code, d.message])).toEqual([
+      ["partial_extraction", "not read: S: 2 hidden shape(s); S: chart(s); C: chartsheet"],
+    ]);
+  });
+
+  it("names a drawing that does not parse with charts off", async () => {
+    const parts = partsOf(SHAPES);
+    parts["xl/drawings/drawing1.xml"] = "<xdr:wsDr";
+    const document = await readParts(parts, { extractCharts: false });
+    expect(document.text).toBe("| a |");
+    expect(document.diagnostics.map((d) => d.message)).toEqual([
+      "not read: S: drawing 1 could not be read; S: chart(s); C: chartsheet",
+    ]);
+  });
+
+  it.each([
+    [false, 0, true],
+    [true, 0, true],
+    [true, 1, false],
+  ])(
+    "counts shape text toward the passage cap exactly (cell: %s, %i byte(s) over reads: %s)",
+    async (cell, over, reads) => {
+      // With a cell, "| x |" and a blank line come before the shape: 7 bytes.
+      const parts = partsOf(ONLY_SHAPES);
+      if (cell) {
+        parts["xl/worksheets/sheet1.xml"] = parts["xl/worksheets/sheet1.xml"]!.replace(
+          "<sheetData/>",
+          '<sheetData><row r="1"><c r="A1" t="inlineStr"><is><t>x</t></is></c></row></sheetData>',
+        );
+      }
+      const shape = "あ" + "a".repeat(MAX_PASSAGE_BYTES - (cell ? 7 : 0) + over - 3);
+      parts["xl/drawings/drawing1.xml"] = parts["xl/drawings/drawing1.xml"]!.replace("開始", shape);
+      const document = await readParts(parts);
+      if (reads) {
+        expect(new TextEncoder().encode(document.text).length).toBe(MAX_PASSAGE_BYTES);
+        // The chartsheet's chart is what no longer fits, and is left out.
+        expect(document.diagnostics.map((d) => d.message)).toEqual([
+          "not read: C: chart 1 left out: the workbook's text is over the " +
+            `${MAX_PASSAGE_BYTES}-byte passage cap`,
+        ]);
+      } else {
+        expect(document.diagnostics.map((d) => d.code)).toEqual(["content_too_large"]);
+      }
+    },
+  );
+
   it("reads anchor digits with leading zeros as the same cells", async () => {
     const parts = partsOf(ONLY_A_CHART);
     parts["xl/drawings/drawing1.xml"] = parts["xl/drawings/drawing1.xml"]!.replace(
@@ -348,6 +402,6 @@ describe("XlsxConnector", () => {
     expect(document.fingerprintInputs.parser).toBe("taguru-xlsx-connector");
     expect(document.fingerprintInputs.parserVersion).toBe(PARSER_VERSION);
     // 1.1.0 decodes numeric character references (issue #1152).
-    expect(PARSER_VERSION).toBe("1.1.0");
+    expect(PARSER_VERSION).toBe("1.2.0");
   });
 });

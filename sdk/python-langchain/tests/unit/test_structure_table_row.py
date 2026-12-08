@@ -1,5 +1,8 @@
 from __future__ import annotations
 
+import pytest
+
+from taguru_langchain._extract import split_paragraphs
 from taguru_langchain.ingest_connectors._structure import sanitize_paragraph_text, table_row
 
 
@@ -13,3 +16,28 @@ def test_table_row_closes_both_ends_and_marks_empty_cells() -> None:
 def test_table_row_survives_the_paragraph_edge_strip() -> None:
     text = "\n".join([table_row(["", "s"]), table_row(["c", ""])])
     assert sanitize_paragraph_text(text) == text
+
+
+@pytest.mark.parametrize(
+    ("text", "expected"),
+    [
+        # Blank means Unicode's White_Space, as `split_paragraphs` means it:
+        # U+0085 alone is blank; an information separator (U+001C) is not.
+        ("A\n\x85\nB", "A\nB"),
+        ("\x85", ""),
+        ("a\n \n\nb", "a\nb"),
+        (" a ", "a"),
+        ("　a　", "a"),
+        ("a\n\x1c\nb", "a\n\x1c\nb"),
+        ("\x1ca\x1c", "\x1ca\x1c"),
+        ("﻿a", "﻿a"),
+        ("a\r\n\r\nb", "a\r\nb"),
+        ("a\n  b", "a\n  b"),
+    ],
+)
+def test_sanitize_drops_the_lines_the_paragraph_splitter_reads_as_blank(
+    text: str, expected: str
+) -> None:
+    assert sanitize_paragraph_text(text) == expected
+    # What it returns is always one paragraph to the splitter, or none.
+    assert split_paragraphs(sanitize_paragraph_text(text)) == ([expected] if expected else [])

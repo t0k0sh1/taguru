@@ -300,6 +300,58 @@ def test_a_workbook_of_one_chart_over_the_cap_is_content_too_large(tmp_path: Pat
     assert [d.code for d in document.diagnostics] == ["content_too_large"]
 
 
+_SHAPES = "shapes_are_read_with_charts_in_drawing_order"
+_ONLY_SHAPES = "a_sheet_of_only_shapes_starts_its_section_at_its_first_shape"
+
+
+def test_shapes_are_read_with_charts_off(tmp_path: Path) -> None:
+    document = _read(tmp_path, _parts(_SHAPES), extract_charts=False)
+    assert document.text == (
+        "| a |\n\n届書\nの受領\n受付 | 1\nA B & 月\n\n内容 確認\n\n審査"
+        "\n\n選択\n\n見える\n\n代替のみ"
+    )
+    assert [[d.code, d.message] for d in document.diagnostics] == [
+        ["partial_extraction", "not read: S: 2 hidden shape(s); S: chart(s); C: chartsheet"]
+    ]
+
+
+def test_a_drawing_that_does_not_parse_is_named_with_charts_off(tmp_path: Path) -> None:
+    parts = _parts(_SHAPES)
+    parts["xl/drawings/drawing1.xml"] = "<xdr:wsDr"
+    document = _read(tmp_path, parts, extract_charts=False)
+    assert document.text == "| a |"
+    assert [d.message for d in document.diagnostics] == [
+        "not read: S: drawing 1 could not be read; S: chart(s); C: chartsheet"
+    ]
+
+
+@pytest.mark.parametrize(
+    ("cell", "over", "reads"), [(False, 0, True), (True, 0, True), (True, 1, False)]
+)
+def test_shape_text_counts_toward_the_passage_cap_exactly(
+    tmp_path: Path, cell: bool, over: int, reads: bool
+) -> None:
+    # With a cell, "| x |" and a blank line come before the shape: 7 bytes.
+    parts = _parts(_ONLY_SHAPES)
+    if cell:
+        parts["xl/worksheets/sheet1.xml"] = parts["xl/worksheets/sheet1.xml"].replace(
+            "<sheetData/>",
+            '<sheetData><row r="1"><c r="A1" t="inlineStr"><is><t>x</t></is></c></row></sheetData>',
+        )
+    shape = "あ" + "a" * (MAX_PASSAGE_BYTES - (7 if cell else 0) + over - 3)
+    parts["xl/drawings/drawing1.xml"] = parts["xl/drawings/drawing1.xml"].replace("開始", shape)
+    document = _read(tmp_path, parts)
+    if reads:
+        assert len(document.text.encode("utf-8")) == MAX_PASSAGE_BYTES
+        # The chartsheet's chart is what no longer fits, and is left out.
+        assert [d.message for d in document.diagnostics] == [
+            "not read: C: chart 1 left out: the workbook's text is over the "
+            f"{MAX_PASSAGE_BYTES}-byte passage cap"
+        ]
+    else:
+        assert [d.code for d in document.diagnostics] == ["content_too_large"]
+
+
 def test_anchor_digits_with_leading_zeros_name_the_same_cells(tmp_path: Path) -> None:
     parts = _parts(_ONLY_A_CHART)
     parts["xl/drawings/drawing1.xml"] = parts["xl/drawings/drawing1.xml"].replace(
@@ -323,4 +375,4 @@ def test_the_parser_identity_is_stamped_into_the_fingerprint(tmp_path: Path) -> 
     path.write_bytes(_package(_CASES[0]["parts"]))
     document = XlsxConnector().read(str(path))
     assert document.fingerprint_inputs.parser == "taguru-xlsx-connector"
-    assert document.fingerprint_inputs.parser_version == PARSER_VERSION == "1.0.0"
+    assert document.fingerprint_inputs.parser_version == PARSER_VERSION == "1.1.0"

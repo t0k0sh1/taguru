@@ -129,7 +129,9 @@ export const PARSER_NAME = "taguru-pptx-connector";
 // 1.9.0: numeric character references (`&#26376;`) are decoded, as python-pptx
 // decodes them, and a part holding a reference XML forbids (an undefined
 // entity such as `&nbsp;`, or `&#0;`) is corrupt (issue #1152).
-export const PARSER_VERSION = "1.9.0";
+// 1.10.0: blank lines and a paragraph's edges are judged by Unicode's
+// White_Space, as the paragraph splitter judges them (PR #1163).
+export const PARSER_VERSION = "1.10.0";
 
 const SUPPORTED_SUFFIXES: ReadonlySet<string> = new Set([".pptx"]);
 const CONTENT_TYPE =

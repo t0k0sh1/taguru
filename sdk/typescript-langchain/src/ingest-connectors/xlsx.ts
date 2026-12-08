@@ -14,7 +14,8 @@
  * except that a date-formatted number becomes an ISO date. Each chart, on a
  * worksheet or a chartsheet, becomes one paragraph in ADR 0059's format
  * (read by `chart.ts`), its `sheet` locator naming the cells it is drawn
- * over. Hidden sheets, and hidden rows and columns that hold values, are not
+ * over; a shape's text becomes paragraphs under the same kind of locator
+ * (ADR 0064). Hidden sheets, and hidden rows and columns that hold values, are not
  * read and are named in `partial_extraction`, as are formulas with no cached
  * result and charts or drawings that cannot be read.
  */
@@ -51,7 +52,8 @@ export const PARSER_NAME = "taguru-xlsx-connector";
 // 1.1.0: numeric character references (`&#26376;`) are decoded, as the
 // Python twin decodes them, and a part holding a reference XML forbids (an
 // undefined entity such as `&nbsp;`, or `&#0;`) is corrupt (issue #1152).
-export const PARSER_VERSION = "1.1.0";
+// 1.2.0: a worksheet's shapes are read for their text (ADR 0064 §2.1).
+export const PARSER_VERSION = "1.2.0";
 
 const CONTENT_TYPES: ReadonlyMap<string, string> = new Map([
   [".xlsx", "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"],
@@ -84,14 +86,24 @@ const CHART_EX = "/chartEx";
 // A drawing's chart references (ADR 0061 §2.9), matched by namespace as
 // `canonicalNames` writes them: the chart namespace (Transitional, or
 // Strict, which has no canonical prefix) is read, the newer chartEx one is
-// named. `mc:Fallback` repeats an `mc:Choice` and is not entered.
+// named. Of an `mc:AlternateContent`, only the first `mc:Choice` is entered,
+// or its `mc:Fallback` when it has none (ADR 0064 §2.1).
 const C_CHARTS: ReadonlySet<string> = new Set([
   "c:chart",
   "{http://purl.oclc.org/ooxml/drawingml/chart}chart",
 ]);
 const CX_CHART = "{http://schemas.microsoft.com/office/drawing/2014/chartex}chart";
-const MC_FALLBACK = "{http://schemas.openxmlformats.org/markup-compatibility/2006}Fallback";
+const MC = "{http://schemas.openxmlformats.org/markup-compatibility/2006}";
+const MC_ALTERNATE = `${MC}AlternateContent`;
+const MC_CHOICE = `${MC}Choice`;
+const MC_FALLBACK = `${MC}Fallback`;
 const ANCHORS: ReadonlySet<string> = new Set(["twoCellAnchor", "oneCellAnchor", "absoluteAnchor"]);
+// A drawing's shapes (ADR 0064 §2.1), in the Transitional or the Strict
+// spreadsheet-drawing namespace, as `canonicalNames` writes them.
+const SHAPES: ReadonlySet<string> = new Set([
+  "{http://schemas.openxmlformats.org/drawingml/2006/spreadsheetDrawing}sp",
+  "{http://purl.oclc.org/ooxml/drawingml/spreadsheetDrawing}sp",
+]);
 
 // Excel's own grid: a hidden-column range is clamped to it, so a few bytes
 // of `<col max="2000000000">` cannot demand billions of entries.
@@ -846,12 +858,12 @@ interface Workbook {
   locators: LocatorEntry[];
   sections: SectionEntry[];
   skipped: string[];
-  // UTF-8 bytes of the cell paragraphs joined by blank lines, kept as they
-  // are built so a sparse sheet's empty cells never grow past the passage
-  // cap. Charts are not counted here: they are left out, not refused, when
-  // the text is over the cap (ADR 0061 §2.9).
+  // UTF-8 bytes of the cell and shape paragraphs joined by blank lines,
+  // kept as they are built so a sparse sheet's empty cells never grow past
+  // the passage cap. Charts are not counted here: they are left out, not
+  // refused, when the text is over the cap (ADR 0061 §2.9).
   textBytes: number;
-  cellParagraphs: number;
+  countedParagraphs: number;
   // Each chart paragraph's index and its label (`売上: chart 1`).
   charts: [number, string][];
   // The sheet (its position in the workbook) each paragraph came from, so a
@@ -947,81 +959,163 @@ function anchorReference(anchor: XmlNode | null): string | null {
   );
 }
 
-/** Every chart reference in a drawing (`c:chart`, or a newer `cx:chart`) in
- * document order, with the anchor it sits in. Group shapes and `mc:Choice`
- * are entered, `mc:Fallback` is not (it repeats a choice). Walked with a
+/** Whether a shape or a group is hidden in its drawing: its non-visual
+ * properties' `cNvPr hidden`. */
+function isHidden(shape: XmlNode): boolean {
+  for (const child of childrenOf(shape)) {
+    const name = localTag(child);
+    if (name !== null && name.startsWith("nv")) {
+      const properties = childNamed(child, "cNvPr");
+      return properties !== null && isTrue(attribute(properties, "hidden"));
+    }
+  }
+  return false;
+}
+
+/** Every chart reference (`c:chart`, or a newer `cx:chart`) and every shape
+ * (`xdr:sp`) in a drawing, in document order, each with the anchor it sits
+ * in and whether it is a hidden shape or inside a hidden group (ADR 0061
+ * §2.9, ADR 0064 §2.1). Group shapes are entered; of an
+ * `mc:AlternateContent`, only its first `mc:Choice` is, or its `mc:Fallback`
+ * when it has no choice, as Office picks one alternative. Walked with a
  * stack, so nesting depth costs no recursion. */
-function chartReferences(drawing: XmlNode): [XmlNode, XmlNode | null][] {
-  const found: [XmlNode, XmlNode | null][] = [];
-  const stack: [XmlNode, XmlNode | null][] = childrenOf(drawing)
-    .map((child): [XmlNode, XmlNode | null] => [child, null])
+function drawingItems(drawing: XmlNode): [XmlNode, XmlNode | null, boolean][] {
+  const found: [XmlNode, XmlNode | null, boolean][] = [];
+  const stack: [XmlNode, XmlNode | null, boolean][] = childrenOf(drawing)
+    .map((child): [XmlNode, XmlNode | null, boolean] => [child, null, false])
     .reverse();
   while (stack.length > 0) {
-    const [element, enclosing] = stack.pop()!;
+    const [element, enclosing, hiddenAbove] = stack.pop()!;
     const tag = tagOf(element);
     if (tag === null || tag === "#text") {
       continue;
     }
+    if (SHAPES.has(tag)) {
+      found.push([element, enclosing, hiddenAbove || isHidden(element)]);
+      continue;
+    }
     if (C_CHARTS.has(tag) || tag === CX_CHART) {
-      found.push([element, enclosing]);
+      found.push([element, enclosing, hiddenAbove]);
       continue;
     }
-    if (tag === MC_FALLBACK) {
+    if (tag === MC_ALTERNATE) {
+      const alternatives = childrenOf(element);
+      const chosen =
+        alternatives.find((child) => tagOf(child) === MC_CHOICE) ??
+        alternatives.find((child) => tagOf(child) === MC_FALLBACK);
+      const children = chosen !== undefined ? childrenOf(chosen) : [];
+      for (let index = children.length - 1; index >= 0; index -= 1) {
+        stack.push([children[index]!, enclosing, hiddenAbove]);
+      }
       continue;
     }
-    const anchor = ANCHORS.has(localName(tag)) ? element : enclosing;
+    const name = localName(tag);
+    const anchor = ANCHORS.has(name) ? element : enclosing;
+    const hidden = hiddenAbove || (name === "grpSp" && isHidden(element));
     const children = childrenOf(element);
     for (let index = children.length - 1; index >= 0; index -= 1) {
-      stack.push([children[index]!, anchor]);
+      stack.push([children[index]!, anchor, hidden]);
     }
   }
   return found;
 }
 
-/** ADR 0061 §2.9: each chart a sheet's drawings hold becomes one paragraph
- * (ADR 0059's format), after the sheet's blocks. A chart that cannot be
- * read, holds no data, or is cut is named; the rest of the workbook is
- * read. */
-function addCharts(
+/** ADR 0064 §2.1: a shape's text as one paragraph, its `a:p` one line each,
+ * a line holding its runs' and fields' text in order and a line break
+ * (`a:br`) as a line break; empty lines are dropped. */
+function shapeText(shape: XmlNode): string {
+  const body = childNamed(shape, "txBody");
+  let text = "";
+  for (const paragraph of body !== null ? childrenNamed(body, "p") : []) {
+    for (const child of childrenOf(paragraph)) {
+      const name = localTag(child);
+      if (name === "r" || name === "fld") {
+        const run = childNamed(child, "t");
+        text += run !== null ? textOf(run) : "";
+      } else if (name === "br") {
+        text += "\n";
+      }
+    }
+    text += "\n";
+  }
+  return sanitizeParagraphText(text);
+}
+
+/** Adds a counted paragraph's bytes (and the blank line before it) to the
+ * workbook's text, refusing the workbook once it passes the passage cap
+ * (ADR 0061 §2.5, ADR 0064 §2.1). */
+function countText(workbook: Workbook, text: string): void {
+  const used =
+    workbook.textBytes + (workbook.countedParagraphs > 0 ? 2 : 0) + byteLen(text);
+  if (used > MAX_PASSAGE_BYTES) {
+    throw new TooLargeError();
+  }
+  workbook.textBytes = used;
+  workbook.countedParagraphs += 1;
+}
+
+/** A sheet's drawings, after its blocks, in document order: each shape's
+ * text as paragraphs (ADR 0064 §2.1) and, with `extractCharts`, each chart
+ * as one paragraph in ADR 0059's format (ADR 0061 §2.9). A chart that
+ * cannot be read, holds no data, or is cut is named, as is a drawing that
+ * does not parse; the rest of the workbook is read. */
+function addDrawings(
   workbook: Workbook,
   pkg: Package,
   name: string,
   sheetPart: string,
   chartsheet: boolean,
   firstParagraph: boolean,
+  extractCharts: boolean,
   maxChartRows: number,
 ): void {
   let first = firstParagraph;
   let number = 0;
   let drawings = 0;
+  let hiddenShapes = 0;
   let unreadable = false;
   for (const relationship of pkg.relationships(sheetPart)) {
     if (!relationship.type.endsWith(DRAWING) || !pkg.has(relationship.target)) {
       continue;
     }
     drawings += 1;
-    // A drawing that does not parse costs its own charts only: the sheet's
-    // cells, its other drawings and later sheets still read.
+    // A drawing that does not parse costs its own shapes and charts only:
+    // the sheet's cells, its other drawings and later sheets still read.
     const drawingRelationships = new Map<string, Relationship>();
-    let references: [XmlNode, XmlNode | null][];
+    let items: [XmlNode, XmlNode | null, boolean][];
     try {
       for (const entry of pkg.relationships(relationship.target)) {
         drawingRelationships.set(entry.id, entry);
       }
-      references = chartReferences(pkg.xml(relationship.target));
+      items = drawingItems(pkg.xml(relationship.target));
     } catch {
       workbook.skipped.push(`${name}: drawing ${drawings} could not be read`);
       unreadable = true;
       continue;
     }
-    for (const [reference, anchor] of references) {
+    for (const [item, anchor, hidden] of items) {
+      const reference = chartsheet ? null : anchorReference(anchor);
+      if (SHAPES.has(tagOf(item)!)) {
+        const text = shapeText(item);
+        if (hidden) {
+          hiddenShapes += text !== "" ? 1 : 0;
+        } else if (text !== "") {
+          countText(workbook, text);
+          addParagraph(workbook, name, text, reference, first);
+          first = false;
+        }
+        continue;
+      }
+      if (!extractCharts) {
+        continue;
+      }
       number += 1;
       const label = `${name}: chart ${number}`;
-      if (tagOf(reference) === CX_CHART) {
+      if (tagOf(item) === CX_CHART) {
         workbook.skipped.push(`${label} is a newer chart type (chartEx), not read`);
         continue;
       }
-      const chartRelationship = drawingRelationships.get(attribute(reference, "id") ?? "");
+      const chartRelationship = drawingRelationships.get(attribute(item, "id") ?? "");
       let chart: ChartText;
       try {
         if (
@@ -1046,19 +1140,16 @@ function addCharts(
         workbook.skipped.push(`${label} has no readable data`);
         continue;
       }
-      const index = addParagraph(
-        workbook,
-        name,
-        text,
-        chartsheet ? null : anchorReference(anchor),
-        first,
-      );
+      const index = addParagraph(workbook, name, text, reference, first);
       first = false;
       workbook.charts.push([index, label]);
       if (chart.keptRows < chart.totalRows) {
         workbook.skipped.push(`${label} truncated to ${chart.keptRows} of ${chart.totalRows} rows`);
       }
     }
+  }
+  if (hiddenShapes > 0) {
+    workbook.skipped.push(`${name}: ${hiddenShapes} hidden shape(s)`);
   }
   if (chartsheet && number === 0 && !unreadable) {
     workbook.skipped.push(`${name}: chartsheet with no chart`);
@@ -1068,8 +1159,8 @@ function addCharts(
 /** Leaves chart paragraphs out, largest first (the earlier one on a tie),
  * until the workbook's text fits `MAX_PASSAGE_BYTES`, as ADR 0059 §2.6 does
  * for a deck. Each is named; locators and sections are renumbered. The cell
- * paragraphs alone always fit: they were refused while being built
- * otherwise. */
+ * and shape paragraphs alone always fit: they were refused while being
+ * built otherwise. */
 function leaveOutChartsOverThePassageCap(workbook: Workbook): void {
   const sizes = workbook.paragraphs.map((paragraph) => byteLen(paragraph));
   let count = sizes.length;
@@ -1149,7 +1240,7 @@ function addSheet(workbook: Workbook, name: string, sheet: Sheet): boolean {
         visible.push(column);
       }
     }
-    let used = workbook.textBytes + (workbook.cellParagraphs > 0 ? 2 : 0);
+    let used = workbook.textBytes + (workbook.countedParagraphs > 0 ? 2 : 0);
     const lines: string[] = [];
     for (const row of rows) {
       const values = visible.map((column) => sheet.cells.get(row)!.get(column) ?? "");
@@ -1167,7 +1258,7 @@ function addSheet(workbook: Workbook, name: string, sheet: Sheet): boolean {
       lines.push(tableRow(values));
     }
     workbook.textBytes = used;
-    workbook.cellParagraphs += 1;
+    workbook.countedParagraphs += 1;
     addParagraph(
       workbook,
       name,
@@ -1243,7 +1334,7 @@ function readWorkbook(
     sections: [],
     skipped: [],
     textBytes: 0,
-    cellParagraphs: 0,
+    countedParagraphs: 0,
     charts: [],
     paragraphSheets: [],
     sheet: 0,
@@ -1265,7 +1356,7 @@ function readWorkbook(
       if (!extractCharts || !pkg.has(target)) {
         workbook.skipped.push(`${name}: chartsheet`);
       } else {
-        addCharts(workbook, pkg, name, target, true, true, maxChartRows);
+        addDrawings(workbook, pkg, name, target, true, true, true, maxChartRows);
       }
       continue;
     }
@@ -1286,9 +1377,8 @@ function readWorkbook(
         `${name}: ${sheet.uncachedFormulas} formula cell(s) with no cached value`,
       );
     }
-    if (extractCharts) {
-      addCharts(workbook, pkg, name, target, false, !hasBlocks, maxChartRows);
-    } else if (drawingHasChart(pkg, target)) {
+    addDrawings(workbook, pkg, name, target, false, !hasBlocks, extractCharts, maxChartRows);
+    if (!extractCharts && drawingHasChart(pkg, target)) {
       workbook.skipped.push(`${name}: chart(s)`);
     }
   }

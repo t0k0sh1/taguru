@@ -9,6 +9,8 @@
 import { Unzip, UnzipInflate, zipSync } from "fflate";
 import { describe, expect, it } from "vitest";
 
+import { splitParagraphs } from "../../src/extract.js";
+
 import {
   DecompressedSizeExceededError,
   sanitizeParagraphText,
@@ -27,6 +29,27 @@ describe("tableRow", () => {
   it("survives the paragraph edge trim", () => {
     const text = [tableRow(["", "s"]), tableRow(["c", ""])].join("\n");
     expect(sanitizeParagraphText(text)).toBe(text);
+  });
+});
+
+describe("sanitizeParagraphText", () => {
+  // Blank means Unicode's White_Space, as `splitParagraphs` means it:
+  // U+0085 alone is blank; an information separator (U+001C) is not.
+  it.each([
+    ["A\n\u0085\nB", "A\nB"],
+    ["\u0085", ""],
+    ["a\n \n\nb", "a\nb"],
+    [" a ", "a"],
+    ["\u3000a\u3000", "a"],
+    ["a\n\u001c\nb", "a\n\u001c\nb"],
+    ["\u001ca\u001c", "\u001ca\u001c"],
+    ["\ufeffa", "\ufeffa"],
+    ["a\r\n\r\nb", "a\r\nb"],
+    ["a\n  b", "a\n  b"],
+  ])("drops the lines the paragraph splitter reads as blank (%j)", (text, expected) => {
+    expect(sanitizeParagraphText(text)).toBe(expected);
+    // What it returns is always one paragraph to the splitter, or none.
+    expect(splitParagraphs(sanitizeParagraphText(text))).toEqual(expected === "" ? [] : [expected]);
   });
 });
 

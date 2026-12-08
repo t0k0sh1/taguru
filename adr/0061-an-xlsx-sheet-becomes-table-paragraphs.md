@@ -6,7 +6,8 @@
 - **Related**: ADR 0007 (ingest connectors; §7's one locator per
   paragraph), ADR 0059 (the chart paragraph and the `| a | b |` row),
   ADR 0060 (a table paragraph's header repeated when it is cut)
-- **Supersedes**: — / **Superseded by**: —
+- **Supersedes**: — / **Superseded by**: ADR 0064 (§2.9.1's `mc:Choice`
+  rule only — only the first choice is entered)
 
 Once Accepted, this document's Decision is immutable: a changed decision gets a
 new `adr/000N-*.md` that names this one in *Supersedes*, never an edit here.

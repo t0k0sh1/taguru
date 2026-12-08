@@ -33,6 +33,20 @@ Entries that change an on-disk format or a response shape say so.
   local-file driver and of the object-storage sync include it, and that
   sync's content-type fallback knows the workbook types. `.xls` and `.csv`
   are not read.
+- **Text in Excel shapes is read** (#1118, ADR 0064). `XlsxConnector`
+  (Python and TypeScript) now reads the text of a worksheet's shapes (text
+  boxes, flowchart boxes and the like, inside groups too), which it used to
+  drop without naming. Each shape's text becomes one paragraph, a line per
+  paragraph inside the shape, after the sheet's cell blocks, in the drawing's order together
+  with its charts, with a `sheet` locator naming the cells the shape is
+  drawn over. Shape text counts toward the passage cap as cell text does.
+  This reads with `extract_charts=False` too, and a drawing that cannot be
+  read is now named in that case as well. A hidden shape is not read and
+  is counted in `partial_extraction`, as hidden rows and columns are. Of
+  alternative content (`mc:AlternateContent`), only the first choice is
+  read, or the fallback when there is none; this applies to charts too,
+  which used to be read once per choice. Text in legacy VML drawings
+  (comments, form controls) is still not read.
 - **Passage-search hits say where the paragraph sits** (#1114, ADR 0060
   §2.8). A `sources/search` hit (single-context and cross-context, and a
   passage item in an evidence package) now carries the paragraph's
@@ -164,14 +178,25 @@ Entries that change an on-disk format or a response shape say so.
   ingesting the file again replaces the source as any edit does. A `.txt`
   file is read as before.
 - **Parser versions.** With the changes in this release, the connectors
-  record these parser versions: PPTX `1.8.0` in TypeScript and `1.3.0`
-  in Python, DOCX `1.7.0` in TypeScript and `1.2.0` in Python, HTML
-  `1.1.0` in both, text `1.1.0` in both, PDF `1.1.0` in both. A connector
+  record these parser versions: PPTX `1.10.0` in TypeScript and `1.4.0`
+  in Python, DOCX `1.9.0` in TypeScript and `1.3.0` in Python, XLSX
+  `1.2.0` in TypeScript and `1.1.0` in Python, HTML
+  `1.2.0` in both, text `1.1.0` in both, PDF `1.1.0` in both. A connector
   checkpoint written by an earlier release re-reads every PPTX, DOCX,
   HTML, PDF and Markdown or text file.
 
 ### Fixed
 
+- **A connector paragraph no longer splits on a line of U+0085** (PR #1163).
+  The HTML, DOCX, PPTX and XLSX connectors drop blank lines inside a
+  paragraph and trim its edges, so that the paragraph splitter downstream
+  sees one paragraph. They judged "blank" by the language's own `\s`,
+  which differs from the splitter's Unicode White_Space: in TypeScript, a
+  line of U+0085 stayed in and then split the paragraph in two, moving
+  every later locator and section by one; in Python, a line of only an
+  information separator (U+001C–U+001F) was dropped although the splitter
+  keeps it. Both languages now use the splitter's rule, and write the same
+  text. The four connectors' parser versions move up.
 - **TypeScript DOCX, PPTX and XLSX read character references** (#1152).
   `DocxConnector`, `PptxConnector` and `XlsxConnector` in TypeScript left
   `&#26376;` and `&#x6708;` as written, where the Python twins read `月`.

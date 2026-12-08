@@ -8,35 +8,47 @@ protocol (`protocol.py`) — purely internal plumbing.
 from __future__ import annotations
 
 import io
-import re
 import zipfile
 import zlib
 from collections.abc import Sequence
 from typing import Final
 
-# Collapses an interior blank-line run to a single `\n` — mirrors exactly
-# what a connector's paragraph splitting must never let slip through: a
-# stray blank line INSIDE what the connector considers one paragraph (e.g.
-# two consecutive `<br><br>`, or a `<w:br/>` pair) would otherwise silently
-# register as an extra paragraph boundary once
-# `taguru_langchain._extract.split_paragraphs` re-derives paragraphs from
-# the final `"\n\n".join(...)` text, offsetting every locator/section
-# paragraph index after it.
-_BLANK_RUN_RE: Final = re.compile(r"\n\s*\n+")
+from .._extract import _is_unicode_whitespace
 
 
 def byte_len(text: str) -> int:
     return len(text.encode("utf-8"))
 
 
+def _strip_white_space(text: str) -> str:
+    start, end = 0, len(text)
+    while start < end and _is_unicode_whitespace(text[start]):
+        start += 1
+    while end > start and _is_unicode_whitespace(text[end - 1]):
+        end -= 1
+    return text[start:end]
+
+
 def sanitize_paragraph_text(text: str) -> str:
-    return _BLANK_RUN_RE.sub("\n", text).strip()
+    """One paragraph's text with its blank lines dropped and Unicode white
+    space trimmed from its edges. A stray blank line INSIDE what a connector
+    considers one paragraph (two consecutive `<br><br>`, a `<w:br/>` pair, a
+    shape's empty `a:p`) would otherwise register as an extra paragraph
+    boundary once :func:`taguru_langchain._extract.split_paragraphs`
+    re-derives paragraphs from the final ``"\\n\\n".join(...)`` text,
+    offsetting every locator and section index after it; and a paragraph of
+    white space alone would vanish there the same way. Blank means what
+    that splitter means (Unicode's White_Space, not ``str.isspace``), so the
+    TypeScript twin, whose ``\\s`` differs from Python's, writes the same
+    text (#1163)."""
+    lines = [line for line in text.split("\n") if not all(map(_is_unicode_whitespace, line))]
+    return _strip_white_space("\n".join(lines))
 
 
 def table_row(cells: Sequence[str]) -> str:
     """One table row as text: each cell between ``|`` pipes, the row opened
     and closed by a pipe too (``| | 売上 | 利益 |``). Closing both ends means
-    the paragraph-edge ``strip()`` in :func:`sanitize_paragraph_text` can
+    the paragraph-edge trim in :func:`sanitize_paragraph_text` can
     never eat an empty first or last cell's separator. A cell's own ``|``
     or line break is written as is, so such a cell still reads as more
     cells or rows (left to the Markdown table work, #1114). Shared by every
