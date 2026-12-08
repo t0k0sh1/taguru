@@ -253,7 +253,18 @@ values. Number formats are not applied, so a date category reads as its
 serial number and a `0%` value as `0.25`. `extract_charts=False` turns this
 off; `max_chart_rows` (default 1000) caps one chart's rows. A chart that
 cannot be read, holds no data, is cut, or is left out to keep the deck under
-the passage cap is named in `partial_extraction`. A SmartArt diagram and an
+the passage cap is named in `partial_extraction`. A flow diagram drawn with
+shapes and arrows becomes one paragraph per slide, after the slide's body
+and before its notes (ADR 0064): a `| Step | Next step |` table with one row
+per connector glued to a shape at both ends and carrying an arrowhead, each
+end named by the glued shape's text, or, for a textless frame or icon, by
+the one shape with text in the group around it. Steps are matched by
+name, so two shapes with the same text are one step, and no position is
+read, so a line only drawn near a shape is not a row. The lines that are not rows are counted in
+`partial_extraction` (`12 of 30 line(s) on slide 3 not read as flow
+steps`), except on a slide where no connector is glued at all. Like a
+chart, the paragraph is left out first over the passage cap;
+`extract_flows=False` turns it off. A SmartArt diagram and an
 embedded/linked OLE object are each unreachable through this connector's
 own shape walk — named in a single `partial_extraction` diagnostic rather
 than silently short-changed. Only `.pptx` is read; `.ppt` (legacy binary)
@@ -277,12 +288,18 @@ paragraph of `| a | b |` rows carrying a `{"kind": "sheet", "value":
 named after it. Values are copied as the file stores them, except that a
 date- or time-formatted number is written in ISO form (`2025-01-01`,
 `09:30:00`, `2025-01-01 09:30:00`); no other number format is applied.
-Each chart, on a worksheet or a chartsheet, becomes one paragraph in the
-PPTX chart format above, its `sheet` locator naming the cells it is drawn
-over (`売上!C1:I16`), or the sheet alone (`売上`) for a chart on a
-chartsheet or one with no cell anchor; `extract_charts` and `max_chart_rows` work as they do
-for a deck. Hidden sheets, hidden rows and columns that hold values, formulas with no cached
-result, and charts that cannot be read are named in `partial_extraction`.
+After the blocks, each shape's text (text boxes, flowchart boxes, inside
+groups too) becomes one paragraph, and each chart, on a worksheet or a
+chartsheet, one paragraph in the PPTX chart format above, in the drawing's
+order; their `sheet` locator names the cells they are drawn over
+(`売上!C1:I16`), or the sheet alone (`売上`) for a chart on a chartsheet or
+one with no cell anchor. Each drawing's connectors become one flow
+paragraph in the PPTX flow format above, after its shapes and charts, on
+the sheet alone (`業務`). `extract_charts`, `max_chart_rows` and
+`extract_flows` work as they do for a deck. Hidden sheets, hidden rows and
+columns that hold values, hidden shapes, formulas with no cached result,
+lines not read as flow steps, and charts that cannot be read are named in
+`partial_extraction`.
 `.xls` and `.csv` are `unsupported_format`:
 
 ```python

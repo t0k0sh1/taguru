@@ -259,7 +259,14 @@ never pays for a PDF parser:
   applied. `extractCharts: false` turns this off; `maxChartRows`
   (default 1000) caps one chart's rows. A chart that cannot be read,
   holds no data, is cut, or is left out to keep the deck under the
-  passage cap is named in `partial_extraction`.
+  passage cap is named in `partial_extraction`. A flow diagram becomes
+  one paragraph per slide, after its body (ADR 0064): a
+  `| Step | Next step |` table with a row per connector glued to a shape
+  at both ends and carrying an arrowhead, each end named by the glued
+  shape's text, or, for a textless frame or icon, by the one shape with
+  text in the group around it. No position is read; the lines that are
+  not rows are counted in `partial_extraction`, except on a slide where
+  no connector is glued at all. `extractFlows: false` turns this off.
 - `XlsxConnector` (issue #1115, ADR 0061; same two packages as
   `DocxConnector`) — `.xlsx`/`.xlsm` read straight from their XML, the
   same text as the Python twin. Each visible worksheet is cut into blocks
@@ -267,12 +274,15 @@ never pays for a PDF parser:
   carrying a `{"kind": "sheet", "value": "売上!A1:F30"}` locator, and a
   sheet's first paragraph starts a `section` named after it. Values are
   copied as stored, except that a date- or time-formatted number is
-  written in ISO form. Each chart (worksheet or chartsheet) becomes one
-  paragraph in the PPTX chart format, its locator naming the cells it is
+  written in ISO form. After the blocks, each shape's text and each chart
+  (worksheet or chartsheet, in the PPTX chart format) becomes one
+  paragraph, in the drawing's order, its locator naming the cells it is
   drawn over, or the sheet alone for a chart on a chartsheet or one with
-  no cell anchor; `extractCharts` and `maxChartRows` work as for a deck.
-  Hidden sheets, hidden rows and columns that hold values, uncached
-  formulas and unreadable
+  no cell anchor. Each drawing's connectors become one flow paragraph in
+  the PPTX flow format, on the sheet alone. `extractCharts`,
+  `maxChartRows` and `extractFlows` work as for a deck. Hidden sheets,
+  hidden rows and columns that hold values, hidden shapes, uncached
+  formulas, lines not read as flow steps and unreadable
   charts are named in `partial_extraction`; `.xls`/`.csv` are
   `unsupported_format`.
 
