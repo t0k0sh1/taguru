@@ -85,7 +85,9 @@ from .document import (
 from .sources import canonicalize_url, check_source_id, file_source_id
 
 PARSER_NAME: Final = "taguru-html-connector"
-PARSER_VERSION: Final = "1.1.0"
+# 1.2.0: blank lines and a paragraph's edges are judged by Unicode's
+# White_Space, as the paragraph splitter judges them (PR #1163).
+PARSER_VERSION: Final = "1.2.0"
 
 _SUPPORTED_SUFFIXES: Final = frozenset({".html", ".htm", ".xhtml"})
 _SUPPORTED_URL_SCHEMES: Final = frozenset({"http", "https"})

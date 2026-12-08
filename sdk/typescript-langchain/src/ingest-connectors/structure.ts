@@ -8,27 +8,33 @@
  * `taguru_langchain.ingest_connectors._structure` module (issue #415).
  */
 
-// Collapses an interior blank-line run to a single `\n` — mirrors exactly
-// what a connector's paragraph splitting must never let slip through: a
-// stray blank line INSIDE what the connector considers one paragraph (e.g.
-// two consecutive `<br><br>`, or a `<w:br/>` pair) would otherwise
-// silently register as an extra paragraph boundary once `splitParagraphs`
-// (extract.ts) re-derives paragraphs from the final `"\n\n".join(...)`
-// text, offsetting every locator/section paragraph index after it.
-const BLANK_RUN_RE = /\n\s*\n+/g;
+import { isBlankLine } from "../extract.js";
 
 export function byteLen(text: string): number {
   return new TextEncoder().encode(text).length;
 }
 
+const EDGE_WHITE_SPACE_RE = /^\p{White_Space}+|\p{White_Space}+$/gu;
+
+/** One paragraph's text with its blank lines dropped and Unicode white space
+ * trimmed from its edges. A stray blank line INSIDE what a connector
+ * considers one paragraph (two consecutive `<br><br>`, a `<w:br/>` pair, a
+ * shape's empty `a:p`) would otherwise register as an extra paragraph
+ * boundary once `splitParagraphs` (extract.ts) re-derives paragraphs from
+ * the final `"\n\n".join(...)` text, offsetting every locator and section
+ * index after it; and a paragraph of white space alone would vanish there
+ * the same way. Blank means what that splitter means (Unicode's
+ * White_Space: `\s` and `trim` leave out U+0085), so the Python twin
+ * writes the same text (#1163). */
 export function sanitizeParagraphText(text: string): string {
-  return text.replace(BLANK_RUN_RE, "\n").trim();
+  const lines = text.split("\n").filter((line) => !isBlankLine(line));
+  return lines.join("\n").replace(EDGE_WHITE_SPACE_RE, "");
 }
 
 /**
  * One table row as text: each cell between `|` pipes, the row opened and
  * closed by a pipe too (`| | 売上 | 利益 |`). Closing both ends means the
- * paragraph-edge `trim()` in `sanitizeParagraphText` can never eat an empty
+ * paragraph-edge trim in `sanitizeParagraphText` can never eat an empty
  * first or last cell's separator. A cell's own `|` or line break is
  * written as is, so such a cell still reads as more cells or rows (left
  * to the Markdown table work, #1114). Shared by every table- and chart-shaped paragraph (DOCX, PPTX, HTML

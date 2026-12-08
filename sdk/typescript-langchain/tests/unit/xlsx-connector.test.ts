@@ -328,7 +328,7 @@ describe("XlsxConnector", () => {
   it("reads shapes with charts off", async () => {
     const document = await readParts(partsOf(SHAPES), { extractCharts: false });
     expect(document.text).toBe(
-      "| a |\n\n届書\nの受領\n受付 | 1\nA B & 月\n\n内容 確認\n\n審査\n\n選択\n\n見える",
+      "| a |\n\n届書\nの受領\n受付 | 1\nA B & 月\n\n内容 確認\n\n審査\n\n選択\n\n見える\n\n代替のみ",
     );
     expect(document.diagnostics.map((d) => [d.code, d.message])).toEqual([
       ["partial_extraction", "not read: S: 2 hidden shape(s); S: chart(s); C: chartsheet"],

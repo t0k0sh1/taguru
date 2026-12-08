@@ -1145,7 +1145,7 @@ test("the parser version moved when character references began to be decoded", (
   // decodes numeric character references and refuses the references XML
   // forbids (issue #1152). A checkpoint recorded under any of them must not
   // skip re-reading the deck.
-  expect(new PptxConnector().parserVersion).toBe("1.9.0");
+  expect(new PptxConnector().parserVersion).toBe("1.10.0");
 });
 
 test("numeric-looking slide and table text is kept verbatim", async () => {

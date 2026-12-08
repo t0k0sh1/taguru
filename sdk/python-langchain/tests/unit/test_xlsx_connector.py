@@ -307,7 +307,8 @@ _ONLY_SHAPES = "a_sheet_of_only_shapes_starts_its_section_at_its_first_shape"
 def test_shapes_are_read_with_charts_off(tmp_path: Path) -> None:
     document = _read(tmp_path, _parts(_SHAPES), extract_charts=False)
     assert document.text == (
-        "| a |\n\n届書\nの受領\n受付 | 1\nA B & 月\n\n内容 確認\n\n審査\n\n選択\n\n見える"
+        "| a |\n\n届書\nの受領\n受付 | 1\nA B & 月\n\n内容 確認\n\n審査"
+        "\n\n選択\n\n見える\n\n代替のみ"
     )
     assert [[d.code, d.message] for d in document.diagnostics] == [
         ["partial_extraction", "not read: S: 2 hidden shape(s); S: chart(s); C: chartsheet"]

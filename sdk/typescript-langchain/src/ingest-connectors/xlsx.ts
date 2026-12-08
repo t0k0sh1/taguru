@@ -86,13 +86,17 @@ const CHART_EX = "/chartEx";
 // A drawing's chart references (ADR 0061 §2.9), matched by namespace as
 // `canonicalNames` writes them: the chart namespace (Transitional, or
 // Strict, which has no canonical prefix) is read, the newer chartEx one is
-// named. `mc:Fallback` repeats an `mc:Choice` and is not entered.
+// named. Of an `mc:AlternateContent`, only the first `mc:Choice` is entered,
+// or its `mc:Fallback` when it has none (ADR 0064 §2.1).
 const C_CHARTS: ReadonlySet<string> = new Set([
   "c:chart",
   "{http://purl.oclc.org/ooxml/drawingml/chart}chart",
 ]);
 const CX_CHART = "{http://schemas.microsoft.com/office/drawing/2014/chartex}chart";
-const MC_FALLBACK = "{http://schemas.openxmlformats.org/markup-compatibility/2006}Fallback";
+const MC = "{http://schemas.openxmlformats.org/markup-compatibility/2006}";
+const MC_ALTERNATE = `${MC}AlternateContent`;
+const MC_CHOICE = `${MC}Choice`;
+const MC_FALLBACK = `${MC}Fallback`;
 const ANCHORS: ReadonlySet<string> = new Set(["twoCellAnchor", "oneCellAnchor", "absoluteAnchor"]);
 // A drawing's shapes (ADR 0064 §2.1), in the Transitional or the Strict
 // spreadsheet-drawing namespace, as `canonicalNames` writes them.
@@ -971,9 +975,10 @@ function isHidden(shape: XmlNode): boolean {
 /** Every chart reference (`c:chart`, or a newer `cx:chart`) and every shape
  * (`xdr:sp`) in a drawing, in document order, each with the anchor it sits
  * in and whether it is a hidden shape or inside a hidden group (ADR 0061
- * §2.9, ADR 0064 §2.1). Group shapes and `mc:Choice` are entered,
- * `mc:Fallback` is not (it repeats a choice). Walked with a stack, so
- * nesting depth costs no recursion. */
+ * §2.9, ADR 0064 §2.1). Group shapes are entered; of an
+ * `mc:AlternateContent`, only its first `mc:Choice` is, or its `mc:Fallback`
+ * when it has no choice, as Office picks one alternative. Walked with a
+ * stack, so nesting depth costs no recursion. */
 function drawingItems(drawing: XmlNode): [XmlNode, XmlNode | null, boolean][] {
   const found: [XmlNode, XmlNode | null, boolean][] = [];
   const stack: [XmlNode, XmlNode | null, boolean][] = childrenOf(drawing)
@@ -993,7 +998,15 @@ function drawingItems(drawing: XmlNode): [XmlNode, XmlNode | null, boolean][] {
       found.push([element, enclosing, hiddenAbove]);
       continue;
     }
-    if (tag === MC_FALLBACK) {
+    if (tag === MC_ALTERNATE) {
+      const alternatives = childrenOf(element);
+      const chosen =
+        alternatives.find((child) => tagOf(child) === MC_CHOICE) ??
+        alternatives.find((child) => tagOf(child) === MC_FALLBACK);
+      const children = chosen !== undefined ? childrenOf(chosen) : [];
+      for (let index = children.length - 1; index >= 0; index -= 1) {
+        stack.push([children[index]!, enclosing, hiddenAbove]);
+      }
       continue;
     }
     const name = localName(tag);

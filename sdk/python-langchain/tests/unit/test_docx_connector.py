@@ -354,7 +354,7 @@ def test_parser_version_moved_when_unread_content_began_to_be_found_by_namespace
     """1.1.0 changed the table row format; 1.2.0 names unread content under
     another prefix (issue #1122). A checkpoint recorded under either must
     not skip re-reading the file."""
-    assert DocxConnector().parser_version == "1.2.0"
+    assert DocxConnector().parser_version == "1.3.0"
 
 
 def _relocation_deck() -> bytes:

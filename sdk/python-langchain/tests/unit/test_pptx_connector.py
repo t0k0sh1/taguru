@@ -526,7 +526,7 @@ def test_parser_version_moved_when_walked_charts_began_to_count_by_reference() -
     another prefix (issue #1122); 1.3.0 counts a walked chart frame by the
     chart references it holds (issue #1124). A checkpoint recorded under
     any of them must not skip re-reading the deck."""
-    assert PptxConnector().parser_version == "1.3.0"
+    assert PptxConnector().parser_version == "1.4.0"
 
 
 def _namespace_deck() -> bytes:

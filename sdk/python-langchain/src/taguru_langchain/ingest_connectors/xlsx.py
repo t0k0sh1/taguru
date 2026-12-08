@@ -99,14 +99,18 @@ _CHART_EX: Final = "/chartEx"
 
 # A drawing's chart references (ADR 0061 §2.9), matched by namespace: the
 # chart namespace (Transitional or Strict) is read, the newer chartEx one is
-# named. `mc:Fallback` repeats an `mc:Choice` and is not entered.
+# named. Of an `mc:AlternateContent`, only the first `mc:Choice` is entered,
+# or its `mc:Fallback` when it has none (ADR 0064 §2.1).
 _CHART_NAMESPACES: Final = (
     "http://schemas.openxmlformats.org/drawingml/2006/chart",
     "http://purl.oclc.org/ooxml/drawingml/chart",
 )
 _C_CHARTS: Final = frozenset(f"{{{namespace}}}chart" for namespace in _CHART_NAMESPACES)
 _CX_CHART: Final = "{http://schemas.microsoft.com/office/drawing/2014/chartex}chart"
-_MC_FALLBACK: Final = "{http://schemas.openxmlformats.org/markup-compatibility/2006}Fallback"
+_MC: Final = "{http://schemas.openxmlformats.org/markup-compatibility/2006}"
+_MC_ALTERNATE: Final = f"{_MC}AlternateContent"
+_MC_CHOICE: Final = f"{_MC}Choice"
+_MC_FALLBACK: Final = f"{_MC}Fallback"
 _ANCHORS: Final = frozenset({"twoCellAnchor", "oneCellAnchor", "absoluteAnchor"})
 # A drawing's shapes (ADR 0064 §2.1), in the Transitional or the Strict
 # spreadsheet-drawing namespace.
@@ -695,9 +699,10 @@ def _drawing_items(
     """Every chart reference (`c:chart`, or a newer `cx:chart`) and every
     shape (`xdr:sp`) in a drawing, in document order, each with the anchor
     it sits in and whether it is a hidden shape or inside a hidden group
-    (ADR 0061 §2.9, ADR 0064 §2.1). Group shapes and `mc:Choice` are
-    entered, `mc:Fallback` is not (it repeats a choice). Walked with a
-    stack, so nesting depth costs no recursion."""
+    (ADR 0061 §2.9, ADR 0064 §2.1). Group shapes are entered; of an
+    `mc:AlternateContent`, only its first `mc:Choice` is, or its
+    `mc:Fallback` when it has no choice, as Office picks one alternative.
+    Walked with a stack, so nesting depth costs no recursion."""
     found: list[tuple[ET.Element, ET.Element | None, bool]] = []
     stack: list[tuple[ET.Element, ET.Element | None, bool]] = [
         (child, None, False) for child in reversed(list(drawing))
@@ -710,7 +715,11 @@ def _drawing_items(
         if element.tag in _C_CHARTS or element.tag == _CX_CHART:
             found.append((element, anchor, hidden))
             continue
-        if element.tag == _MC_FALLBACK:
+        if element.tag == _MC_ALTERNATE:
+            choices = [child for child in element if child.tag == _MC_CHOICE]
+            fallbacks = [child for child in element if child.tag == _MC_FALLBACK]
+            chosen = (choices or fallbacks)[:1]
+            stack.extend((child, anchor, hidden) for one in chosen for child in reversed(list(one)))
             continue
         if _local(element.tag) in _ANCHORS:
             anchor = element

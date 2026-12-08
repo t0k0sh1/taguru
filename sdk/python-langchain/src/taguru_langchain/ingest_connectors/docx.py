@@ -117,7 +117,9 @@ PARSER_NAME: Final = "taguru-docx-connector"
 # 1.1.0: table rows are closed by a pipe at both ends (ADR 0059).
 # 1.2.0: unread content (footnotes, endnotes, comments, text boxes) is
 # found by namespace, whatever prefix the part binds it to (issue #1122).
-PARSER_VERSION: Final = "1.2.0"
+# 1.3.0: blank lines and a paragraph's edges are judged by Unicode's
+# White_Space, as the paragraph splitter judges them (PR #1163).
+PARSER_VERSION: Final = "1.3.0"
 
 _SUPPORTED_SUFFIXES: Final = frozenset({".docx"})
 _CONTENT_TYPE: Final = "application/vnd.openxmlformats-officedocument.wordprocessingml.document"

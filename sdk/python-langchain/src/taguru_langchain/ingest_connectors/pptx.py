@@ -127,7 +127,9 @@ PARSER_NAME: Final = "taguru-pptx-connector"
 # 1.3.0: a chart frame the walk reached counts by the chart reference it
 # reads, not as one chart, so a frame with none no longer hides an unread
 # chart (issue #1124).
-PARSER_VERSION: Final = "1.3.0"
+# 1.4.0: blank lines and a paragraph's edges are judged by Unicode's
+# White_Space, as the paragraph splitter judges them (PR #1163).
+PARSER_VERSION: Final = "1.4.0"
 
 _SUPPORTED_SUFFIXES: Final = frozenset({".pptx"})
 _CHART_RELATIONSHIP_SUFFIX: Final = "/chart"

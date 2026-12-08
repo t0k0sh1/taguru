@@ -907,7 +907,7 @@ test("the parser version moved when character references began to be decoded", (
   // (issue #1141); 1.8.0 decodes numeric character references and refuses
   // the references XML forbids (issue #1152). A checkpoint recorded under
   // any of them must not skip re-reading the file.
-  expect(new DocxConnector().parserVersion).toBe("1.8.0");
+  expect(new DocxConnector().parserVersion).toBe("1.9.0");
 });
 
 describe("parts off the usual paths (issue #1125)", () => {

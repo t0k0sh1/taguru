@@ -7,7 +7,8 @@
   paragraph), ADR 0059 (the chart paragraph, the `| a | b |` row, charts
   left out over the passage cap), ADR 0061 (the XLSX connector), ADR 0063
   (a table cell is one fact: the row's name, the column's header, the cell)
-- **Supersedes**: — / **Superseded by**: —
+- **Supersedes**: ADR 0061 §2.9.1's `mc:Choice` rule (every choice
+  entered) / **Superseded by**: —
 
 Once Accepted, this document's Decision is immutable: a changed decision gets a
 new `adr/000N-*.md` that names this one in *Supersedes*, never an edit here.
@@ -74,9 +75,13 @@ other line is counted in `partial_extraction`. No coordinates are used.**
    not read, and the count of such shapes that hold text is named in
    `partial_extraction` (`業務: 2 hidden shape(s)`), as hidden rows and
    columns are (ADR 0061 §2.3). Drawings are walked in relationship
-   order, and each drawing in document order with group shapes and
-   `mc:Choice` entered and `mc:Fallback` skipped; shapes and charts come
-   in that order, after the sheet's cell blocks. Each paragraph carries
+   order, and each drawing in document order with group shapes entered;
+   shapes and charts come in that order, after the sheet's cell blocks. Of
+   an `mc:AlternateContent`, only the first `mc:Choice` is entered, or its
+   `mc:Fallback` when it has no choice: Office shows one alternative, and
+   entering every choice would read the same shape or chart twice. This
+   applies to charts too, replacing ADR 0061 §2.9.1's rule that every
+   `mc:Choice` is entered. Each paragraph carries
    the `sheet` locator of the anchor it sits in, as a chart's does
    (ADR 0061 §2.9). Shapes are read whether charts are or not, so a
    drawing that does not parse is named either way. Shape text counts
@@ -90,12 +95,14 @@ other line is counted in `partial_extraction`. No coordinates are used.**
 3. **Direction.** An arrow at the end (`tailEnd`) reads start → end; at
    the start (`headEnd`), end → start; at both, one row each way.
 4. **Naming an end.** The glued id must name exactly one shape in the
-   same drawing part or slide, `mc:Fallback` aside; a missing or repeated
-   id names nothing. The shape's own text, its `a:p` joined by one space,
+   same drawing part or slide, among the alternatives item 1 reads; a
+   missing or repeated id names nothing, and so does a hidden shape or a
+   shape inside a hidden group, whose text item 1 does not read. The shape's own text, its `a:p` joined by one space,
    is its name. A shape with no text takes the text of the nearest group
    around it that holds exactly one shape with text; a group holding two
    or more names nothing, and a group with none passes the question to
-   the group around it. A connector with an end that names nothing is not
+   the group around it; a hidden shape's text does not count there
+   either. A connector with an end that names nothing is not
    a row. Junction circles and other textless symbols are not followed
    through.
 5. **The paragraph.** One per drawing part (XLSX) or slide (PPTX) that
@@ -146,7 +153,8 @@ other line is counted in `partial_extraction`. No coordinates are used.**
 
 ## 4. Rollout
 
-1. XLSX shape text (item 1), both languages; XLSX parser version 1.1.0.
+1. XLSX shape text (item 1), both languages; XLSX parser version 1.1.0
+   in Python and 1.2.0 in TypeScript.
 2. The shared flow reader and its use in the XLSX and PPTX connectors,
    both languages, with the shared fixture.
 3. Docs (the connectors page, both SDK READMEs) and CHANGELOG; this ADR

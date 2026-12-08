@@ -88,7 +88,9 @@ import { byteLen, fitBreadcrumb, sanitizeParagraphText, tableRow } from "./struc
 import { MAX_PASSAGE_BYTES } from "../extract.js";
 
 export const PARSER_NAME = "taguru-html-connector";
-export const PARSER_VERSION = "1.1.0";
+// 1.2.0: blank lines and a paragraph's edges are judged by Unicode's
+// White_Space, as the paragraph splitter judges them (PR #1163).
+export const PARSER_VERSION = "1.2.0";
 
 const SUPPORTED_SUFFIXES: ReadonlySet<string> = new Set([".html", ".htm", ".xhtml"]);
 const SUPPORTED_URL_SCHEMES: ReadonlySet<string> = new Set(["http", "https"]);
