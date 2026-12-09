@@ -1147,7 +1147,7 @@ test("the parser version moved when character references began to be decoded", (
   // decodes numeric character references and refuses the references XML
   // forbids (issue #1152). A checkpoint recorded under any of them must not
   // skip re-reading the deck.
-  expect(new PptxConnector().parserVersion).toBe("1.11.0");
+  expect(new PptxConnector().parserVersion).toBe("1.12.0");
 });
 
 test("numeric-looking slide and table text is kept verbatim", async () => {
@@ -1469,4 +1469,36 @@ test("with flows off, no flow is read and no line counted", async () => {
   expect(document.fingerprintInputs.parseOptionsDigest).not.toBe(
     await new PptxConnector().parseOptionsDigest(),
   );
+});
+
+// sld, cSld, spTree, the groups, then sp/txBody/a:p/a:r/a:t: groups + 8 deep.
+function nestedGroups(groups: number): string {
+  let opened = "";
+  for (let level = 0; level < groups; level += 1) {
+    opened +=
+      `<p:grpSp><p:nvGrpSpPr><p:cNvPr id="${1000 + level}" name="g"/><p:cNvGrpSpPr/><p:nvPr/>` +
+      "</p:nvGrpSpPr><p:grpSpPr/>";
+  }
+  const shape =
+    '<p:sp><p:nvSpPr><p:cNvPr id="999" name="s"/><p:cNvSpPr/><p:nvPr/></p:nvSpPr><p:spPr/>' +
+    "<p:txBody><a:bodyPr/><a:p><a:r><a:t>deep text</a:t></a:r></a:p></p:txBody></p:sp>";
+  return opened + shape + "</p:grpSp>".repeat(groups);
+}
+
+test.each([
+  [248, true],
+  [249, false],
+])("a slide reads 256 elements deep and is corrupt at 257 (%i groups, #1164)", async (groups, reads) => {
+  const raw = pptxBytes({ bodies: ["Body."] });
+  const slide = new TextDecoder().decode(unzipSync(raw)["ppt/slides/slide1.xml"]);
+  const deep = slide.replace("</p:spTree>", `${nestedGroups(groups)}</p:spTree>`);
+  const path = await write("deck.pptx", replacePart(raw, "ppt/slides/slide1.xml", deep));
+  const document = await new PptxConnector().read(path);
+
+  if (reads) {
+    expect(document.text.endsWith("deep text")).toBe(true);
+    expect(document.diagnostics).toEqual([]);
+  } else {
+    expect(document.diagnostics.map((diagnostic) => diagnostic.code)).toEqual(["corrupt"]);
+  }
 });

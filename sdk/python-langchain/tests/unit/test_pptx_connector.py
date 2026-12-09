@@ -1496,3 +1496,34 @@ def test_flows_off_read_no_flow_and_count_no_lines(tmp_path: Path) -> None:
     assert document.text == "申請\n\n承認"
     assert document.diagnostics == ()
     assert document.fingerprint_inputs.parse_options_digest != PptxConnector().parse_options_digest
+
+
+def _nested_groups(groups: int) -> bytes:
+    opened = "".join(
+        f'<p:grpSp><p:nvGrpSpPr><p:cNvPr id="{1000 + level}" name="g"/><p:cNvGrpSpPr/><p:nvPr/>'
+        "</p:nvGrpSpPr><p:grpSpPr/>"
+        for level in range(groups)
+    )
+    shape = (
+        '<p:sp><p:nvSpPr><p:cNvPr id="999" name="s"/><p:cNvSpPr/><p:nvPr/></p:nvSpPr><p:spPr/>'
+        "<p:txBody><a:bodyPr/><a:p><a:r><a:t>deep text</a:t></a:r></a:p></p:txBody></p:sp>"
+    )
+    return (opened + shape + "</p:grpSp>" * groups).encode()
+
+
+@pytest.mark.parametrize(("groups", "reads"), [(248, True), (249, False)])
+def test_a_slide_reads_256_elements_deep_and_is_corrupt_at_257(
+    tmp_path: Path, groups: int, reads: bool
+) -> None:
+    raw = _pptx.pptx_bytes(bodies=["Body."])
+    with zipfile.ZipFile(io.BytesIO(raw)) as archive:
+        slide = archive.read("ppt/slides/slide1.xml")
+    deep = slide.replace(b"</p:spTree>", _nested_groups(groups) + b"</p:spTree>")
+    path = _write(tmp_path, "deck.pptx", _pptx.replace_part(raw, "ppt/slides/slide1.xml", deep))
+    document = PptxConnector().read(str(path))
+
+    if reads:
+        assert document.text.endswith("deep text")
+        assert not document.diagnostics
+    else:
+        assert [diagnostic.code for diagnostic in document.diagnostics] == ["corrupt"]

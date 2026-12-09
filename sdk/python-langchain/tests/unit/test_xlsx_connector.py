@@ -401,4 +401,4 @@ def test_the_parser_identity_is_stamped_into_the_fingerprint(tmp_path: Path) -> 
     path.write_bytes(_package(_CASES[0]["parts"]))
     document = XlsxConnector().read(str(path))
     assert document.fingerprint_inputs.parser == "taguru-xlsx-connector"
-    assert document.fingerprint_inputs.parser_version == PARSER_VERSION == "1.2.0"
+    assert document.fingerprint_inputs.parser_version == PARSER_VERSION == "1.3.0"

@@ -29,8 +29,10 @@ import { MAX_PASSAGE_BYTES } from "../extract.js";
 import type { Connector } from "./protocol.js";
 import {
   byteLen,
+  checkXmlDepth,
   DecompressedSizeExceededError,
   escapePipes,
+  MAX_NESTED_TAGS,
   sanitizeParagraphText,
   tableRow,
   unzipWithinCap,
@@ -59,7 +61,9 @@ export const PARSER_NAME = "taguru-xlsx-connector";
 // undefined entity such as `&nbsp;`, or `&#0;`) is corrupt (issue #1152).
 // 1.2.0: a worksheet's shapes are read for their text (ADR 0064 §2.1).
 // 1.3.0: connectors glued to two steps become a flow paragraph (ADR 0064).
-export const PARSER_VERSION = "1.3.0";
+// 1.4.0: a part reads up to 256 elements deep, as the Python twin reads it
+// (issue #1164).
+export const PARSER_VERSION = "1.4.0";
 
 const CONTENT_TYPES: ReadonlyMap<string, string> = new Map([
   [".xlsx", "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"],
@@ -423,6 +427,7 @@ class Package {
     }
     const parser = new this.deps.XMLParser({
       preserveOrder: true,
+    maxNestedTags: MAX_NESTED_TAGS,
       ignoreAttributes: false,
       attributeNamePrefix: "@_",
       trimValues: false,
@@ -434,7 +439,9 @@ class Package {
     // Resolving every prefix refuses an unbound one (and an attribute given
     // twice in one namespace), as the Python twin's namespace-aware parser
     // does; names stay matched by local part below.
-    const nodes = canonicalNames(parser.parse(resolved.text) as XmlNode[]);
+    const parsed = parser.parse(resolved.text) as XmlNode[];
+    checkXmlDepth(parsed);
+    const nodes = canonicalNames(parsed);
     rootElement(nodes);
     this.parsed.set(part.toLowerCase(), nodes);
     return nodes;

@@ -90,7 +90,9 @@ import { MAX_PASSAGE_BYTES } from "../extract.js";
 import type { Connector } from "./protocol.js";
 import {
   byteLen,
+  checkXmlDepth,
   DecompressedSizeExceededError,
+  MAX_NESTED_TAGS,
   fitBreadcrumb,
   sanitizeParagraphText,
   tableRow,
@@ -134,7 +136,9 @@ export const PARSER_NAME = "taguru-docx-connector";
 // entity such as `&nbsp;`, or `&#0;`) is corrupt (issue #1152).
 // 1.9.0: blank lines and a paragraph's edges are judged by Unicode's
 // White_Space, as the paragraph splitter judges them (PR #1163).
-export const PARSER_VERSION = "1.9.0";
+// 1.10.0: a part reads up to 256 elements deep, as python-docx reads it
+// (issue #1164).
+export const PARSER_VERSION = "1.10.0";
 
 const SUPPORTED_SUFFIXES: ReadonlySet<string> = new Set([".docx"]);
 const CONTENT_TYPE =
@@ -463,6 +467,7 @@ function newXmlParser(
 ): InstanceType<typeof import("fast-xml-parser").XMLParser> {
   return new deps.XMLParser({
     preserveOrder: true,
+    maxNestedTags: MAX_NESTED_TAGS,
     ignoreAttributes: false,
     attributeNamePrefix: "@_",
     trimValues: false,
@@ -496,6 +501,7 @@ function parseXmlPart(
     throw new Error(`malformed XML in ${partName}: ${resolved.error}`);
   }
   const nodes = newXmlParser(deps).parse(resolved.text) as XmlNode[];
+  checkXmlDepth(nodes);
   // Elements and prefixed attributes are renamed by namespace, so every
   // prefixed lookup in this module (`w:p`, `@_w:val`) matches a part
   // written with a default namespace or another prefix, as the Python

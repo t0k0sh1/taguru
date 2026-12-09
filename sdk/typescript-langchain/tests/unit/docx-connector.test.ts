@@ -907,7 +907,7 @@ test("the parser version moved when character references began to be decoded", (
   // (issue #1141); 1.8.0 decodes numeric character references and refuses
   // the references XML forbids (issue #1152). A checkpoint recorded under
   // any of them must not skip re-reading the file.
-  expect(new DocxConnector().parserVersion).toBe("1.9.0");
+  expect(new DocxConnector().parserVersion).toBe("1.10.0");
 });
 
 describe("parts off the usual paths (issue #1125)", () => {
@@ -1011,4 +1011,24 @@ test("empty edge cells keep their columns at the paragraph edges", async () => {
   );
 
   expect((await new DocxConnector().read(path)).text).toBe("| | B1 |\n| A2 | |");
+});
+
+// document, body, the custom XML wrappers, then w:p/w:r/w:t: wrappers + 5 deep.
+test.each([
+  [251, true],
+  [252, false],
+])("a body reads 256 elements deep and is corrupt at 257 (%i wrappers, #1164)", async (wrappers, reads) => {
+  const body =
+    para("shallow") +
+    '<w:customXml w:element="x">'.repeat(wrappers) +
+    para("deep") +
+    "</w:customXml>".repeat(wrappers);
+  const document = await new DocxConnector().read(await write("doc.docx", docxBytes(body)));
+
+  if (reads) {
+    expect(document.text.startsWith("shallow")).toBe(true);
+    expect(document.diagnostics).toEqual([]);
+  } else {
+    expect(document.diagnostics.map((diagnostic) => diagnostic.code)).toEqual(["corrupt"]);
+  }
 });

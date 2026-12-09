@@ -1,10 +1,14 @@
 from __future__ import annotations
 
+import xml.etree.ElementTree as ET
+
 import pytest
 
 from taguru_langchain._extract import split_paragraphs
 from taguru_langchain.ingest_connectors._structure import (
+    MAX_XML_DEPTH,
     escape_pipes,
+    parse_xml,
     sanitize_paragraph_text,
     table_row,
 )
@@ -71,3 +75,14 @@ def test_escape_pipes_reads_a_long_backslash_run_once() -> None:
     run = "\\" * 1_000_000
     assert escape_pipes(run + "a") == run + "a"
     assert escape_pipes(run + "|") == run * 2 + "\\|"
+
+
+def test_parse_xml_reads_256_elements_deep_and_refuses_257() -> None:
+    assert MAX_XML_DEPTH == 256
+    assert parse_xml(("<a>" * 256 + "</a>" * 256).encode()).tag == "a"
+    with pytest.raises(ET.ParseError, match="nested deeper than 256"):
+        parse_xml(("<a>" * 257 + "</a>" * 257).encode())
+    assert parse_xml(("<a>" * 255 + "<leaf/>" + "</a>" * 255).encode()).tag == "a"
+    for leaf in ("<leaf/>", "<leaf></leaf>"):
+        with pytest.raises(ET.ParseError, match="nested deeper than 256"):
+            parse_xml(("<a>" * 256 + leaf + "</a>" * 256).encode())

@@ -13,6 +13,7 @@ import { describe, expect, it } from "vitest";
 
 import { MAX_PASSAGE_BYTES } from "../../src/extract.js";
 import { flowText } from "../../src/ingest-connectors/flow.js";
+import { MAX_NESTED_TAGS } from "../../src/ingest-connectors/structure.js";
 import { canonicalNames } from "../../src/ingest-connectors/xml-names.js";
 import { resolveReferences } from "../../src/ingest-connectors/xml-references.js";
 
@@ -36,6 +37,7 @@ function nodesOf(xml: string): Record<string, unknown>[] {
   }
   const parser = new XMLParser({
     preserveOrder: true,
+    maxNestedTags: MAX_NESTED_TAGS,
     ignoreAttributes: false,
     attributeNamePrefix: "@_",
     trimValues: false,
@@ -82,10 +84,10 @@ function cxn(id: number, start: number, end: number): string {
 describe("flowText on large parts", () => {
   it("names every frame in a chain of nested groups once", () => {
     // Nested groups, a textless frame in each and the one text at the top:
-    // every frame takes the top's text, each glued to the step B. 80 levels,
-    // under fast-xml-parser's own nesting cap (100 elements deep, #1164); the Python
-    // twin's test goes to 3,000.
-    const depth = 80;
+    // every frame takes the top's text, each glued to the step B. 250 levels,
+    // under the 256-element nesting cap (#1164); the Python twin's test goes
+    // to 3,000.
+    const depth = 250;
     let opened = "";
     let connectors = "";
     for (let level = 0; level < depth; level += 1) {

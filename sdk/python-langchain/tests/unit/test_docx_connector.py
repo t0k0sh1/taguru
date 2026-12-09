@@ -1026,3 +1026,18 @@ def test_a_reference_xml_forbids_makes_the_document_corrupt(tmp_path: Path, writ
 
     assert document.text == ""
     assert [diagnostic.code for diagnostic in document.diagnostics] == ["corrupt"]
+
+
+@pytest.mark.parametrize(("wrappers", "reads"), [(251, True), (252, False)])
+def test_a_body_reads_256_elements_deep_and_is_corrupt_at_257(
+    tmp_path: Path, wrappers: int, reads: bool
+) -> None:
+    body = para("shallow") + '<w:customXml w:element="x">' * wrappers + para("deep")
+    body += "</w:customXml>" * wrappers
+    document = DocxConnector().read(str(_write(tmp_path, "doc.docx", docx_bytes(body))))
+
+    if reads:
+        assert document.text.startswith("shallow")
+        assert not document.diagnostics
+    else:
+        assert [diagnostic.code for diagnostic in document.diagnostics] == ["corrupt"]
