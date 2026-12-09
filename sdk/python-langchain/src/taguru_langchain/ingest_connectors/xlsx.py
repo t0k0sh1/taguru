@@ -45,7 +45,7 @@ from .._extract import MAX_PASSAGE_BYTES
 from ._chart import DEFAULT_MAX_CHART_ROWS, chart_text
 from ._flow import flow_text
 from ._structure import (
-    UnsupportedCompressionError,
+    UnreadableMemberError,
     byte_len,
     decompressed_size_within,
     escape_pipes,
@@ -1165,7 +1165,7 @@ class XlsxConnector:
             )
         try:
             decompressed = decompressed_size_within(raw, self._max_decompressed_bytes)
-        except UnsupportedCompressionError as error:
+        except UnreadableMemberError as error:
             return failure("corrupt", str(error), raw_content_sha256)
         if decompressed is not None and decompressed > self._max_decompressed_bytes:
             return failure(

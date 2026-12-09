@@ -204,14 +204,17 @@ Entries that change an on-disk format or a response shape say so.
 
 ### Fixed
 
-- **Python Office connectors refuse bzip2 and LZMA members** (#1169).
-  The decompressed-size cap of `DocxConnector`, `PptxConnector` and
-  `XlsxConnector` in Python took a bzip2 or LZMA member's size from its
-  header, which a file can forge: a 2 KiB workbook declaring 10 bytes
-  inflated 600 MiB during parsing. A package with any member compressed
-  by a method other than stored or deflate (directories aside) is now
-  `corrupt` before it is parsed, as the TypeScript twins already treated
-  it, so both languages refuse the same files.
+- **Python Office connectors refuse members they cannot measure**
+  (#1169). The decompressed-size cap of `DocxConnector`, `PptxConnector`
+  and `XlsxConnector` in Python took a bzip2 or LZMA member's size from
+  its header, which a file can forge: a 2 KiB workbook declaring 10 bytes
+  inflated 600 MiB during parsing. A member that did not inflate ended
+  the measurement unchecked, so any bomb after it, deflate included, got
+  through the same way. A package with a member compressed by a method
+  other than stored or deflate (directories aside), or with a deflate
+  member that does not inflate, is now `corrupt` before it is parsed,
+  whether or not a parser would read that member, as the TypeScript
+  twins already treated it, so both languages refuse the same files.
 - **Office parts nested 101 to 256 elements deep read in TypeScript**
   (#1164). `DocxConnector`, `PptxConnector` and `XlsxConnector` in
   TypeScript refused any XML part nested deeper than 100 elements (the

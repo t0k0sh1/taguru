@@ -1,6 +1,7 @@
 """The OOXML connectors read stored and deflate members only, as the
-TypeScript twins do: any other compression method refuses the whole
-package as `corrupt` before a parser inflates it (#1169)."""
+TypeScript twins do: any other compression method, or a deflate member
+that does not inflate, refuses the whole package as `corrupt` before a
+parser inflates it (#1169)."""
 
 from __future__ import annotations
 
@@ -40,6 +41,7 @@ _PACKAGES: dict[str, tuple[Callable[[], bytes], str, _Connector]] = {
     "pptx": (lambda: _pptx.pptx_bytes(bodies=["Body."]), "ppt/slides/slide1.xml", PptxConnector),
 }
 _METHODS = {"bzip2": zipfile.ZIP_BZIP2, "lzma": zipfile.ZIP_LZMA}
+_BROKEN = "customXml/broken.xml"
 
 
 def _rewritten(raw: bytes, member: str, data: bytes | None, method: int) -> bytes:
@@ -66,6 +68,27 @@ def _forge_declared_size(raw: bytes, member: str, size: int) -> bytes:
             struct.pack_into("<I", forged, central + 24, size)
         central = forged.find(b"PK\x01\x02", central + 4)
     return bytes(forged)
+
+
+def _with_broken_member_first(raw: bytes) -> bytes:
+    """``raw`` led by a member no relationship names, whose deflate stream
+    opens with an invalid block type."""
+    with zipfile.ZipFile(io.BytesIO(raw)) as source:
+        entries = {name: source.read(name) for name in source.namelist()}
+    buffer = io.BytesIO()
+    with zipfile.ZipFile(buffer, "w", zipfile.ZIP_DEFLATED) as archive:
+        archive.writestr(_BROKEN, b"<x>" + b"y" * 1000 + b"</x>")
+        for name, content in entries.items():
+            archive.writestr(name, content)
+    return buffer.getvalue()
+
+
+def _break_first_member(raw: bytes) -> bytes:
+    broken = bytearray(raw)
+    name_length = int.from_bytes(broken[26:28], "little")
+    extra_length = int.from_bytes(broken[28:30], "little")
+    broken[30 + name_length + extra_length] = 0xFF
+    return bytes(broken)
 
 
 def _read(tmp_path: Path, kind: str, raw: bytes) -> ConnectorDocument:
@@ -122,3 +145,16 @@ def test_a_bzip2_bomb_under_a_forged_size_is_refused_without_inflating(
     document = _read(tmp_path, kind, raw)
     assert [d.code for d in document.diagnostics] == ["corrupt"]
     assert "compression method 12" in document.diagnostics[0].message
+
+
+@pytest.mark.parametrize("method", [zipfile.ZIP_BZIP2, zipfile.ZIP_DEFLATED])
+@pytest.mark.parametrize("kind", _PACKAGES)
+def test_a_bomb_behind_a_member_that_does_not_inflate_is_refused(
+    tmp_path: Path, kind: str, method: int
+) -> None:
+    build, part, _ = _PACKAGES[kind]
+    bomb = _rewritten(_with_broken_member_first(build()), part, bytes(8 << 20), method)
+    raw = _break_first_member(_forge_declared_size(bomb, part, 10))
+    document = _read(tmp_path, kind, raw)
+    assert [d.code for d in document.diagnostics] == ["corrupt"]
+    assert document.diagnostics[0].message.startswith(f"{_BROKEN!r} does not inflate: ")

@@ -107,7 +107,7 @@ from .._extract import MAX_PASSAGE_BYTES
 from ._chart import DEFAULT_MAX_CHART_ROWS, chart_text
 from ._flow import flow_text
 from ._structure import (
-    UnsupportedCompressionError,
+    UnreadableMemberError,
     byte_len,
     decompressed_size_within,
     sanitize_paragraph_text,
@@ -737,7 +737,7 @@ class PptxConnector:
         # unchanged.
         try:
             decompressed_size = decompressed_size_within(raw, self._max_decompressed_bytes)
-        except UnsupportedCompressionError as error:
+        except UnreadableMemberError as error:
             return failure("corrupt", str(error), raw_content_sha256)
         if decompressed_size is not None and decompressed_size > self._max_decompressed_bytes:
             return failure(

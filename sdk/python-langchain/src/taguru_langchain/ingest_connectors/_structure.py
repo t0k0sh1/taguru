@@ -132,11 +132,12 @@ def _member_data_offset(source: object, info: zipfile.ZipInfo) -> int | None:
     return info.header_offset + 30 + name_len + extra_len
 
 
-class UnsupportedCompressionError(Exception):
-    """A package member compressed with neither stored nor deflate, the
-    only methods the TypeScript twins read: the whole package is refused
-    as `corrupt`, and its size is never taken from the forgeable header
-    (#1169)."""
+class UnreadableMemberError(Exception):
+    """A package member whose size cannot be measured: compressed with
+    neither stored nor deflate, the only methods the TypeScript twins read,
+    or a deflate stream that does not inflate. The whole package is refused
+    as `corrupt` before any parser reads it, whether or not the member is
+    one a parser would read (#1169)."""
 
 
 def _inflated_size(source: object, info: zipfile.ZipInfo, cap: int) -> int:
@@ -150,7 +151,7 @@ def _inflated_size(source: object, info: zipfile.ZipInfo, cap: int) -> int:
     if info.compress_type not in (zipfile.ZIP_STORED, zipfile.ZIP_DEFLATED):
         if info.is_dir():
             return 0
-        raise UnsupportedCompressionError(
+        raise UnreadableMemberError(
             f"{info.filename!r} uses compression method {info.compress_type}, not stored or deflate"
         )
     offset = _member_data_offset(source, info)
@@ -180,20 +181,26 @@ def decompressed_size_within(raw: bytes, cap: int) -> int | None:
     the deflate stream still expands to gigabytes. Stops the moment the
     running total exceeds ``cap`` and returns that partial total, so a
     decompression bomb is detected without ever being materialized.
-    ``None`` when ``raw`` is not a readable zip — the ``corrupt`` path's
-    business, not this cap's. Raises :class:`UnsupportedCompressionError`
-    for a member that is neither stored nor deflate, directories aside.
+    ``None`` when ``raw`` does not open as a zip — the ``corrupt`` path's
+    business, not this cap's. Raises :class:`UnreadableMemberError` for a
+    member it cannot measure, directories in another method aside.
     """
     try:
-        with zipfile.ZipFile(io.BytesIO(raw)) as archive:
-            source = archive.fp
-            if source is None:
-                return None
-            total = 0
-            for info in archive.infolist():
-                total += _inflated_size(source, info, cap - total)
-                if total > cap:
-                    return total
-            return total
-    except (zipfile.BadZipFile, OSError, EOFError, zlib.error):
+        archive = zipfile.ZipFile(io.BytesIO(raw))
+    except (zipfile.BadZipFile, OSError, EOFError):
         return None
+    with archive:
+        source = archive.fp
+        if source is None:
+            return None
+        total = 0
+        for info in archive.infolist():
+            try:
+                total += _inflated_size(source, info, cap - total)
+            except zlib.error as error:
+                raise UnreadableMemberError(
+                    f"{info.filename!r} does not inflate: {error}"
+                ) from error
+            if total > cap:
+                return total
+        return total
