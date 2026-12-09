@@ -94,6 +94,7 @@ else:
 
 from .._extract import MAX_PASSAGE_BYTES
 from ._structure import (
+    UnreadableMemberError,
     byte_len,
     decompressed_size_within,
     fit_breadcrumb,
@@ -517,7 +518,10 @@ class DocxConnector:
         # forgeable `file_size` header — see `_structure`. A non-zip file
         # falls through (`None`) to the existing `corrupt` path below,
         # unchanged.
-        decompressed_size = decompressed_size_within(raw, self._max_decompressed_bytes)
+        try:
+            decompressed_size = decompressed_size_within(raw, self._max_decompressed_bytes)
+        except UnreadableMemberError as error:
+            return failure("corrupt", str(error), raw_content_sha256)
         if decompressed_size is not None and decompressed_size > self._max_decompressed_bytes:
             return failure(
                 "content_too_large",
