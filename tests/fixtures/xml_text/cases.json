@@ -210,6 +210,41 @@
   }
  },
  {
+  "name": "a_stylesheet_instruction_is_not_the_declaration",
+  "bytes": "PD94bWwtc3R5bGVzaGVldCBlbmNvZGluZz0iVVRGLTE2Ij8+PGEvPg==",
+  "expected": {
+   "text": "<?xml-stylesheet encoding=\"UTF-16\"?><a/>"
+  }
+ },
+ {
+  "name": "a_second_utf8_bom_before_a_dtd",
+  "bytes": "77u/77u/PCFET0NUWVBFIGE+PGEvPg==",
+  "expected": {
+   "error": "holds a second byte order mark"
+  }
+ },
+ {
+  "name": "a_second_utf8_bom",
+  "bytes": "77u/77u/PGEvPg==",
+  "expected": {
+   "error": "holds a second byte order mark"
+  }
+ },
+ {
+  "name": "a_second_utf16le_bom",
+  "bytes": "//7//jwAYQAvAD4A",
+  "expected": {
+   "error": "holds a second byte order mark"
+  }
+ },
+ {
+  "name": "u_feff_inside_the_document_is_allowed",
+  "bytes": "PGE+77u/PC9hPg==",
+  "expected": {
+   "text": "<a>﻿</a>"
+  }
+ },
+ {
   "name": "an_empty_part",
   "bytes": "",
   "expected": {

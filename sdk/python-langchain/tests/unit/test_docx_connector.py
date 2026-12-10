@@ -34,7 +34,12 @@ from .._docx import (  # noqa: E402
     with_rewritten_prefixes,
     zip_bomb_docx,
 )
-from .._xml_gate import GATE_REWRITES, rewritten, with_member  # noqa: E402
+from .._xml_gate import (  # noqa: E402
+    GATE_REWRITES,
+    rewritten,
+    with_member,
+    with_shadowed_core_properties,
+)
 
 
 def _write(tmp_path: Path, name: str, data: bytes) -> Path:
@@ -1122,3 +1127,14 @@ def test_the_gate_reads_the_member_python_docx_parses_by_its_exact_name(
     document = DocxConnector().read(str(_write(tmp_path, "gate.docx", raw)))
 
     assert [d.code for d in document.diagnostics] == codes
+
+
+def test_a_part_loaded_under_an_id_a_later_relationship_reuses_passes_the_gate(
+    tmp_path: Path,
+) -> None:
+    raw = with_shadowed_core_properties(docx_bytes(para("hello")), "utf8_name")
+    document = DocxConnector().read(str(_write(tmp_path, "gate.docx", raw)))
+
+    assert [(d.code, d.message) for d in document.diagnostics] == [
+        ("corrupt", 'part docProps/shadowed.xml declares encoding "utf8"')
+    ]

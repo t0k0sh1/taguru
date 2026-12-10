@@ -58,3 +58,29 @@ export function withMember(raw: Uint8Array, name: string, data: Uint8Array): Uin
   entries[name] = new Uint8Array(data);
   return zipSync(entries);
 }
+
+/**
+ * `raw` with a second core-properties part, `docProps/shadowed.xml`
+ * rewritten by `GATE_REWRITES[rewrite]`, related from `_rels/.rels` under
+ * the same `Id` as `docProps/core.xml` and before it. Both languages load
+ * it; a relationship map keyed by `Id` keeps only the later one.
+ */
+export function withShadowedCoreProperties(raw: Uint8Array, rewrite: string): Uint8Array {
+  const entries = unzipSync(raw);
+  const decode = (name: string): string => new TextDecoder().decode(entries[name]);
+  const rels = decode("_rels/.rels");
+  const relationship = /<Relationship [^>]*Target="\/?docProps\/core\.xml"[^>]*\/>/.exec(rels);
+  const types = decode("[Content_Types].xml");
+  const override = /<Override [^>]*PartName="\/docProps\/core\.xml"[^>]*\/>/.exec(types);
+  if (relationship === null || override === null) {
+    throw new Error("no core properties to shadow");
+  }
+  const shadow = relationship[0].replace("docProps/core.xml", "docProps/shadowed.xml");
+  entries["_rels/.rels"] = strToU8(rels.replace(relationship[0], shadow + relationship[0]));
+  const extra = override[0].replace("core.xml", "shadowed.xml");
+  entries["[Content_Types].xml"] = strToU8(types.replace(override[0], override[0] + extra));
+  entries["docProps/shadowed.xml"] = new Uint8Array(
+    GATE_REWRITES[rewrite]!(decode("docProps/core.xml")),
+  );
+  return zipSync(entries);
+}

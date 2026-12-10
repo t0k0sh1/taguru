@@ -70,6 +70,7 @@ from __future__ import annotations
 import hashlib
 import io
 import re
+from collections.abc import Iterator
 from pathlib import Path
 from typing import Final
 
@@ -78,7 +79,9 @@ from taguru import Locator
 try:
     from docx import Document as _DocxDocument
     from docx.document import Document as _DocxDocumentType
+    from docx.opc.part import PartFactory as _DocxPartFactory
     from docx.opc.part import XmlPart as _DocxXmlPart
+    from docx.opc.pkgreader import PackageReader as _DocxPackageReader
     from docx.table import Table as _DocxTable
     from docx.table import _Cell as _DocxCell
     from docx.text.paragraph import Paragraph as _DocxParagraph
@@ -86,6 +89,8 @@ except ImportError as _python_docx_import_error:  # pragma: no cover - exercised
     # without python-docx installed
     _DocxDocument = None  # type: ignore[assignment]
     _DocxXmlPart = None  # type: ignore[assignment, misc]
+    _DocxPartFactory = None  # type: ignore[assignment, misc]
+    _DocxPackageReader = None  # type: ignore[assignment, misc]
     _DocxDocumentType = None  # type: ignore[assignment, misc]
     _DocxTable = None  # type: ignore[assignment, misc]
     _DocxCell = None  # type: ignore[assignment, misc]
@@ -353,6 +358,22 @@ def _document_title(document: _DocxDocumentType, first_heading: str | None) -> s
     return first_heading
 
 
+def _loaded_parts(raw: bytes) -> Iterator[tuple[str, bool]]:
+    """Every part python-docx loaded from ``raw``, as ``(name, is_xml)``
+    for :func:`check_loaded_parts`. It walks every relationship, so a part
+    related under an ``Id`` a later relationship reuses is loaded too, then
+    dropped from the relationship map ``iter_parts`` walks; the walk is
+    repeated here with python-docx's own reader, and each part's class
+    chosen as python-docx chooses it."""
+    reader = _DocxPackageReader.from_file(io.BytesIO(raw))  # type: ignore[no-untyped-call]
+    selector = _DocxPartFactory.part_class_selector
+    for partname, content_type, reltype, _blob in reader.iter_sparts():
+        part_class = selector(content_type, reltype) if selector is not None else None
+        if part_class is None:
+            part_class = _DocxPartFactory._part_cls_for(content_type)
+        yield str(partname).lstrip("/"), issubclass(part_class, _DocxXmlPart)
+
+
 class DocxConnector:
     """Reference connector for ``.docx`` files (issue #350).
 
@@ -541,13 +562,7 @@ class DocxConnector:
             # lxml under python-docx decodes and refuses parts its own
             # way; every part it parsed passes the gate both languages share
             # (issue #1171).
-            check_loaded_parts(
-                raw,
-                (
-                    (str(part.partname).lstrip("/"), isinstance(part, _DocxXmlPart))
-                    for part in document.part.package.iter_parts()
-                ),
-            )
+            check_loaded_parts(raw, _loaded_parts(raw))
             body = _build_body(
                 document,
                 extract_headings=self._extract_headings,

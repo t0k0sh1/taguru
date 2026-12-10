@@ -213,7 +213,8 @@ Entries that change an on-disk format or a response shape say so.
   check for a UTF-16 part without a byte order mark. Every part of
   `DocxConnector`, `PptxConnector` and `XlsxConnector` now passes one
   check in both languages. A part is `corrupt` if any of these holds:
-  - its bytes do not decode;
+  - its bytes do not decode, or a second byte order mark follows the
+    first;
   - it holds a character XML forbids;
   - it declares an encoding other than UTF-8 or UTF-16 (including
     `utf8`), or one its bytes are not in;

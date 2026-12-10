@@ -149,6 +149,31 @@ cases = [
         u8(D8 + "<!-- <!DOCTYPE a> --><a><![CDATA[<!DOCTYPE a>]]></a>"),
         {"text": D8 + "<!-- <!DOCTYPE a> --><a><![CDATA[<!DOCTYPE a>]]></a>"},
     ),
+    (
+        "a_stylesheet_instruction_is_not_the_declaration",
+        u8('<?xml-stylesheet encoding="UTF-16"?><a/>'),
+        {"text": '<?xml-stylesheet encoding="UTF-16"?><a/>'},
+    ),
+    (
+        "a_second_utf8_bom_before_a_dtd",
+        BOM8 + BOM8 + u8("<!DOCTYPE a><a/>"),
+        {"error": "holds a second byte order mark"},
+    ),
+    (
+        "a_second_utf8_bom",
+        BOM8 + BOM8 + u8("<a/>"),
+        {"error": "holds a second byte order mark"},
+    ),
+    (
+        "a_second_utf16le_bom",
+        BOM16LE + BOM16LE + le("<a/>"),
+        {"error": "holds a second byte order mark"},
+    ),
+    (
+        "u_feff_inside_the_document_is_allowed",
+        u8("<a>" + C(0xFEFF) + "</a>"),
+        {"text": "<a>" + C(0xFEFF) + "</a>"},
+    ),
     ("an_empty_part", b"", {"text": ""}),
 ]
 names = [c[0] for c in cases]

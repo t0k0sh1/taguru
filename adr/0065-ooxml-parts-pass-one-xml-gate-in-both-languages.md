@@ -65,7 +65,10 @@ is read.**
    rule 3.
 2. **Decoding.** Bytes that encoding cannot decode refuse the part: an
    invalid UTF-8 sequence, a lone UTF-16 surrogate, an odd-length UTF-16
-   part.
+   part. So does a second byte order mark right after the first:
+   `fast-xml-parser` steps over a leading U+FEFF, which would otherwise
+   hide a DTD behind it from rule 5. U+FEFF elsewhere is an ordinary
+   character.
 3. **Characters.** A character outside XML 1.0's `Char` refuses the part
    wherever it stands: text, an attribute, a comment, a CDATA section.
    Tab, line feed and carriage return are allowed, and so is any
@@ -75,7 +78,9 @@ is read.**
    `utf8`, `UTF-16LE` and `Shift_JIS` are refused, and so is
    `encoding="UTF-16"` over UTF-8 bytes or `encoding="UTF-8"` after a
    UTF-16 byte order mark. A declaration that names no encoding is fine
-   either way.
+   either way. Only `<?xml` followed by white space is the declaration:
+   `<?xml-stylesheet encoding="UTF-16"?>` is another processing
+   instruction and is not checked.
 5. **DTD.** A `<!DOCTYPE` in the prolog refuses the part, whether or not
    the text uses its entities. The same characters in a comment, a CDATA
    section or text are content. This extends ADR 0061 §2.2's XLSX rule
@@ -88,6 +93,14 @@ is read.**
      original bytes. After the package loads, the connector re-reads and
      gates every part they loaded as XML (`XmlPart`), the relationships
      of each loaded part and of the package, and `[Content_Types].xml`.
+     "Loaded" is the libraries' own relationship walk, repeated with
+     their own reader: it follows every relationship, so a part related
+     under an `Id` that a later relationship reuses is gated too, though
+     the loaded package's relationship map keeps only the later one.
+   - A PPTX chart under a content type python-pptx does not register
+     loads as a plain part, yet the connector parses its bytes as a
+     chart. Those bytes pass the gate first, and a refusal fails the
+     deck, as TypeScript's `parseXmlPart` does.
 
    A member nothing references is not gated, because neither language
    parses it.
@@ -121,8 +134,14 @@ is read.**
 - The one case that newly reads is a BOM-less UTF-16 part opening with
   its declaration, in TypeScript.
 - Python reads each XML member of a DOCX or PPTX twice, once in lxml and
-  once in the gate. The parts are already inside the decompressed-size
-  cap, so the cost is bounded by it.
+  once in the gate, and walks the relationships a second time; for DOCX
+  that walk re-reads every referenced member, images included. The parts
+  are already inside the decompressed-size cap, so the cost is bounded by
+  it.
+- The repeated walk uses python-docx's `PackageReader` and python-pptx's
+  `_PackageLoader` and part-class lookup, some of them private. A release
+  that changes them fails the connectors' gate tests rather than
+  silently skipping parts.
 - A future difference between the two languages' parsers no longer
   decides what is read, as long as it falls under one of these rules. A
   difference past the gate, such as a malformed tag that one parser

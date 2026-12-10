@@ -7,11 +7,13 @@
  *
  * - The encoding is a byte order mark's (UTF-8, UTF-16LE, UTF-16BE), else
  *   UTF-16 when a BOM-less part opens with `<?` in UTF-16, else UTF-8.
- *   Bytes that encoding cannot decode refuse the part.
+ *   Bytes that encoding cannot decode refuse the part, and so does a
+ *   second byte order mark right after the first.
  * - A character XML 1.0 does not allow (`\u0001`, `\uFFFE`, …) refuses
  *   the part, wherever it stands.
  * - A declared encoding must be UTF-8 or UTF-16 (any case) and match the
- *   bytes' encoding.
+ *   bytes' encoding. Only `<?xml` followed by white space declares one:
+ *   `<?xml-stylesheet encoding=…?>` is another processing instruction.
  * - A DTD in the prolog refuses the part. The same characters inside a
  *   comment, a CDATA section or text are content, not a declaration.
  *
@@ -20,7 +22,7 @@
 
 const XML_ENCODINGS: ReadonlySet<string> = new Set(["utf-8", "utf-16"]);
 // XML's own white space (`S`): the two languages' `\s` differ beyond it.
-const DECLARED_ENCODING_RE = /^[ \t\r\n]*<\?xml[^>]*?encoding[ \t\r\n]*=[ \t\r\n]*["']([^"']*)["']/;
+const DECLARED_ENCODING_RE = /^[ \t\r\n]*<\?xml[ \t\r\n][^>]*?encoding[ \t\r\n]*=[ \t\r\n]*["']([^"']*)["']/;
 // What may come before a document's root element besides a DTD: white
 // space, the XML declaration and other processing instructions, comments.
 const PROLOG_ITEM_RE = /[ \t\r\n]+|<\?[\s\S]*?\?>|<!--[\s\S]*?-->/y;
@@ -75,6 +77,11 @@ export function xmlText(bytes: Uint8Array): { text: string } | { error: string }
     );
   } catch {
     return { error: `holds bytes ${encoding.toUpperCase()} cannot decode` };
+  }
+  // `fast-xml-parser` steps over a leading U+FEFF, so one left after the
+  // byte order mark would hide a DTD behind it from the prolog scan.
+  if (text.startsWith("\uFEFF")) {
+    return { error: "holds a second byte order mark" };
   }
   const forbidden = NON_XML_CHAR_RE.exec(text);
   if (forbidden !== null) {

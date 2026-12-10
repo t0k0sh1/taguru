@@ -28,7 +28,7 @@ import {
   withRelocatedParts,
   withRewrittenPrefixes,
 } from "../docx.js";
-import { GATE_REWRITES, rewritten, withMember } from "../xml-gate.js";
+import { GATE_REWRITES, rewritten, withMember, withShadowedCoreProperties } from "../xml-gate.js";
 
 let dir: string;
 
@@ -1111,4 +1111,13 @@ describe("which parts pass the shared XML gate (#1171)", () => {
 
     expect(document.diagnostics.map((diagnostic) => diagnostic.code)).toEqual(codes);
   });
+});
+
+test("a part loaded under an Id a later relationship reuses fails the shared XML gate (#1171)", async () => {
+  const raw = withShadowedCoreProperties(docxBytes(para("hello")), "utf8_name");
+  const document = await new DocxConnector().read(await write("gate.docx", raw));
+
+  expect(document.diagnostics.map((diagnostic) => [diagnostic.code, diagnostic.message])).toEqual([
+    ["corrupt", 'Error: malformed XML in docProps/shadowed.xml: declares encoding "utf8"'],
+  ]);
 });

@@ -38,7 +38,7 @@ import {
   withRewrittenPrefixes,
   withSmartart,
 } from "../pptx.js";
-import { rewritten } from "../xml-gate.js";
+import { rewritten, withShadowedCoreProperties } from "../xml-gate.js";
 
 let dir: string;
 
@@ -1535,4 +1535,44 @@ test("a BOM-less UTF-16 slide opening with its declaration reads (#1171)", async
 
   expect(document.text).toBe("hello");
   expect(document.diagnostics).toEqual([]);
+});
+
+test("a part loaded under an Id a later relationship reuses fails the shared XML gate (#1171)", async () => {
+  const raw = withShadowedCoreProperties(helloDeck(), "utf8_name");
+  const document = await new PptxConnector().read(await write("gate.pptx", raw));
+
+  expect(document.diagnostics.map((diagnostic) => [diagnostic.code, diagnostic.message])).toEqual([
+    ["corrupt", 'Error: malformed XML in docProps/shadowed.xml: declares encoding "utf8"'],
+  ]);
+});
+
+describe("a chart part under a type python-pptx does not register (#1171)", () => {
+  // python-pptx loads it as a plain part yet parses its bytes as a chart;
+  // the Python twin pins the same two decks.
+  function chartDeck(): Uint8Array {
+    const presentation = blankPresentation();
+    addChart(addTitleSlide(presentation, null));
+    const entries = unzipSync(saveBytes(presentation));
+    const types = new TextDecoder().decode(entries["[Content_Types].xml"]);
+    const pattern = /(<Override\s+PartName="\/ppt\/charts\/chart1\.xml"\s+ContentType=)\s*"[^"]*"/;
+    expect(types).toMatch(pattern);
+    entries["[Content_Types].xml"] = strToU8(types.replace(pattern, '$1"application/xml"'));
+    return zipSync(entries);
+  }
+
+  test("still reads", async () => {
+    const document = await new PptxConnector().read(await write("plain.pptx", chartDeck()));
+
+    expect(document.text).toBe("| | Series 1 |\n| a | 1 |\n| b | 2 |");
+    expect(document.diagnostics).toEqual([]);
+  });
+
+  test("fails the shared XML gate", async () => {
+    const raw = rewritten(chartDeck(), "ppt/charts/chart1.xml", "utf8_name");
+    const document = await new PptxConnector().read(await write("gate.pptx", raw));
+
+    expect(document.diagnostics.map((diagnostic) => [diagnostic.code, diagnostic.message])).toEqual([
+      ["corrupt", 'Error: malformed XML in ppt/charts/chart1.xml: declares encoding "utf8"'],
+    ]);
+  });
 });

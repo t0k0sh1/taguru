@@ -89,7 +89,7 @@ def _escape_pipe_run(match: re.Match[str]) -> str:
 _XML_ENCODINGS: Final = frozenset({"utf-8", "utf-16"})
 # XML's own white space (`S`): the two languages' `\s` differ beyond it.
 _DECLARED_ENCODING_RE: Final = re.compile(
-    r"""^[ \t\r\n]*<\?xml[^>]*?encoding[ \t\r\n]*=[ \t\r\n]*["']([^"']*)["']"""
+    r"""^[ \t\r\n]*<\?xml[ \t\r\n][^>]*?encoding[ \t\r\n]*=[ \t\r\n]*["']([^"']*)["']"""
 )
 # What may come before a document's root element besides a DTD: white
 # space, the XML declaration and other processing instructions, comments.
@@ -131,7 +131,8 @@ def _declares_dtd(text: str) -> bool:
 
 def xml_text(data: bytes) -> str:
     """The part's text, refused with :class:`XmlTextError` when its bytes do
-    not decode in the encoding they name, it holds a character XML does not
+    not decode in the encoding they name, a second byte order mark follows
+    the first, it holds a character XML does not
     allow, it declares an encoding other than UTF-8 or UTF-16 or one its
     bytes are not in, or its prolog declares a DTD."""
     encoding, start = _detect_encoding(data)
@@ -140,6 +141,10 @@ def xml_text(data: bytes) -> str:
         text = data[start:].decode(encoding)
     except UnicodeDecodeError:
         raise XmlTextError(f"holds bytes {label} cannot decode") from None
+    # The TypeScript twin's parser steps over a leading U+FEFF, so one left
+    # after the byte order mark would hide a DTD behind it there.
+    if text.startswith("\ufeff"):
+        raise XmlTextError("holds a second byte order mark")
     forbidden = _NON_XML_CHAR_RE.search(text)
     if forbidden is not None:
         raise XmlTextError(f"holds U+{ord(forbidden.group()):04X}, which XML does not allow")
