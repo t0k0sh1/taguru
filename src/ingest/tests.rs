@@ -2155,6 +2155,38 @@ fn restore_groups_error_names_its_group_when_it_has_one() {
     );
 }
 
+/// The refusal sentence names the trimmed records only when there are
+/// any (#1170), and both counts reach it.
+#[test]
+fn restore_groups_error_text_counts_trimmed_records_only_when_there_are_some() {
+    use crate::registry::RestoreGroupsError as E;
+    let timeout = |applied, trimmed| E::Timeout { applied, trimmed }.text();
+    assert_eq!(
+        timeout(2, 0),
+        "the request budget ran out after 2 group record(s) landed; \
+         re-importing the stream is exact"
+    );
+    assert_eq!(
+        timeout(2, 1),
+        "the request budget ran out after 2 group record(s) landed and 1 more \
+         had only the child groups the restore removes taken out; re-importing \
+         the stream is exact"
+    );
+    let io = E::Io {
+        group: "g".to_string(),
+        applied: 0,
+        trimmed: 3,
+        error: std::io::Error::other("disk"),
+    };
+    assert_eq!(
+        io.text(),
+        "group 'g' could not be persisted after 0 group record(s) landed and 3 \
+         more had only the child groups the restore removes taken out: disk — \
+         re-importing the stream is exact"
+    );
+    assert_eq!((io.applied(), io.trimmed()), (0, 3));
+}
+
 /// The never-sent tally counts every queued unit of each kind across
 /// every queued chunk and names the first of each kind; a kind with
 /// nothing queued gets no line, and an empty queue none at all.
