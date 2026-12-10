@@ -32,20 +32,13 @@
 
 import type { Locator } from "taguru";
 
+import { isBlankLine } from "../extract.js";
 import type { Diagnostic } from "./document.js";
-
-// The whitespace both twins skip when counting characters: Python's
-// `str.isspace` and JavaScript's `\s` disagree on U+001C-U+001F, U+0085 and
-// U+FEFF, so neither is used.
-const BLANK: ReadonlySet<string> = new Set(
-  " \t\n\v\f\r        " +
-    "         　",
-);
 
 export function nonBlankCount(text: string): number {
   let count = 0;
   for (const char of text) {
-    if (!BLANK.has(char)) {
+    if (!isBlankLine(char)) {
       count += 1;
     }
   }

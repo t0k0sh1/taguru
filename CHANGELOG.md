@@ -198,7 +198,7 @@ Entries that change an on-disk format or a response shape say so.
   record these parser versions: PPTX `1.12.0` in TypeScript and `1.5.0`
   in Python, DOCX `1.10.0` in TypeScript and `1.3.0` in Python, XLSX
   `1.4.0` in TypeScript and `1.3.0` in Python, HTML
-  `1.2.0` in both, text `1.1.0` in both, PDF `1.1.0` in both. A connector
+  `1.2.0` in both, text `1.1.0` in both, PDF `1.2.0` in both. A connector
   checkpoint written by an earlier release re-reads every PPTX, DOCX,
   HTML, PDF and Markdown or text file.
 
@@ -209,9 +209,14 @@ Entries that change an on-disk format or a response shape say so.
   text is kept, was judged with each language's own whitespace: Python's
   `str.isspace` and JavaScript's `\s` disagree on U+001C–U+001F, U+0085
   and U+FEFF, so a page near `min_chars_per_page` holding one of them could
-  be `ocr_required` in one SDK and read in the other. Both now count with
-  the fixed set `ImageConnector` uses. `PdfConnector`'s parser version
-  moves to `1.2.0` in both SDKs, so a checkpointed PDF is read again.
+  be `ocr_required` in one SDK and read in the other. Both now count, as
+  `ImageConnector` does, every character that is not Unicode White_Space:
+  the whitespace the paragraph split treats as blank. `ImageConnector`'s
+  own set had left out U+0085, so a text of only U+0085 cleared its
+  threshold yet held no paragraph; `PdfConnector` would have kept such a
+  page as read and dropped it without `ocr_required`. `PdfConnector`'s
+  parser version moves to `1.2.0` and `ImageConnector`'s to `1.1.0` in
+  both SDKs, so a checkpointed file is read again.
 - **The Python Tesseract adapter reads only PNG and JPEG images** (#1181).
   Pillow opens an image by its bytes, whatever its declared type, so a
   request labelled `image/png` or `image/jpeg` whose bytes were GIF, BMP,

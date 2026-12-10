@@ -89,7 +89,7 @@ describe("OcrAdapter call-out (PdfConnector)", () => {
     return path;
   }
 
-  it.each(["\u001c", "\u001d", "\u001e", "\u001f", "\u0085", "\ufeff"])(
+  it.each(["\u001c", "\u001d", "\u001e", "\u001f", "\ufeff"])(
     "the recovered page threshold counts %j, which Python and JavaScript disagree on",
     async (char) => {
       const recovered = "a".repeat(15) + char;
@@ -100,6 +100,14 @@ describe("OcrAdapter call-out (PdfConnector)", () => {
       expect(document.text).toBe(recovered);
     },
   );
+
+  it("a recovered page the paragraph split calls blank stays ocr_required", async () => {
+    const path = write("scan.pdf", scannedPdf(1));
+    const adapter = new FakeOcrAdapter({ recovered: { "1": "\u0085".repeat(16) } });
+    const document = await new PdfConnector({ ocrAdapter: adapter }).read(path);
+    expect(document.text).toBe("");
+    expect(document.diagnostics.map((d) => d.code)).toEqual(["ocr_required"]);
+  });
 
   it("adapter not invoked when no page is unusable", async () => {
     // A configured adapter is called out to only when there is something

@@ -37,7 +37,7 @@ import type { Connector } from "./protocol.js";
 import { checkSourceId, fileSourceId } from "./sources.js";
 
 export const PARSER_NAME = "taguru-image-connector";
-export const PARSER_VERSION = "1.0.0";
+export const PARSER_VERSION = "1.1.0";
 
 // The suffixes this connector reads, each with the signature its bytes must
 // start with and the content type the adapter is told (ADR 0062 §2.5.2).

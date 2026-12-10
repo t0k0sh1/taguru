@@ -163,7 +163,7 @@ describe("ImageConnector", () => {
     const connector = new ImageConnector();
     expect(connector.parser).toBe("taguru-image-connector");
     expect(connector.parserVersion).toBe(PARSER_VERSION);
-    expect(PARSER_VERSION).toBe("1.0.0");
+    expect(PARSER_VERSION).toBe("1.1.0");
     expect(connector.supports("a.png") && connector.supports("a.JPG")).toBe(true);
     expect(connector.supports("a.tiff") || connector.supports("a.gif")).toBe(false);
   });

@@ -32,20 +32,16 @@ both give it an OCR locator kind (``ocr_page``, ``ocr_image``; ADR 0062
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import Final, Protocol
+from typing import Protocol
 
 from taguru import Locator
 
+from .._extract import _is_unicode_whitespace
 from .document import Diagnostic
-
-# The whitespace both twins skip when counting characters: Python's
-# `str.isspace` and JavaScript's `\s` disagree on U+001C-U+001F, U+0085 and
-# U+FEFF, so neither is used.
-_BLANK: Final = frozenset(" \t\n\v\f\r                 　")
 
 
 def non_blank_count(text: str) -> int:
-    return sum(1 for char in text if char not in _BLANK)
+    return sum(1 for char in text if not _is_unicode_whitespace(char))
 
 
 @dataclass(slots=True, frozen=True, kw_only=True)

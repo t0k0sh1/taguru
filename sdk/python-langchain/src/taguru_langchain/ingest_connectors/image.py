@@ -41,7 +41,7 @@ from .ocr import OcrAdapter, OcrRequest, non_blank_count
 from .sources import check_source_id, file_source_id
 
 PARSER_NAME: Final = "taguru-image-connector"
-PARSER_VERSION: Final = "1.0.0"
+PARSER_VERSION: Final = "1.1.0"
 
 # The suffixes this connector reads, each with the signature its bytes must
 # start with and the content type the adapter is told (ADR 0062 §2.5.2).

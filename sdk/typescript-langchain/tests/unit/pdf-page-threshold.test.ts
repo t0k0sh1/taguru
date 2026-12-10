@@ -55,7 +55,7 @@ afterEach(() => {
   rmSync(dir, { recursive: true, force: true });
 });
 
-it.each(["\u001c", "\u001d", "\u001e", "\u001f", "\u0085", "﻿"])(
+it.each(["\u001c", "\u001d", "\u001e", "\u001f", "\ufeff"])(
   "counts %j, which Python and JavaScript disagree on",
   async (char) => {
     substitute.char = char;
@@ -66,3 +66,13 @@ it.each(["\u001c", "\u001d", "\u001e", "\u001f", "\u0085", "﻿"])(
     expect(document.text).toBe("a".repeat(15) + char);
   },
 );
+
+it("skips what the paragraph split calls blank", async () => {
+  substitute.char = "\u0085";
+  const path = join(dir, "doc.pdf");
+  writeFileSync(path, textPdf(["Page one has plenty of readable text.", MARK.repeat(16)]));
+  const document = await new PdfConnector().read(path);
+  expect(document.diagnostics.map((d) => [d.code, d.message])).toEqual([
+    ["ocr_required", "no extractable text layer on page(s) 2"],
+  ]);
+});
