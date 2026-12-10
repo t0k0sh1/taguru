@@ -28,6 +28,7 @@ import {
   withRelocatedParts,
   withRewrittenPrefixes,
 } from "../docx.js";
+import { rewritten } from "../xml-gate.js";
 
 let dir: string;
 
@@ -907,7 +908,7 @@ test("the parser version moved when character references began to be decoded", (
   // (issue #1141); 1.8.0 decodes numeric character references and refuses
   // the references XML forbids (issue #1152). A checkpoint recorded under
   // any of them must not skip re-reading the file.
-  expect(new DocxConnector().parserVersion).toBe("1.10.0");
+  expect(new DocxConnector().parserVersion).toBe("1.11.0");
 });
 
 describe("parts off the usual paths (issue #1125)", () => {
@@ -1031,4 +1032,31 @@ test.each([
   } else {
     expect(document.diagnostics.map((diagnostic) => diagnostic.code)).toEqual(["corrupt"]);
   }
+});
+
+// Issue #1171: every part the connector parses passes the gate both
+// languages share; the Python twin pins the same rewrites.
+test.each([
+  ["word/document.xml", "dtd_entity", "declares a DTD"],
+  ["word/styles.xml", "shift_jis", 'declares encoding "Shift_JIS"'],
+  ["[Content_Types].xml", "utf8_name", 'declares encoding "utf8"'],
+  ["word/_rels/document.xml.rels", "control_char", "holds U+0001, which XML does not allow"],
+  ["docProps/core.xml", "utf16_over_utf8", 'declares encoding "UTF-16" but is UTF-8'],
+  ["word/document.xml", "invalid_utf8", "holds bytes UTF-8 cannot decode"],
+])("%s rewritten by %s fails the shared XML gate (#1171)", async (part, rewrite, error) => {
+  const raw = rewritten(docxBytes(para("hello")), part, rewrite);
+  const document = await new DocxConnector().read(await write("gate.docx", raw));
+
+  expect(document.text).toBe("");
+  expect(document.diagnostics.map((diagnostic) => [diagnostic.code, diagnostic.message])).toEqual([
+    ["corrupt", `Error: malformed XML in ${part}: ${error}`],
+  ]);
+});
+
+test("a BOM-less UTF-16 part opening with its declaration reads (#1171)", async () => {
+  const raw = rewritten(docxBytes(para("hello")), "word/document.xml", "utf16_without_bom");
+  const document = await new DocxConnector().read(await write("gate.docx", raw));
+
+  expect(document.text).toBe("hello");
+  expect(document.diagnostics).toEqual([]);
 });

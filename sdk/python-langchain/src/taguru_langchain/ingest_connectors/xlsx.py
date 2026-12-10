@@ -46,12 +46,14 @@ from ._chart import DEFAULT_MAX_CHART_ROWS, chart_text
 from ._flow import flow_text
 from ._structure import (
     UnreadableMemberError,
+    XmlTextError,
     byte_len,
     decompressed_size_within,
     escape_pipes,
     parse_xml,
     sanitize_paragraph_text,
     table_row,
+    xml_text,
 )
 from .document import (
     MAX_LOCATOR_VALUE_BYTES,
@@ -72,7 +74,10 @@ PARSER_NAME: Final = "taguru-xlsx-connector"
 # 1.2.0: connectors glued to two steps become a flow paragraph (ADR 0064).
 # 1.3.0: a part nested deeper than 256 elements is refused, as python-docx
 # and python-pptx refuse theirs (issue #1164).
-PARSER_VERSION: Final = "1.3.0"
+# 1.4.0: every part passes the XML gate both languages share: a DTD, an
+# encoding other than UTF-8 or UTF-16, a declaration its bytes disagree
+# with or a character XML forbids makes it corrupt (ADR 0065).
+PARSER_VERSION: Final = "1.4.0"
 
 _CONTENT_TYPES: Final = {
     ".xlsx": "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
@@ -135,18 +140,11 @@ _SHAPES: Final = frozenset(
 # of `<col max="2000000000">` cannot demand billions of entries.
 _LAST_COLUMN: Final = 16384
 _LAST_ROW: Final = 1048576
-# The encodings an OOXML part may declare; any other is refused, so both
-# twins read the same characters.
-_XML_ENCODINGS: Final = frozenset({"utf-8", "utf8", "utf-16"})
-_DECLARED_ENCODING_RE: Final = re.compile(r"""^﻿?\s*<\?xml[^>]*?encoding\s*=\s*["']([^"']*)["']""")
 # A sheet name Excel quotes even without special characters: one that
 # starts with a digit, or reads as an A1 or R1C1 cell reference.
 _A1_LIKE_RE: Final = re.compile(r"^[A-Za-z]{1,3}[0-9]+$")
 _R1C1_LIKE_RE: Final = re.compile(r"^([Rr][0-9]*)?([Cc][0-9]*)?$")
 
-# What may come before a document's root element besides a DTD: white
-# space, the XML declaration and other processing instructions, comments.
-_PROLOG_ITEM_RE: Final = re.compile(r"\s+|<\?.*?\?>|<!--.*?-->", re.DOTALL)
 _ESCAPE_RE: Final = re.compile(r"_x([0-9A-Fa-f]{4})_")
 _CELL_REF_RE: Final = re.compile(r"^\$?([A-Za-z]{1,3})\$?([0-9]+)$")
 _NUMBER_RE: Final = re.compile(r"^-?[0-9]+(\.[0-9]+)?([eE][-+]?[0-9]+)?$")
@@ -208,16 +206,6 @@ def _is_digits(value: str | None) -> bool:
     return value is not None and _DIGITS_RE.match(value) is not None
 
 
-def _declares_dtd(text: str) -> bool:
-    """Whether the document's prolog holds a ``<!DOCTYPE``. A DTD may stand
-    only there, so the same characters inside a comment, a CDATA section or
-    a cell's text are content, not a declaration."""
-    position = 1 if text.startswith("﻿") else 0
-    while (item := _PROLOG_ITEM_RE.match(text, position)) is not None:
-        position = item.end()
-    return text[position : position + 9].upper() == "<!DOCTYPE"
-
-
 def _is_true(value: str | None) -> bool:
     return value in ("1", "true")
 
@@ -243,12 +231,12 @@ class _Package:
 
     def xml(self, part: str) -> ET.Element:
         data = self.read(part)
-        text = _xml_text(data)
-        if _declares_dtd(text):
-            raise _CorruptError(f"part {part} declares a DTD")
-        declared = _DECLARED_ENCODING_RE.match(text)
-        if declared is not None and declared.group(1).lower() not in _XML_ENCODINGS:
-            raise _CorruptError(f"part {part} declares encoding {declared.group(1)!r}")
+        # Encoding, characters, declared encoding and DTD: the gate both
+        # languages share (issue #1171).
+        try:
+            xml_text(data)
+        except XmlTextError as error:
+            raise _CorruptError(f"part {part} {error}") from None
         try:
             return parse_xml(data)
         except ET.ParseError as error:
@@ -292,15 +280,6 @@ class _Package:
             ):
                 found = entry.get("ContentType")
         return found
-
-
-def _xml_text(data: bytes) -> str:
-    """A part's text as the TypeScript twin decodes it: UTF-16 after a
-    UTF-16 byte order mark, UTF-8 (lossily) otherwise — only used to look
-    for a DTD, which must be found whatever the part's encoding."""
-    if data.startswith((b"\xff\xfe", b"\xfe\xff")):
-        return data.decode("utf-16", errors="replace")
-    return data.decode("utf-8", errors="replace")
 
 
 def _decode_escapes(text: str) -> str:

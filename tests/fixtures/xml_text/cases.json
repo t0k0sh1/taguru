@@ -1,0 +1,219 @@
+[
+ {
+  "name": "utf8_with_declaration",
+  "bytes": "PD94bWwgdmVyc2lvbj0iMS4wIiBlbmNvZGluZz0iVVRGLTgiPz48YT54PC9hPg==",
+  "expected": {
+   "text": "<?xml version=\"1.0\" encoding=\"UTF-8\"?><a>x</a>"
+  }
+ },
+ {
+  "name": "utf8_without_declaration",
+  "bytes": "PGE+5pyIPC9hPg==",
+  "expected": {
+   "text": "<a>月</a>"
+  }
+ },
+ {
+  "name": "utf8_bom_is_not_part_of_the_text",
+  "bytes": "77u/PD94bWwgdmVyc2lvbj0iMS4wIiBlbmNvZGluZz0iVVRGLTgiPz48YS8+",
+  "expected": {
+   "text": "<?xml version=\"1.0\" encoding=\"UTF-8\"?><a/>"
+  }
+ },
+ {
+  "name": "utf16le_bom",
+  "bytes": "//48AD8AeABtAGwAIAB2AGUAcgBzAGkAbwBuAD0AIgAxAC4AMAAiACAAZQBuAGMAbwBkAGkAbgBnAD0AIgB1AHQAZgAtADEANgAiAD8APgA8AGEAPgAIZzwALwBhAD4A",
+  "expected": {
+   "text": "<?xml version=\"1.0\" encoding=\"utf-16\"?><a>月</a>"
+  }
+ },
+ {
+  "name": "utf16be_bom",
+  "bytes": "/v8APAA/AHgAbQBsACAAdgBlAHIAcwBpAG8AbgA9ACIAMQAuADAAIgAgAGUAbgBjAG8AZABpAG4AZwA9ACIAdQB0AGYALQAxADYAIgA/AD4APABhAD5nCAA8AC8AYQA+",
+  "expected": {
+   "text": "<?xml version=\"1.0\" encoding=\"utf-16\"?><a>月</a>"
+  }
+ },
+ {
+  "name": "utf16le_bom_without_declaration",
+  "bytes": "//48AGEALwA+AA==",
+  "expected": {
+   "text": "<a/>"
+  }
+ },
+ {
+  "name": "utf16le_without_bom_opening_with_a_declaration",
+  "bytes": "PAA/AHgAbQBsACAAdgBlAHIAcwBpAG8AbgA9ACIAMQAuADAAIgAgAGUAbgBjAG8AZABpAG4AZwA9ACIAdQB0AGYALQAxADYAIgA/AD4APABhAC8APgA=",
+  "expected": {
+   "text": "<?xml version=\"1.0\" encoding=\"utf-16\"?><a/>"
+  }
+ },
+ {
+  "name": "utf16be_without_bom_opening_with_a_declaration",
+  "bytes": "ADwAPwB4AG0AbAAgAHYAZQByAHMAaQBvAG4APQAiADEALgAwACIAIABlAG4AYwBvAGQAaQBuAGcAPQAiAHUAdABmAC0AMQA2ACIAPwA+ADwAYQAvAD4=",
+  "expected": {
+   "text": "<?xml version=\"1.0\" encoding=\"utf-16\"?><a/>"
+  }
+ },
+ {
+  "name": "utf16_without_bom_declaring_no_encoding",
+  "bytes": "PAA/AHgAbQBsACAAdgBlAHIAcwBpAG8AbgA9ACIAMQAuADAAIgA/AD4APABhAC8APgA=",
+  "expected": {
+   "text": "<?xml version=\"1.0\"?><a/>"
+  }
+ },
+ {
+  "name": "utf16le_without_bom_or_declaration_reads_as_utf8",
+  "bytes": "PABhAC8APgA=",
+  "expected": {
+   "error": "holds U+0000, which XML does not allow"
+  }
+ },
+ {
+  "name": "an_astral_character_is_allowed",
+  "bytes": "PGE+8J+YgDwvYT4=",
+  "expected": {
+   "text": "<a>😀</a>"
+  }
+ },
+ {
+  "name": "tab_newline_and_carriage_return_are_allowed",
+  "bytes": "PGE+CQoNPC9hPg==",
+  "expected": {
+   "text": "<a>\t\n\r</a>"
+  }
+ },
+ {
+  "name": "a_control_character_in_text",
+  "bytes": "PGE+YQFiPC9hPg==",
+  "expected": {
+   "error": "holds U+0001, which XML does not allow"
+  }
+ },
+ {
+  "name": "a_control_character_in_an_attribute",
+  "bytes": "PGEgYj0iHyIvPg==",
+  "expected": {
+   "error": "holds U+001F, which XML does not allow"
+  }
+ },
+ {
+  "name": "a_control_character_in_a_comment",
+  "bytes": "PGEvPjwhLS0MLS0+",
+  "expected": {
+   "error": "holds U+000C, which XML does not allow"
+  }
+ },
+ {
+  "name": "u_fffe_in_text",
+  "bytes": "PGE+77++PC9hPg==",
+  "expected": {
+   "error": "holds U+FFFE, which XML does not allow"
+  }
+ },
+ {
+  "name": "u_ffff_in_cdata",
+  "bytes": "PGE+PCFbQ0RBVEFb77+/XV0+PC9hPg==",
+  "expected": {
+   "error": "holds U+FFFF, which XML does not allow"
+  }
+ },
+ {
+  "name": "invalid_utf8",
+  "bytes": "PGE+6TwvYT4=",
+  "expected": {
+   "error": "holds bytes UTF-8 cannot decode"
+  }
+ },
+ {
+  "name": "an_encoded_surrogate_in_utf8",
+  "bytes": "PGE+7aCAPC9hPg==",
+  "expected": {
+   "error": "holds bytes UTF-8 cannot decode"
+  }
+ },
+ {
+  "name": "a_lone_surrogate_in_utf16",
+  "bytes": "//48AGEAPgAA2DwALwBhAD4A",
+  "expected": {
+   "error": "holds bytes UTF-16LE cannot decode"
+  }
+ },
+ {
+  "name": "an_odd_length_utf16be_part",
+  "bytes": "/v8APABhAC8APgA=",
+  "expected": {
+   "error": "holds bytes UTF-16BE cannot decode"
+  }
+ },
+ {
+  "name": "another_declared_encoding",
+  "bytes": "PD94bWwgdmVyc2lvbj0iMS4wIiBlbmNvZGluZz0iU2hpZnRfSklTIj8+PGEvPg==",
+  "expected": {
+   "error": "declares encoding \"Shift_JIS\""
+  }
+ },
+ {
+  "name": "utf8_without_its_hyphen",
+  "bytes": "PD94bWwgdmVyc2lvbj0iMS4wIiBlbmNvZGluZz0idXRmOCI/PjxhLz4=",
+  "expected": {
+   "error": "declares encoding \"utf8\""
+  }
+ },
+ {
+  "name": "utf16le_by_name",
+  "bytes": "//48AD8AeABtAGwAIAB2AGUAcgBzAGkAbwBuAD0AIgAxAC4AMAAiACAAZQBuAGMAbwBkAGkAbgBnAD0AIgBVAFQARgAtADEANgBMAEUAIgA/AD4APABhAC8APgA=",
+  "expected": {
+   "error": "declares encoding \"UTF-16LE\""
+  }
+ },
+ {
+  "name": "utf16_declared_over_utf8_bytes",
+  "bytes": "PD94bWwgdmVyc2lvbj0nMS4wJyBlbmNvZGluZz0nVVRGLTE2Jz8+PGEvPg==",
+  "expected": {
+   "error": "declares encoding \"UTF-16\" but is UTF-8"
+  }
+ },
+ {
+  "name": "utf8_declared_over_utf16_bytes",
+  "bytes": "//48AD8AeABtAGwAIAB2AGUAcgBzAGkAbwBuAD0AIgAxAC4AMAAiACAAZQBuAGMAbwBkAGkAbgBnAD0AIgBVAFQARgAtADgAIgA/AD4APABhAC8APgA=",
+  "expected": {
+   "error": "declares encoding \"UTF-8\" but is UTF-16LE"
+  }
+ },
+ {
+  "name": "a_dtd",
+  "bytes": "PD94bWwgdmVyc2lvbj0iMS4wIiBlbmNvZGluZz0iVVRGLTgiPz48IURPQ1RZUEUgYSBbPCFFTlRJVFkgZSAieCI+XT48YT4mZTs8L2E+",
+  "expected": {
+   "error": "declares a DTD"
+  }
+ },
+ {
+  "name": "a_dtd_after_a_comment_and_a_processing_instruction",
+  "bytes": "PD94bWwgdmVyc2lvbj0iMS4wIiBlbmNvZGluZz0iVVRGLTgiPz4KPCEtLSBjIC0tPjw/cGkgeD8+CjwhZG9jdHlwZSBhPjxhLz4=",
+  "expected": {
+   "error": "declares a DTD"
+  }
+ },
+ {
+  "name": "a_dtd_in_utf16_without_bom",
+  "bytes": "PAA/AHgAbQBsACAAdgBlAHIAcwBpAG8AbgA9ACIAMQAuADAAIgAgAGUAbgBjAG8AZABpAG4AZwA9ACIAdQB0AGYALQAxADYAIgA/AD4APAAhAEQATwBDAFQAWQBQAEUAIABhAD4APABhAC8APgA=",
+  "expected": {
+   "error": "declares a DTD"
+  }
+ },
+ {
+  "name": "doctype_words_in_a_comment_and_cdata_are_content",
+  "bytes": "PD94bWwgdmVyc2lvbj0iMS4wIiBlbmNvZGluZz0iVVRGLTgiPz48IS0tIDwhRE9DVFlQRSBhPiAtLT48YT48IVtDREFUQVs8IURPQ1RZUEUgYT5dXT48L2E+",
+  "expected": {
+   "text": "<?xml version=\"1.0\" encoding=\"UTF-8\"?><!-- <!DOCTYPE a> --><a><![CDATA[<!DOCTYPE a>]]></a>"
+  }
+ },
+ {
+  "name": "an_empty_part",
+  "bytes": "",
+  "expected": {
+   "text": ""
+  }
+ }
+]

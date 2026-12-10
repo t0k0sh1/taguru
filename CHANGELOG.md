@@ -204,6 +204,24 @@ Entries that change an on-disk format or a response shape say so.
 
 ### Fixed
 
+- **Office connectors accept and refuse the same XML in Python and
+  TypeScript** (#1171, ADR 0065). The two languages parse Office parts
+  with different XML libraries, so the same file read in one and was
+  `corrupt` in the other. TypeScript read raw control characters and
+  invalid bytes; Python decoded a part declaring Shift_JIS or ISO-8859-1,
+  read a document whose DTD defined an entity, and in XLSX skipped the DTD
+  check for a UTF-16 part without a byte order mark. Every part of
+  `DocxConnector`, `PptxConnector` and `XlsxConnector` now passes one
+  check in both languages. A part is `corrupt` if any of these holds:
+  - its bytes do not decode;
+  - it holds a character XML forbids;
+  - it declares an encoding other than UTF-8 or UTF-16 (including
+    `utf8`), or one its bytes are not in;
+  - its prolog declares a DTD.
+
+  A UTF-16 part without a byte order mark reads when it opens with its
+  XML declaration. Parser versions: Python DOCX 1.4.0, PPTX 1.6.0, XLSX
+  1.4.0; TypeScript DOCX 1.11.0, PPTX 1.13.0, XLSX 1.5.0.
 - **A group restore that stops partway leaves a valid table** (#1170).
   `taguru import` and `POST /import` write group records one at a time,
   and the order only accounted for a parent that drops a child. When a

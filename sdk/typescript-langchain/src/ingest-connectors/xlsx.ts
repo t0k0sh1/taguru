@@ -52,6 +52,7 @@ import {
 } from "./document.js";
 import { canonicalNames } from "./xml-names.js";
 import { resolveReferences } from "./xml-references.js";
+import { xmlText } from "./xml-text.js";
 import { type ChartText, DEFAULT_MAX_CHART_ROWS, chartText } from "./chart.js";
 import { flowText } from "./flow.js";
 
@@ -63,7 +64,10 @@ export const PARSER_NAME = "taguru-xlsx-connector";
 // 1.3.0: connectors glued to two steps become a flow paragraph (ADR 0064).
 // 1.4.0: a part reads up to 256 elements deep, as the Python twin reads it
 // (issue #1164).
-export const PARSER_VERSION = "1.4.0";
+// 1.5.0: every part passes the XML gate both languages share: a DTD, an
+// encoding other than UTF-8 or UTF-16, a declaration its bytes disagree
+// with or a character XML forbids makes it corrupt (ADR 0065).
+export const PARSER_VERSION = "1.5.0";
 
 const CONTENT_TYPES: ReadonlyMap<string, string> = new Map([
   [".xlsx", "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"],
@@ -119,19 +123,12 @@ const SHAPES: ReadonlySet<string> = new Set([
 // of `<col max="2000000000">` cannot demand billions of entries.
 const LAST_COLUMN = 16384;
 const LAST_ROW = 1048576;
-// The encodings an OOXML part may declare; any other is refused, so both
-// twins read the same characters.
-const XML_ENCODINGS: ReadonlySet<string> = new Set(["utf-8", "utf8", "utf-16"]);
-const DECLARED_ENCODING_RE = /^﻿?\s*<\?xml[^>]*?encoding\s*=\s*["']([^"']*)["']/;
 // A sheet name Excel quotes even without special characters: one that
 // starts with a digit, or reads as an A1 or R1C1 cell reference.
 const A1_LIKE_RE = /^[A-Za-z]{1,3}[0-9]+$/;
 const R1C1_LIKE_RE = /^([Rr][0-9]*)?([Cc][0-9]*)?$/;
 const LONE_SURROGATE_RE = /[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/g;
 
-// What may come before a document's root element besides a DTD: white
-// space, the XML declaration and other processing instructions, comments.
-const PROLOG_ITEM_RE = /\s+|<\?[\s\S]*?\?>|<!--[\s\S]*?-->/y;
 const ESCAPE_RE = /_x([0-9A-Fa-f]{4})_/g;
 const CELL_REF_RE = /^\$?([A-Za-z]{1,3})\$?([0-9]+)$/;
 const NUMBER_RE = /^-?[0-9]+(\.[0-9]+)?([eE][-+]?[0-9]+)?$/;
@@ -186,21 +183,6 @@ async function readCapped(path: string, cap: number): Promise<Uint8Array | null>
   } finally {
     await handle.close();
   }
-}
-
-/** Whether the document's prolog holds a `<!DOCTYPE`. A DTD may stand only
- * there, so the same characters inside a comment, a CDATA section or a
- * cell's text are content, not a declaration. */
-function declaresDtd(text: string): boolean {
-  let position = text.startsWith("﻿") ? 1 : 0;
-  for (;;) {
-    PROLOG_ITEM_RE.lastIndex = position;
-    if (PROLOG_ITEM_RE.exec(text) === null) {
-      break;
-    }
-    position = PROLOG_ITEM_RE.lastIndex;
-  }
-  return text.slice(position, position + 9).toUpperCase() === "<!DOCTYPE";
 }
 
 interface DateKind {
@@ -294,19 +276,6 @@ function isTrue(value: string | null): boolean {
 
 function isDigits(value: string | null): value is string {
   return value !== null && DIGITS_RE.test(value);
-}
-
-/** A part's XML text: UTF-16 after a UTF-16 byte order mark, UTF-8
- * otherwise. Invalid bytes throw (so the part is corrupt), as the Python
- * twin's XML parser refuses them. */
-function decodeXml(bytes: Uint8Array): string {
-  if (bytes[0] === 0xff && bytes[1] === 0xfe) {
-    return new TextDecoder("utf-16le", { fatal: true }).decode(bytes);
-  }
-  if (bytes[0] === 0xfe && bytes[1] === 0xff) {
-    return new TextDecoder("utf-16be", { fatal: true }).decode(bytes);
-  }
-  return new TextDecoder("utf-8", { fatal: true }).decode(bytes);
 }
 
 // -- the package -------------------------------------------------------------
@@ -407,14 +376,13 @@ class Package {
     if (cached !== undefined) {
       return cached;
     }
-    const text = decodeXml(this.read(part));
-    if (declaresDtd(text)) {
-      throw new CorruptError(`part ${part} declares a DTD`);
+    // Encoding, characters, declared encoding and DTD: the gate both
+    // languages share (issue #1171).
+    const gated = xmlText(this.read(part));
+    if ("error" in gated) {
+      throw new CorruptError(`part ${part} ${gated.error}`);
     }
-    const declared = DECLARED_ENCODING_RE.exec(text);
-    if (declared !== null && !XML_ENCODINGS.has(declared[1]!.toLowerCase())) {
-      throw new CorruptError(`part ${part} declares encoding ${JSON.stringify(declared[1])}`);
-    }
+    const text = gated.text;
     const validation = this.deps.XMLValidator.validate(text);
     if (validation !== true) {
       throw new CorruptError(`part ${part} is not well-formed XML: ${validation.err.msg}`);

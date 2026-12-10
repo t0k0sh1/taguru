@@ -86,12 +86,14 @@ from taguru import Locator
 try:
     from pptx import Presentation as _Presentation
     from pptx.exc import InvalidXmlError as _InvalidXmlError
+    from pptx.opc.package import XmlPart as _PptxXmlPart
     from pptx.presentation import Presentation as _PresentationType
     from pptx.shapes.group import GroupShape as _GroupShape
     from pptx.slide import Slide as _Slide
 except ImportError as _python_pptx_import_error:  # pragma: no cover - exercised only
     # without python-pptx installed
     _Presentation = None  # type: ignore[assignment]
+    _PptxXmlPart = None  # type: ignore[assignment, misc]
     _PresentationType = None  # type: ignore[assignment, misc]
     _GroupShape = None  # type: ignore[assignment, misc]
     _Slide = None  # type: ignore[assignment, misc]
@@ -109,6 +111,7 @@ from ._flow import flow_text
 from ._structure import (
     UnreadableMemberError,
     byte_len,
+    check_loaded_parts,
     decompressed_size_within,
     sanitize_paragraph_text,
     table_row,
@@ -136,7 +139,10 @@ PARSER_NAME: Final = "taguru-pptx-connector"
 # 1.4.0: blank lines and a paragraph's edges are judged by Unicode's
 # White_Space, as the paragraph splitter judges them (PR #1163).
 # 1.5.0: connectors glued to two steps become a flow paragraph (ADR 0064).
-PARSER_VERSION: Final = "1.5.0"
+# 1.6.0: every part passes the XML gate both languages share: a DTD, an
+# encoding other than UTF-8 or UTF-16, a declaration its bytes disagree
+# with or a character XML forbids makes it corrupt (ADR 0065).
+PARSER_VERSION: Final = "1.6.0"
 
 _SUPPORTED_SUFFIXES: Final = frozenset({".pptx"})
 _CHART_RELATIONSHIP_SUFFIX: Final = "/chart"
@@ -749,6 +755,16 @@ class PptxConnector:
 
         try:
             presentation = _Presentation(io.BytesIO(raw))
+            # lxml under python-pptx decodes and refuses parts its own
+            # way; every part it parsed passes the gate both languages share
+            # (issue #1171).
+            check_loaded_parts(
+                raw,
+                (
+                    (str(part.partname).lstrip("/"), isinstance(part, _PptxXmlPart))
+                    for part in presentation.part.package.iter_parts()
+                ),
+            )
             body = _build_presentation(
                 presentation,
                 extract_titles=self._extract_titles,

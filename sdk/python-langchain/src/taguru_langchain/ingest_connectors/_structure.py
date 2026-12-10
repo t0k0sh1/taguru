@@ -8,11 +8,13 @@ protocol (`protocol.py`) — purely internal plumbing.
 from __future__ import annotations
 
 import io
+import json
+import posixpath
 import re
 import xml.etree.ElementTree as ET
 import zipfile
 import zlib
-from collections.abc import Sequence
+from collections.abc import Iterable, Sequence
 from typing import Final
 
 from .._extract import _is_unicode_whitespace
@@ -78,6 +80,114 @@ def _escape_pipe_run(match: re.Match[str]) -> str:
     if not run.endswith("|"):
         return run
     return run[:-1] * 2 + "\\|"
+
+
+# The bytes-to-text gate every OOXML part passes before it is parsed
+# (issue #1171, ADR 0065): one rule set for both languages, since expat,
+# lxml and the TypeScript twin's fast-xml-parser each decode and refuse
+# differently. `xml-text.ts` applies the same rules.
+_XML_ENCODINGS: Final = frozenset({"utf-8", "utf-16"})
+# XML's own white space (`S`): the two languages' `\s` differ beyond it.
+_DECLARED_ENCODING_RE: Final = re.compile(
+    r"""^[ \t\r\n]*<\?xml[^>]*?encoding[ \t\r\n]*=[ \t\r\n]*["']([^"']*)["']"""
+)
+# What may come before a document's root element besides a DTD: white
+# space, the XML declaration and other processing instructions, comments.
+_PROLOG_ITEM_RE: Final = re.compile(r"[ \t\r\n]+|<\?.*?\?>|<!--.*?-->", re.DOTALL)
+# Every character outside XML 1.0's `Char` production.
+_NON_XML_CHAR_RE: Final = re.compile("[^\t\n\r\x20-\ud7ff\ue000-\ufffd\U00010000-\U0010ffff]")
+
+
+class XmlTextError(ValueError):
+    """The part fails the gate :func:`xml_text` applies."""
+
+
+def _detect_encoding(data: bytes) -> tuple[str, int]:
+    """The encoding the part's first bytes name, and where its text starts:
+    a byte order mark's, else UTF-16 when a BOM-less part opens with ``<?``
+    in UTF-16, else UTF-8."""
+    if data.startswith(b"\xef\xbb\xbf"):
+        return "utf-8", 3
+    if data.startswith(b"\xff\xfe"):
+        return "utf-16-le", 2
+    if data.startswith(b"\xfe\xff"):
+        return "utf-16-be", 2
+    if data.startswith(b"<\x00?\x00"):
+        return "utf-16-le", 0
+    if data.startswith(b"\x00<\x00?"):
+        return "utf-16-be", 0
+    return "utf-8", 0
+
+
+def _declares_dtd(text: str) -> bool:
+    """Whether the document's prolog holds a ``<!DOCTYPE``. A DTD may stand
+    only there, so the same characters inside a comment, a CDATA section or
+    text are content, not a declaration."""
+    position = 0
+    while (item := _PROLOG_ITEM_RE.match(text, position)) is not None:
+        position = item.end()
+    return text[position : position + 9].upper() == "<!DOCTYPE"
+
+
+def xml_text(data: bytes) -> str:
+    """The part's text, refused with :class:`XmlTextError` when its bytes do
+    not decode in the encoding they name, it holds a character XML does not
+    allow, it declares an encoding other than UTF-8 or UTF-16 or one its
+    bytes are not in, or its prolog declares a DTD."""
+    encoding, start = _detect_encoding(data)
+    label = encoding.replace("-le", "le").replace("-be", "be").upper()
+    try:
+        text = data[start:].decode(encoding)
+    except UnicodeDecodeError:
+        raise XmlTextError(f"holds bytes {label} cannot decode") from None
+    forbidden = _NON_XML_CHAR_RE.search(text)
+    if forbidden is not None:
+        raise XmlTextError(f"holds U+{ord(forbidden.group()):04X}, which XML does not allow")
+    declared = _DECLARED_ENCODING_RE.match(text)
+    if declared is not None:
+        name = declared.group(1).lower()
+        if name not in _XML_ENCODINGS:
+            raise XmlTextError(f"declares encoding {_quoted(declared.group(1))}")
+        if (name == "utf-16") != encoding.startswith("utf-16"):
+            raise XmlTextError(f"declares encoding {_quoted(declared.group(1))} but is {label}")
+    if _declares_dtd(text):
+        raise XmlTextError("declares a DTD")
+    return text
+
+
+def _quoted(value: str) -> str:
+    """``value`` quoted as the TypeScript twin's ``JSON.stringify`` quotes it."""
+    return json.dumps(value, ensure_ascii=False)
+
+
+def check_loaded_parts(raw: bytes, parts: Iterable[tuple[str, bool]]) -> None:
+    """Applies :func:`xml_text` to every part python-docx or python-pptx
+    parsed while loading ``raw``: ``[Content_Types].xml``, the package's
+    relationships, and for each loaded part (``(name, is_xml)``, the name
+    without its leading ``/``) the part itself when it is XML and its
+    relationships. Those libraries parse with lxml and keep no bytes, so
+    the gate reads the members again, as the TypeScript twin parses every
+    one of these parts itself. Raises :class:`XmlTextError` naming the
+    part."""
+    with zipfile.ZipFile(io.BytesIO(raw)) as archive:
+        members = {info.filename.lower(): info.filename for info in archive.infolist()}
+
+        def gate(name: str) -> None:
+            member = members.get(name.lower())
+            if member is None:
+                return
+            try:
+                xml_text(archive.read(member))
+            except XmlTextError as error:
+                raise XmlTextError(f"part {name} {error}") from None
+
+        gate("[Content_Types].xml")
+        gate("_rels/.rels")
+        for name, is_xml in parts:
+            if is_xml:
+                gate(name)
+            directory, base = posixpath.split(name)
+            gate(posixpath.join(directory, "_rels", f"{base}.rels"))
 
 
 MAX_XML_DEPTH: Final = 256

@@ -34,6 +34,7 @@ from .._docx import (  # noqa: E402
     with_rewritten_prefixes,
     zip_bomb_docx,
 )
+from .._xml_gate import rewritten  # noqa: E402
 
 
 def _write(tmp_path: Path, name: str, data: bytes) -> Path:
@@ -354,7 +355,7 @@ def test_parser_version_moved_when_unread_content_began_to_be_found_by_namespace
     """1.1.0 changed the table row format; 1.2.0 names unread content under
     another prefix (issue #1122). A checkpoint recorded under either must
     not skip re-reading the file."""
-    assert DocxConnector().parser_version == "1.3.0"
+    assert DocxConnector().parser_version == "1.4.0"
 
 
 def _relocation_deck() -> bytes:
@@ -1041,3 +1042,36 @@ def test_a_body_reads_256_elements_deep_and_is_corrupt_at_257(
         assert not document.diagnostics
     else:
         assert [diagnostic.code for diagnostic in document.diagnostics] == ["corrupt"]
+
+
+@pytest.mark.parametrize(
+    ("part", "rewrite", "message"),
+    [
+        # lxml read these; the shared gate refuses them.
+        ("word/document.xml", "dtd_entity", "part word/document.xml declares a DTD"),
+        ("word/styles.xml", "shift_jis", 'part word/styles.xml declares encoding "Shift_JIS"'),
+        ("[Content_Types].xml", "utf8_name", 'part [Content_Types].xml declares encoding "utf8"'),
+        # lxml already refused these, with its own message.
+        ("word/_rels/document.xml.rels", "control_char", None),
+        ("docProps/core.xml", "utf16_over_utf8", None),
+        ("word/document.xml", "invalid_utf8", None),
+    ],
+)
+def test_every_part_python_docx_parses_passes_the_shared_xml_gate(
+    tmp_path: Path, part: str, rewrite: str, message: str | None
+) -> None:
+    raw = rewritten(docx_bytes(para("hello")), part, rewrite)
+    document = DocxConnector().read(str(_write(tmp_path, "gate.docx", raw)))
+
+    assert document.text == ""
+    assert [d.code for d in document.diagnostics] == ["corrupt"]
+    if message is not None:
+        assert document.diagnostics[0].message == message
+
+
+def test_a_bomless_utf16_part_opening_with_its_declaration_reads(tmp_path: Path) -> None:
+    raw = rewritten(docx_bytes(para("hello")), "word/document.xml", "utf16_without_bom")
+    document = DocxConnector().read(str(_write(tmp_path, "gate.docx", raw)))
+
+    assert document.text == "hello"
+    assert document.diagnostics == ()

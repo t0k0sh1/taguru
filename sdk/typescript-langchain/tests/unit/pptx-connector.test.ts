@@ -38,6 +38,7 @@ import {
   withRewrittenPrefixes,
   withSmartart,
 } from "../pptx.js";
+import { rewritten } from "../xml-gate.js";
 
 let dir: string;
 
@@ -1147,7 +1148,7 @@ test("the parser version moved when character references began to be decoded", (
   // decodes numeric character references and refuses the references XML
   // forbids (issue #1152). A checkpoint recorded under any of them must not
   // skip re-reading the deck.
-  expect(new PptxConnector().parserVersion).toBe("1.12.0");
+  expect(new PptxConnector().parserVersion).toBe("1.13.0");
 });
 
 test("numeric-looking slide and table text is kept verbatim", async () => {
@@ -1501,4 +1502,37 @@ test.each([
   } else {
     expect(document.diagnostics.map((diagnostic) => diagnostic.code)).toEqual(["corrupt"]);
   }
+});
+
+function helloDeck(): Uint8Array {
+  const presentation = blankPresentation();
+  addBody(addTitleSlide(presentation, null), ["hello"]);
+  return saveBytes(presentation);
+}
+
+// Issue #1171: every part the connector parses passes the gate both
+// languages share; the Python twin pins the same rewrites.
+test.each([
+  ["ppt/presentation.xml", "shift_jis", 'declares encoding "Shift_JIS"'],
+  ["ppt/_rels/presentation.xml.rels", "utf8_name", 'declares encoding "utf8"'],
+  ["ppt/slides/slide1.xml", "dtd_entity", "declares a DTD"],
+  ["[Content_Types].xml", "control_char", "holds U+0001, which XML does not allow"],
+  ["docProps/core.xml", "utf16_over_utf8", 'declares encoding "UTF-16" but is UTF-8'],
+  ["ppt/slides/slide1.xml", "invalid_utf8", "holds bytes UTF-8 cannot decode"],
+])("%s rewritten by %s fails the shared XML gate (#1171)", async (part, rewrite, error) => {
+  const raw = rewritten(helloDeck(), part, rewrite);
+  const document = await new PptxConnector().read(await write("gate.pptx", raw));
+
+  expect(document.text).toBe("");
+  expect(document.diagnostics.map((diagnostic) => [diagnostic.code, diagnostic.message])).toEqual([
+    ["corrupt", `Error: malformed XML in ${part}: ${error}`],
+  ]);
+});
+
+test("a BOM-less UTF-16 slide opening with its declaration reads (#1171)", async () => {
+  const raw = rewritten(helloDeck(), "ppt/slides/slide1.xml", "utf16_without_bom");
+  const document = await new PptxConnector().read(await write("gate.pptx", raw));
+
+  expect(document.text).toBe("hello");
+  expect(document.diagnostics).toEqual([]);
 });

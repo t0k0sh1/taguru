@@ -22,6 +22,7 @@ from taguru_langchain.ingest_connectors.document import (  # noqa: E402
 )
 
 from .. import _pptx  # noqa: E402
+from .._xml_gate import rewritten  # noqa: E402
 
 
 def _write(tmp_path: Path, name: str, data: bytes) -> Path:
@@ -527,7 +528,7 @@ def test_parser_version_moved_when_walked_charts_began_to_count_by_reference() -
     another prefix (issue #1122); 1.3.0 counts a walked chart frame by the
     chart references it holds (issue #1124). A checkpoint recorded under
     any of them must not skip re-reading the deck."""
-    assert PptxConnector().parser_version == "1.5.0"
+    assert PptxConnector().parser_version == "1.6.0"
 
 
 def _namespace_deck() -> bytes:
@@ -1527,3 +1528,50 @@ def test_a_slide_reads_256_elements_deep_and_is_corrupt_at_257(
         assert not document.diagnostics
     else:
         assert [diagnostic.code for diagnostic in document.diagnostics] == ["corrupt"]
+
+
+def _hello_deck() -> bytes:
+    presentation = _pptx.blank_presentation()
+    _pptx.add_body(_pptx.add_title_slide(presentation, None), ["hello"])
+    return _pptx.save_bytes(presentation)
+
+
+@pytest.mark.parametrize(
+    ("part", "rewrite", "message"),
+    [
+        # Issue #1171: lxml read these; the shared gate refuses them.
+        (
+            "ppt/presentation.xml",
+            "shift_jis",
+            'part ppt/presentation.xml declares encoding "Shift_JIS"',
+        ),
+        (
+            "ppt/_rels/presentation.xml.rels",
+            "utf8_name",
+            'part ppt/_rels/presentation.xml.rels declares encoding "utf8"',
+        ),
+        # lxml already refused these, with its own message.
+        ("ppt/slides/slide1.xml", "dtd_entity", None),
+        ("[Content_Types].xml", "control_char", None),
+        ("docProps/core.xml", "utf16_over_utf8", None),
+        ("ppt/slides/slide1.xml", "invalid_utf8", None),
+    ],
+)
+def test_every_part_python_pptx_parses_passes_the_shared_xml_gate(
+    tmp_path: Path, part: str, rewrite: str, message: str | None
+) -> None:
+    raw = rewritten(_hello_deck(), part, rewrite)
+    document = PptxConnector().read(str(_write(tmp_path, "gate.pptx", raw)))
+
+    assert document.text == ""
+    assert [d.code for d in document.diagnostics] == ["corrupt"]
+    if message is not None:
+        assert document.diagnostics[0].message == message
+
+
+def test_a_bomless_utf16_slide_opening_with_its_declaration_reads(tmp_path: Path) -> None:
+    raw = rewritten(_hello_deck(), "ppt/slides/slide1.xml", "utf16_without_bom")
+    document = PptxConnector().read(str(_write(tmp_path, "gate.pptx", raw)))
+
+    assert document.text == "hello"
+    assert document.diagnostics == ()
