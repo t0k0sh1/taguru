@@ -204,6 +204,13 @@ Entries that change an on-disk format or a response shape say so.
 
 ### Fixed
 
+- **The TypeScript Tesseract adapter checks its language data first**
+  (#1180). Like the Python adapter, `TesseractOcrAdapter` now rejects a
+  missing or unreadable `@tesseract.js-data/<lang>` package before it reads
+  the content. It used to check only when the first unit was ready, so it
+  rendered a PDF page first, and an input whose every unit was skipped, or
+  whose format it does not read, resolved without naming the missing
+  language.
 - **A malformed PPTX chart fails the deck in Python too** (#1178). A
   chart part that is not well-formed XML makes the deck `corrupt` (ADR
   0059 §2.7). Python held to that only for a chart under a content type
