@@ -104,7 +104,7 @@ export function headerCells(segment: string): Set<string> {
     if (content === null) {
       return;
     }
-    const closed = content.length > 1 && content.startsWith("|") && content.endsWith("|");
+    const closed = content.startsWith("|") && content.endsWith("|");
     const next = lines[index + 1];
     const delimited = next !== undefined && startsTable(content, next.content);
     if (closed || delimited) {

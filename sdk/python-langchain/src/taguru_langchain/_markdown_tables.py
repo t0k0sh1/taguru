@@ -86,7 +86,7 @@ def header_cells(segment: str) -> set[str]:
         content = _strip_block_label(line)
         if content is None:
             continue
-        closed = len(content) > 1 and content.startswith("|") and content.endswith("|")
+        closed = content.startswith("|") and content.endswith("|")
         delimited = index + 1 < len(lines) and _starts_table(content, lines[index + 1][0])
         if closed or delimited:
             headers.update(

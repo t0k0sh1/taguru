@@ -38,6 +38,7 @@ def test_header_cells_reads_only_the_header_line_of_each_labeled_block() -> None
         "[1] |  色 |\t| 重 |\n| 赤 | 3 |\n\n"
         "[x] | 偽 |\n\n[] | 無 |\n\n"
         "[2] |\n\n"
+        "[4] 片 | 側 |\n\n[5] | 左 | 右\n\n"
         "| 外 |\n\n"
         "[3] 本文 | 中"
     )
