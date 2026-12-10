@@ -6,7 +6,9 @@
 - **Related**: ADR 0007 (ingest connectors), ADR 0059 (PPTX charts),
   ADR 0061 (the XLSX connector; §2.2's refusals), issues #1152 and #1164
   (earlier fixes in the same family)
-- **Supersedes**: — / **Superseded by**: —
+- **Supersedes**: ADR 0061 §2.2's rule on a part's DTD, declared encoding
+  and undecodable bytes (restated and extended by §2 here) /
+  **Superseded by**: —
 
 Once Accepted, this document's Decision is immutable: a changed decision gets a
 new `adr/000N-*.md` that names this one in *Supersedes*, never an edit here.
@@ -25,8 +27,10 @@ depth) fixed two such cases by making TypeScript copy its Python twin.
 
 #1171 measured the rest: 18 kinds of part, each placed in one part of a
 workbook, a document and a deck, and read by both languages. They
-differed in 27 of the 54 cells. Copying the Python twin is no longer one rule:
-expat and lxml disagree with each other on five of those kinds.
+differed in 27 of the 54 cells. A second batch added non-UTF declarations
+and BOM-less UTF-16 without a declaration. Copying the Python twin is no
+longer one rule: in the table below, expat (XLSX) and lxml (DOCX, PPTX)
+answer differently on five rows.
 
 | Part | expat (XLSX) | lxml (DOCX, PPTX) | `fast-xml-parser` |
 |---|---|---|---|

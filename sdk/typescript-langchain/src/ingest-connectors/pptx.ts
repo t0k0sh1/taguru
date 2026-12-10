@@ -344,6 +344,11 @@ function newXmlParser(
   });
 }
 
+/**
+ * Parses `bytes` (one OOXML part) into its `preserveOrder` node array,
+ * throwing when they fail the shared XML gate (`xml-text.ts`) or aren't
+ * well-formed XML, as python-pptx's eager lxml loading refuses the deck.
+ */
 function parseXmlPart(
   deps: OoxmlDeps,
   bytes: Uint8Array,

@@ -28,7 +28,7 @@ import {
   withRelocatedParts,
   withRewrittenPrefixes,
 } from "../docx.js";
-import { rewritten } from "../xml-gate.js";
+import { GATE_REWRITES, rewritten, withMember } from "../xml-gate.js";
 
 let dir: string;
 
@@ -1059,4 +1059,56 @@ test("a BOM-less UTF-16 part opening with its declaration reads (#1171)", async 
 
   expect(document.text).toBe("hello");
   expect(document.diagnostics).toEqual([]);
+});
+
+// ADR 0065 §6: the gate runs on exactly the parts the connector parses, the
+// parts python-docx parses. The Python twin pins the same four packages.
+describe("which parts pass the shared XML gate (#1171)", () => {
+  test("the package relationships do", async () => {
+    const raw = rewritten(docxBytes(para("hello")), "_rels/.rels", "shift_jis");
+    const document = await new DocxConnector().read(await write("gate.docx", raw));
+
+    expect(document.diagnostics.map((diagnostic) => [diagnostic.code, diagnostic.message])).toEqual([
+      ["corrupt", 'Error: malformed XML in _rels/.rels: declares encoding "Shift_JIS"'],
+    ]);
+  });
+
+  test("a part under a type python-docx does not parse does not", async () => {
+    const raw = docxBytes(heading("H", 1) + outlineHeading("O", 2) + para("hello"), { title: "T" });
+    const entries = unzipSync(raw);
+    const types = new TextDecoder().decode(entries["[Content_Types].xml"]);
+    const pattern = /(<Override\s+PartName="\/word\/styles\.xml"\s+ContentType=)\s*"[^"]*"/;
+    expect(types).toMatch(pattern);
+    entries["[Content_Types].xml"] = strToU8(types.replace(pattern, '$1"application/xml"'));
+    const document = await new DocxConnector().read(
+      await write("gate.docx", rewritten(zipSync(entries), "word/styles.xml", "shift_jis")),
+    );
+
+    expect(document.text).toBe("H\n\nO\n\nhello");
+    expect(document.diagnostics).toEqual([]);
+  });
+
+  test("a member nothing references does not", async () => {
+    const unused = GATE_REWRITES.dtd_entity!('<?xml version="1.0"?><x>hello</x>');
+    const raw = withMember(docxBytes(para("hello")), "extra/unused.xml", unused);
+    const document = await new DocxConnector().read(await write("gate.docx", raw));
+
+    expect(document.text).toBe("hello");
+    expect(document.diagnostics).toEqual([]);
+  });
+
+  test.each([
+    ["word/styles.xml", ["corrupt"]],
+    ["WORD/STYLES.XML", []],
+  ])("the member parsed by its exact name does (%s declares Shift_JIS)", async (bad, codes) => {
+    let raw = docxBytes(para("hello"));
+    const styles = new TextDecoder().decode(unzipSync(raw)["word/styles.xml"]);
+    raw =
+      bad === "word/styles.xml"
+        ? withMember(rewritten(raw, "word/styles.xml", "shift_jis"), "WORD/STYLES.XML", strToU8(styles))
+        : withMember(raw, "WORD/STYLES.XML", GATE_REWRITES.shift_jis!(styles));
+    const document = await new DocxConnector().read(await write("gate.docx", raw));
+
+    expect(document.diagnostics.map((diagnostic) => diagnostic.code)).toEqual(codes);
+  });
 });

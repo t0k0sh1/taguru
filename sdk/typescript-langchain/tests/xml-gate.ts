@@ -51,3 +51,10 @@ export function rewritten(raw: Uint8Array, part: string, rewrite: string): Uint8
   entries[part] = new Uint8Array(GATE_REWRITES[rewrite]!(new TextDecoder().decode(entries[part])));
   return zipSync(entries);
 }
+
+/** `raw` with one more member, written after every other. */
+export function withMember(raw: Uint8Array, name: string, data: Uint8Array): Uint8Array {
+  const entries = unzipSync(raw);
+  entries[name] = new Uint8Array(data);
+  return zipSync(entries);
+}

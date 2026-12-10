@@ -471,8 +471,9 @@ function newXmlParser(
 }
 
 /**
- * Parses `text` (one OOXML part) into its `preserveOrder` node array,
- * throwing (never silently mis-parsing) when `text` isn't well-formed XML
+ * Parses `bytes` (one OOXML part) into its `preserveOrder` node array,
+ * throwing (never silently mis-parsing) when they fail the shared XML gate
+ * (`xml-text.ts`) or aren't well-formed XML
  * — `XMLParser.parse` alone is lenient enough to need `XMLValidator`
  * checked first, mirroring the eager, all-parts-parsed-up-front loading
  * every `python-docx`-based tool gets from `lxml` for free.

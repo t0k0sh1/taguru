@@ -42,3 +42,14 @@ def rewritten(raw: bytes, part: str, rewrite: str) -> bytes:
                 data = GATE_REWRITES[rewrite](data.decode("utf-8"))
             archive.writestr(name, data)
     return buffer.getvalue()
+
+
+def with_member(raw: bytes, name: str, data: bytes) -> bytes:
+    """``raw`` with one more member, written after every other."""
+    source = zipfile.ZipFile(io.BytesIO(raw))
+    buffer = io.BytesIO()
+    with zipfile.ZipFile(buffer, "w", zipfile.ZIP_DEFLATED) as archive:
+        for member in source.namelist():
+            archive.writestr(member, source.read(member))
+        archive.writestr(name, data)
+    return buffer.getvalue()

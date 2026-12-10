@@ -170,14 +170,16 @@ def check_loaded_parts(raw: bytes, parts: Iterable[tuple[str, bool]]) -> None:
     one of these parts itself. Raises :class:`XmlTextError` naming the
     part."""
     with zipfile.ZipFile(io.BytesIO(raw)) as archive:
-        members = {info.filename.lower(): info.filename for info in archive.infolist()}
+        # By exact name, as those libraries read members: a package holding
+        # `word/styles.xml` and `WORD/STYLES.XML` is gated on the one lxml
+        # parsed.
+        members = set(archive.namelist())
 
         def gate(name: str) -> None:
-            member = members.get(name.lower())
-            if member is None:
+            if name not in members:
                 return
             try:
-                xml_text(archive.read(member))
+                xml_text(archive.read(name))
             except XmlTextError as error:
                 raise XmlTextError(f"part {name} {error}") from None
 
