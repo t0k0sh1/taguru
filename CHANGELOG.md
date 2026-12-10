@@ -204,6 +204,13 @@ Entries that change an on-disk format or a response shape say so.
 
 ### Fixed
 
+- **A malformed PPTX chart fails the deck in Python too** (#1178). A
+  chart part that is not well-formed XML makes the deck `corrupt` (ADR
+  0059 §2.7). Python held to that only for a chart under a content type
+  python-pptx parses; under any other type (`application/xml`, say) it
+  named the chart as unreadable and read the rest, where TypeScript
+  refused the deck. Python now refuses it too. Python PPTX parser
+  version 1.7.0.
 - **Office connectors accept and refuse the same XML in Python and
   TypeScript** (#1171, ADR 0065). The two languages parse Office parts
   with different XML libraries, so the same file read in one and was
