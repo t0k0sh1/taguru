@@ -321,12 +321,26 @@ describe("the system prompt's vocabulary line", () => {
     expect(prompt).toContain("杜氏である");
   });
 
-  it.each(["tab\there", "carriage\rreturn", "line\u2028separator", "escape\u001bcode"])(
+  it.each([
+    "tab\there",
+    "carriage\rreturn",
+    "line\u2028separator",
+    "escape\u001bcode",
+    "file\u001cseparator",
+    "group\u001dseparator",
+    "record\u001eseparator",
+    "unit\u001fseparator",
+    "next\u0085line",
+  ])(
     "filters the unsafe label %j",
     (label) => {
       expect(systemPrompt([label, "safe"], 0)).not.toContain(label);
     },
   );
+
+  it("keeps a label holding U+FEFF, which is not Unicode White_Space", () => {
+    expect(systemPrompt(["\ufeffbrews"], 0)).toContain("\ufeffbrews");
+  });
 
   it("omits the vocabulary line entirely when every label is unsafe", () => {
     expect(systemPrompt(["bad\nlabel"], 0)).not.toContain("Relation labels already in use");

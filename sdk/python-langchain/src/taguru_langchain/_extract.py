@@ -447,7 +447,10 @@ def _has_unsafe_prompt_char(label: str) -> bool:
     Deliberately permissive of ordinary printable text in ANY script
     (Japanese labels included) — only characters that could make a label
     read as prompt STRUCTURE rather than prompt CONTENT are unsafe."""
-    return any(unicodedata.category(ch) == "Cc" or (ch.isspace() and ch != " ") for ch in label)
+    return any(
+        unicodedata.category(ch) == "Cc" or (_is_unicode_whitespace(ch) and ch != " ")
+        for ch in label
+    )
 
 
 def _prompt_safe_labels(labels: list[str]) -> list[str]:

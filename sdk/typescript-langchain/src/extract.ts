@@ -488,7 +488,7 @@ function hasUnsafePromptChar(label: string): boolean {
     if (cp <= 0x1f || (cp >= 0x7f && cp <= 0x9f)) {
       return true;
     }
-    if (ch !== " " && /\s/u.test(ch)) {
+    if (ch !== " " && WHITE_SPACE.test(ch)) {
       return true;
     }
   }

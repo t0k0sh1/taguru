@@ -474,11 +474,26 @@ def test_the_system_prompt_drops_vocabulary_labels_with_other_control_or_unicode
     """Same filter, exercised across the rest of the unsafe character
     classes the fix targets — \\r, \\t, a C1 control byte, and the
     Unicode line/paragraph separators — not just \\n."""
-    unsafe = ["a\rb", "a\tb", "a\x1bb", "a\x85b", "a b", "a b"]
+    unsafe = [
+        "a\rb",
+        "a\tb",
+        "a\x1bb",
+        "a\x85b",
+        "a\x1cb",
+        "a\x1db",
+        "a\x1eb",
+        "a\x1fb",
+        "a b",
+        "a b",
+    ]
     prompt = system_prompt(["杜氏", *unsafe], 0, 0)
     for label in unsafe:
         assert label not in prompt
     assert "杜氏" in prompt
+
+
+def test_the_system_prompt_keeps_a_vocabulary_label_holding_u_feff() -> None:
+    assert "\ufeffbrews" in system_prompt(["\ufeffbrews"], 0, 0)
 
 
 def test_the_system_prompt_offers_the_schema_types_and_a_relation_line_when_mode_is_not_off() -> (
