@@ -1,7 +1,9 @@
 """Regenerates the real-engine fixtures in this folder (ADR 0062, issue
 #1116): ``invoice.png``, ``invoice.jpg``, ``scanned.pdf``, a PDF whose two
 pages are images with no text layer, and ``scanned-bilevel.pdf``, one page
-of black-and-white image (CCITT G4, as a scanner usually writes it). Needs Pillow and a Japanese font; the
+of black-and-white image (CCITT G4, as a scanner usually writes it), and
+``not-png-or-jpeg/``, a small image in each format Pillow opens but the
+adapters refuse (issue #1181). Needs Pillow and a Japanese font; the
 default path is macOS's Hiragino Kaku Gothic, so pass another with --font
 elsewhere. The CI runners have no Japanese font, which is why the images are
 committed rather than drawn by the tests.
@@ -42,6 +44,11 @@ def main() -> None:
     # 150 DPI makes each page 672 x 192 points.
     japanese.save(HERE / "scanned.pdf", resolution=150, save_all=True, append_images=[english])
     japanese.convert("1").save(HERE / "scanned-bilevel.pdf", resolution=150)
+    refused = HERE / "not-png-or-jpeg"
+    refused.mkdir(exist_ok=True)
+    blank = Image.new("L", (16, 16), 255)
+    for suffix in ("gif", "bmp", "tiff", "webp"):
+        blank.save(refused / f"image.{suffix}")
 
 
 if __name__ == "__main__":

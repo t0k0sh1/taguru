@@ -336,6 +336,19 @@ describe("dispatch", () => {
     expect(fake.workers).toEqual([]);
   });
 
+  it.each(
+    ["gif", "bmp", "tiff", "webp"].flatMap((suffix) => [
+      [suffix, "image/png"],
+      [suffix, "image/jpeg"],
+    ]),
+  )("calls a %s labelled %s corrupt", async (suffix, contentType) => {
+    const content = new Uint8Array(readFileSync(join(FIXTURES, "not-png-or-jpeg", `image.${suffix}`)));
+    const result = await new TesseractOcrAdapter().recognize(request(content, contentType));
+    expect(diagnosticsOf(result)).toEqual([["corrupt", "OCR could not open the image: its header gives no size"]]);
+    expect(result.texts).toEqual([]);
+    expect(fake.workers).toEqual([]);
+  });
+
   it("reports an image the engine cannot decode, and starts a new worker after it", async () => {
     fake.answers.push(
       () => Promise.reject(new Error("Error attempting to read image.")),
