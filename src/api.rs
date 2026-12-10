@@ -3131,7 +3131,10 @@ mod tests {
 
         let response = restore_refusal(
             &state,
-            RestoreGroupsError::Timeout { applied: 2 },
+            RestoreGroupsError::Timeout {
+                applied: 2,
+                trimmed: 0,
+            },
             2,
             0,
             Instant::now(),

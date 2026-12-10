@@ -407,10 +407,11 @@ pub(super) fn import_refusal(
 /// `schemas_landed` schema records (installed before the group phase
 /// began — a stream may carry no batch at all), and the group records
 /// the restore itself already published before an `Io` fault or a
-/// spent budget stopped it ([`crate::registry::RestoreGroupsError::applied`]
-/// — the `Io` record itself included when its rename landed and only
-/// the directory fsync failed: its `.group` file is there, and the
-/// next boot registers it).
+/// spent budget stopped it, whole or trimmed
+/// ([`crate::registry::RestoreGroupsError::applied`] and
+/// [`crate::registry::RestoreGroupsError::trimmed`] — the `Io` record
+/// itself included when its rename landed and only the directory fsync
+/// failed: its `.group` file is there, and the next boot registers it).
 /// `durable_batches` still names only the batch count — a schema or
 /// group record is not a batch, and a resuming client keys on it to
 /// know how many batches to skip.
@@ -438,7 +439,8 @@ pub(super) fn restore_refusal(
         // records no error either, and the client resumes by re-POSTing.
         RestoreGroupsError::Timeout { .. } => ErrorCode::Timeout,
     };
-    let integrity = if batches_landed + schemas_landed + refusal.applied() == 0 {
+    let integrity = if batches_landed + schemas_landed + refusal.applied() + refusal.trimmed() == 0
+    {
         "nothing_written"
     } else {
         "durable_prefix"
@@ -1594,7 +1596,14 @@ mod tests {
         let refuse =
             |refusal, schemas| restore_refusal(&state, refusal, 0, schemas, Instant::now());
 
-        let body = json_body(refuse(RestoreGroupsError::Timeout { applied: 1 }, 0)).await;
+        let body = json_body(refuse(
+            RestoreGroupsError::Timeout {
+                applied: 1,
+                trimmed: 0,
+            },
+            0,
+        ))
+        .await;
         assert_eq!(body["integrity"], "durable_prefix", "{body}");
         assert!(body["durable_batches"].is_null(), "{body}");
 
@@ -1602,6 +1611,7 @@ mod tests {
             RestoreGroupsError::Io {
                 group: "00000000-0000-4000-9000-000000000001".to_string(),
                 applied: 1,
+                trimmed: 0,
                 error: std::io::Error::other("disk gone"),
             },
             0,
@@ -1618,13 +1628,33 @@ mod tests {
         assert_eq!(body["integrity"], "durable_prefix", "{body}");
         assert_eq!(body["retryable_after_correction"], true, "{body}");
 
+        // A trimmed record is a write too, though none landed whole
+        // (#1170).
+        let body = json_body(refuse(
+            RestoreGroupsError::Timeout {
+                applied: 0,
+                trimmed: 1,
+            },
+            0,
+        ))
+        .await;
+        assert_eq!(body["integrity"], "durable_prefix", "{body}");
+
         // Nothing anywhere: the honest `nothing_written` still stands.
-        let body = json_body(refuse(RestoreGroupsError::Timeout { applied: 0 }, 0)).await;
+        let body = json_body(refuse(
+            RestoreGroupsError::Timeout {
+                applied: 0,
+                trimmed: 0,
+            },
+            0,
+        ))
+        .await;
         assert_eq!(body["integrity"], "nothing_written", "{body}");
         let body = json_body(refuse(
             RestoreGroupsError::Io {
                 group: "00000000-0000-4000-9000-000000000001".to_string(),
                 applied: 0,
+                trimmed: 0,
                 error: std::io::Error::other("disk gone"),
             },
             0,

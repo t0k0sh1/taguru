@@ -1,5 +1,4 @@
-use std::cmp::Reverse;
-use std::collections::{BTreeMap, BTreeSet, BinaryHeap};
+use std::collections::BTreeSet;
 #[cfg(test)]
 use std::fs;
 use std::io;
@@ -213,13 +212,19 @@ impl AppState {
     /// record — acyclic and within [`groups::MAX_GROUP_DEPTH`]. A
     /// validation refusal applies nothing.
     ///
-    /// Writes land children-first (depth order over the prospective
-    /// map), so a persist failure partway strands no record dangling
-    /// on an absent child; memory tracks exactly what persisted. A
-    /// record whose rename landed but whose directory fsync failed
+    /// Writes run in two passes so that a persist failure or a spent
+    /// budget partway leaves a valid table — nothing dangling, nothing
+    /// nested too deep or in a loop (#1170). The first only removes
+    /// child edges: a record that drops children and adds none lands
+    /// whole, and one that does both lands trimmed (its standing row
+    /// minus the children it drops). The second only adds them, children
+    /// before the parents that name them. A refusal reports both counts
+    /// (`applied`, `trimmed`), and memory tracks exactly what persisted.
+    /// A record whose rename landed but whose directory fsync failed
     /// ([`crate::storage::is_published_unsynced`]) persisted as far as
     /// every later boot can tell: it stands in memory and counts in
-    /// `Io`'s `applied`, even though the call still refuses with `Io`.
+    /// `Io`'s `applied` (or `trimmed`), even though the call still
+    /// refuses with `Io`.
     /// A record equal to the standing row skips its write, so
     /// re-importing a stream converges to a no-op instead of a
     /// directory-wide fsync storm.
@@ -286,115 +291,85 @@ impl AppState {
                 (record.clone(), outcome)
             })
             .collect();
-        // Depth order over the PROSPECTIVE map alone is not enough: it
-        // proves the FINAL state (every record landed) is safe, but says
-        // nothing about a partial landing. If record P's STANDING
-        // (current, pre-batch) children include record C, and P's own
-        // batch update drops that reference, then C landing before P —
-        // exactly what plain children-first depth order would do when
-        // the two tie — leaves the OLD (still-referencing) P pointing at
-        // the NEW (now deeper) C the instant C's write succeeds. A
-        // failure on P's own write right after (`Io`/`Timeout`) then
-        // strands that combination, which `nesting_depths(&prospective)`
-        // above never validated — it assumed P's update, which drops C,
-        // also landed. Forcing P before C in exactly this case closes
-        // the gap; it never fights the existing children-first rule
-        // because that rule reasons over each record's NEW children
-        // (dangling-safety), while this reasons over OLD children the
-        // batch is dropping — the two only ever disagree on a pair
-        // whose edge is unchanged, and an unchanged edge needs no
-        // ordering help here (the prospective check already covers it).
-        let index_of: BTreeMap<&str, usize> = stored
-            .iter()
-            .enumerate()
-            .map(|(index, record)| (record.id.as_str(), index))
-            .collect();
-        // `dependents[p]` lists every record that must land AFTER `p` —
-        // the successor direction, built directly (rather than as a
-        // predecessor list rescanned per placement below) so resolving
-        // "what does landing `p` unblock" is a lookup, not a full-batch
-        // scan.
-        let mut dependents: Vec<Vec<usize>> = vec![Vec::new(); stored.len()];
-        let mut pending = vec![0usize; stored.len()];
-        for (parent_index, new_record) in stored.iter().enumerate() {
-            let Some(standing_parent) = groups.get(&new_record.id) else {
-                continue;
-            };
-            // Only a DROPPED reference needs the ordering help: a KEPT
-            // one is exactly what `nesting_depths(&prospective)` above
-            // already validated (parent's edge, unchanged, combined
-            // with the child's new depth) regardless of which of the
-            // two lands first. The whole STANDING branch under the
-            // dropped child counts, not just the child: with a > b > c
-            // standing and only "a" (dropping "b") and "c" (deepening)
-            // in the batch, "c" landing first deepens the old "a"
-            // through the untouched "b" just the same. Every edge added
-            // runs from a standing ancestor to a standing descendant,
-            // so `dependents` stays acyclic.
-            let mut stack: Vec<&str> = standing_parent
-                .group_ids
-                .iter()
-                .filter(|old_child| !new_record.group_ids.contains(*old_child))
-                .map(String::as_str)
-                .collect();
-            let mut seen: BTreeSet<&str> = BTreeSet::new();
-            while let Some(below) = stack.pop() {
-                if !seen.insert(below) {
-                    continue;
+        // Every partial landing must stay valid too, not just the final
+        // state (#1170): a write that stops the batch partway (`Io`, or
+        // the budget running out) strands whatever landed, and boot
+        // would only repair an over-deep or cyclic table by dropping an
+        // edge it picks itself. So the writes run in two passes, each
+        // only ever moving the table toward a graph already judged valid.
+        //
+        // Pass 1 only REMOVES edges. A record whose new children are a
+        // subset of its standing ones lands whole here; one that both
+        // drops and adds children lands trimmed — its standing row with
+        // only the kept children — and lands whole in pass 2. Every
+        // state in this pass is a subgraph of the standing table, which
+        // every earlier write validated.
+        //
+        // Pass 2 only ADDS edges: from the trimmed table to the
+        // prospective one, so every state in it is a subgraph of the
+        // prospective table `nesting_depths` just validated. Children
+        // land first (prospective depth order, list order on a tie), so
+        // no record lands referencing a child the batch has yet to
+        // create.
+        let mut trims: Vec<(usize, StoredGroup)> = Vec::new();
+        let mut whole_first: Vec<usize> = Vec::new();
+        let mut second: Vec<usize> = Vec::new();
+        for (index, record) in stored.iter().enumerate() {
+            match groups.get(&record.id) {
+                Some(standing)
+                    if outcomes[index].1 != GroupRestoreOutcome::Unchanged
+                        && !standing.group_ids.is_subset(&record.group_ids) =>
+                {
+                    if record.group_ids.is_subset(&standing.group_ids) {
+                        whole_first.push(index);
+                    } else {
+                        let kept = standing
+                            .group_ids
+                            .intersection(&record.group_ids)
+                            .cloned()
+                            .collect();
+                        trims.push((
+                            index,
+                            StoredGroup {
+                                group_ids: kept,
+                                ..standing.clone()
+                            },
+                        ));
+                        second.push(index);
+                    }
                 }
-                if let Some(&child_index) = index_of.get(below) {
-                    dependents[parent_index].push(child_index);
-                    pending[child_index] += 1;
-                }
-                if let Some(standing) = groups.get(below) {
-                    stack.extend(standing.group_ids.iter().map(String::as_str));
-                }
+                _ => second.push(index),
             }
         }
-        // Kahn's algorithm: repeatedly take the not-yet-ordered record
-        // with the fewest still-pending prerequisites (none) and the
-        // lowest prospective depth — the latter recovers the original
-        // children-first order whenever no prerequisite applies. The
-        // standing map is already acyclic (every prior write validated
-        // it), and `dependents` only ever adds edges drawn from that
-        // same acyclic graph, so every record eventually becomes ready
-        // and this terminates having placed each exactly once. A
-        // min-heap of ready records (rather than rescanning all of
-        // `records` for the lowest-depth one every placement) keeps
-        // this O(n log n) instead of O(n²) on a batch this large — the
-        // whole pass runs under the exclusive `groups` lock, blocking
-        // every other group operation for as long as it takes.
-        let mut ready: BinaryHeap<Reverse<(usize, usize)>> = (0..stored.len())
-            .filter(|&index| pending[index] == 0)
-            .map(|index| Reverse((depths[stored[index].id.as_str()], index)))
-            .collect();
-        let mut order: Vec<usize> = Vec::with_capacity(stored.len());
-        while let Some(Reverse((_, next))) = ready.pop() {
-            order.push(next);
-            for &dependent in &dependents[next] {
-                pending[dependent] -= 1;
-                if pending[dependent] == 0 {
-                    ready.push(Reverse((depths[stored[dependent].id.as_str()], dependent)));
-                }
-            }
+        second.sort_by_key(|&index| (depths[stored[index].id.as_str()], index));
+        let mut has_trim = vec![false; stored.len()];
+        for (index, _) in &trims {
+            has_trim[*index] = true;
         }
-        assert_eq!(
-            order.len(),
-            stored.len(),
-            "the standing map's acyclicity bounds `dependents` the same way, \
-             so every record eventually becomes ready"
-        );
         drop(depths);
+
+        // `applied` counts records standing as restored; `trimmed` the
+        // records holding a pass-1 trim whose whole row has not landed.
         let mut applied = 0usize;
-        for &index in &order {
+        let mut trimmed = 0usize;
+        let steps = trims
+            .iter()
+            .map(|(index, trim)| (*index, trim, true))
+            .chain(
+                whole_first
+                    .iter()
+                    .chain(&second)
+                    .map(|&index| (index, &stored[index], false)),
+            );
+        for (index, record, is_trim) in steps {
             // Bound the fsync-per-record storm to the request budget. A
             // stream of many tiny group records would otherwise pin
             // `groups.write()` through one fsync each, freezing every
             // group op long past the deadline the batch loop honors.
-            // What landed stands (children-first order, so it never
-            // dangles); re-POSTing the whole stream is exact.
+            // What landed stands (every partial state is valid, above);
+            // re-POSTing the whole stream is exact.
             if deadline.expired() {
-                return Err(RestoreGroupsError::Timeout { applied });
+                return Err(RestoreGroupsError::Timeout { applied, trimmed });
             }
             if outcomes[index].1 == GroupRestoreOutcome::Unchanged {
                 // Already standing in the desired state — it counts as
@@ -402,26 +377,38 @@ impl AppState {
                 applied += 1;
                 continue;
             }
-            let record = &stored[index];
+            // A whole row replacing this record's trim settles the trim.
+            let settles_trim = !is_trim && has_trim[index];
+            let landed = |applied: &mut usize, trimmed: &mut usize| {
+                if is_trim {
+                    *trimmed += 1;
+                } else {
+                    *applied += 1;
+                    if settles_trim {
+                        *trimmed -= 1;
+                    }
+                }
+            };
             if let Err(error) = groups::write_group(&self.0.data_dir, record) {
                 // A rename that landed before its directory fsync
                 // failed has published the record: its `.group` file
                 // re-registers at the next boot whatever this call
-                // answers, so memory and the count follow the disk — a
+                // answers, so memory and the counts follow the disk — a
                 // response saying "nothing written" over a file that is
                 // there would be wrong.
                 if crate::storage::is_published_unsynced(&error) {
                     groups.insert(record.clone());
-                    applied += 1;
+                    landed(&mut applied, &mut trimmed);
                 }
                 return Err(RestoreGroupsError::Io {
                     group: record.id.clone(),
                     applied,
+                    trimmed,
                     error,
                 });
             }
             groups.insert(record.clone());
-            applied += 1;
+            landed(&mut applied, &mut trimmed);
         }
         Ok(outcomes)
     }
@@ -1370,11 +1357,11 @@ mod tests {
     /// beside the NEW "b" (now depth 3) — combined depth 4, over
     /// `MAX_GROUP_DEPTH` (3), and never validated because the
     /// prospective check assumed "a" also landed, dropping the "b"
-    /// reference entirely. The fix orders "a" before "b" whenever "a"
-    /// is dropping a standing reference to it, so failing "a"'s write
-    /// (forced here via the persistence fault injector, on the very
-    /// first op) leaves the untouched, still-valid standing state
-    /// instead — "b" is never even attempted.
+    /// reference entirely. "a" drops "b", so its trim (the edge
+    /// removed, nothing added) lands before any record adds an edge;
+    /// failing that first write (forced here via the persistence fault
+    /// injector, on the very first op) leaves the untouched, still-valid
+    /// standing state instead — "b" is never even attempted.
     #[test]
     fn restore_groups_never_stitches_an_old_parent_to_a_freshly_deepened_child() {
         let dir = scratch_dir("groups-restore-depth-race");
@@ -1435,7 +1422,7 @@ mod tests {
         );
         assert!(
             matches!(&error, RestoreGroupsError::Io { group, .. } if *group == id_for(&state, "a")),
-            "the fix orders \"a\" first, so it is \"a\"'s write that hits the fault: {error:?}"
+            "\"a\"'s trim lands first, so it is the write that hits the fault: {error:?}"
         );
         assert_eq!(error.applied(), 0, "\"a\" failed before anything landed");
 
@@ -1463,8 +1450,8 @@ mod tests {
     /// a > b > c and y > z; the batch moves "a" onto "y" (dropping "b")
     /// and hangs "z" under "c". The final state is depth 3 everywhere,
     /// but "c" (prospective depth 2) sorts before "a" (3), and landing
-    /// it first makes the old a > b > c > z four deep. "a" must land
-    /// first, so failing its write leaves the standing state untouched.
+    /// it first makes the old a > b > c > z four deep. "a"'s trim lands
+    /// first, so failing that write leaves the standing state untouched.
     #[test]
     fn restore_groups_orders_a_parent_before_a_deeper_descendant_of_its_dropped_branch() {
         let dir = scratch_dir("groups-restore-depth-race-transitive");
@@ -1503,7 +1490,7 @@ mod tests {
         );
         assert!(
             matches!(&error, RestoreGroupsError::Io { group, .. } if *group == id_for(&state, "a")),
-            "\"a\" lands before \"c\", so its write hits the fault: {error:?}"
+            "\"a\"'s trim lands before \"c\", so its write hits the fault: {error:?}"
         );
         assert_eq!(error.applied(), 0);
         assert_eq!(
@@ -1520,6 +1507,115 @@ mod tests {
         groups::nesting_depths(&landed).unwrap();
 
         let _ = fs::remove_dir_all(dir);
+    }
+
+    /// Issue #1170: a parent that ADDS an edge to a standing child whose
+    /// own replacement is still pending. Standing a > p, q > c > d and
+    /// r > s; the batch hangs "c" under "p", empties "c" and moves "q"
+    /// onto "r". The final state is three deep everywhere, but landing
+    /// "p" while the old "c" still holds "d" makes a > p > c > d four
+    /// deep. Every persistence step is failed in turn: whatever prefix
+    /// lands must keep the table valid in memory, leave unrelated group
+    /// writes working, and be exactly what the next boot loads (boot
+    /// would otherwise repair the nesting by dropping an edge).
+    #[test]
+    fn restore_groups_keeps_every_partial_landing_within_the_depth_cap() {
+        use crate::storage::{clear_publish_sync_fault, fail_publish_syncs_after};
+        // A failed persistence step lands nothing; a failed publish sync
+        // leaves the rename landed, so the record counts as written.
+        type Injector = (&'static str, fn(u32), fn() -> bool);
+        let injectors: [Injector; 2] = [
+            (
+                "persist",
+                fail_persistence_ops_after,
+                clear_persistence_fault,
+            ),
+            ("sync", fail_publish_syncs_after, clear_publish_sync_fault),
+        ];
+        for (fault, arm, clear) in injectors {
+            let mut step = 0;
+            let mut saw_trimmed = false;
+            loop {
+                let dir = scratch_dir(&format!("groups-restore-partial-depth-{fault}-{step}"));
+                let state = AppState::boot(dir.clone(), 1 << 20, None).unwrap();
+                for (name, children) in [
+                    ("d", &[][..]),
+                    ("c", &["d"][..]),
+                    ("q", &["c"][..]),
+                    ("p", &[][..]),
+                    ("a", &["p"][..]),
+                    ("s", &[][..]),
+                    ("r", &["s"][..]),
+                ] {
+                    state
+                        .create_group(
+                            None,
+                            name,
+                            String::new(),
+                            BTreeSet::new(),
+                            ids_for(&state, children),
+                        )
+                        .unwrap();
+                }
+                let record = |name: &str, children: &[&str]| StoredGroup {
+                    group_ids: ids_for(&state, children),
+                    ..StoredGroup::empty(&id_for(&state, name), name)
+                };
+                let batch = [record("p", &["c"]), record("c", &[]), record("q", &["r"])];
+                let before = state.0.groups.read().records().clone();
+
+                arm(step);
+                let result = state.restore_groups(&batch, Deadline::unbounded());
+                let finished = clear();
+                assert_live_group_invariants(&state);
+                if let Err(error) = &result {
+                    // The counts describe memory: a record either stands as
+                    // restored, stands trimmed (neither its old nor its new
+                    // row), or stands untouched.
+                    let table = state.0.groups.read();
+                    let now = |record: &StoredGroup| table.get(&record.id).unwrap().clone();
+                    let applied = batch.iter().filter(|r| now(r) == **r).count();
+                    let trimmed = batch
+                        .iter()
+                        .filter(|r| now(r) != **r && now(r) != before[&r.id])
+                        .count();
+                    assert_eq!(error.applied(), applied, "{fault} {step}: {error:?}");
+                    assert_eq!(error.trimmed(), trimmed, "{fault} {step}: {error:?}");
+                    saw_trimmed |= trimmed > 0;
+                }
+                let unrelated = state
+                    .create_group(
+                        None,
+                        "unrelated",
+                        String::new(),
+                        BTreeSet::new(),
+                        BTreeSet::new(),
+                    )
+                    .unwrap();
+                state.delete_group(&unrelated.id).unwrap().1.unwrap();
+                let held = state.0.groups.read().records().clone();
+                drop(state);
+                let rebooted = AppState::boot(dir.clone(), 1 << 20, None).unwrap();
+                assert_eq!(
+                    *rebooted.0.groups.read().records(),
+                    held,
+                    "{fault} {step}: the next boot loads exactly what memory held"
+                );
+                drop(rebooted);
+                let _ = fs::remove_dir_all(dir);
+
+                if finished {
+                    result.unwrap();
+                    break;
+                }
+                assert!(result.is_err(), "{fault} {step}: the fault must refuse");
+                step += 1;
+            }
+            // "q" drops "c" and adds "r", so it lands trimmed first, then
+            // whole: four writes, each its own publish.
+            assert!(step >= 4, "{fault}: the batch writes four rows: {step}");
+            assert!(saw_trimmed, "{fault}: some failure strands the trim alone");
+        }
     }
 
     #[test]
@@ -1583,7 +1679,13 @@ mod tests {
         let deadline = Deadline::after(Duration::ZERO);
         std::thread::sleep(Duration::from_millis(1));
         let error = state.restore_groups(&[record], deadline).unwrap_err();
-        assert!(matches!(&error, RestoreGroupsError::Timeout { applied: 0 }));
+        assert!(matches!(
+            &error,
+            RestoreGroupsError::Timeout {
+                applied: 0,
+                trimmed: 0
+            }
+        ));
         assert_eq!(error.applied(), 0);
 
         // Nothing landed — not in memory, not on disk.
@@ -1947,7 +2049,7 @@ mod tests {
                             prop_assert!(state.group(&id).is_none());
                         }
                     }
-                    GeneratedGroupOp::RestoreGroups(records) => {
+                    GeneratedGroupOp::RestoreGroups { records, fault } => {
                         let records: Vec<StoredGroup> = records
                             .into_iter()
                             .map(|(name, contexts, groups)| StoredGroup {
@@ -1958,7 +2060,11 @@ mod tests {
                                 group_ids: group_ids(groups),
                             })
                             .collect();
+                        if let Some(step) = fault {
+                            fail_persistence_ops_after(step);
+                        }
                         let _ = state.restore_groups(&records, Deadline::unbounded());
+                        clear_persistence_fault();
                     }
                     GeneratedGroupOp::RenameGroup { from, to } => {
                         let id = group_id(from);
