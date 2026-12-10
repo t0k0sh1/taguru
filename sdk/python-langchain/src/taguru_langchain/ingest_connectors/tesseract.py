@@ -398,10 +398,13 @@ class TesseractOcrAdapter:
         if request.locators and locator not in request.locators:
             diagnose("partial_extraction", "OCR reads an image only as {kind: image, value: 1}")
             return []
+        if not request.content.startswith((_PNG_SIGNATURE, _JPEG_SIGNATURE)):
+            diagnose("corrupt", "OCR could not open the image: its header gives no size")
+            return []
         try:
             # Reads the header only: the pixels are decoded by load(), after
             # the bound has been checked.
-            image = PILImage.open(io.BytesIO(request.content))
+            image = PILImage.open(io.BytesIO(request.content), formats=("PNG", "JPEG"))
         except PILImage.DecompressionBombError as error:
             # Pillow refuses to open an image far past its own limit before
             # this adapter sees the size; it is a bound, as in tesseract.ts.

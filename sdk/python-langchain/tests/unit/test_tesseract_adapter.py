@@ -300,6 +300,34 @@ def test_undecodable_content_is_corrupt(engine: list[Any]) -> None:
     assert engine == []
 
 
+@pytest.mark.parametrize("content_type", ["image/png", "image/jpeg"])
+@pytest.mark.parametrize("suffix", ["gif", "bmp", "tiff", "webp"])
+@pytest.mark.usefixtures("no_decoding")
+def test_an_image_that_is_neither_png_nor_jpeg_is_corrupt(
+    suffix: str, content_type: str, engine: list[Any]
+) -> None:
+    content = (_FIXTURES / "not-png-or-jpeg" / f"image.{suffix}").read_bytes()
+    result = TesseractOcrAdapter().recognize(_request(content, content_type))
+    assert [(d.code, d.message) for d in result.diagnostics] == [
+        ("corrupt", "OCR could not open the image: its header gives no size")
+    ]
+    assert result.texts == ()
+    assert engine == []
+
+
+@pytest.mark.parametrize("signature", [b"\x89PNG\r\n\x1a\n", b"\xff\xd8\xff"])
+def test_an_image_another_format_hides_behind_a_png_or_jpeg_signature_is_corrupt(
+    signature: bytes, engine: list[Any]
+) -> None:
+    content = bytearray(786432)
+    content[: len(signature)] = signature
+    content[2048:2052] = b"PCD_"
+    result = TesseractOcrAdapter().recognize(_request(bytes(content), "image/png"))
+    assert [d.code for d in result.diagnostics] == ["corrupt"]
+    assert result.texts == ()
+    assert engine == []
+
+
 def test_an_image_whose_pixels_fail_to_decode_is_a_diagnostic(engine: list[Any]) -> None:
     truncated = _PNG[: len(_PNG) // 2]
     result = TesseractOcrAdapter().recognize(_request(truncated, "image/png"))

@@ -204,6 +204,13 @@ Entries that change an on-disk format or a response shape say so.
 
 ### Fixed
 
+- **The Python Tesseract adapter reads only PNG and JPEG images** (#1181).
+  Pillow opens an image by its bytes, whatever its declared type, so a
+  request labelled `image/png` or `image/jpeg` whose bytes were GIF, BMP,
+  TIFF or WebP was recognized, and so was another format behind a PNG or
+  JPEG signature (Photo CD). Like the TypeScript adapter, it now reports
+  such an image `corrupt` without decoding it. The built-in connectors
+  never sent one; only a direct or third-party call could.
 - **The TypeScript Tesseract adapter checks its language data first**
   (#1180). Like the Python adapter, `TesseractOcrAdapter` now rejects a
   missing or unreadable `@tesseract.js-data/<lang>` package before it reads
