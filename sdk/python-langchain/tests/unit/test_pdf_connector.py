@@ -339,3 +339,24 @@ def test_missing_pypdf_raises_a_clear_error_at_construction(
     monkeypatch.setattr(pdf_module, "PdfReader", None)
     with pytest.raises(ImportError, match="pypdf"):
         PdfConnector()
+
+
+@pytest.mark.parametrize("char", ["\x1c", "\x1d", "\x1e", "\x1f"])
+def test_the_page_threshold_counts_characters_python_and_javascript_disagree_on(
+    tmp_path: Path, char: str
+) -> None:
+    page = "a" * 15 + char
+    path = _write(tmp_path, "doc.pdf", text_pdf([page]))
+    document = PdfConnector().read(str(path))
+    assert document.diagnostics == ()
+    assert document.text == page
+
+
+def test_the_page_threshold_skips_what_the_paragraph_split_calls_blank(tmp_path: Path) -> None:
+    path = _write(
+        tmp_path, "doc.pdf", text_pdf(["Page one has plenty of readable text.", "\x85" * 16])
+    )
+    document = PdfConnector().read(str(path))
+    assert [(d.code, d.message) for d in document.diagnostics] == [
+        ("ocr_required", "no extractable text layer on page(s) 2")
+    ]

@@ -61,11 +61,11 @@ from .document import (
     SectionEntry,
     options_digest,
 )
-from .ocr import OcrAdapter, OcrRequest
+from .ocr import OcrAdapter, OcrRequest, non_blank_count
 from .sources import check_source_id, file_source_id
 
 PARSER_NAME: Final = "taguru-pdf-connector"
-PARSER_VERSION: Final = "1.1.0"
+PARSER_VERSION: Final = "1.2.0"
 
 _SUPPORTED_SUFFIXES: Final = frozenset({".pdf"})
 
@@ -93,15 +93,6 @@ _EMPTY_SHA256: Final = hashlib.sha256(b"").hexdigest()
 
 def _byte_len(text: str) -> int:
     return len(text.encode("utf-8"))
-
-
-def _page_char_count(text: str) -> int:
-    """Non-whitespace character count — the OCR-required threshold (ADR
-    0007 §10) is judged on this "after whitespace normalization", so a
-    page of only line breaks/blank runs (a common near-empty-page
-    artifact, e.g. a section divider) is correctly treated as having no
-    usable text layer."""
-    return sum(1 for char in text if not char.isspace())
 
 
 def _list_pages(pages: list[int]) -> str:
@@ -165,7 +156,7 @@ def _recover_with_ocr(
             continue
         if page_number not in requested or page_number in recovered:
             continue
-        if _page_char_count(recovered_text.text) < min_chars_per_page:
+        if non_blank_count(recovered_text.text) < min_chars_per_page:
             continue
         recovered[page_number] = recovered_text.text
 
@@ -361,7 +352,7 @@ class PdfConnector:
         empty_pages = [
             index + 1
             for index, text in enumerate(page_texts)
-            if index + 1 not in failed_pages and _page_char_count(text) < self._min_chars_per_page
+            if index + 1 not in failed_pages and non_blank_count(text) < self._min_chars_per_page
         ]
 
         ocr_diagnostics: list[Diagnostic] = []

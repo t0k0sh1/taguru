@@ -32,7 +32,18 @@
 
 import type { Locator } from "taguru";
 
+import { isBlankLine } from "../extract.js";
 import type { Diagnostic } from "./document.js";
+
+export function nonBlankCount(text: string): number {
+  let count = 0;
+  for (const char of text) {
+    if (!isBlankLine(char)) {
+      count += 1;
+    }
+  }
+  return count;
+}
 
 /**
  * One call to an `OcrAdapter`: the raw bytes a connector could not extract a

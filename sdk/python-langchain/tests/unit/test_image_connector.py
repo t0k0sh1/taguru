@@ -112,6 +112,6 @@ def test_the_adapter_identity_enters_the_options_digest() -> None:
 def test_parser_identity() -> None:
     connector = ImageConnector()
     assert connector.parser == "taguru-image-connector"
-    assert connector.parser_version == PARSER_VERSION == "1.0.0"
+    assert connector.parser_version == PARSER_VERSION == "1.1.0"
     assert connector.supports("a.png") and connector.supports("a.JPG")
     assert not connector.supports("a.tiff") and not connector.supports("a.gif")

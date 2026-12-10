@@ -36,7 +36,12 @@ from typing import Protocol
 
 from taguru import Locator
 
+from .._extract import _is_unicode_whitespace
 from .document import Diagnostic
+
+
+def non_blank_count(text: str) -> int:
+    return sum(1 for char in text if not _is_unicode_whitespace(char))
 
 
 @dataclass(slots=True, frozen=True, kw_only=True)
