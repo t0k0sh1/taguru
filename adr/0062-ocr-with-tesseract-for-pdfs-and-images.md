@@ -86,7 +86,9 @@ text came from. OCR text is never rebuilt into tables.**
 5. **Formats.**
    1. PDF: unchanged in scope. The pages `PdfConnector` already finds
       unusable (`min_chars_per_page`) are the ones offered, and a page's
-      recovered text must clear the same threshold.
+      recovered text must clear the same threshold. Both thresholds count
+      non-whitespace characters by the fixed set image files use (2.), not
+      each language's own notion of whitespace (issue #1182).
    2. Image files: a new `ImageConnector` reads `.png`, `.jpg` and `.jpeg`.
       It checks the file's signature and size, asks the adapter for the
       whole image (one `{"kind": "image", "value": "1"}` locator), and

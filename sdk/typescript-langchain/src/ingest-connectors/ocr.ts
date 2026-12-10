@@ -34,6 +34,24 @@ import type { Locator } from "taguru";
 
 import type { Diagnostic } from "./document.js";
 
+// The whitespace both twins skip when counting characters: Python's
+// `str.isspace` and JavaScript's `\s` disagree on U+001C-U+001F, U+0085 and
+// U+FEFF, so neither is used.
+const BLANK: ReadonlySet<string> = new Set(
+  " \t\n\v\f\r        " +
+    "         　",
+);
+
+export function nonBlankCount(text: string): number {
+  let count = 0;
+  for (const char of text) {
+    if (!BLANK.has(char)) {
+      count += 1;
+    }
+  }
+  return count;
+}
+
 /**
  * One call to an `OcrAdapter`: the raw bytes a connector could not extract a
  * usable text layer from, plus which locators need recovering.

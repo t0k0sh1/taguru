@@ -204,6 +204,14 @@ Entries that change an on-disk format or a response shape say so.
 
 ### Fixed
 
+- **`PdfConnector` counts a page's characters alike in Python and
+  TypeScript** (#1182). Whether a page needs OCR, and whether its recovered
+  text is kept, was judged with each language's own whitespace: Python's
+  `str.isspace` and JavaScript's `\s` disagree on U+001C–U+001F, U+0085
+  and U+FEFF, so a page near `min_chars_per_page` holding one of them could
+  be `ocr_required` in one SDK and read in the other. Both now count with
+  the fixed set `ImageConnector` uses. `PdfConnector`'s parser version
+  moves to `1.2.0` in both SDKs, so a checkpointed PDF is read again.
 - **The Python Tesseract adapter reads only PNG and JPEG images** (#1181).
   Pillow opens an image by its bytes, whatever its declared type, so a
   request labelled `image/png` or `image/jpeg` whose bytes were GIF, BMP,

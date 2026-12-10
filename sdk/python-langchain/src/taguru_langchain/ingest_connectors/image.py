@@ -37,7 +37,7 @@ from .document import (
     LocatorEntry,
     options_digest,
 )
-from .ocr import OcrAdapter, OcrRequest
+from .ocr import OcrAdapter, OcrRequest, non_blank_count
 from .sources import check_source_id, file_source_id
 
 PARSER_NAME: Final = "taguru-image-connector"
@@ -57,16 +57,7 @@ _DEFAULT_MIN_CHARS: Final = 16
 _REQUEST_LOCATOR: Final = Locator(kind="image", value="1")
 _TEXT_LOCATOR: Final = Locator(kind="ocr_image", value="1")
 
-# The whitespace both twins skip when counting characters: Python's
-# `str.isspace` and JavaScript's `\s` disagree on U+001C-U+001F, U+0085 and
-# U+FEFF, so neither is used.
-_BLANK: Final = frozenset(" \t\n\v\f\r                 　")
-
 _EMPTY_SHA256: Final = hashlib.sha256(b"").hexdigest()
-
-
-def _char_count(text: str) -> int:
-    return sum(1 for char in text if char not in _BLANK)
 
 
 class ImageConnector:
@@ -208,7 +199,8 @@ class ImageConnector:
             (
                 unit.text
                 for unit in result.texts
-                if unit.locator == _REQUEST_LOCATOR and _char_count(unit.text) >= self._min_chars
+                if unit.locator == _REQUEST_LOCATOR
+                and non_blank_count(unit.text) >= self._min_chars
             ),
             None,
         )

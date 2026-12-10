@@ -339,3 +339,14 @@ def test_missing_pypdf_raises_a_clear_error_at_construction(
     monkeypatch.setattr(pdf_module, "PdfReader", None)
     with pytest.raises(ImportError, match="pypdf"):
         PdfConnector()
+
+
+@pytest.mark.parametrize("char", ["\x1c", "\x1d", "\x1e", "\x1f", "\x85"])
+def test_the_page_threshold_counts_characters_python_and_javascript_disagree_on(
+    tmp_path: Path, char: str
+) -> None:
+    page = "a" * 15 + char
+    path = _write(tmp_path, "doc.pdf", text_pdf([page]))
+    document = PdfConnector().read(str(path))
+    assert document.diagnostics == ()
+    assert document.text == page

@@ -344,3 +344,14 @@ def test_swapping_adapter_identity_changes_the_digest(tmp_path: Path) -> None:
         first.fingerprint_inputs.parse_options_digest
         != second.fingerprint_inputs.parse_options_digest
     )
+
+
+@pytest.mark.parametrize("char", ["\x1c", "\x1d", "\x1e", "\x1f", "\x85", "\ufeff"])
+def test_the_recovered_page_threshold_counts_characters_python_and_javascript_disagree_on(
+    tmp_path: Path, char: str
+) -> None:
+    recovered = "a" * 15 + char
+    path = _write(tmp_path, "scan.pdf", scanned_pdf(1))
+    document = PdfConnector(ocr_adapter=FakeOcrAdapter(recovered={"1": recovered})).read(str(path))
+    assert document.diagnostics == ()
+    assert document.text == recovered

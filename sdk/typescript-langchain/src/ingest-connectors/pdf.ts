@@ -85,12 +85,12 @@ import {
   SectionEntry,
   optionsDigest,
 } from "./document.js";
-import { OcrRequest, type OcrAdapter, type OcrResult } from "./ocr.js";
+import { OcrRequest, nonBlankCount, type OcrAdapter, type OcrResult } from "./ocr.js";
 import type { Connector } from "./protocol.js";
 import { checkSourceId, fileSourceId } from "./sources.js";
 
 export const PARSER_NAME = "taguru-pdf-connector";
-export const PARSER_VERSION = "1.1.0";
+export const PARSER_VERSION = "1.2.0";
 
 const SUPPORTED_SUFFIXES: ReadonlySet<string> = new Set([".pdf"]);
 
@@ -132,22 +132,6 @@ const PARAGRAPH_GAP_RATIO = 1.5;
 
 function byteLen(text: string): number {
   return new TextEncoder().encode(text).length;
-}
-
-/**
- * Non-whitespace character count — the OCR-required threshold (ADR 0007
- * §10) is judged on this "after whitespace normalization", so a page of
- * only line breaks/blank runs (a common near-empty-page artifact, e.g. a
- * section divider) is correctly treated as having no usable text layer.
- */
-function pageCharCount(text: string): number {
-  let count = 0;
-  for (const char of text) {
-    if (!/\s/u.test(char)) {
-      count += 1;
-    }
-  }
-  return count;
 }
 
 function listPages(pages: readonly number[]): string {
@@ -325,7 +309,7 @@ async function recoverWithOcr(
     if (pageNumber === null || !requested.has(pageNumber) || recovered.has(pageNumber)) {
       continue;
     }
-    if (pageCharCount(recoveredText.text) < minCharsPerPage) {
+    if (nonBlankCount(recoveredText.text) < minCharsPerPage) {
       continue;
     }
     recovered.set(pageNumber, recoveredText.text);
@@ -712,7 +696,7 @@ export class PdfConnector implements Connector {
       if (failedPageSet.has(pageNumber)) {
         continue;
       }
-      if (pageCharCount(pageTexts[index]!) < this.minCharsPerPage) {
+      if (nonBlankCount(pageTexts[index]!) < this.minCharsPerPage) {
         emptyPages.push(pageNumber);
       }
     }

@@ -32,7 +32,7 @@ import {
   LocatorEntry,
   optionsDigest,
 } from "./document.js";
-import { OcrRequest, type OcrAdapter, type OcrResult } from "./ocr.js";
+import { OcrRequest, nonBlankCount, type OcrAdapter, type OcrResult } from "./ocr.js";
 import type { Connector } from "./protocol.js";
 import { checkSourceId, fileSourceId } from "./sources.js";
 
@@ -56,24 +56,6 @@ const DEFAULT_MIN_CHARS = 16;
 // The one unit an image is asked about, and the kind its text is cited by.
 const REQUEST_LOCATOR: Locator = { kind: "image", value: "1" };
 const TEXT_LOCATOR: Locator = { kind: "ocr_image", value: "1" };
-
-// The whitespace both twins skip when counting characters: Python's
-// `str.isspace` and JavaScript's `\s` disagree on U+001C-U+001F, U+0085 and
-// U+FEFF, so neither is used.
-const BLANK: ReadonlySet<string> = new Set(
-  " \t\n\v\f\r        " +
-    "         　",
-);
-
-function charCount(text: string): number {
-  let count = 0;
-  for (const char of text) {
-    if (!BLANK.has(char)) {
-      count += 1;
-    }
-  }
-  return count;
-}
 
 function byteLen(text: string): number {
   return new TextEncoder().encode(text).length;
@@ -277,7 +259,7 @@ export class ImageConnector implements Connector {
       (unit) =>
         unit.locator.kind === REQUEST_LOCATOR.kind &&
         unit.locator.value === REQUEST_LOCATOR.value &&
-        charCount(unit.text) >= this.minChars,
+        nonBlankCount(unit.text) >= this.minChars,
     );
     // With `minChars` at 0 an empty or blank text clears the threshold, but
     // it still yields no paragraph to keep.
