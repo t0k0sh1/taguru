@@ -404,7 +404,7 @@ class TesseractOcrAdapter:
         try:
             # Reads the header only: the pixels are decoded by load(), after
             # the bound has been checked.
-            image = PILImage.open(io.BytesIO(request.content))
+            image = PILImage.open(io.BytesIO(request.content), formats=("PNG", "JPEG"))
         except PILImage.DecompressionBombError as error:
             # Pillow refuses to open an image far past its own limit before
             # this adapter sees the size; it is a bound, as in tesseract.ts.

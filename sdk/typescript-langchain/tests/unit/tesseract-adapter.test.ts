@@ -349,6 +349,19 @@ describe("dispatch", () => {
     expect(fake.workers).toEqual([]);
   });
 
+  it.each([
+    ["PNG", [0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]],
+    ["JPEG", [0xff, 0xd8, 0xff]],
+  ])("calls another format behind a %s signature corrupt", async (_name, signature) => {
+    const content = new Uint8Array(786432);
+    content.set(signature);
+    content.set(new TextEncoder().encode("PCD_"), 2048);
+    const result = await new TesseractOcrAdapter().recognize(request(content, "image/png"));
+    expect(result.diagnostics.map((d) => d.code)).toEqual(["corrupt"]);
+    expect(result.texts).toEqual([]);
+    expect(fake.workers).toEqual([]);
+  });
+
   it("reports an image the engine cannot decode, and starts a new worker after it", async () => {
     fake.answers.push(
       () => Promise.reject(new Error("Error attempting to read image.")),

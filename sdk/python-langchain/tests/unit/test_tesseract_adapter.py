@@ -315,6 +315,19 @@ def test_an_image_that_is_neither_png_nor_jpeg_is_corrupt(
     assert engine == []
 
 
+@pytest.mark.parametrize("signature", [b"\x89PNG\r\n\x1a\n", b"\xff\xd8\xff"])
+def test_an_image_another_format_hides_behind_a_png_or_jpeg_signature_is_corrupt(
+    signature: bytes, engine: list[Any]
+) -> None:
+    content = bytearray(786432)
+    content[: len(signature)] = signature
+    content[2048:2052] = b"PCD_"
+    result = TesseractOcrAdapter().recognize(_request(bytes(content), "image/png"))
+    assert [d.code for d in result.diagnostics] == ["corrupt"]
+    assert result.texts == ()
+    assert engine == []
+
+
 def test_an_image_whose_pixels_fail_to_decode_is_a_diagnostic(engine: list[Any]) -> None:
     truncated = _PNG[: len(_PNG) // 2]
     result = TesseractOcrAdapter().recognize(_request(truncated, "image/png"))
