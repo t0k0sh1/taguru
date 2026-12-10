@@ -33,9 +33,11 @@ jobs:
       PYPI_API_TOKEN_LANGCHAIN_TAGURU: ${{ secrets.PYPI_API_TOKEN_LANGCHAIN_TAGURU }}
     steps:
       - uses: actions/checkout@v7
+      # check-latest: the newest 3.12 patch, not the runner image's cached copy.
       - uses: actions/setup-python@v7
         with:
           python-version: "3.12"
+          check-latest: true
       - name: Tag and every version site must agree
         run: python sdk/spec/check_versions.py --expect "${GITHUB_REF_NAME#v}"
       - name: Build both packages
