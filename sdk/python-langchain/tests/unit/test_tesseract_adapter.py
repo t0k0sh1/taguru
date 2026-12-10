@@ -454,6 +454,29 @@ def test_a_language_without_data_fails_the_call_before_any_work(
 
 
 @pytest.mark.parametrize(
+    ("options", "request_"),
+    [
+        pytest.param(
+            {"max_pixels": 1}, _request(_PNG, "image/png"), id="image over the pixel limit"
+        ),
+        pytest.param({}, _request(_PNG, "image/gif"), id="content it does not read"),
+        pytest.param({}, _request(_PDF, "application/pdf"), id="pdf"),
+    ],
+)
+@pytest.mark.usefixtures("no_decoding")
+def test_a_language_without_data_fails_the_call_before_reading_the_content(
+    options: dict[str, Any],
+    request_: OcrRequest,
+    engine: list[Any],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(pytesseract, "get_languages", lambda config="": ["eng", "osd"])
+    with pytest.raises(RuntimeError, match="tesseract has no data for xyz — install"):
+        TesseractOcrAdapter(languages="xyz", **options).recognize(request_)
+    assert engine == []
+
+
+@pytest.mark.parametrize(
     ("error", "shown"),
     [
         (pytesseract.TesseractError(1, "Image too small to scale!!"), "Image too small"),

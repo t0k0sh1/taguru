@@ -498,4 +498,16 @@ describe("the worker", () => {
       rmSync(dir, { recursive: true, force: true });
     }
   });
+
+  it.each([
+    ["an image over the pixel limit", { maxPixels: 1 }, request(PNG, "image/png")],
+    ["content it does not read", {}, request(PNG, "image/gif")],
+    ["a PDF, before rendering a page", {}, request(PDF, "application/pdf")],
+  ])("rejects a missing language before reading %s", async (_name, options, ocrRequest) => {
+    await expect(new TesseractOcrAdapter({ ...options, languages: "xyz" }).recognize(ocrRequest)).rejects.toThrow(
+      "TesseractOcrAdapter reads 'xyz' from @tesseract.js-data/xyz",
+    );
+    expect(fake.canvases).toBe(0);
+    expect(fake.workers).toHaveLength(0);
+  });
 });

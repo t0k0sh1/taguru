@@ -349,14 +349,11 @@ function languageFiles(languages: string): Map<string, string> {
 }
 
 /**
- * A temporary folder holding the data file of each language in `languages`
- * and of each language their configs load with them, linked (or, where
- * links are not allowed, copied) from the installed packages, and the
- * language list to start the worker with: `languages` followed by those
- * others.
+ * A temporary folder holding each of `files`, linked (or, where links are
+ * not allowed, copied) from the installed packages, and the language list
+ * to start the worker with.
  */
-async function languageFolder(languages: string): Promise<{ folder: string; workerLanguages: string }> {
-  const files = languageFiles(languages);
+async function languageFolder(files: Map<string, string>): Promise<{ folder: string; workerLanguages: string }> {
   const folder = await mkdtemp(join(tmpdir(), "taguru-tessdata-"));
   try {
     for (const [code, file] of files) {
@@ -460,6 +457,7 @@ export class TesseractOcrAdapter implements OcrAdapter {
    */
   async recognize(request: OcrRequest): Promise<OcrResult> {
     const tesseract = await loadTesseract();
+    const files = languageFiles(this.languages);
     const diagnostics: Diagnostic[] = [];
     const diagnose: Diagnose = (code, message) => {
       diagnostics.push(new Diagnostic({ code, message, source: request.source }));
@@ -478,7 +476,7 @@ export class TesseractOcrAdapter implements OcrAdapter {
           `OCR reads PDF, PNG and JPEG; got ${request.contentType ?? "content with no known signature"}`,
         );
       }
-      const texts = await this.recognizeUnits(tesseract, units, closers, diagnose);
+      const texts = await this.recognizeUnits(tesseract, files, units, closers, diagnose);
       return new OcrResult({ texts, diagnostics });
     } finally {
       for (const close of closers.reverse()) {
@@ -489,6 +487,7 @@ export class TesseractOcrAdapter implements OcrAdapter {
 
   private async recognizeUnits(
     tesseract: typeof Tesseract,
+    files: Map<string, string>,
     units: readonly Unit[],
     closers: (() => Promise<unknown>)[],
     diagnose: Diagnose,
@@ -513,7 +512,7 @@ export class TesseractOcrAdapter implements OcrAdapter {
         continue;
       }
       if (languageData === null) {
-        const data = await languageFolder(this.languages);
+        const data = await languageFolder(files);
         closers.push(() => rm(data.folder, { recursive: true, force: true }));
         languageData = data;
       }
