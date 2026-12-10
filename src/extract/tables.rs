@@ -115,7 +115,7 @@ pub(super) fn header_cells(segment: &str) -> std::collections::HashSet<String> {
         let Some(content) = strip_block_label(line.content) else {
             continue;
         };
-        let closed = content.len() > 1 && content.starts_with('|') && content.ends_with('|');
+        let closed = content.starts_with('|') && content.ends_with('|');
         let delimited = lines
             .get(index + 1)
             .is_some_and(|next| starts_table(content, next.content));
@@ -343,6 +343,7 @@ mod tests {
                        [1] |  色 |\t| 重 |\n| 赤 | 3 |\n\n\
                        [x] | 偽 |\n\n[] | 無 |\n\n\
                        [2] |\n\n\
+                       [4] 片 | 側 |\n\n[5] | 左 | 右\n\n\
                        | 外 |\n\n\
                        [3] 本文 | 中";
         let mut cells: Vec<String> = header_cells(segment).into_iter().collect();
@@ -350,8 +351,9 @@ mod tests {
         // [0]: a header followed by its delimiter, no outer pipes. [1]: a
         // connector row, trimmed of spaces and tabs, its empty cell left
         // out; its data row (`赤`) is not a header. `[x]`, `[]` and an
-        // unlabeled line open no block; a lone `|` is no row; prose with
-        // a pipe and no delimiter is no table.
+        // unlabeled line open no block; a lone `|` has no cell; a pipe on
+        // one side only closes no row; prose with a pipe and no delimiter
+        // is no table.
         assert_eq!(cells, ["幅", "色", "部品", "重"]);
     }
 
