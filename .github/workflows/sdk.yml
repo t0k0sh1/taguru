@@ -67,9 +67,12 @@ jobs:
       - uses: actions/checkout@v7
         with:
           persist-credentials: false
+      # check-latest, as for setup-node below: otherwise setup-python takes
+      # the runner image's cached patch, which trailed 3.14.11 by days.
       - uses: actions/setup-python@v7
         with:
           python-version: ${{ matrix.python-version }}
+          check-latest: true
       - uses: astral-sh/setup-uv@v10.4.1
       - uses: actions/download-artifact@v8
         with:
@@ -180,6 +183,7 @@ jobs:
       - uses: actions/setup-python@v7
         with:
           python-version: "3.14"
+          check-latest: true
       - uses: actions/download-artifact@v8
         with:
           name: taguru-server-binary
@@ -230,6 +234,7 @@ jobs:
       - uses: actions/setup-python@v7
         with:
           python-version: "3.14"
+          check-latest: true
       - uses: astral-sh/setup-uv@v10.4.1
       # Locked like the `python` job: mutmut itself is a dev dependency
       # with no upper bound, and an unannounced mutmut release reaching
