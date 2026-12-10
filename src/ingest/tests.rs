@@ -2130,6 +2130,7 @@ fn restore_groups_error_names_its_group_when_it_has_one() {
         E::Io {
             group: "g".to_string(),
             applied: 0,
+            trimmed: 0,
             error: std::io::Error::other("disk")
         }
         .group(),
@@ -2144,7 +2145,14 @@ fn restore_groups_error_names_its_group_when_it_has_one() {
         Some("g")
     );
     assert_eq!(E::InvalidName.group(), None);
-    assert_eq!(E::Timeout { applied: 1 }.group(), None);
+    assert_eq!(
+        E::Timeout {
+            applied: 1,
+            trimmed: 0
+        }
+        .group(),
+        None
+    );
 }
 
 /// The never-sent tally counts every queued unit of each kind across

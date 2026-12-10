@@ -376,9 +376,9 @@ impl ContextNames<'_> {
 /// - A group record's name resolves the same way (absent → minted);
 ///   its member contexts resolve as above, and each child group to a
 ///   record of the same invocation or to the one standing `group` of
-///   that name. The records then restore as one set, children first
-///   ([`AppState::restore_groups`]), so the order the record files
-///   sorted in never matters.
+///   that name. The records then restore as one set, children before
+///   the parents that add them ([`AppState::restore_groups`]), so the
+///   order the record files sorted in never matters.
 /// - A name several standing `contexts` or `groups` carry is refused.
 ///
 /// `grant` is the importing key's, when the import arrives over HTTP

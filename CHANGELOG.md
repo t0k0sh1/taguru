@@ -204,6 +204,20 @@ Entries that change an on-disk format or a response shape say so.
 
 ### Fixed
 
+- **A group restore that stops partway leaves a valid table** (#1170).
+  `taguru import` and `POST /import` write group records one at a time,
+  and the order only accounted for a parent that drops a child. When a
+  parent added a child whose own replacement had not landed yet, a
+  persistence failure or the `POST /import` request budget running out
+  between the two writes could leave a chain of groups deeper than the
+  cap of 3. Until a retry succeeded or the server restarted, every group
+  create and update was then refused, including on unrelated groups. The
+  restore now removes child groups first and adds them after, so any
+  stopping point leaves a table within the cap. A record that both drops
+  and adds child groups may now be left with only the dropped ones taken
+  out; the refusal counts these separately ("N more had only the child
+  groups the restore removes taken out"), and `integrity` reports
+  `durable_prefix` for them. Re-importing the stream still converges.
 - **Python Office connectors refuse members they cannot measure**
   (#1169). The decompressed-size cap of `DocxConnector`, `PptxConnector`
   and `XlsxConnector` in Python took a bzip2 or LZMA member's size from

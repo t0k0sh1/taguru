@@ -1187,29 +1187,33 @@ pub enum RestoreGroupsError {
     NoSuchContext { group: String, context: String },
     /// A child id of the `group` is neither registered nor in the
     /// restore set itself (records in one set may reference each other
-    /// in any order — the set lands children-first).
+    /// in any order — children land before the parents that add them).
     NoSuchChild { group: String, child: String },
     /// [`CreateGroupError::OverCap`]'s twin, judged per record.
     OverCap { group: String, field: &'static str },
     /// The set's records plus the standing `groups` would close a cycle
     /// or stack more than [`groups::MAX_GROUP_DEPTH`] `groups`.
     Nesting(groups::NestingViolation),
-    /// A record would not persist; the `applied` records before it did
-    /// (children-first order, so what landed never dangles on what did
-    /// not). `applied` counts `group` itself too when its rename landed
-    /// and only the directory fsync after it failed
+    /// A record would not persist; the `applied` records before it did,
+    /// and `trimmed` more stand with only the children the restore
+    /// removes taken out (their whole rows had yet to land — see
+    /// [`AppState::restore_groups`]). Every such partial state is a
+    /// valid table: nothing dangles, nests too deep or loops (#1170).
+    /// The counts include `group` itself when its rename landed and
+    /// only the directory fsync after it failed
     /// ([`crate::storage::is_published_unsynced`]): its file is there,
     /// the next boot registers it, and memory already holds it.
     Io {
         group: String,
         applied: usize,
+        trimmed: usize,
         error: io::Error,
     },
-    /// The request budget ran out mid-write; the `applied` records
-    /// before it landed durably (children-first order, so what landed
-    /// never dangles). Re-importing the stream is exact — a restore is
-    /// a replace and a replay converges.
-    Timeout { applied: usize },
+    /// The request budget ran out mid-write; the `applied` and
+    /// `trimmed` records before it landed durably, as for [`Self::Io`].
+    /// Re-importing the stream is exact — a restore is a replace and a
+    /// replay converges.
+    Timeout { applied: usize, trimmed: usize },
 }
 
 impl RestoreGroupsError {
@@ -1229,13 +1233,23 @@ impl RestoreGroupsError {
         }
     }
 
-    /// How many records landed despite the refusal — zero for every
-    /// validation arm, the write count for [`Self::Io`] (the failing
+    /// How many records landed as restored despite the refusal — zero
+    /// for every validation arm, the count for [`Self::Io`] (the failing
     /// record included when it was published before its fsync failed)
     /// and [`Self::Timeout`].
     pub fn applied(&self) -> usize {
         match self {
-            Self::Io { applied, .. } | Self::Timeout { applied } => *applied,
+            Self::Io { applied, .. } | Self::Timeout { applied, .. } => *applied,
+            _ => 0,
+        }
+    }
+
+    /// How many records stand trimmed — only the children the restore
+    /// removes taken out — because the refusal stopped the call before
+    /// their whole rows landed. Zero for every validation arm.
+    pub fn trimmed(&self) -> usize {
+        match self {
+            Self::Io { trimmed, .. } | Self::Timeout { trimmed, .. } => *trimmed,
             _ => 0,
         }
     }
@@ -1275,16 +1289,32 @@ impl RestoreGroupsError {
             Self::Io {
                 group,
                 applied,
+                trimmed,
                 error,
             } => format!(
-                "group '{group}' could not be persisted after {applied} group record(s) \
-                 landed: {error} — re-importing the stream is exact"
+                "group '{group}' could not be persisted after {}: {error} — re-importing \
+                 the stream is exact",
+                landed_summary(*applied, *trimmed)
             ),
-            Self::Timeout { applied } => format!(
-                "the request budget ran out after {applied} group record(s) landed; \
-                 re-importing the stream is exact"
+            Self::Timeout { applied, trimmed } => format!(
+                "the request budget ran out after {}; re-importing the stream is exact",
+                landed_summary(*applied, *trimmed)
             ),
         }
+    }
+}
+
+/// "N group record(s) landed", plus the trimmed ones when there are
+/// any — the shared tail of [`RestoreGroupsError::text`]'s `Io` and
+/// `Timeout` sentences.
+fn landed_summary(applied: usize, trimmed: usize) -> String {
+    if trimmed == 0 {
+        format!("{applied} group record(s) landed")
+    } else {
+        format!(
+            "{applied} group record(s) landed and {trimmed} more had only the child \
+             groups the restore removes taken out"
+        )
     }
 }
 

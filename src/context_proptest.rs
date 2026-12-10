@@ -170,8 +170,12 @@ pub(crate) enum GeneratedGroupOp {
     DeleteGroup(&'static str),
     /// `(name, contexts, groups)` per record — `AppState::restore_groups`'s
     /// own shape without pulling `StoredGroup` into this module; the
-    /// dispatch site builds the record.
-    RestoreGroups(Vec<(&'static str, Vec<&'static str>, Vec<&'static str>)>),
+    /// dispatch site builds the record. `fault` fails that persistence
+    /// step, so a partial landing faces the same invariants (#1170).
+    RestoreGroups {
+        records: Vec<(&'static str, Vec<&'static str>, Vec<&'static str>)>,
+        fault: Option<u32>,
+    },
     RenameGroup {
         from: &'static str,
         to: &'static str,
@@ -219,15 +223,18 @@ pub(crate) fn group_op_strategy() -> impl Strategy<Value = GeneratedGroupOp> {
                 },
             ),
         prop::sample::select(GROUP_NAMES).prop_map(GeneratedGroupOp::DeleteGroup),
-        prop::collection::vec(
-            (
-                prop::sample::select(GROUP_NAMES),
-                context_set(),
-                group_set(),
+        (
+            prop::collection::vec(
+                (
+                    prop::sample::select(GROUP_NAMES),
+                    context_set(),
+                    group_set(),
+                ),
+                0..4,
             ),
-            0..4,
+            prop::option::of(0u32..16),
         )
-        .prop_map(GeneratedGroupOp::RestoreGroups),
+            .prop_map(|(records, fault)| GeneratedGroupOp::RestoreGroups { records, fault }),
         (
             prop::sample::select(GROUP_NAMES),
             prop::sample::select(GROUP_NAMES),
