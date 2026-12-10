@@ -328,6 +328,10 @@ describe("the system prompt's vocabulary line", () => {
     },
   );
 
+  it("keeps a label holding U+FEFF, which is not Unicode White_Space", () => {
+    expect(systemPrompt(["\ufeffbrews"], 0)).toContain("\ufeffbrews");
+  });
+
   it("omits the vocabulary line entirely when every label is unsafe", () => {
     expect(systemPrompt(["bad\nlabel"], 0)).not.toContain("Relation labels already in use");
   });

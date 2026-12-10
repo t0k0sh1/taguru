@@ -481,6 +481,10 @@ def test_the_system_prompt_drops_vocabulary_labels_with_other_control_or_unicode
     assert "杜氏" in prompt
 
 
+def test_the_system_prompt_keeps_a_vocabulary_label_holding_u_feff() -> None:
+    assert "\ufeffbrews" in system_prompt(["\ufeffbrews"], 0, 0)
+
+
 def test_the_system_prompt_offers_the_schema_types_and_a_relation_line_when_mode_is_not_off() -> (
     None
 ):

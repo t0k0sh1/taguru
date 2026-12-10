@@ -204,6 +204,12 @@ Entries that change an on-disk format or a response shape say so.
 
 ### Fixed
 
+- **A vocabulary label holding U+FEFF is offered in TypeScript too**
+  (#1185). The extraction prompt leaves out a reuse-vocabulary label that
+  holds a control character or whitespace other than a space. TypeScript
+  judged whitespace with `\s`, which counts U+FEFF; Python and the
+  paragraph split use Unicode White_Space, which does not. Both SDKs now
+  use White_Space, so such a label is offered in both.
 - **`PdfConnector` counts a page's characters alike in Python and
   TypeScript** (#1182). Whether a page needs OCR, and whether its recovered
   text is kept, was judged with each language's own whitespace: Python's
