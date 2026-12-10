@@ -112,6 +112,7 @@ import {
 } from "./document.js";
 import { canonicalNames, countElements } from "./xml-names.js";
 import { resolveReferences } from "./xml-references.js";
+import { xmlText } from "./xml-text.js";
 
 export const PARSER_NAME = "taguru-docx-connector";
 // 1.1.0: table rows are closed by a pipe at both ends (`| a | b |`), and
@@ -138,7 +139,10 @@ export const PARSER_NAME = "taguru-docx-connector";
 // White_Space, as the paragraph splitter judges them (PR #1163).
 // 1.10.0: a part reads up to 256 elements deep, as python-docx reads it
 // (issue #1164).
-export const PARSER_VERSION = "1.10.0";
+// 1.11.0: every part passes the XML gate both languages share: a DTD, an
+// encoding other than UTF-8 or UTF-16, a declaration its bytes disagree
+// with or a character XML forbids makes it corrupt (ADR 0065).
+export const PARSER_VERSION = "1.11.0";
 
 const SUPPORTED_SUFFIXES: ReadonlySet<string> = new Set([".docx"]);
 const CONTENT_TYPE =
@@ -279,7 +283,7 @@ function contentTypesOf(
   if (!bytes) {
     throw new Error(`missing required part ${CONTENT_TYPES_PART}`);
   }
-  const root = parseXmlPart(deps, decodeXml(bytes), CONTENT_TYPES_PART);
+  const root = parseXmlPart(deps, bytes, CONTENT_TYPES_PART);
   const types = root.find((node) => xmlTagName(node) === `${CONTENT_TYPES_NS}Types`);
   if (!types) {
     throw new Error(`${CONTENT_TYPES_PART} has no Types root element`);
@@ -378,18 +382,6 @@ function xmlTextOf(node: XmlNode): string {
   return text;
 }
 
-/** A part's XML text: UTF-16 when it opens with a UTF-16 byte order mark,
- * as lxml (under python-docx) reads it, and UTF-8 otherwise. */
-function decodeXml(bytes: Uint8Array): string {
-  if (bytes[0] === 0xff && bytes[1] === 0xfe) {
-    return new TextDecoder("utf-16le").decode(bytes);
-  }
-  if (bytes[0] === 0xfe && bytes[1] === 0xff) {
-    return new TextDecoder("utf-16be").decode(bytes);
-  }
-  return new TextDecoder("utf-8").decode(bytes);
-}
-
 async function sha256HexBytes(data: Uint8Array): Promise<string> {
   const digest = await crypto.subtle.digest("SHA-256", data as BufferSource);
   return Array.from(new Uint8Array(digest), (byte) =>
@@ -479,17 +471,25 @@ function newXmlParser(
 }
 
 /**
- * Parses `text` (one OOXML part) into its `preserveOrder` node array,
- * throwing (never silently mis-parsing) when `text` isn't well-formed XML
+ * Parses `bytes` (one OOXML part) into its `preserveOrder` node array,
+ * throwing (never silently mis-parsing) when they fail the shared XML gate
+ * (`xml-text.ts`) or aren't well-formed XML
  * — `XMLParser.parse` alone is lenient enough to need `XMLValidator`
  * checked first, mirroring the eager, all-parts-parsed-up-front loading
  * every `python-docx`-based tool gets from `lxml` for free.
  */
 function parseXmlPart(
   deps: OoxmlDeps,
-  text: string,
+  bytes: Uint8Array,
   partName: string,
 ): XmlNode[] {
+  // Encoding, characters, declared encoding and DTD: the gate both
+  // languages share (issue #1171).
+  const gated = xmlText(bytes);
+  if ("error" in gated) {
+    throw new Error(`malformed XML in ${partName}: ${gated.error}`);
+  }
+  const text = gated.text;
   const validation = deps.XMLValidator.validate(text);
   if (validation !== true) {
     throw new Error(`malformed XML in ${partName}: ${validation.err.msg}`);
@@ -570,7 +570,7 @@ function readRelationships(
   if (!bytes) {
     return [];
   }
-  const root = parseXmlPart(deps, decodeXml(bytes), relsName);
+  const root = parseXmlPart(deps, bytes, relsName);
   const relsNode = root.find((node) => xmlTagName(node) === "Relationships");
   if (!relsNode) {
     // python-docx cannot load such a part, so the Python twin fails the
@@ -655,7 +655,7 @@ function checkPackageAsLoaded(
     }
     const contentType = contentTypeOf(target);
     if (rel.type !== IMAGE_RELATIONSHIP && XML_PART_CONTENT_TYPES.has(contentType)) {
-      parseXmlPart(deps, decodeXml(bytes), target);
+      parseXmlPart(deps, bytes, target);
     }
     const relsName = partRelsName(target);
     stack.push({ source: target, relsName, rels: readRelationships(deps, entries, relsName), next: 0 });
@@ -795,11 +795,11 @@ function headingLevel(
  * `python-docx`'s `paragraph.style.name`. */
 function parseStyleNames(
   deps: OoxmlDeps,
-  stylesXmlText: string,
+  stylesXmlBytes: Uint8Array,
   partName: string,
 ): ReadonlyMap<string, string> {
   const map = new Map<string, string>();
-  const root = parseXmlPart(deps, stylesXmlText, partName);
+  const root = parseXmlPart(deps, stylesXmlBytes, partName);
   const stylesNode = root.find((node) => xmlTagName(node) === "w:styles");
   if (!stylesNode) {
     return map;
@@ -831,7 +831,7 @@ function isPartOfType(
     return true;
   }
   if (XML_PART_CONTENT_TYPES.has(contentType)) {
-    parseXmlPart(deps, decodeXml(bytes), partName);
+    parseXmlPart(deps, bytes, partName);
   }
   return false;
 }
@@ -859,7 +859,7 @@ function readCoreTitle(
   ) {
     return null;
   }
-  const root = parseXmlPart(deps, decodeXml(coreXmlBytes), partName!);
+  const root = parseXmlPart(deps, coreXmlBytes, partName!);
   const coreNode = root.find(
     (node) => xmlTagName(node) === "cp:coreProperties",
   );
@@ -1231,7 +1231,7 @@ export class DocxConnector implements Connector {
       const documentXmlBytes = entries[documentPart]!;
       const documentRoot = parseXmlPart(
         deps,
-        decodeXml(documentXmlBytes),
+        documentXmlBytes,
         documentPart,
       );
       countElements(documentRoot, MARKER_NAMES, markerCounts);
@@ -1250,7 +1250,7 @@ export class DocxConnector implements Connector {
       const styleNames =
         stylesXmlBytes &&
         isPartOfType(deps, stylesXmlBytes, stylesPart!, contentTypeOf, STYLES_CONTENT_TYPE)
-          ? parseStyleNames(deps, decodeXml(stylesXmlBytes), stylesPart!)
+          ? parseStyleNames(deps, stylesXmlBytes, stylesPart!)
           : new Map<string, string>();
 
       body = buildBody(documentRoot, documentPart, styleNames, {

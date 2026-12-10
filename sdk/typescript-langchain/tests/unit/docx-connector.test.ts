@@ -28,6 +28,7 @@ import {
   withRelocatedParts,
   withRewrittenPrefixes,
 } from "../docx.js";
+import { GATE_REWRITES, rewritten, withMember, withShadowedCoreProperties } from "../xml-gate.js";
 
 let dir: string;
 
@@ -907,7 +908,7 @@ test("the parser version moved when character references began to be decoded", (
   // (issue #1141); 1.8.0 decodes numeric character references and refuses
   // the references XML forbids (issue #1152). A checkpoint recorded under
   // any of them must not skip re-reading the file.
-  expect(new DocxConnector().parserVersion).toBe("1.10.0");
+  expect(new DocxConnector().parserVersion).toBe("1.11.0");
 });
 
 describe("parts off the usual paths (issue #1125)", () => {
@@ -1031,4 +1032,92 @@ test.each([
   } else {
     expect(document.diagnostics.map((diagnostic) => diagnostic.code)).toEqual(["corrupt"]);
   }
+});
+
+// Issue #1171: every part the connector parses passes the gate both
+// languages share; the Python twin pins the same rewrites.
+test.each([
+  ["word/document.xml", "dtd_entity", "declares a DTD"],
+  ["word/styles.xml", "shift_jis", 'declares encoding "Shift_JIS"'],
+  ["[Content_Types].xml", "utf8_name", 'declares encoding "utf8"'],
+  ["word/_rels/document.xml.rels", "control_char", "holds U+0001, which XML does not allow"],
+  ["docProps/core.xml", "utf16_over_utf8", 'declares encoding "UTF-16" but is UTF-8'],
+  ["word/document.xml", "invalid_utf8", "holds bytes UTF-8 cannot decode"],
+])("%s rewritten by %s fails the shared XML gate (#1171)", async (part, rewrite, error) => {
+  const raw = rewritten(docxBytes(para("hello")), part, rewrite);
+  const document = await new DocxConnector().read(await write("gate.docx", raw));
+
+  expect(document.text).toBe("");
+  expect(document.diagnostics.map((diagnostic) => [diagnostic.code, diagnostic.message])).toEqual([
+    ["corrupt", `Error: malformed XML in ${part}: ${error}`],
+  ]);
+});
+
+test("a BOM-less UTF-16 part opening with its declaration reads (#1171)", async () => {
+  const raw = rewritten(docxBytes(para("hello")), "word/document.xml", "utf16_without_bom");
+  const document = await new DocxConnector().read(await write("gate.docx", raw));
+
+  expect(document.text).toBe("hello");
+  expect(document.diagnostics).toEqual([]);
+});
+
+// ADR 0065 §6: the gate runs on exactly the parts the connector parses, the
+// parts python-docx parses. The Python twin pins the same four packages.
+describe("which parts pass the shared XML gate (#1171)", () => {
+  test("the package relationships do", async () => {
+    const raw = rewritten(docxBytes(para("hello")), "_rels/.rels", "shift_jis");
+    const document = await new DocxConnector().read(await write("gate.docx", raw));
+
+    expect(document.diagnostics.map((diagnostic) => [diagnostic.code, diagnostic.message])).toEqual([
+      ["corrupt", 'Error: malformed XML in _rels/.rels: declares encoding "Shift_JIS"'],
+    ]);
+  });
+
+  test("a part under a type python-docx does not parse does not", async () => {
+    const raw = docxBytes(heading("H", 1) + outlineHeading("O", 2) + para("hello"), { title: "T" });
+    const entries = unzipSync(raw);
+    const types = new TextDecoder().decode(entries["[Content_Types].xml"]);
+    const pattern = /(<Override\s+PartName="\/word\/styles\.xml"\s+ContentType=)\s*"[^"]*"/;
+    expect(types).toMatch(pattern);
+    entries["[Content_Types].xml"] = strToU8(types.replace(pattern, '$1"application/xml"'));
+    const document = await new DocxConnector().read(
+      await write("gate.docx", rewritten(zipSync(entries), "word/styles.xml", "shift_jis")),
+    );
+
+    expect(document.text).toBe("H\n\nO\n\nhello");
+    expect(document.diagnostics).toEqual([]);
+  });
+
+  test("a member nothing references does not", async () => {
+    const unused = GATE_REWRITES.dtd_entity!('<?xml version="1.0"?><x>hello</x>');
+    const raw = withMember(docxBytes(para("hello")), "extra/unused.xml", unused);
+    const document = await new DocxConnector().read(await write("gate.docx", raw));
+
+    expect(document.text).toBe("hello");
+    expect(document.diagnostics).toEqual([]);
+  });
+
+  test.each([
+    ["word/styles.xml", ["corrupt"]],
+    ["WORD/STYLES.XML", []],
+  ])("the member parsed by its exact name does (%s declares Shift_JIS)", async (bad, codes) => {
+    let raw = docxBytes(para("hello"));
+    const styles = new TextDecoder().decode(unzipSync(raw)["word/styles.xml"]);
+    raw =
+      bad === "word/styles.xml"
+        ? withMember(rewritten(raw, "word/styles.xml", "shift_jis"), "WORD/STYLES.XML", strToU8(styles))
+        : withMember(raw, "WORD/STYLES.XML", GATE_REWRITES.shift_jis!(styles));
+    const document = await new DocxConnector().read(await write("gate.docx", raw));
+
+    expect(document.diagnostics.map((diagnostic) => diagnostic.code)).toEqual(codes);
+  });
+});
+
+test("a part loaded under an Id a later relationship reuses fails the shared XML gate (#1171)", async () => {
+  const raw = withShadowedCoreProperties(docxBytes(para("hello")), "utf8_name");
+  const document = await new DocxConnector().read(await write("gate.docx", raw));
+
+  expect(document.diagnostics.map((diagnostic) => [diagnostic.code, diagnostic.message])).toEqual([
+    ["corrupt", 'Error: malformed XML in docProps/shadowed.xml: declares encoding "utf8"'],
+  ]);
 });

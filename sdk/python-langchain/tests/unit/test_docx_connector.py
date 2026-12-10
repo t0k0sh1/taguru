@@ -34,6 +34,12 @@ from .._docx import (  # noqa: E402
     with_rewritten_prefixes,
     zip_bomb_docx,
 )
+from .._xml_gate import (  # noqa: E402
+    GATE_REWRITES,
+    rewritten,
+    with_member,
+    with_shadowed_core_properties,
+)
 
 
 def _write(tmp_path: Path, name: str, data: bytes) -> Path:
@@ -354,7 +360,7 @@ def test_parser_version_moved_when_unread_content_began_to_be_found_by_namespace
     """1.1.0 changed the table row format; 1.2.0 names unread content under
     another prefix (issue #1122). A checkpoint recorded under either must
     not skip re-reading the file."""
-    assert DocxConnector().parser_version == "1.3.0"
+    assert DocxConnector().parser_version == "1.4.0"
 
 
 def _relocation_deck() -> bytes:
@@ -1041,3 +1047,94 @@ def test_a_body_reads_256_elements_deep_and_is_corrupt_at_257(
         assert not document.diagnostics
     else:
         assert [diagnostic.code for diagnostic in document.diagnostics] == ["corrupt"]
+
+
+@pytest.mark.parametrize(
+    ("part", "rewrite", "message"),
+    [
+        # lxml read these; the shared gate refuses them.
+        ("word/document.xml", "dtd_entity", "part word/document.xml declares a DTD"),
+        ("word/styles.xml", "shift_jis", 'part word/styles.xml declares encoding "Shift_JIS"'),
+        ("[Content_Types].xml", "utf8_name", 'part [Content_Types].xml declares encoding "utf8"'),
+        # lxml already refused these, with its own message.
+        ("word/_rels/document.xml.rels", "control_char", None),
+        ("docProps/core.xml", "utf16_over_utf8", None),
+        ("word/document.xml", "invalid_utf8", None),
+    ],
+)
+def test_every_part_python_docx_parses_passes_the_shared_xml_gate(
+    tmp_path: Path, part: str, rewrite: str, message: str | None
+) -> None:
+    raw = rewritten(docx_bytes(para("hello")), part, rewrite)
+    document = DocxConnector().read(str(_write(tmp_path, "gate.docx", raw)))
+
+    assert document.text == ""
+    assert [d.code for d in document.diagnostics] == ["corrupt"]
+    if message is not None:
+        assert document.diagnostics[0].message == message
+
+
+def test_a_bomless_utf16_part_opening_with_its_declaration_reads(tmp_path: Path) -> None:
+    raw = rewritten(docx_bytes(para("hello")), "word/document.xml", "utf16_without_bom")
+    document = DocxConnector().read(str(_write(tmp_path, "gate.docx", raw)))
+
+    assert document.text == "hello"
+    assert document.diagnostics == ()
+
+
+# ADR 0065 §6: the gate runs on exactly the parts python-docx parses. The
+# TypeScript twin pins the same four packages.
+def test_the_package_relationships_pass_the_shared_xml_gate(tmp_path: Path) -> None:
+    raw = rewritten(docx_bytes(para("hello")), "_rels/.rels", "shift_jis")
+    document = DocxConnector().read(str(_write(tmp_path, "gate.docx", raw)))
+
+    assert [(d.code, d.message) for d in document.diagnostics] == [
+        ("corrupt", 'part _rels/.rels declares encoding "Shift_JIS"')
+    ]
+
+
+def test_a_part_under_a_type_python_docx_does_not_parse_skips_the_gate(tmp_path: Path) -> None:
+    raw = rewritten(_retype(_part_type_deck(), "/word/styles.xml"), "word/styles.xml", "shift_jis")
+    document = DocxConnector().read(str(_write(tmp_path, "gate.docx", raw)))
+
+    assert document.text == "H\n\nO\n\nhello"
+    assert document.diagnostics == ()
+
+
+def test_a_member_nothing_references_skips_the_gate(tmp_path: Path) -> None:
+    unused = GATE_REWRITES["dtd_entity"]('<?xml version="1.0"?><x>hello</x>')
+    raw = with_member(docx_bytes(para("hello")), "extra/unused.xml", unused)
+    document = DocxConnector().read(str(_write(tmp_path, "gate.docx", raw)))
+
+    assert document.text == "hello"
+    assert document.diagnostics == ()
+
+
+@pytest.mark.parametrize(
+    ("bad", "codes"), [("word/styles.xml", ["corrupt"]), ("WORD/STYLES.XML", [])]
+)
+def test_the_gate_reads_the_member_python_docx_parses_by_its_exact_name(
+    tmp_path: Path, bad: str, codes: list[str]
+) -> None:
+    raw = docx_bytes(para("hello"))
+    styles = zipfile.ZipFile(io.BytesIO(raw)).read("word/styles.xml").decode("utf-8")
+    if bad == "word/styles.xml":
+        raw = with_member(
+            rewritten(raw, "word/styles.xml", "shift_jis"), "WORD/STYLES.XML", styles.encode()
+        )
+    else:
+        raw = with_member(raw, "WORD/STYLES.XML", GATE_REWRITES["shift_jis"](styles))
+    document = DocxConnector().read(str(_write(tmp_path, "gate.docx", raw)))
+
+    assert [d.code for d in document.diagnostics] == codes
+
+
+def test_a_part_loaded_under_an_id_a_later_relationship_reuses_passes_the_gate(
+    tmp_path: Path,
+) -> None:
+    raw = with_shadowed_core_properties(docx_bytes(para("hello")), "utf8_name")
+    document = DocxConnector().read(str(_write(tmp_path, "gate.docx", raw)))
+
+    assert [(d.code, d.message) for d in document.diagnostics] == [
+        ("corrupt", 'part docProps/shadowed.xml declares encoding "utf8"')
+    ]

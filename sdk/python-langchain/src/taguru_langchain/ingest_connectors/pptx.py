@@ -77,7 +77,7 @@ from __future__ import annotations
 import hashlib
 import io
 import xml.etree.ElementTree as ET
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from pathlib import Path
 from typing import Final
 
@@ -86,12 +86,18 @@ from taguru import Locator
 try:
     from pptx import Presentation as _Presentation
     from pptx.exc import InvalidXmlError as _InvalidXmlError
+    from pptx.opc.package import PartFactory as _PptxPartFactory
+    from pptx.opc.package import XmlPart as _PptxXmlPart
+    from pptx.opc.package import _PackageLoader as _PptxPackageLoader
     from pptx.presentation import Presentation as _PresentationType
     from pptx.shapes.group import GroupShape as _GroupShape
     from pptx.slide import Slide as _Slide
 except ImportError as _python_pptx_import_error:  # pragma: no cover - exercised only
     # without python-pptx installed
     _Presentation = None  # type: ignore[assignment]
+    _PptxXmlPart = None  # type: ignore[assignment, misc]
+    _PptxPartFactory = None  # type: ignore[assignment, misc]
+    _PptxPackageLoader = None  # type: ignore[assignment, misc]
     _PresentationType = None  # type: ignore[assignment, misc]
     _GroupShape = None  # type: ignore[assignment, misc]
     _Slide = None  # type: ignore[assignment, misc]
@@ -108,10 +114,13 @@ from ._chart import DEFAULT_MAX_CHART_ROWS, chart_text
 from ._flow import flow_text
 from ._structure import (
     UnreadableMemberError,
+    XmlTextError,
     byte_len,
+    check_loaded_parts,
     decompressed_size_within,
     sanitize_paragraph_text,
     table_row,
+    xml_text,
 )
 from .document import (
     MAX_SECTION_BYTES,
@@ -136,7 +145,10 @@ PARSER_NAME: Final = "taguru-pptx-connector"
 # 1.4.0: blank lines and a paragraph's edges are judged by Unicode's
 # White_Space, as the paragraph splitter judges them (PR #1163).
 # 1.5.0: connectors glued to two steps become a flow paragraph (ADR 0064).
-PARSER_VERSION: Final = "1.5.0"
+# 1.6.0: every part passes the XML gate both languages share: a DTD, an
+# encoding other than UTF-8 or UTF-16, a declaration its bytes disagree
+# with or a character XML forbids makes it corrupt (ADR 0065).
+PARSER_VERSION: Final = "1.6.0"
 
 _SUPPORTED_SUFFIXES: Final = frozenset({".pptx"})
 _CHART_RELATIONSHIP_SUFFIX: Final = "/chart"
@@ -244,6 +256,12 @@ def _handle_table(shape: object, commit: Callable[[str], int | None]) -> None:
         commit("\n".join(rows_text))
 
 
+class _ChartGateError(Exception):
+    """A chart part fails the shared XML gate. Not a ``ValueError``, as
+    :class:`XmlTextError` is, so it passes `_handle_chart`'s per-chart
+    handler and fails the deck."""
+
+
 def _handle_chart(
     shape: object,
     label: str,
@@ -262,7 +280,16 @@ def _handle_chart(
         r_id = shape._element.chart_rId  # type: ignore[attr-defined]
         if not shape.part.rels[r_id].reltype.endswith(_CHART_RELATIONSHIP_SUFFIX):  # type: ignore[attr-defined]
             raise ValueError("not a chart relationship")
-        blob = shape.chart_part.blob  # type: ignore[attr-defined]
+        chart_part = shape.chart_part  # type: ignore[attr-defined]
+        blob = chart_part.blob
+        # A chart part under a content type python-pptx does not register
+        # loads as a plain part, which `check_loaded_parts` skips, yet its
+        # bytes are parsed here. The shared gate's refusal fails the deck,
+        # as the TypeScript twin's does (issue #1171).
+        try:
+            xml_text(blob)
+        except XmlTextError as error:
+            raise _ChartGateError(f"part {str(chart_part.partname).lstrip('/')} {error}") from None
         chart = chart_text(blob, max_rows=max_chart_rows)
     except (KeyError, ValueError, ET.ParseError, _InvalidXmlError):
         result.chart_issues.append(f"{label} could not be read")
@@ -541,6 +568,25 @@ def _document_title(presentation: _PresentationType, first_slide_title: str | No
     return first_slide_title
 
 
+def _loaded_parts(raw: bytes, package: object) -> Iterator[tuple[str, bool]]:
+    """Every part python-pptx loaded from ``raw``, as ``(name, is_xml)``
+    for :func:`check_loaded_parts`. It walks every relationship, so a part
+    related under an ``Id`` a later relationship reuses is loaded too, then
+    dropped from the relationship map ``iter_parts`` walks; the walk is
+    repeated here with python-pptx's own loader, which reads only the
+    relationships and content types, and each part's class chosen as
+    python-pptx chooses it."""
+    loader = _PptxPackageLoader(io.BytesIO(raw), package)  # type: ignore[arg-type]
+    reader = loader._package_reader
+    content_types = loader._content_types
+    for partname in loader._xml_rels:
+        # The same filter python-pptx's loader applies before it loads a part.
+        if partname == "/" or partname not in reader:  # type: ignore[comparison-overlap]
+            continue
+        part_class = _PptxPartFactory._part_cls_for(content_types[partname])
+        yield str(partname).lstrip("/"), issubclass(part_class, _PptxXmlPart)
+
+
 class PptxConnector:
     """Reference connector for ``.pptx`` files (issue #352).
 
@@ -749,6 +795,10 @@ class PptxConnector:
 
         try:
             presentation = _Presentation(io.BytesIO(raw))
+            # lxml under python-pptx decodes and refuses parts its own
+            # way; every part it parsed passes the gate both languages share
+            # (issue #1171).
+            check_loaded_parts(raw, _loaded_parts(raw, presentation.part.package))
             body = _build_presentation(
                 presentation,
                 extract_titles=self._extract_titles,
