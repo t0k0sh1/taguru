@@ -148,7 +148,9 @@ PARSER_NAME: Final = "taguru-pptx-connector"
 # 1.6.0: every part passes the XML gate both languages share: a DTD, an
 # encoding other than UTF-8 or UTF-16, a declaration its bytes disagree
 # with or a character XML forbids makes it corrupt (ADR 0065).
-PARSER_VERSION: Final = "1.6.0"
+# 1.7.0: a chart part that is not well-formed XML makes the deck corrupt
+# under any content type, not only one python-pptx parses (issue #1178).
+PARSER_VERSION: Final = "1.7.0"
 
 _SUPPORTED_SUFFIXES: Final = frozenset({".pptx"})
 _CHART_RELATIONSHIP_SUFFIX: Final = "/chart"
@@ -256,10 +258,10 @@ def _handle_table(shape: object, commit: Callable[[str], int | None]) -> None:
         commit("\n".join(rows_text))
 
 
-class _ChartGateError(Exception):
-    """A chart part fails the shared XML gate. Not a ``ValueError``, as
-    :class:`XmlTextError` is, so it passes `_handle_chart`'s per-chart
-    handler and fails the deck."""
+class _MalformedChartError(Exception):
+    """A chart part fails the shared XML gate or is not well-formed XML.
+    Not a ``ValueError``, as :class:`XmlTextError` is, so it passes
+    `_handle_chart`'s per-chart handler and fails the deck."""
 
 
 def _handle_chart(
@@ -272,9 +274,10 @@ def _handle_chart(
     # `shape.chart_part`: the same duck-typed dispatch `_handle_table`'s
     # own comment explains; `has_chart` is the caller's guard. A dangling
     # relationship, a relationship that is not a chart relationship, or a
-    # part that is not a chart fails only this chart (ADR 0059 §2.7), never
-    # the deck. python-pptx follows the rId whatever the relationship's
-    # type, so the type is checked here, as the TypeScript twin does. A
+    # well-formed part that is not a chart fails only this chart (ADR 0059
+    # §2.7); a part that is not well-formed fails the deck. python-pptx
+    # follows the rId whatever the relationship's type, so the type is
+    # checked here, as the TypeScript twin does. A
     # `c:chart` with no `r:id` raises python-pptx's `InvalidXmlError`.
     try:
         r_id = shape._element.chart_rId  # type: ignore[attr-defined]
@@ -283,14 +286,19 @@ def _handle_chart(
         chart_part = shape.chart_part  # type: ignore[attr-defined]
         blob = chart_part.blob
         # A chart part under a content type python-pptx does not register
-        # loads as a plain part, which `check_loaded_parts` skips, yet its
-        # bytes are parsed here. The shared gate's refusal fails the deck,
-        # as the TypeScript twin's does (issue #1171).
+        # loads as a plain part, unparsed and skipped by
+        # `check_loaded_parts`, yet its bytes are parsed here. The shared
+        # gate's refusal (issue #1171) and XML that is not well-formed
+        # (issue #1178) fail the deck, as python-pptx's own parse does for
+        # a registered chart and the TypeScript twin's does for any.
+        name = str(chart_part.partname).lstrip("/")
         try:
             xml_text(blob)
+            chart = chart_text(blob, max_rows=max_chart_rows)
         except XmlTextError as error:
-            raise _ChartGateError(f"part {str(chart_part.partname).lstrip('/')} {error}") from None
-        chart = chart_text(blob, max_rows=max_chart_rows)
+            raise _MalformedChartError(f"part {name} {error}") from None
+        except ET.ParseError as error:
+            raise _MalformedChartError(f"part {name} is not well-formed XML: {error}") from None
     except (KeyError, ValueError, ET.ParseError, _InvalidXmlError):
         result.chart_issues.append(f"{label} could not be read")
         return

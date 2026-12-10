@@ -1567,6 +1567,19 @@ describe("a chart part under a type python-pptx does not register (#1171)", () =
     expect(document.diagnostics).toEqual([]);
   });
 
+  // Issue #1178: XML that is not well-formed fails the deck (ADR 0059
+  // §2.7), as python-pptx's own parse does for a registered chart.
+  test.each([
+    ["not well-formed", "<"],
+    ["nested past the depth cap", "<a>".repeat(300) + "</a>".repeat(300)],
+  ])("is corrupt when %s", async (_label, body) => {
+    const raw = replacePart(chartDeck(), "ppt/charts/chart1.xml", body);
+    const document = await new PptxConnector().read(await write("malformed.pptx", raw));
+
+    expect(document.text).toBe("");
+    expect(document.diagnostics.map((diagnostic) => diagnostic.code)).toEqual(["corrupt"]);
+  });
+
   test("fails the shared XML gate", async () => {
     const raw = rewritten(chartDeck(), "ppt/charts/chart1.xml", "utf8_name");
     const document = await new PptxConnector().read(await write("gate.pptx", raw));

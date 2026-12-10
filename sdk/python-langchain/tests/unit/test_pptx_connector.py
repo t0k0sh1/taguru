@@ -528,7 +528,7 @@ def test_parser_version_moved_when_walked_charts_began_to_count_by_reference() -
     another prefix (issue #1122); 1.3.0 counts a walked chart frame by the
     chart references it holds (issue #1124). A checkpoint recorded under
     any of them must not skip re-reading the deck."""
-    assert PptxConnector().parser_version == "1.6.0"
+    assert PptxConnector().parser_version == "1.7.0"
 
 
 def _namespace_deck() -> bytes:
@@ -1615,3 +1615,33 @@ def test_a_chart_part_loaded_as_a_plain_part_still_reads(tmp_path: Path) -> None
 
     assert document.text == "| | Series 1 |\n| a | 1 |\n| b | 2 |"
     assert document.diagnostics == ()
+
+
+@pytest.mark.parametrize(
+    "body",
+    [b"<", b"<a>" * 300 + b"</a>" * 300],
+    ids=["not well-formed", "nested past the depth cap"],
+)
+def test_a_malformed_chart_part_loaded_as_a_plain_part_makes_the_deck_corrupt(
+    tmp_path: Path, body: bytes
+) -> None:
+    # Issue #1178: python-pptx does not parse a chart under an unregistered
+    # type, so this connector's own parse is the one that fails, and it
+    # fails the deck as python-pptx's would (ADR 0059 §2.7). The TypeScript
+    # twin pins the same two decks.
+    presentation = _pptx.blank_presentation()
+    slide = _pptx.add_title_slide(presentation, None)
+    _pptx.add_body(slide, ["Body."])
+    _pptx.add_chart(slide)
+    raw = _pptx.replace_part(
+        _retype(_pptx.save_bytes(presentation), "/ppt/charts/chart1.xml"),
+        "ppt/charts/chart1.xml",
+        body,
+    )
+    document = PptxConnector().read(str(_write(tmp_path, "malformed.pptx", raw)))
+
+    assert document.text == ""
+    assert [d.code for d in document.diagnostics] == ["corrupt"]
+    assert document.diagnostics[0].message.startswith(
+        "part ppt/charts/chart1.xml is not well-formed XML: "
+    )

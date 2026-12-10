@@ -220,8 +220,10 @@ def _block(header: list[str], categories: dict[int, str], values: list[dict[int,
 
 def chart_text(part_xml: bytes, *, max_rows: int = DEFAULT_MAX_CHART_ROWS) -> ChartText:
     """The paragraph ADR 0059 §2 defines for one chart part. Raises
-    ``ET.ParseError`` (or ``ValueError``) for XML that is not a chart part;
-    the caller names that chart in ``partial_extraction``."""
+    ``ET.ParseError`` for bytes that are not well-formed XML (or nest past
+    the depth cap) and ``ValueError`` for XML that is not a chart part. The
+    XLSX caller names either chart in ``partial_extraction``; the PPTX
+    caller does so only for ``ValueError`` (ADR 0059 §2.7)."""
     root = parse_xml(part_xml)
     if root.tag != f"{_C}chartSpace":
         raise ValueError(f"not a chart part (root element {root.tag!r})")
