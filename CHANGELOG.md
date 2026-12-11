@@ -7,6 +7,25 @@ Entries that change an on-disk format or a response shape say so.
 
 ## [Unreleased]
 
+## [0.12.0] - 2026-12-11
+
+A minor release about tables, Office files and OCR. The LangChain SDKs
+read Excel workbooks (#1115, ADR 0061), flow diagrams drawn with shapes
+(#1118, ADR 0064), PPTX charts (#1117, ADR 0059) and, through a Tesseract
+OCR adapter, scanned PDF pages and image files (#1116, ADR 0062). A
+Markdown table becomes its own paragraph with a `table` locator, and
+passage-search hits now say which section and locator a paragraph has
+(#1114, ADR 0060). This is an additive response change; the server's
+on-disk formats are unchanged. Two changes are **Breaking
+(re-extraction)**: a table cut into chunk pieces repeats its header on
+every piece, and a segment that holds a table is prompted to extract
+each cell as one fact (#1147, ADR 0063; #1190, ADR 0066). Both raise
+`PROMPT_VERSION` from 9 to 11, so `taguru extract` re-extracts every
+segment on its next run. Connector parser versions move up, so a
+connector checkpoint from 0.11.x re-reads PPTX, DOCX, HTML, PDF and
+Markdown or text files. See **Fixed** for parity fixes between the two
+SDKs and a group-restore fix in `taguru import` / `POST /import` (#1170).
+
 ### Added
 
 - **Excel workbooks become table paragraphs** (#1115, ADR 0061). A new
@@ -5912,7 +5931,8 @@ OTLP tracing, OAuth for remote MCP), the MCP stdio bridge, and the
 offline tooling (`import`, `extract`, `inspect`, `estimate`).
 Published to crates.io and GHCR.
 
-[Unreleased]: https://github.com/t0k0sh1/taguru/compare/v0.11.2...HEAD
+[Unreleased]: https://github.com/t0k0sh1/taguru/compare/v0.12.0...HEAD
+[0.12.0]: https://github.com/t0k0sh1/taguru/compare/v0.11.2...v0.12.0
 [0.11.2]: https://github.com/t0k0sh1/taguru/compare/v0.11.1...v0.11.2
 [0.11.1]: https://github.com/t0k0sh1/taguru/compare/v0.11.0...v0.11.1
 [0.11.0]: https://github.com/t0k0sh1/taguru/compare/v0.10.0...v0.11.0
