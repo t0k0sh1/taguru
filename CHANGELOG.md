@@ -19,11 +19,14 @@ passage-search hits now say which section and locator a paragraph has
 on-disk formats are unchanged. Two changes are **Breaking
 (re-extraction)**: a table cut into chunk pieces repeats its header on
 every piece, and a segment that holds a table is prompted to extract
-each cell as one fact (#1147, ADR 0063; #1190, ADR 0066). Both raise
-`PROMPT_VERSION` from 9 to 11, so `taguru extract` re-extracts every
-segment on its next run. Connector parser versions move up, so a
-connector checkpoint from 0.11.x re-reads PPTX, DOCX, HTML, PDF and
-Markdown or text files. See **Fixed** for parity fixes between the two
+each cell as one fact (#1147, ADR 0063; #1190, ADR 0066).
+`PROMPT_VERSION` moves from 8 to 9 for the first and from 9 to 11 for the
+second, so `taguru extract` re-extracts every segment on its next run.
+Connector parser versions move up, so a connector checkpoint from 0.11.x
+re-reads PPTX, DOCX, HTML, PDF and Markdown or text files. An
+object-storage sync skips an object whose listing fingerprint still
+matches its checkpoint, so that object keeps its earlier extraction until
+it changes. See **Fixed** for parity fixes between the two
 SDKs and a group-restore fix in `taguru import` / `POST /import` (#1170).
 
 ### Added
