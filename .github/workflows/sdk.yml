@@ -23,6 +23,13 @@ permissions:
 
 env:
   CARGO_TERM_COLOR: always
+  # Advisories with no fixed release yet, ignored by both pip-audit runs
+  # until one ships (#1192): orjson through 3.13.0, reached only through
+  # langsmith. Remove an ID once a fixed release is locked.
+  PIP_AUDIT_IGNORE: >-
+    --ignore-vuln PYSEC-2026-4403
+    --ignore-vuln PYSEC-2026-4405
+    --ignore-vuln PYSEC-2026-4406
 
 jobs:
   # Both SDK integration suites drive the REAL server binary; build it once
@@ -107,8 +114,8 @@ jobs:
       # covers the equivalent dependency there.
       - name: Audit dependencies (locked)
         run: |
-          "$CORE_PY" -m pip_audit --skip-editable
-          "$LC_PY" -m pip_audit --skip-editable
+          "$CORE_PY" -m pip_audit --skip-editable $PIP_AUDIT_IGNORE
+          "$LC_PY" -m pip_audit --skip-editable $PIP_AUDIT_IGNORE
       - name: Lint (core)
         run: |
           "$CORE_PY" -m ruff check sdk/python/src sdk/python/scripts sdk/python/tests
@@ -204,7 +211,7 @@ jobs:
           python -m pip install --upgrade pip setuptools
           pip install -e "sdk/python[dev]" -e "sdk/python-langchain[dev,pdf,docx,pptx,s3,ocr]"
       - name: Audit dependencies (fresh resolve)
-        run: pip-audit --skip-editable
+        run: pip-audit --skip-editable $PIP_AUDIT_IGNORE
       - name: Test (core)
         run: python -m pytest sdk/python/tests -q
         env:
