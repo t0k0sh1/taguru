@@ -10,7 +10,12 @@ import { fileURLToPath } from "node:url";
 import { describe, expect, it } from "vitest";
 
 import { isBlankLine, labeledDocument, splitParagraphs } from "../../src/extract.js";
-import { headerCells, separateTables, tableParagraphs } from "../../src/markdown-tables.js";
+import {
+  hasTable,
+  headerCells,
+  separateTables,
+  tableParagraphs,
+} from "../../src/markdown-tables.js";
 
 interface Case {
   name: string;
@@ -49,6 +54,30 @@ interface HeaderCase {
   cap: number;
   labeled: string;
 }
+
+interface HasTableCase {
+  name: string;
+  text: string;
+  has_table: boolean;
+}
+
+// Port of tables.rs the_shared_has_table_cases_judge_as_written.
+describe("hasTable", () => {
+  const cases = JSON.parse(
+    readFileSync(join(dirname(CASES), "has_table.json"), "utf-8"),
+  ) as HasTableCase[];
+
+  it("the fixture file keeps its cases", () => {
+    expect(cases.length).toBeGreaterThanOrEqual(12);
+  });
+
+  it.each(cases.map((testCase) => [testCase.name, testCase] as const))(
+    "%s judges as written",
+    (_name, testCase) => {
+      expect(hasTable(testCase.text)).toBe(testCase.has_table);
+    },
+  );
+});
 
 describe("the repeated table header", () => {
   const cases = JSON.parse(

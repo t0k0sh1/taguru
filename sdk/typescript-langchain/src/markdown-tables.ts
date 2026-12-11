@@ -84,10 +84,26 @@ export function tableHeader(paragraph: string): string | null {
   if (second !== undefined && startsTable(first.content, second.content)) {
     return paragraph.slice(0, firstLength + second.content.length + second.terminator.length);
   }
-  if (first.content.startsWith("|") && first.content.endsWith("|")) {
+  if (isClosedRow(first.content)) {
     return paragraph.slice(0, firstLength);
   }
   return null;
+}
+
+/** Whether `text` holds a table: a Markdown table (a header directly
+ * followed by its delimiter line, outside a code fence) or a line closed by
+ * `|` at both ends (the rows the connectors write, with no delimiter line).
+ * The extraction prompt states its table rule only for such a segment
+ * (ADR 0066). The mirror of tables.rs `has_table`. */
+export function hasTable(text: string): boolean {
+  const lines = splitLines(text);
+  return lines.some((line) => isClosedRow(line.content)) || tableRanges(lines).length > 0;
+}
+
+/** A line that starts and ends with `|`: a table row whether or not a
+ * delimiter line follows it. */
+function isClosedRow(content: string): boolean {
+  return content.startsWith("|") && content.endsWith("|");
 }
 
 /** Every cell of every table header line in `segment`, the labeled text the
@@ -104,7 +120,7 @@ export function headerCells(segment: string): Set<string> {
     if (content === null) {
       return;
     }
-    const closed = content.startsWith("|") && content.endsWith("|");
+    const closed = isClosedRow(content);
     const next = lines[index + 1];
     const delimited = next !== undefined && startsTable(content, next.content);
     if (closed || delimited) {

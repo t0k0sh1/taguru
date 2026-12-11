@@ -314,7 +314,12 @@ impl Run {
     /// `NoRecord` regardless of what the index would otherwise decide —
     /// silently, since declining a pin the caller never asked for
     /// needs no stderr line of its own.
-    pub(super) fn resolve_system(&self, source: &str, candidates: &[String]) -> ResolvedSystem {
+    pub(super) fn resolve_system(
+        &self,
+        source: &str,
+        candidates: &[String],
+        tables: bool,
+    ) -> ResolvedSystem {
         let recompute = || {
             system_prompt(
                 &self.vocabulary,
@@ -323,6 +328,7 @@ impl Run {
                 self.schema.as_deref(),
                 &self.vocabulary_names,
                 candidates,
+                tables,
             )
         };
         let decision = if self.disable_system_pin {
@@ -805,7 +811,7 @@ impl Run {
         // ADR 0031 §3.6: resolved once per segment, after the replay
         // index is installed — every chunk (and Stage 2) of a segment
         // shares one prompt, pin or not (ADR 0014's same reasoning).
-        let resolved_system = self.resolve_system(source, &candidates);
+        let resolved_system = self.resolve_system(source, &candidates, tables::has_table(&text));
         let observers = Observers {
             sink: self.diagnostics.as_ref(),
             log: attempt_log.as_ref(),

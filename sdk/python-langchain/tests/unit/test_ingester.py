@@ -720,6 +720,34 @@ def test_fact_budget_is_folded_into_the_system_prompt(
     assert "Keep this answer to at most 3 association(s) total" in system
 
 
+TABLE_TEXT = "青嶺酒造の銘柄。\n\n| 銘柄 | 度数 |\n| 青嶺 | 15 |"
+
+
+def test_the_table_rule_is_prompted_only_for_a_text_with_a_table(
+    sync_client: Taguru, async_client: AsyncTaguru
+) -> None:
+    """ADR 0066 (issue #1190): the system prompt states the table rule for a
+    text holding a table, and leaves it out for prose."""
+    empty = json.dumps({"associations": []})
+    ingester, llm = make_ingester(sync_client, async_client, [empty, empty])
+    assert ingester.ingest_text(TABLE_TEXT, source="docs/table.md").ok
+    assert ingester.ingest_text(DOC_TEXT, source="docs/aomine.md").ok
+    assert "- Tables: every cell of a row is one fact" in llm.seen_prompts[0][0].content
+    assert "Tables:" not in llm.seen_prompts[1][0].content
+
+
+async def test_the_table_rule_is_prompted_only_for_a_text_with_a_table_async(
+    sync_client: Taguru, async_client: AsyncTaguru
+) -> None:
+    """Async twin of test_the_table_rule_is_prompted_only_for_a_text_with_a_table."""
+    empty = json.dumps({"associations": []})
+    ingester, llm = make_ingester(sync_client, async_client, [empty, empty])
+    assert (await ingester.aingest_text(TABLE_TEXT, source="docs/table.md")).ok
+    assert (await ingester.aingest_text(DOC_TEXT, source="docs/aomine.md")).ok
+    assert "- Tables: every cell of a row is one fact" in llm.seen_prompts[0][0].content
+    assert "Tables:" not in llm.seen_prompts[1][0].content
+
+
 def test_a_fetched_schema_is_folded_into_the_system_prompt(
     sync_client: Taguru, async_client: AsyncTaguru, fake_server: FakeServer
 ) -> None:

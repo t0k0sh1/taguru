@@ -67,9 +67,25 @@ def table_header(paragraph: str) -> str | None:
     first_length = len(lines[0][0]) + len(lines[0][1])
     if len(lines) > 1 and _starts_table(lines[0][0], lines[1][0]):
         return paragraph[: first_length + len(lines[1][0]) + len(lines[1][1])]
-    if lines[0][0].startswith("|") and lines[0][0].endswith("|"):
+    if _is_closed_row(lines[0][0]):
         return paragraph[:first_length]
     return None
+
+
+def has_table(text: str) -> bool:
+    """Whether ``text`` holds a table: a Markdown table (a header directly
+    followed by its delimiter line, outside a code fence) or a line closed by
+    ``|`` at both ends (the rows the connectors write, with no delimiter
+    line). The extraction prompt states its table rule only for such a
+    segment (ADR 0066). The mirror of tables.rs ``has_table``."""
+    lines = _lines(text)
+    return any(_is_closed_row(content) for content, _ in lines) or bool(_table_ranges(lines))
+
+
+def _is_closed_row(content: str) -> bool:
+    """A line that starts and ends with ``|``: a table row whether or not a
+    delimiter line follows it."""
+    return content.startswith("|") and content.endswith("|")
 
 
 def header_cells(segment: str) -> set[str]:
@@ -86,7 +102,7 @@ def header_cells(segment: str) -> set[str]:
         content = _strip_block_label(line)
         if content is None:
             continue
-        closed = content.startswith("|") and content.endswith("|")
+        closed = _is_closed_row(content)
         delimited = index + 1 < len(lines) and _starts_table(content, lines[index + 1][0])
         if closed or delimited:
             headers.update(

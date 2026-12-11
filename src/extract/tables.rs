@@ -97,8 +97,23 @@ pub(super) fn table_header(paragraph: &str) -> Option<&str> {
     {
         return Some(&paragraph[..first_length + second.content.len() + second.terminator.len()]);
     }
-    (first.content.starts_with('|') && first.content.ends_with('|'))
-        .then(|| &paragraph[..first_length])
+    is_closed_row(first.content).then(|| &paragraph[..first_length])
+}
+
+/// Whether `text` holds a table: a Markdown table (a header directly
+/// followed by its delimiter line, outside a code fence) or a line
+/// closed by `|` at both ends (the rows the SDK's connectors write,
+/// with no delimiter line). The extraction prompt states its table rule
+/// only for such a segment (ADR 0066).
+pub(crate) fn has_table(text: &str) -> bool {
+    let lines = lines(text);
+    lines.iter().any(|line| is_closed_row(line.content)) || !table_ranges(&lines).is_empty()
+}
+
+/// A line that starts and ends with `|`: a table row whether or not a
+/// delimiter line follows it.
+fn is_closed_row(content: &str) -> bool {
+    content.starts_with('|') && content.ends_with('|')
 }
 
 /// Every cell of every table header line in `segment`, the labeled text
@@ -115,7 +130,7 @@ pub(super) fn header_cells(segment: &str) -> std::collections::HashSet<String> {
         let Some(content) = strip_block_label(line.content) else {
             continue;
         };
-        let closed = content.starts_with('|') && content.ends_with('|');
+        let closed = is_closed_row(content);
         let delimited = lines
             .get(index + 1)
             .is_some_and(|next| starts_table(content, next.content));
@@ -405,6 +420,27 @@ mod tests {
                 "{}",
                 case.name
             );
+        }
+    }
+
+    #[derive(serde::Deserialize)]
+    struct HasTableCase {
+        name: String,
+        text: String,
+        has_table: bool,
+    }
+
+    #[test]
+    fn the_shared_has_table_cases_judge_as_written() {
+        let path = concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/tests/fixtures/markdown_tables/has_table.json"
+        );
+        let cases: Vec<HasTableCase> =
+            serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap();
+        assert!(cases.len() >= 12, "the fixture file lost its cases");
+        for case in cases {
+            assert_eq!(has_table(&case.text), case.has_table, "{}", case.name);
         }
     }
 

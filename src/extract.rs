@@ -203,7 +203,7 @@ use parse::{
     quote_for_issue, strip_fences,
 };
 #[cfg(test)]
-use prompt::VOCABULARY_CAP;
+use prompt::{TABLE_RULE, VOCABULARY_CAP};
 use prompt::{
     ranked_vocabulary, schema_constrained_relations, schema_type_names, system_prompt,
     user_message, user_message_occurrence_text,
@@ -563,7 +563,11 @@ Contract and discipline: docs/extract.html.
 /// written as object, a symbol kept with weight 1.0 — with a one-row
 /// worked example. An answer cached under 9 is not reused.
 ///
-pub(crate) const PROMPT_VERSION: u32 = 10;
+/// 11 (#1190, ADR 0066): the table rule is stated only for a segment
+/// that holds a table. A segment without one reads a prompt without it,
+/// so an answer cached under 10 is not reused.
+///
+pub(crate) const PROMPT_VERSION: u32 = 11;
 
 /// #851: extract variables renamed so `context` names only the Taguru
 /// `context`, as `(retired, current)` — refused at startup if set.

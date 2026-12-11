@@ -7,7 +7,12 @@ import json
 from pathlib import Path
 
 from taguru_langchain._extract import labeled_document
-from taguru_langchain._markdown_tables import header_cells, separate_tables, table_paragraphs
+from taguru_langchain._markdown_tables import (
+    has_table,
+    header_cells,
+    separate_tables,
+    table_paragraphs,
+)
 
 _REPO = Path(__file__).resolve().parents[4]
 _FIXTURES = _REPO / "tests" / "fixtures" / "markdown_tables"
@@ -22,6 +27,14 @@ def test_the_shared_fixture_cases_separate_and_locate_as_written() -> None:
         assert separated == case["separated"], case["name"]
         assert separate_tables(separated) == separated, case["name"]
         assert table_paragraphs(separated) == case["table_paragraphs"], case["name"]
+
+
+def test_the_shared_has_table_cases_judge_as_written() -> None:
+    """Port of tables.rs the_shared_has_table_cases_judge_as_written."""
+    cases = json.loads((_FIXTURES / "has_table.json").read_text(encoding="utf-8"))
+    assert len(cases) >= 12, "the fixture file lost its cases"
+    for case in cases:
+        assert has_table(case["text"]) == case["has_table"], case["name"]
 
 
 def test_the_shared_header_repeat_cases_label_as_written() -> None:

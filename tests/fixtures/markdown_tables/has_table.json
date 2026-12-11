@@ -1,0 +1,67 @@
+[
+  {
+    "name": "empty",
+    "text": "",
+    "has_table": false
+  },
+  {
+    "name": "prose",
+    "text": "Three strains of yellow koji mold were used to produce koji under\nidentical conditions.",
+    "has_table": false
+  },
+  {
+    "name": "prose_with_a_pipe",
+    "text": "A | B is written in prose, with no delimiter line.",
+    "has_table": false
+  },
+  {
+    "name": "rows_without_a_delimiter_or_outer_pipes",
+    "text": "a | b\nc | d",
+    "has_table": false
+  },
+  {
+    "name": "pipe_on_the_right_only",
+    "text": "片 | 側 |",
+    "has_table": false
+  },
+  {
+    "name": "pipe_on_the_left_only",
+    "text": "| 左 | 右",
+    "has_table": false
+  },
+  {
+    "name": "fenced_markdown_table",
+    "text": "```\n部品 | 幅\n--- | ---\nQuill | 12 mm\n```",
+    "has_table": false
+  },
+  {
+    "name": "fenced_closed_row",
+    "text": "```\n| a | b |\n```",
+    "has_table": true
+  },
+  {
+    "name": "markdown_table_without_outer_pipes",
+    "text": "前文\n部品 | 幅\n--- | ---\nQuill | 12 mm",
+    "has_table": true
+  },
+  {
+    "name": "markdown_table_with_outer_pipes",
+    "text": "| a | b |\n|---|---|\n| 1 | 2 |",
+    "has_table": true
+  },
+  {
+    "name": "connector_rows_after_prose",
+    "text": "本文。\n\n| 色 | 重 |\n| 赤 | 3 |",
+    "has_table": true
+  },
+  {
+    "name": "connector_row_with_crlf",
+    "text": "本文。\r\n| 色 | 重 |\r\n",
+    "has_table": true
+  },
+  {
+    "name": "lone_pipe_line",
+    "text": "|",
+    "has_table": true
+  }
+]

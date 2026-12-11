@@ -130,9 +130,9 @@ Entries that change an on-disk format or a response shape say so.
 ### Changed
 
 - **Breaking (re-extraction) — each table cell is extracted as one fact,
-  symbols kept** (#1147, ADR 0063). The extraction prompt, in
-  `taguru extract` and both LangChain SDKs, now asks for one association
-  per table cell: the row's name as subject, the column's header as label,
+  symbols kept** (#1147, ADR 0063; #1190, ADR 0066). For a segment that
+  holds a table, the extraction prompt, in `taguru extract` and both
+  LangChain SDKs, now asks for one association per table cell: the row's name as subject, the column's header as label,
   and the cell as the table writes it as object. A symbol (`○`, `×`, `✓`)
   stays the symbol or its legend's word, with weight 1.0, even when it
   means no. A one-row example shows the form. Before, models rewrote
@@ -143,7 +143,13 @@ Entries that change an on-disk format or a response shape say so.
   A one-character label survives the mechanical check when it is one of
   the segment's own column headers (`幅`); any other one-character label
   is still removed.
-  `PROMPT_VERSION` 9 → 10. `taguru extract` re-extracts every
+  A segment counts as holding a table when it has a Markdown table (a
+  header line followed by its delimiter line) or a line that starts and
+  ends with `|`, as the SDK connectors write table rows. The prompt for any
+  other segment leaves the rule out. Stated for every segment, the rule
+  led a local model to answer `yes` objects for a prose section, and the
+  occurrence check then removed every fact.
+  `PROMPT_VERSION` 9 → 11. `taguru extract` re-extracts every
   already-extracted segment on its next run. An SDK connector sync does
   not: it skips an object whose connector checkpoint still matches its
   raw bytes, parser and parser options, so that object keeps its earlier

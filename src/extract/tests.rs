@@ -2141,11 +2141,11 @@ fn candidate_terms_cap_count_and_drop_oversized_or_single_char_tokens() {
 
 #[test]
 fn system_prompt_offers_candidates_only_when_given_and_stays_nonrestrictive() {
-    let without = system_prompt(&BTreeMap::new(), 0, 0, None, &[], &[]);
+    let without = system_prompt(&BTreeMap::new(), 0, 0, None, &[], &[], false);
     assert!(!without.contains("Names appearing in this segment"));
 
     let terms = vec!["署名鍵".to_string(), "cargo-nextest".to_string()];
-    let with = system_prompt(&BTreeMap::new(), 0, 0, None, &[], &terms);
+    let with = system_prompt(&BTreeMap::new(), 0, 0, None, &[], &terms, false);
     assert!(with.contains("Names appearing in this segment"));
     // The measured prose rendering (re-encoding the list regressed the
     // bench — see candidates_block's comment), framed as data in so
@@ -4143,18 +4143,19 @@ fn split_labeled_piece_repeats_a_tables_header_on_every_piece() {
 }
 
 #[test]
-fn the_prompt_version_is_the_table_cell_revision() {
-    // #1147 (ADR 0060 §2.7): the discipline gains the table rule.
-    assert_eq!(PROMPT_VERSION, 10);
+fn the_prompt_version_is_the_table_segment_revision() {
+    // #1190 (ADR 0066): the table rule is stated only for a segment
+    // that holds a table.
+    assert_eq!(PROMPT_VERSION, 11);
 }
 
 #[test]
-fn the_system_prompt_states_the_table_cell_rule_with_its_example() {
-    // #1147: unconditional, like the other ground rules. A symbol stays a
-    // symbol with weight 1.0 — a negative weight on a symbol that already
-    // means no is the double negation the measurement found — and the
-    // example shows a plain value and a "no" symbol side by side.
-    let prompt = system_prompt(&BTreeMap::new(), 0, 0, None, &[], &[]);
+fn the_system_prompt_states_the_table_cell_rule_only_for_a_segment_with_a_table() {
+    // #1147 / ADR 0066 (#1190): the rule and its example, word for word
+    // as ADR 0063 measured them, in their place between the procedure
+    // and alias rules — and the prompt without a table is that same
+    // text minus the rule.
+    let with = system_prompt(&BTreeMap::new(), 0, 0, None, &[], &[], true);
     for wording in [
         "every cell of a row is one fact",
         "the column's header as label",
@@ -4162,8 +4163,20 @@ fn the_system_prompt_states_the_table_cell_rule_with_its_example() {
         "\"| Quill | 12 kg | ● | ◇ |\"",
         "{\"subject\": \"Quill\", \"label\": \"Mk2\", \"object\": \"◇\", \"weight\": 1.0}",
     ] {
-        assert!(prompt.contains(wording), "{wording}: {prompt}");
+        assert!(with.contains(wording), "{wording}: {with}");
     }
+    assert!(
+        with.contains("membership label.\n- Tables: every cell of a row is one fact"),
+        "{with}"
+    );
+    assert!(
+        with.contains("\"weight\": 1.0}.\n- aliases: alternate spellings"),
+        "{with}"
+    );
+    let without = system_prompt(&BTreeMap::new(), 0, 0, None, &[], &[], false);
+    assert!(!without.contains("Tables:"), "{without}");
+    assert!(!without.contains("Quill"), "{without}");
+    assert_eq!(with.replacen(TABLE_RULE, "", 1), without);
 }
 
 #[test]
@@ -4172,7 +4185,7 @@ fn the_system_prompt_tells_the_model_to_cite_the_stating_paragraph_not_a_heading
     // must name the paragraph whose sentences state the fact and rule
     // out heading-only paragraphs by example, or a model keeps
     // representing a section by its heading's number.
-    let prompt = system_prompt(&BTreeMap::new(), 0, 0, None, &[], &[]);
+    let prompt = system_prompt(&BTreeMap::new(), 0, 0, None, &[], &[], false);
     assert!(
         prompt.contains("the paragraph whose sentences state it, never a heading-only paragraph"),
         "{prompt}"
@@ -4185,7 +4198,7 @@ fn the_system_prompt_grounds_extraction_in_the_text_and_allows_an_empty_answer()
     // #852: both ground rules are unconditional — a piece with nothing
     // extractable must be answerable with an empty array, and a fact
     // must come from the segment, not the model's world knowledge.
-    let prompt = system_prompt(&BTreeMap::new(), 0, 0, None, &[], &[]);
+    let prompt = system_prompt(&BTreeMap::new(), 0, 0, None, &[], &[], false);
     assert!(prompt.contains("the segment's text alone"), "{prompt}");
     assert!(
         prompt
@@ -4200,17 +4213,19 @@ fn the_system_prompt_grounds_extraction_in_the_text_and_allows_an_empty_answer()
 
 #[test]
 fn the_system_prompt_offers_the_accumulated_vocabulary() {
-    assert!(!system_prompt(&BTreeMap::new(), 0, 0, None, &[], &[]).contains("already in use"));
+    assert!(
+        !system_prompt(&BTreeMap::new(), 0, 0, None, &[], &[], false).contains("already in use")
+    );
     let vocabulary: BTreeMap<String, usize> =
         [("杜氏".to_string(), 1), ("創業年".to_string(), 1)].into();
-    let prompt = system_prompt(&vocabulary, 0, 0, None, &[], &[]);
+    let prompt = system_prompt(&vocabulary, 0, 0, None, &[], &[], false);
     assert!(
         prompt.contains("杜氏") && prompt.contains("創業年"),
         "{prompt}"
     );
     // The questions ask rides only when asked for.
     assert!(!prompt.contains("search question"));
-    let asking = system_prompt(&vocabulary, 2, 0, None, &[], &[]);
+    let asking = system_prompt(&vocabulary, 2, 0, None, &[], &[], false);
     assert!(
         asking.contains("up to 2 realistic search question(s)")
             && asking.contains("bracketed number"),
@@ -4229,7 +4244,7 @@ fn the_system_prompt_ranks_labels_by_reuse_count_and_names_a_count_over_one() {
         ("設立年".to_string(), 1),
     ]
     .into();
-    let prompt = system_prompt(&vocabulary, 0, 0, None, &[], &[]);
+    let prompt = system_prompt(&vocabulary, 0, 0, None, &[], &[], false);
     assert!(prompt.contains("対応フィラメント (×3)"), "{prompt}");
     assert!(prompt.contains("設立年"), "{prompt}");
     assert!(!prompt.contains("設立年 (×1)"), "{prompt}");
@@ -4244,13 +4259,14 @@ fn the_system_prompt_ranks_labels_by_reuse_count_and_names_a_count_over_one() {
 #[test]
 fn the_system_prompt_omits_the_fact_budget_clause_by_default() {
     assert!(
-        !system_prompt(&BTreeMap::new(), 0, 0, None, &[], &[]).contains("association(s) total")
+        !system_prompt(&BTreeMap::new(), 0, 0, None, &[], &[], false)
+            .contains("association(s) total")
     );
 }
 
 #[test]
 fn the_system_prompt_states_the_fact_budget_when_set() {
-    let prompt = system_prompt(&BTreeMap::new(), 0, 5, None, &[], &[]);
+    let prompt = system_prompt(&BTreeMap::new(), 0, 5, None, &[], &[], false);
     assert!(
         prompt.contains("at most 5 association(s) total"),
         "{prompt}"
@@ -4265,7 +4281,7 @@ fn the_system_prompt_offers_the_schema_types_and_a_relation_line_when_mode_is_no
         crate::schema::SchemaMode::Warn,
         false,
     );
-    let prompt = system_prompt(&BTreeMap::new(), 0, 0, Some(&schema), &[], &[]);
+    let prompt = system_prompt(&BTreeMap::new(), 0, 0, Some(&schema), &[], &[], false);
     assert!(
         prompt.contains("Brewery") && prompt.contains("Person"),
         "{prompt}"
@@ -4285,7 +4301,7 @@ fn the_system_prompt_omits_the_arrow_for_a_relation_constrained_on_one_side_only
         crate::schema::SchemaMode::Warn,
         false,
     );
-    let prompt = system_prompt(&BTreeMap::new(), 0, 0, Some(&schema), &[], &[]);
+    let prompt = system_prompt(&BTreeMap::new(), 0, 0, Some(&schema), &[], &[], false);
     assert!(prompt.contains("代表銘柄 domain: Brewery"), "{prompt}");
     assert!(!prompt.contains("any"), "{prompt}");
 }
@@ -4298,7 +4314,7 @@ fn the_system_prompt_omits_the_schema_block_when_mode_is_off() {
         crate::schema::SchemaMode::Off,
         false,
     );
-    let prompt = system_prompt(&BTreeMap::new(), 0, 0, Some(&schema), &[], &[]);
+    let prompt = system_prompt(&BTreeMap::new(), 0, 0, Some(&schema), &[], &[], false);
     assert!(!prompt.contains("Brewery"), "{prompt}");
     assert!(
         !prompt.contains(crate::schema::SCHEMA_TYPE_LABEL),
@@ -8961,7 +8977,7 @@ fn steering_record_mirrors_the_prompted_lists() {
     assert_eq!(ranked[0].0, "label-0000");
 
     // The prompt renders the same order and counts.
-    let prompt = system_prompt(&vocabulary, 0, 0, None, &[], &[]);
+    let prompt = system_prompt(&vocabulary, 0, 0, None, &[], &[], false);
     assert!(
         prompt.contains("above (×3), rel (×3), uses"),
         "{prompt:.900}"

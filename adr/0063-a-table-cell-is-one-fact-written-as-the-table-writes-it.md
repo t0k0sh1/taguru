@@ -6,7 +6,9 @@
 - **Related**: ADR 0013 (the occurrence check), ADR 0059 (the `| a | b |`
   row shape), ADR 0060 §2.6 (the header repeated on each piece of a table)
 - **Supersedes**: ADR 0060 §2.7 ("no prompt rule is added for now") /
-  **Superseded by**: —
+  **Superseded by**: ADR 0066 (§2.1's placement only — the rule is
+  prompted only for a segment that holds a table — and §2.4's
+  `PROMPT_VERSION`)
 
 Once Accepted, this document's Decision is immutable: a changed decision gets a
 new `adr/000N-*.md` that names this one in *Supersedes*, never an edit here.
