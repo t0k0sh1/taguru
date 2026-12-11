@@ -205,11 +205,11 @@ curl -s localhost:8248/version   <span class="c"># {"server":"0.12.0","http_cont
 grep <span class="s">'image:'</span> deploy/docker-compose.yml   <span class="c"># ghcr.io/t0k0sh1/taguru:0.12.0 — the deployed pin</span>
 
 <span class="c"># pin the Python side to the matching minor</span>
-pip install <span class="s">'taguru==0.11.*'</span> <span class="s">'langchain-taguru==0.11.*'</span>
+pip install <span class="s">'taguru==0.12.*'</span> <span class="s">'langchain-taguru==0.12.*'</span>
 
 <span class="c"># fail loudly at startup rather than silently on the first odd response shape</span>
 python -c <span class="s">"import taguru, taguru_langchain as tl; \
-assert taguru.__version__.startswith('0.11.') and tl.__version__.startswith('0.11.'); \
+assert taguru.__version__.startswith('0.12.') and tl.__version__.startswith('0.12.'); \
 print(taguru.__version__, tl.__version__)"</span></code></pre>
     <p>
       <code>GET /version</code> also names the wire-contract versions
