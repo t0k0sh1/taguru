@@ -22,9 +22,10 @@ harness refuses to run.
 
 from __future__ import annotations
 
-import importlib.util
+import importlib
 import json
 import sys
+import types
 import unicodedata
 from dataclasses import dataclass
 from pathlib import Path
@@ -35,19 +36,23 @@ ADR_DIR = Path(__file__).resolve().parent
 REPO_ROOT = ADR_DIR.parent.parent
 
 
-def _load_extract_module():
-    """Load taguru_langchain._extract straight from its file: the package
-    __init__ pulls in langchain_core, which the harness neither needs nor
-    wants as a dependency, while _extract.py itself is stdlib+pydantic."""
-    path = REPO_ROOT / "sdk" / "python-langchain" / "src" / "taguru_langchain" / "_extract.py"
-    spec = importlib.util.spec_from_file_location("taguru_extract", path)
-    module = importlib.util.module_from_spec(spec)
-    sys.modules[spec.name] = module  # dataclasses resolves cls.__module__ through here
-    spec.loader.exec_module(module)
-    return module
+def _load_sdk_modules():
+    """Load taguru_langchain's _extract and _markdown_tables without running
+    the package __init__, which pulls in langchain_core, a dependency the
+    harness neither needs nor wants. A bare package module stands in for the
+    package so the two resolve their relative imports; the core SDK they
+    import is read from the repository."""
+    sys.path.insert(0, str(REPO_ROOT / "sdk" / "python" / "src"))
+    package = types.ModuleType("taguru_langchain")
+    package.__path__ = [str(REPO_ROOT / "sdk" / "python-langchain" / "src" / "taguru_langchain")]
+    sys.modules.setdefault("taguru_langchain", package)
+    return (
+        importlib.import_module("taguru_langchain._extract"),
+        importlib.import_module("taguru_langchain._markdown_tables"),
+    )
 
 
-x = _load_extract_module()
+x, tables = _load_sdk_modules()
 
 SCHEMA = x.MODEL_OUTPUT_JSON_SCHEMA
 VALIDATOR = jsonschema.Draft202012Validator(SCHEMA)
@@ -312,7 +317,7 @@ def _load_golden(name: str) -> dict | None:
 def build_prompt(doc: Doc) -> tuple[str, str]:
     """Exactly what the production producers send for this unit: empty
     vocabulary, no doc2query questions, no fact budget — today's defaults."""
-    system = x.system_prompt([], 0, 0)
+    system = x.system_prompt([], 0, 0, tables=tables.has_table(doc.text))
     labeled = x.labeled_document(doc.text, x.CHUNK_BYTES)
     user = x.user_message(doc.source, 0, 1, labeled)
     return system, user
