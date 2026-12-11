@@ -61,6 +61,7 @@ import {
   type ModelOutput,
   type Removal,
 } from "./extract.js";
+import { hasTable } from "./markdown-tables.js";
 import type {
   IngestEvent,
   IngestEventCallback,
@@ -917,7 +918,13 @@ export class TaguruIngester {
     const dryRun = options.dry_run === true;
     const vocabulary = await this.fetchVocabulary(dryRun);
     const schema = await this.fetchSchema(dryRun);
-    const system = systemPrompt(vocabulary, this.questions, this.fact_budget, schema);
+    const system = systemPrompt(
+      vocabulary,
+      this.questions,
+      this.fact_budget,
+      schema,
+      hasTable(text),
+    );
     const paragraphCount = splitParagraphs(text).length;
     const rules = this.itemRules(paragraphCount);
     const chunks = chunk(labeledDocument(text, this.chunk_bytes), this.chunk_bytes);

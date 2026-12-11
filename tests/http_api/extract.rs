@@ -1456,6 +1456,56 @@ fn a_markdown_table_is_separated_and_located_but_a_text_file_is_not() {
     let _ = std::fs::remove_dir_all(&out);
 }
 
+/// ADR 0066 (#1190): the system prompt states the table rule for a
+/// segment that holds a table, and leaves it out for one that does not.
+#[test]
+fn the_table_rule_is_prompted_only_for_a_segment_with_a_table() {
+    let docs = batch_dir("extract-table-rule-docs");
+    std::fs::write(docs.join("a.txt"), "本文。\n\n| 色 | 重 |\n| 赤 | 3 |").unwrap();
+    std::fs::write(docs.join("b.txt"), "本文だけ。表はない。").unwrap();
+    let out = batch_dir("extract-table-rule-out");
+    let empty = json!({"associations": []}).to_string();
+    let (url, requests) = stub_chat_server(vec![empty.clone(), empty]);
+    let (code, stdout, stderr) = run_extract(
+        &out,
+        &[
+            ("TAGURU_EXTRACT_URL", url.as_str()),
+            ("TAGURU_EXTRACT_MODEL", "stub-model"),
+        ],
+        &[
+            "--context",
+            "a92c36e6-6a25-4e99-bf86-2faa8e87987b",
+            docs.to_str().unwrap(),
+        ],
+    );
+    assert_eq!(code, 0, "stdout: {stdout}\nstderr: {stderr}");
+    let systems: Vec<String> = requests
+        .join()
+        .unwrap()
+        .iter()
+        .map(|request| {
+            json_body_of(request)["messages"][0]["content"]
+                .as_str()
+                .unwrap()
+                .to_string()
+        })
+        .collect();
+    assert_eq!(systems.len(), 2);
+    assert!(
+        systems[0].contains("- Tables: every cell of a row is one fact"),
+        "a.txt holds a table: {}",
+        systems[0]
+    );
+    assert!(
+        !systems[1].contains("Tables:"),
+        "b.txt holds no table: {}",
+        systems[1]
+    );
+
+    let _ = std::fs::remove_dir_all(&docs);
+    let _ = std::fs::remove_dir_all(&out);
+}
+
 /// The `--source-id` usage errors name their actual cause: a
 /// duplicate says "given twice", an empty id says "must not be
 /// empty" — both exit 2, so only the wording tells the operator
@@ -9311,7 +9361,7 @@ fn attempts_log_keeps_every_completions_full_prompt_and_answer() {
     // a diagnostic snapshot of this run's compute inputs.
     let settings = &records[1];
     assert_eq!(settings["model"], "stub-model");
-    assert_eq!(settings["prompt_version"], 10);
+    assert_eq!(settings["prompt_version"], 11);
     assert_eq!(settings["questions_n"], 0);
     assert_eq!(settings["fact_budget"], 0);
     assert_eq!(settings["structured_output"], "");

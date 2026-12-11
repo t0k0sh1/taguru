@@ -39,11 +39,13 @@ import { ALPHABETIC_RANGES, ALPHANUMERIC_RANGES, LOWERCASE } from "./unicode-tab
 // no such block, so its own wording is unchanged; the number tracks
 // extract.rs. 9 (#1114, ADR 0060): a table cut into pieces repeats its
 // header on each (labeledDocument). 10 (#1147, ADR 0060 §2.7): the
-// discipline gains the table rule and its one-row worked example. A schema DOCUMENT's own content changing without a
+// discipline gains the table rule and its one-row worked example. 11
+// (#1190, ADR 0066): the table rule is stated only for a segment that
+// holds a table. A schema DOCUMENT's own content changing without a
 // prompt revision is instead covered by the checkpoint's schema digest
 // (checkpoints.ts) — the same division fact_budget (a computation input)
 // and PROMPT_VERSION (the prompt's wording) already draw.
-export const PROMPT_VERSION = 10;
+export const PROMPT_VERSION = 11;
 // The file-format revision every record this module writes is stamped
 // with (taguru ADR 0042; src/format.rs FORMAT_VERSION): a date, in the
 // record's `version` column beside its `type`.
@@ -515,6 +517,19 @@ function promptSafeLabels(labels: string[]): string[] {
   return labels.filter((label) => !hasUnsafePromptChar(label));
 }
 
+/** The discipline's table rule (ADR 0063), stated only for a segment that
+ * holds a table (`hasTable`, ADR 0066, #1190). The mirror of prompt.rs
+ * `TABLE_RULE`. */
+export const TABLE_RULE =
+  "- Tables: every cell of a row is one fact — the row's name as subject, the " +
+  "column's header as label, the cell as the table writes it as object. A symbol " +
+  "stays the symbol (or its legend word) with weight 1.0, even one that means no. " +
+  'With the legend "● fitted, ◇ not fitted", the header "| Part | Mass | Mk1 | Mk2 |" ' +
+  'and the row "| Quill | 12 kg | ● | ◇ |" state ' +
+  '{"subject": "Quill", "label": "Mass", "object": "12 kg", "weight": 1.0}, ' +
+  '{"subject": "Quill", "label": "Mk1", "object": "●", "weight": 1.0} and ' +
+  '{"subject": "Quill", "label": "Mk2", "object": "◇", "weight": 1.0}.\n';
+
 /**
  * extract.rs `system_prompt` at its ALL-DEFAULTS controls: the Rust
  * signature's extra `context_names`/`candidates` parameters (ADR 0015 /
@@ -524,8 +539,9 @@ function promptSafeLabels(labels: string[]): string[] {
 export function systemPrompt(
   vocabulary: string[],
   questions: number,
-  factBudget: number = 0,
-  schema: SchemaDocument | null = null,
+  factBudget: number,
+  schema: SchemaDocument | null,
+  tables: boolean,
 ): string {
   vocabulary = promptSafeLabels(vocabulary);
   let prompt =
@@ -558,15 +574,11 @@ export function systemPrompt(
     "- Make implicit membership explicit: when the segment implies whose part " +
     "something is, add that edge.\n" +
     "- Ordered procedures: chain the steps with ONE next-step label, mark the first " +
-    "step, and tie every step to the procedure with a membership label.\n" +
-    "- Tables: every cell of a row is one fact — the row's name as subject, the " +
-    "column's header as label, the cell as the table writes it as object. A symbol " +
-    "stays the symbol (or its legend word) with weight 1.0, even one that means no. " +
-    'With the legend "● fitted, ◇ not fitted", the header "| Part | Mass | Mk1 | Mk2 |" ' +
-    'and the row "| Quill | 12 kg | ● | ◇ |" state ' +
-    '{"subject": "Quill", "label": "Mass", "object": "12 kg", "weight": 1.0}, ' +
-    '{"subject": "Quill", "label": "Mk1", "object": "●", "weight": 1.0} and ' +
-    '{"subject": "Quill", "label": "Mk2", "object": "◇", "weight": 1.0}.\n' +
+    "step, and tie every step to the procedure with a membership label.\n";
+  if (tables) {
+    prompt += TABLE_RULE;
+  }
+  prompt +=
     "- aliases: alternate spellings the segment uses for one referent (kind " +
     '"concept") or one relation (kind "label"). The canonical must be a spelling ' +
     "your associations use.\n" +

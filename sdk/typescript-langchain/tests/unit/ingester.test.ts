@@ -450,6 +450,21 @@ describe("TaguruIngester", () => {
     expect(system).toContain("Keep this answer to at most 3 association(s) total");
   });
 
+  it("prompts the table rule only for a text with a table (ADR 0066, #1190)", async () => {
+    const empty = JSON.stringify({ associations: [] });
+    const { ingester, llm } = makeWithMessages(new FakeServer(), [
+      new AIMessage(empty),
+      new AIMessage(empty),
+    ]);
+    const table = "青嶺酒造の銘柄。\n\n| 銘柄 | 度数 |\n| 青嶺 | 15 |";
+    expect((await ingester.ingestText(table, { source: "docs/table.md" })).ok).toBe(true);
+    expect((await ingester.ingestText(DOC_TEXT, { source: "docs/aomine.md" })).ok).toBe(true);
+    expect(llm.seenPrompts[0]![0]!.content as string).toContain(
+      "- Tables: every cell of a row is one fact",
+    );
+    expect(llm.seenPrompts[1]![0]!.content as string).not.toContain("Tables:");
+  });
+
   it("folds a fetched schema into the system prompt (ADR 0009 §11.4)", async () => {
     const server = new FakeServer();
     server.schemaDocument = {

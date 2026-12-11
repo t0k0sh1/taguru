@@ -79,6 +79,7 @@ from ._extract import (
     system_prompt,
     user_message,
 )
+from ._markdown_tables import has_table
 from .checkpoints import (
     CheckpointLockedError,
     CheckpointStore,
@@ -986,7 +987,9 @@ class TaguruIngester:
 
         vocabulary = self._fetch_vocabulary(dry_run=dry_run)
         schema = self._fetch_schema(dry_run=dry_run)
-        system = system_prompt(vocabulary, self.questions, self.fact_budget, schema)
+        system = system_prompt(
+            vocabulary, self.questions, self.fact_budget, schema, tables=has_table(text)
+        )
         paragraph_count = len(split_paragraphs(text))
         rules = self._item_rules(paragraph_count)
         chunks = chunk(labeled_document(text, self.chunk_bytes), self.chunk_bytes)
@@ -1471,7 +1474,9 @@ class TaguruIngester:
 
         vocabulary = await self._afetch_vocabulary(dry_run=dry_run)
         schema = await self._afetch_schema(dry_run=dry_run)
-        system = system_prompt(vocabulary, self.questions, self.fact_budget, schema)
+        system = system_prompt(
+            vocabulary, self.questions, self.fact_budget, schema, tables=has_table(text)
+        )
         paragraph_count = len(split_paragraphs(text))
         rules = self._item_rules(paragraph_count)
         chunks = chunk(labeled_document(text, self.chunk_bytes), self.chunk_bytes)
