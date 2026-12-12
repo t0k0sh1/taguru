@@ -7,6 +7,31 @@ Entries that change an on-disk format or a response shape say so.
 
 ## [Unreleased]
 
+## [0.12.1] - 2026-12-12
+
+A patch release of dependency updates that the server binary runs with.
+`tree-sitter` 0.27 carries upstream parser fixes for malformed input, and
+`ureq` 3.6 keeps connection deadlines on proxied connections. The
+server's on-disk formats, HTTP response shapes and `PROMPT_VERSION` are
+unchanged, and the SDKs change only in version.
+
+### Changed
+
+- Dependencies: `tree-sitter` 0.27.2 (#1204), used by `taguru-code` to
+  parse Rust sources. Its 0.27.1 fixes a case where error recovery on
+  malformed input could keep re-entering recovery without advancing,
+  and 0.27.2 fixes further edge cases in the C library (reverse cursor
+  traversal with large child indices, symbol names with embedded NUL).
+- Dependencies: `ureq` 3.6.0 (#1201), the client for the embedding
+  provider. Connection deadlines now hold during proxy `CONNECT` and TCP
+  fallback. It also moves `rustls` to 0.23.49.
+- Dependencies: `fastembed` 7.8.1 (#1202), which validates the size of
+  each embedding batch it returns. Since 7.8 its tokenizer regex backend
+  is a feature, so `local-embed` now enables `onig` explicitly and the
+  minimum `fastembed` is 7.8.1. Patch updates: `getrandom` 0.4.4. The
+  `jsonschema` 0.65.0 update and the SDK updates are confined to dev
+  dependencies.
+
 ## [0.12.0] - 2026-12-11
 
 A minor release about tables, Office files and OCR. The LangChain SDKs
@@ -5934,7 +5959,8 @@ OTLP tracing, OAuth for remote MCP), the MCP stdio bridge, and the
 offline tooling (`import`, `extract`, `inspect`, `estimate`).
 Published to crates.io and GHCR.
 
-[Unreleased]: https://github.com/t0k0sh1/taguru/compare/v0.12.0...HEAD
+[Unreleased]: https://github.com/t0k0sh1/taguru/compare/v0.12.1...HEAD
+[0.12.1]: https://github.com/t0k0sh1/taguru/compare/v0.12.0...v0.12.1
 [0.12.0]: https://github.com/t0k0sh1/taguru/compare/v0.11.2...v0.12.0
 [0.11.2]: https://github.com/t0k0sh1/taguru/compare/v0.11.1...v0.11.2
 [0.11.1]: https://github.com/t0k0sh1/taguru/compare/v0.11.0...v0.11.1

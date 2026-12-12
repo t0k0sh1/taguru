@@ -109,7 +109,7 @@ from .ingest_connectors import (
 )
 from .retrievers import TaguruRetriever
 
-__version__ = "0.12.0"
+__version__ = "0.12.1"
 
 __all__ = [
     "TaguruRetriever",
