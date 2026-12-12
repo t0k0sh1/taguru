@@ -104,7 +104,7 @@ reqwest = { version = "0.13.4", default-features = false, features = ["rustls", 
 # adding a language must never touch anything but grammars/ and this
 # list. Cost, accepted in #442: the C grammar objects grow the binary
 # and widen deny.toml's audit surface (MIT licensed, cargo-deny clean).
-tree-sitter = "0.26.11"
+tree-sitter = "0.27.2"
 tree-sitter-rust = "0.24.2"
 # In-process embedding provider (#474, TAGURU_EMBED_URL=local) —
 # downloads an ONNX model once and embeds without any external
