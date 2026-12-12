@@ -115,9 +115,13 @@ tree-sitter-rust = "0.24.2"
 # (exr/rav1e, one of the two RUSTSEC-2024-0436 `paste` paths) for
 # CLIP-style models this crate never runs, and the TLS pair goes
 # rustls like every other client in this tree (reqwest, ureq).
-fastembed = { version = "7.1.0", optional = true, default-features = false, features = [
+# `onig` must stay listed: since 7.8 fastembed builds tokenizers with
+# default features off and exposes its regex backend as its own
+# feature, and tokenizers refuses to compile without one.
+fastembed = { version = "7.8.1", optional = true, default-features = false, features = [
     "hf-hub-rustls-tls",
     "ort-download-binaries-rustls-tls",
+    "onig",
 ] }
 
 [dev-dependencies]
