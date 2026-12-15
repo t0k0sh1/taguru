@@ -90,7 +90,7 @@ mutants = "0.0.4"
 # issue: the scratch binary grows (TLS + HTTP client + a second crypto
 # provider, aws-lc-rs beside ureq's ring) and deny.toml's audit
 # surface widens.
-object_store = { version = "0.14.1", default-features = false, features = ["aws", "gcp", "azure", "fs"] }
+object_store = { version = "0.14.3", default-features = false, features = ["aws", "gcp", "azure", "fs"] }
 # object_store's async surface (list streams) consumed by the shipper.
 futures-util = { version = "0.3", default-features = false }
 # Router mode's outbound HTTP client (issue #130): async fan-out to
