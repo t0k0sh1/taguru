@@ -91,6 +91,7 @@ pub(crate) struct Batch {
     pub(super) first_section_line: Option<usize>,
     pub(super) first_locator_line: Option<usize>,
     pub(super) first_paragraph_line: Option<usize>,
+    pub(super) annotations_from: Option<String>,
 }
 
 impl Batch {
@@ -131,6 +132,10 @@ impl Batch {
     /// in an established `context`, never mints one.
     pub(crate) fn strip_create(&mut self) {
         self.create = None;
+    }
+
+    pub(crate) fn carry_annotations_from(&mut self, context_id: &str) {
+        self.annotations_from = Some(context_id.to_string());
     }
 
     /// Whether applying this batch can grow the `context`: any passage
@@ -972,6 +977,7 @@ impl Batch {
             first_section_line: None,
             first_locator_line: None,
             first_paragraph_line: None,
+            annotations_from: None,
         }
     }
 }

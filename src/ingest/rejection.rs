@@ -649,7 +649,15 @@ pub(crate) fn apply_batch(
     // clearing it here too would reopen the batch to the exact gap it
     // exists to close.
     let (retracted, passage_removed, passage_removal_errored) = state
-        .retract_source_unmarked(&context_id, &batch.source)
+        .retract_source_unmarked(
+            &context_id,
+            &batch.source,
+            if batch.passage.is_some() {
+                crate::passages::AnnotationsOnRetract::Keep
+            } else {
+                crate::passages::AnnotationsOnRetract::Drop
+            },
+        )
         .map_err(ApplyRefusal::Access)?;
     // `passage_removed` alone is unconditional — true whenever a prior
     // passage existed and was removed, with no notion of a forthcoming
@@ -775,6 +783,19 @@ pub(crate) fn apply_batch(
                 });
             }
         }
+    }
+
+    if let Some(from) = &batch.annotations_from
+        && batch.passage.is_some()
+    {
+        state
+            .carry_annotations(from, &context_id, &batch.source)
+            .map_err(|error| {
+                ApplyRefusal::Io(format!(
+                    "the passage and associations are applied, but the annotations were not \
+                     carried: {error} — re-run promote, which carries them again exactly"
+                ))
+            })?;
     }
 
     // Only now is the source's stated truth fully on disk.

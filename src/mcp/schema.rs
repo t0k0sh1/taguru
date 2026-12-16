@@ -594,7 +594,7 @@ pub(super) fn tool_definitions() -> Vec<Value> {
         ),
         (
             "retract_source",
-            "Withdraw one source's (document's) contributions from graph and passage store. Diff sync for updated documents: retract the old version, then re-ingest the new. Concepts and edges remain; only weights come down. dry_run=true previews the same {associations_touched, passage_removed} with nothing written. Full erasure (the withdrawn bytes physically off disk) is retract, then compact.",
+            "Withdraw one source's (document's) contributions from graph and passage store. Diff sync for updated documents: retract the old version, then re-ingest the new — or re-import the source, which replaces it in one call and keeps its annotations when the re-import carries a passage (one without a passage deletes them). Retracting deletes the source's annotations. Concepts and edges remain; only weights come down. dry_run=true previews the same {associations_touched, passage_removed} with nothing written. Full erasure (the withdrawn bytes physically off disk) is retract, then compact.",
             object_schema(
                 json!({
                     "context_id": context,
@@ -602,6 +602,41 @@ pub(super) fn tool_definitions() -> Vec<Value> {
                     "dry_run": { "type": "boolean", "description": "preview only — report what would be withdrawn, write nothing" }
                 }),
                 &["context_id", "source_id"],
+            ),
+        ),
+        (
+            "annotate_passage",
+            "Leave a note on a stored passage — the whole source, or one paragraph (0-based, as cite_passage and search hits number them) — without changing the passage itself. Use it to record what you learned while reading: that a paragraph is outdated, ambiguous, contradicted elsewhere, or easy to misread, and what the right reading is. The note is your comment, never source text: readers find it with list_annotations, apart from the passage, and must not cite it as the document. It records the text it was written against; if the source is later re-stored or re-imported with different wording, the note survives and reads back stale: true. Needs write access.",
+            object_schema(
+                json!({
+                    "context_id": context,
+                    "source_id": { "type": "string" },
+                    "paragraph": { "type": "integer", "minimum": 0, "description": "0-based paragraph; omit to annotate the whole source" },
+                    "body": { "type": "string", "description": "the note (at most 4096 bytes)" }
+                }),
+                &["context_id", "source_id", "body"],
+            ),
+        ),
+        (
+            "list_annotations",
+            "The annotations on one source: id, paragraph (null = the whole source), body, created_at (epoch seconds), author (the API key that wrote it, null when auth is off), and stale — true when the annotated text has changed since the note was written.",
+            object_schema(
+                json!({
+                    "context_id": context,
+                    "source_id": { "type": "string" }
+                }),
+                &["context_id", "source_id"],
+            ),
+        ),
+        (
+            "delete_annotation",
+            "Delete one annotation by id (from list_annotations). deleted: false means no annotation had that id and nothing changed. Annotations cannot be edited: to correct one, delete it and annotate again. Needs write access.",
+            object_schema(
+                json!({
+                    "context_id": context,
+                    "annotation_id": { "type": "string" }
+                }),
+                &["context_id", "annotation_id"],
             ),
         ),
         (

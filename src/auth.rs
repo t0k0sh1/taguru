@@ -974,6 +974,7 @@ pub(crate) fn required_role(method: &Method, route: &str) -> Role {
         | (&Method::POST, "/contexts/{id}/resolve_label")
         | (&Method::POST, "/contexts/{id}/resolve_label/explain")
         | (&Method::POST, "/contexts/{id}/sources/lookup")
+        | (&Method::GET, "/contexts/{id}/annotations")
         | (&Method::POST, "/contexts/{id}/sources/search")
         | (&Method::POST, "/contexts/{id}/sources/search/explain")
         | (&Method::POST, "/contexts/{id}/citations")
@@ -1000,6 +1001,8 @@ pub(crate) fn required_role(method: &Method, route: &str) -> Role {
         | (&Method::DELETE, "/contexts/{id}/aliases")
         | (&Method::POST, "/contexts/{id}/sources")
         | (&Method::POST, "/contexts/{id}/sources/retract")
+        | (&Method::POST, "/contexts/{id}/annotations")
+        | (&Method::POST, "/contexts/{id}/annotations/delete")
         // Promotion (ADR 0018) is per-source re-sync between two
         // established contexts — retract_source's classification, not
         // `/import`'s Admin: it cannot create contexts and carries no
@@ -2143,6 +2146,20 @@ mod tests {
             required_role(&Method::POST, "/contexts/{id}/schema/validate"),
             Role::Read
         );
+    }
+
+    #[test]
+    fn annotation_writes_need_write_and_listing_needs_read() {
+        assert_eq!(
+            required_role(&Method::GET, "/contexts/{id}/annotations"),
+            Role::Read
+        );
+        for route in [
+            "/contexts/{id}/annotations",
+            "/contexts/{id}/annotations/delete",
+        ] {
+            assert_eq!(required_role(&Method::POST, route), Role::Write, "{route}");
+        }
     }
 
     /// The three `/explain` endpoints are read-only diagnostics for

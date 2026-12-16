@@ -43,6 +43,14 @@ ALLOWLIST: dict[str, str] = {
         "_ensure_contract/_probe_contract preflight) — never called as a "
         "public SDK operation, so it has no method to declare a route for"
     ),
+    "/contexts/{id}/annotations": (
+        "reader annotations (#1208) ship on HTTP and MCP first; SDK "
+        "methods follow in their own change, as #1208 scopes it"
+    ),
+    "/contexts/{id}/annotations/delete": (
+        "reader annotations (#1208) ship on HTTP and MCP first; SDK "
+        "methods follow in their own change, as #1208 scopes it"
+    ),
     "/maintenance/compact": (
         "found alongside the router/surface.yaml gap this script closes "
         "(issue #625), but out of scope for that issue's three named "

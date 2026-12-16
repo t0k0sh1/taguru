@@ -5,6 +5,7 @@ use std::sync::atomic::Ordering;
 use taguru::context::Context;
 use taguru::deadline::Deadline;
 
+use crate::passages::AnnotationsOnRetract;
 use crate::storage::{remove_persisted_file, write_atomic};
 use crate::wal::WalOp;
 
@@ -71,7 +72,7 @@ impl AppState {
             ))
         })?;
         let (touched, passage_removed, passage_removal_errored) =
-            self.retract_source_unmarked(id, source)?;
+            self.retract_source_unmarked(id, source, AnnotationsOnRetract::Drop)?;
         // A genuine passage-store failure must leave the marker in
         // place: clearing it here would erase the only surviving
         // witness (surfaced by boot and `taguru inspect`) that this
@@ -133,6 +134,7 @@ impl AppState {
         &self,
         id: &str,
         source: &str,
+        annotations: AnnotationsOnRetract,
     ) -> Result<(usize, bool, bool), AccessError> {
         let op = WalOp::RetractSource {
             source: source.to_string(),
@@ -180,9 +182,9 @@ impl AppState {
         // remove" and "removal genuinely failed" apart.
         let (passage_removed, passage_removal_errored) =
             match self.entry_passages(&entry, &entry.id) {
-                Ok(store) => match store.retract(source) {
-                    Ok(removed) => {
-                        if removed {
+                Ok(store) => match store.retract(source, annotations) {
+                    Ok(retracted) => {
+                        if retracted.passage {
                             self.refresh_bm25(
                                 &entry,
                                 &store,
@@ -212,7 +214,7 @@ impl AppState {
                                 });
                             }
                         }
-                        (removed, false)
+                        (retracted.passage, false)
                     }
                     Err(error) => {
                         tracing::warn!("passage for '{source}' not removed from disk: {error}");
@@ -671,7 +673,11 @@ mod tests {
             };
 
             fail_persistence_ops_after(failure);
-            let outcome = state.retract_source_unmarked(&state.id_of("sake"), "doc");
+            let outcome = state.retract_source_unmarked(
+                &state.id_of("sake"),
+                "doc",
+                AnnotationsOnRetract::Drop,
+            );
             let past_end = clear_persistence_fault();
 
             if past_end {
