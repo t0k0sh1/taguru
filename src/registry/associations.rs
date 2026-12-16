@@ -191,6 +191,12 @@ impl AppState {
                                 std::slice::from_ref(&source.to_string()),
                             );
                             entry.passages_embed_dirty.store(true, Ordering::Relaxed);
+                            // Same bump-after-apply as store_passages:
+                            // the retraction landed in the log, so the
+                            // watermark moved.
+                            entry
+                                .passage_revision
+                                .fetch_max(store.watermark(), Ordering::Relaxed);
                             // A source whose graph edge was already
                             // gone (`touched == 0`, retracted
                             // independently earlier) but whose passage
@@ -208,9 +214,6 @@ impl AppState {
                                 });
                             }
                         }
-                        entry
-                            .passage_revision
-                            .fetch_max(store.watermark(), Ordering::Relaxed);
                         (retracted.passage, false)
                     }
                     Err(error) => {

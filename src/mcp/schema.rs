@@ -594,7 +594,7 @@ pub(super) fn tool_definitions() -> Vec<Value> {
         ),
         (
             "retract_source",
-            "Withdraw one source's (document's) contributions from graph and passage store. Diff sync for updated documents: retract the old version, then re-ingest the new — or re-import the source, which replaces it in one call and keeps its annotations. Retracting deletes the source's annotations. Concepts and edges remain; only weights come down. dry_run=true previews the same {associations_touched, passage_removed} with nothing written. Full erasure (the withdrawn bytes physically off disk) is retract, then compact.",
+            "Withdraw one source's (document's) contributions from graph and passage store. Diff sync for updated documents: retract the old version, then re-ingest the new — or re-import the source, which replaces it in one call and keeps its annotations when the re-import carries a passage (one without a passage deletes them). Retracting deletes the source's annotations. Concepts and edges remain; only weights come down. dry_run=true previews the same {associations_touched, passage_removed} with nothing written. Full erasure (the withdrawn bytes physically off disk) is retract, then compact.",
             object_schema(
                 json!({
                     "context_id": context,

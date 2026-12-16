@@ -22,7 +22,9 @@ Entries that change an on-disk format or a response shape say so.
   leaves no passage, and context deletion remove them; `promote` copies
   them. Exports do not carry them, and the SDKs do not expose them yet.
   **On-disk format**: the passage log gains `annotate`/`unannotate` ops,
-  and a passage snapshot that holds annotations is written as
+  its `retract` op gains a `keep_annotations` field (written as `true`
+  when a re-import with a passage replaces a source; absent means
+  `false`, which is what every earlier log meant), and a passage snapshot that holds annotations is written as
   `TAGURUS7`. **Downgrade hazard**: an older binary refuses, as
   corruption, a passage store whose log still holds one of those ops or
   whose snapshot holds annotations; a context that never had an

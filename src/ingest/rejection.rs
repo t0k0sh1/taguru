@@ -785,6 +785,22 @@ pub(crate) fn apply_batch(
         }
     }
 
+    if let Some(from) = &batch.annotations_from
+        && batch.passage.is_some()
+    {
+        state
+            .carry_annotations(from, &context_id, &batch.source)
+            .map_err(|error| match error {
+                crate::registry::PassagesWriteError::QuotaExceeded(message) => {
+                    ApplyRefusal::Access(AccessError::QuotaExceeded(message))
+                }
+                crate::registry::PassagesWriteError::Io(error) => ApplyRefusal::Io(format!(
+                    "the passage and associations are applied, but the annotations were not \
+                     carried: {error} — re-run promote, which carries them again exactly"
+                )),
+            })?;
+    }
+
     // Only now is the source's stated truth fully on disk.
     state.clear_import_marker(&context_id, &batch.source);
 

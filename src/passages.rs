@@ -20,7 +20,7 @@
 //! most (1 + RATIO)× the previous snapshot, so total rewrite cost stays
 //! linear in total stored bytes.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
@@ -452,12 +452,6 @@ pub(crate) struct Annotation {
     pub(crate) author: Option<String>,
 }
 
-impl Annotation {
-    pub(crate) fn is_stale(&self, record: Option<&PassageRecord>) -> bool {
-        annotated_text_sha256(record, self.paragraph).as_deref() != Some(&self.text_sha256)
-    }
-}
-
 fn annotated_text_sha256(record: Option<&PassageRecord>, paragraph: Option<u32>) -> Option<String> {
     let record = record?;
     let text = match paragraph {
@@ -739,7 +733,15 @@ impl PassageStore {
         // learn the torn size instead. Both decode the same ops, so an
         // inspection that says ok means the server's load will succeed too.
         let (ops, top, torn, unchecked) = if heal {
-            let (ops, top) = wal::replay::<PassageOp>(&log_path, watermark)?;
+            let (ops, top) = wal::replay::<PassageOp>(&log_path, watermark).map_err(|error| {
+                tracing::error!("passage log at {} unreadable: {error}", log_path.display());
+                io::Error::new(
+                    error.kind(),
+                    error
+                        .to_string()
+                        .replace(&log_path.display().to_string(), "the passage log"),
+                )
+            })?;
             (ops, top, None, 0)
         } else {
             wal::replay_readonly::<PassageOp>(&log_path, watermark)?
@@ -955,6 +957,9 @@ impl PassageStore {
             return Ok(());
         }
         let writer = self.writer.lock();
+        if !self.inner.read().sources.contains_key(source) {
+            return Ok(());
+        }
         self.refuse_growth_past_backstop()?;
         let ops: Vec<PassageOp> = annotations
             .into_iter()
@@ -995,13 +1000,27 @@ impl PassageStore {
             .filter(|(on, _)| source.is_none_or(|wanted| wanted == on.as_str()))
             .flat_map(|(on, list)| {
                 let record = inner.sources.get(on).map(Arc::as_ref);
+                let mut current: HashMap<Option<u32>, Option<String>> = HashMap::new();
                 list.iter().map(move |annotation| AnnotationView {
                     source: on.clone(),
                     annotation: annotation.clone(),
-                    stale: annotation.is_stale(record),
+                    stale: current
+                        .entry(annotation.paragraph)
+                        .or_insert_with(|| annotated_text_sha256(record, annotation.paragraph))
+                        .as_deref()
+                        != Some(annotation.text_sha256.as_str()),
                 })
             })
             .collect()
+    }
+
+    pub(crate) fn annotations_to_copy(&self, source: &str) -> Vec<Annotation> {
+        self.inner
+            .read()
+            .annotations
+            .get(source)
+            .cloned()
+            .unwrap_or_default()
     }
 
     /// The backstop ceiling on the pending log (see `max_log_bytes`):
@@ -3689,6 +3708,49 @@ mod tests {
         let watermark = store.watermark();
         store.put_annotations("doc", Vec::new()).unwrap();
         assert_eq!(store.watermark(), watermark, "an empty put appends nothing");
+    }
+
+    #[test]
+    fn put_annotations_writes_nothing_once_the_source_is_gone() {
+        let dir = scratch_dir("annotations-put-orphan");
+        let store = open(&dir);
+        store.store(batch(&[("doc", "本文。")])).unwrap();
+        let annotation = annotate(&store, "doc", None, "a1");
+        store.retract("doc", AnnotationsOnRetract::Drop).unwrap();
+        let watermark = store.watermark();
+
+        store.put_annotations("doc", vec![annotation]).unwrap();
+        assert_eq!(store.watermark(), watermark);
+        assert!(store.annotations(Some("doc")).is_empty());
+    }
+
+    #[test]
+    fn a_corrupt_log_is_reported_without_its_path() {
+        let dir = scratch_dir("passages-wal-path");
+        let log_path = dir.join("t.passages.wal.jsonl");
+        fs::write(&log_path, "not a record\n").unwrap();
+        wal::append_batch(
+            &log_path,
+            1,
+            &[PassageOp::Retract {
+                source: "doc".to_string(),
+                keep_annotations: false,
+            }],
+        )
+        .unwrap();
+
+        let Err(error) = PassageStore::load(
+            dir.join("t.passages.bin"),
+            &dir.join("t.sources.json"),
+            log_path,
+            0,
+            true,
+        ) else {
+            panic!("a record that does not parse refuses the load");
+        };
+        let message = error.to_string();
+        assert!(!message.contains(&dir.display().to_string()), "{message}");
+        assert!(message.contains("the passage log"), "{message}");
     }
 
     #[test]

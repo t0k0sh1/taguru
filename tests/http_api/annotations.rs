@@ -364,3 +364,44 @@ fn a_context_at_its_storage_quota_refuses_new_annotations() {
     assert_eq!(refused["code"], json!("storage_full"), "{refused}");
     assert!(listed(&server, capped, "doc.md").is_empty());
 }
+
+#[test]
+fn a_promotion_whose_annotation_copy_hits_the_quota_leaves_the_batch_marked_open() {
+    let capped = "7c3e2d1f-4b5a-4c9d-8e21-3b4c5d6e7f80";
+    let quotas = format!(r#"{{"{capped}": {{"storage_bytes": 1, "cache_bytes": 1048576}}}}"#);
+    let server = Server::start_with_env(
+        "annotations-promote-quota",
+        &[("TAGURU_CONTEXT_QUOTAS", quotas.as_str())],
+    );
+    let scratch = seed(&server, "scratch", "本文。");
+    server.create_with_id(capped, json!({"name": "capped", "description": "d"}));
+    let (status, _) = annotate(
+        &server,
+        &scratch,
+        json!({"source_id": "doc.md", "body": "メモ"}),
+    );
+    assert_eq!(status, 200);
+
+    let (status, refused) = server.call(
+        "POST",
+        &format!("/contexts/{scratch}/promote"),
+        Some(json!({"into": capped, "source_ids": ["doc.md"], "audit": false})),
+    );
+    assert_eq!(status, 507, "{refused}");
+    assert_eq!(refused["code"], json!("storage_full"), "{refused}");
+
+    let passage = server.ok(
+        "POST",
+        &format!("/contexts/{capped}/sources/lookup"),
+        Some(json!({"source_ids": ["doc.md"]})),
+    );
+    assert_eq!(passage["passages"]["doc.md"], json!("本文。"));
+    assert!(listed(&server, capped, "doc.md").is_empty());
+    let markers: Vec<_> = std::fs::read_dir(&server.data_dir)
+        .unwrap()
+        .filter_map(|entry| entry.ok())
+        .map(|entry| entry.file_name().to_string_lossy().into_owned())
+        .filter(|name| name.starts_with(capped) && name.ends_with(".importing"))
+        .collect();
+    assert_eq!(markers.len(), 1, "{markers:?}");
+}

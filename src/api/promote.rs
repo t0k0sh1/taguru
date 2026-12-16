@@ -324,18 +324,8 @@ pub async fn promote_sources(
                 }
                 previewed
             } else {
-                crate::ingest::apply_batch(&state, batch, deadline).and_then(|applied| {
-                    if batch.passage().is_some() {
-                        state
-                            .carry_annotations(&id, &batch.context_id, &batch.source)
-                            .map_err(|error| {
-                                crate::ingest::ApplyRefusal::Io(format!(
-                                    "annotations not carried: {error}"
-                                ))
-                            })?;
-                    }
-                    Ok(applied)
-                })
+                batch.carry_annotations_from(&id);
+                crate::ingest::apply_batch(&state, batch, deadline)
             };
             match applied {
                 Ok(applied) => {

@@ -330,9 +330,7 @@ impl AppState {
 
     /// Writes a reader's annotation on `source` (or one of its
     /// paragraphs) — a growth write, so it passes the same admission
-    /// lock and storage-quota gate as [`Self::store_passages`]. Bumps
-    /// the passage revision, so no cached read keeps serving the
-    /// annotation-less answer.
+    /// lock and storage-quota gate as [`Self::store_passages`].
     pub fn annotate(
         &self,
         id: &str,
@@ -356,11 +354,6 @@ impl AppState {
                     .annotate(source, paragraph, body, author, mint_annotation_id())
                     .map_err(AnnotationWriteError::Annotate);
                 drop(admission);
-                if written.is_ok() {
-                    entry
-                        .passage_revision
-                        .fetch_max(store.watermark(), Ordering::Relaxed);
-                }
                 written
             }
             Err(error) => Err(AnnotationWriteError::Annotate(AnnotateError::Io(error))),
@@ -383,10 +376,22 @@ impl AppState {
     /// Copies `source`'s annotations from one `context` into another,
     /// verbatim and idempotently — promotion's way of moving a source
     /// whole (#1208).
-    pub fn carry_annotations(&self, from: &str, into: &str, source: &str) -> io::Result<()> {
-        let annotations: Vec<Annotation> = match self.annotations(from, source) {
+    pub fn carry_annotations(
+        &self,
+        from: &str,
+        into: &str,
+        source: &str,
+    ) -> Result<(), PassagesWriteError> {
+        let annotations = match self.lookup_id(from) {
             None => return Ok(()),
-            Some(views) => views?.into_iter().map(|view| view.annotation).collect(),
+            Some(entry) => {
+                let Some(_fence) = entry.read_unless_deleted() else {
+                    return Ok(());
+                };
+                self.entry_passages(&entry, &entry.id)
+                    .map_err(PassagesWriteError::Io)?
+                    .annotations_to_copy(source)
+            }
         };
         if annotations.is_empty() {
             return Ok(());
@@ -394,15 +399,19 @@ impl AppState {
         let Some(entry) = self.lookup_id(into) else {
             return Ok(());
         };
-        let Some(_fence) = entry.read_unless_deleted() else {
+        let Some(fence) = entry.read_unless_deleted() else {
             return Ok(());
         };
-        let store = self.entry_passages(&entry, &entry.id)?;
-        store.put_annotations(source, annotations)?;
-        entry
-            .passage_revision
-            .fetch_max(store.watermark(), Ordering::Relaxed);
-        Ok(())
+        let _admission = entry.passages_admission.lock();
+        if let Some((used, ceiling)) = self.storage_quota_excess(&fence, &entry) {
+            self.0.metrics.record_storage_quota_refusal();
+            return Err(PassagesWriteError::QuotaExceeded(
+                super::storage_quota_message(&fence.name, &entry.id, used, ceiling),
+            ));
+        }
+        self.entry_passages(&entry, &entry.id)
+            .and_then(|store| store.put_annotations(source, annotations))
+            .map_err(PassagesWriteError::Io)
     }
 
     /// Deletes one annotation by id; `Ok(None)` when the `context` has
@@ -418,13 +427,7 @@ impl AppState {
             Ok(store) => store,
             Err(error) => return Some(Err(error)),
         };
-        let deleted = store.unannotate(annotation_id);
-        if matches!(deleted, Ok(Some(_))) {
-            entry
-                .passage_revision
-                .fetch_max(store.watermark(), Ordering::Relaxed);
-        }
-        Some(deleted)
+        Some(store.unannotate(annotation_id))
     }
 }
 

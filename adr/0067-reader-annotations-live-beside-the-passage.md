@@ -49,8 +49,12 @@ text.**
    them when the batch carries a replacement passage, and deletes them
    when it leaves the source with no passage. `promote` copies them,
    keeping id, hash, time, and author, into the destination after the
-   source's batch applies. A copy with an existing id replaces it, so a
-   re-promotion is idempotent.
+   source's passage and associations apply and before the batch's
+   import marker clears, so a copy that fails leaves the marker open
+   like any other partly applied batch. The copy passes the
+   destination's storage-quota gate, and writes nothing when the
+   destination source has no passage. A copy with an existing id
+   replaces it, so a re-promotion is idempotent.
 4. **Operations.** Add, list (one source at a time), and delete by id.
    There is no edit: a correction is a delete and a new annotation.
    Deleting an id that does not exist answers `deleted: false`, as
@@ -84,11 +88,14 @@ text.**
   `annotate` or `unannotate` op, or whose snapshot holds annotations. A
   context that never had an annotation stays readable by an older
   release; one that had annotations becomes readable again only after
-  they are all deleted and the store is compacted.
+  they are all deleted, the store is compacted, and the compaction's
+  log truncation succeeded. A failed truncation is only logged as a
+  warning, and the `annotate`/`unannotate` ops it leaves in the log
+  still make an older binary refuse the store.
 - The read surfaces that return paragraphs (`cite_passage`,
   `lookup_passages`, `search_passages`, `retrieve`, `assemble_evidence`)
   do not show annotations yet; that is the next step of #1208. Writing or
-  deleting an annotation already advances the passage revision, so the
-  retrieval caches keyed on it will not serve an answer from before the
-  change once those surfaces carry annotations.
+  deleting an annotation does not advance the passage revision. That
+  revision is the log watermark, and it would also publish a concurrent
+  passage write whose search index is not updated yet.
 - The SDKs gain annotation methods in their own change.
