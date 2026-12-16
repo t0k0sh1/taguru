@@ -21,12 +21,13 @@ Entries that change an on-disk format or a response shape say so.
   replacement passage keeps the notes; `retract_source`, an import that
   leaves no passage, and context deletion remove them; `promote` copies
   them. Exports do not carry them, and the SDKs do not expose them yet.
-  Citations, search hits, `sources/lookup`, `retrieve` and
-  `assemble_evidence` show a paragraph's notes and its source's
-  whole-source notes in an `annotations` field beside the text (newest
-  first, at most 10; `annotations_omitted` counts the rest), omitted
-  when there are none; in `assemble_evidence` they count toward the
-  budget.
+  Citations, search hits, `retrieve` and `assemble_evidence` show a
+  paragraph's notes and its source's whole-source notes, and
+  `sources/lookup`, which returns the whole source, shows all of the
+  source's notes, paragraph and whole-source alike. They come in an
+  `annotations` field beside the text (newest first, at most 10;
+  `annotations_omitted` counts the rest), omitted when there are none;
+  in `assemble_evidence` they count toward the budget.
   **On-disk format**: the passage log gains `annotate`/`unannotate` ops,
   its `retract` op gains a `keep_annotations` field (written as `true`
   when a re-import with a passage replaces a source; absent means

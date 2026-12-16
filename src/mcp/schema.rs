@@ -289,7 +289,7 @@ pub(super) fn tool_definitions() -> Vec<Value> {
         ),
         (
             "lookup_passages",
-            "Fetch the passages behind attribution source ids — the answer-from-originals half of retrieval. Readers' notes on each source come back under `annotations`, keyed by source id (newest first, at most 10 per source; `annotations_omitted` counts the rest) — comments, never part of the passage.",
+            "Fetch the passages behind attribution source ids — the answer-from-originals half of retrieval. All of each source's readers' notes, on its paragraphs and on the whole source, come back under `annotations`, keyed by source id (newest first, at most 10 per source; `annotations_omitted` counts the rest) — comments, never part of the passage.",
             object_schema(
                 json!({
                     "context_id": context,
