@@ -539,6 +539,8 @@ fn hit_locator_never_carries_the_passage_body_text() {
             bm25: None,
             vector: None,
         },
+        annotations: Vec::new(),
+        annotations_omitted: 0,
     };
     let locator: HitLocator = hit.into();
     let value = serde_json::to_value(&locator).unwrap();
@@ -582,6 +584,8 @@ fn evidence_locator_never_carries_the_passage_body_text() {
                 bm25: None,
                 vector: None,
             },
+            annotations: Vec::new(),
+            annotations_omitted: 0,
         }),
         community: None,
     };
@@ -624,6 +628,8 @@ fn passage_evidence_item(source: &str, paragraph: u32, rank: usize) -> EvidenceI
                 bm25: None,
                 vector: None,
             },
+            annotations: Vec::new(),
+            annotations_omitted: 0,
         }),
         community: None,
     }

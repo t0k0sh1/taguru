@@ -15,8 +15,8 @@ use crate::registry::{AnnotationWriteError, AppState};
 
 use super::sources::{invalid_source, passages_unreadable};
 use super::{
-    AppJson, AppQuery, ContextIdPath, ErrorCode, MAX_ANNOTATION_BYTES, deadline_exceeded, empty,
-    error, not_found, ok, oversized,
+    AppJson, AppQuery, ContextIdPath, ErrorCode, MAX_ANNOTATION_BYTES, MAX_ANNOTATIONS_SHOWN,
+    deadline_exceeded, empty, error, not_found, ok, oversized,
 };
 
 #[derive(Debug, Deserialize)]
@@ -26,7 +26,7 @@ pub struct AnnotateRequest {
     pub body: String,
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AnnotationOut {
     pub id: String,
     pub source_id: String,
@@ -49,6 +49,16 @@ impl From<AnnotationView> for AnnotationOut {
             stale: view.stale,
         }
     }
+}
+
+pub(crate) fn shown(views: Vec<AnnotationView>) -> (Vec<AnnotationOut>, usize) {
+    let omitted = views.len().saturating_sub(MAX_ANNOTATIONS_SHOWN);
+    let annotations = views
+        .into_iter()
+        .take(MAX_ANNOTATIONS_SHOWN)
+        .map(AnnotationOut::from)
+        .collect();
+    (annotations, omitted)
 }
 
 pub async fn annotate(

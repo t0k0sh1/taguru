@@ -405,3 +405,267 @@ fn a_promotion_whose_passage_crosses_the_quota_still_carries_its_annotations() {
     );
     assert_eq!(status, 507, "{refused}");
 }
+
+fn search(server: &Server, id: &str, query: &str) -> Value {
+    server.ok(
+        "POST",
+        &format!("/contexts/{id}/sources/search"),
+        Some(json!({"query": query})),
+    )
+}
+
+fn bodies(annotations: &Value) -> Vec<&str> {
+    annotations
+        .as_array()
+        .unwrap_or_else(|| panic!("no annotations in {annotations}"))
+        .iter()
+        .map(|annotation| annotation["body"].as_str().unwrap())
+        .collect()
+}
+
+fn note(server: &Server, id: &str, paragraph: Option<u32>, body: &str) -> String {
+    let (status, written) = annotate(
+        server,
+        id,
+        json!({"source_id": "doc.md", "paragraph": paragraph, "body": body}),
+    );
+    assert_eq!(status, 200, "{written}");
+    written["result"]["id"].as_str().unwrap().to_string()
+}
+
+#[test]
+fn reads_show_the_paragraphs_and_the_whole_sources_notes_newest_first() {
+    let server = Server::start("annotations-reads");
+    let id = seed(&server, "notes", "杜氏は高瀬。\n\n蔵は1832年創業。");
+    server.ok(
+        "POST",
+        &format!("/contexts/{id}/sources"),
+        Some(json!({"passages": {"plain.md": "杜氏の話。"}})),
+    );
+    note(&server, &id, None, "全体: 2019年の資料");
+    note(&server, &id, Some(0), "段落0: 杜氏は2024年に交代");
+    note(&server, &id, Some(1), "段落1: 創業年は諸説あり");
+
+    let cite = |paragraph: u32| {
+        server.ok(
+            "POST",
+            &format!("/contexts/{id}/citations"),
+            Some(json!({"source_id": "doc.md", "paragraph": paragraph})),
+        )
+    };
+    let first = cite(0);
+    assert_eq!(
+        bodies(&first["annotations"]),
+        ["段落0: 杜氏は2024年に交代", "全体: 2019年の資料"]
+    );
+    assert_eq!(first["text"], json!("杜氏は高瀬。"));
+    assert!(first.get("annotations_omitted").is_none(), "{first}");
+    assert_eq!(
+        bodies(&cite(1)["annotations"]),
+        ["段落1: 創業年は諸説あり", "全体: 2019年の資料"]
+    );
+
+    let lookup = server.ok(
+        "POST",
+        &format!("/contexts/{id}/sources/lookup"),
+        Some(json!({"source_ids": ["doc.md", "plain.md"]})),
+    );
+    assert_eq!(
+        bodies(&lookup["annotations"]["doc.md"]),
+        [
+            "段落1: 創業年は諸説あり",
+            "段落0: 杜氏は2024年に交代",
+            "全体: 2019年の資料"
+        ]
+    );
+    assert!(lookup["annotations"].get("plain.md").is_none(), "{lookup}");
+    assert!(lookup.get("annotations_omitted").is_none(), "{lookup}");
+
+    let hits = search(&server, &id, "杜氏")["hits"].clone();
+    let hit = |source: &str| {
+        hits.as_array()
+            .unwrap()
+            .iter()
+            .find(|hit| hit["source_id"] == json!(source))
+            .unwrap_or_else(|| panic!("{source} not in {hits}"))
+            .clone()
+    };
+    let annotated = hit("doc.md");
+    assert_eq!(annotated["paragraph"], json!(0));
+    assert_eq!(
+        bodies(&annotated["annotations"]),
+        ["段落0: 杜氏は2024年に交代", "全体: 2019年の資料"]
+    );
+    assert_eq!(annotated["text"], json!("杜氏は高瀬。"));
+    let bare = hit("plain.md");
+    assert!(bare.get("annotations").is_none(), "{bare}");
+}
+
+#[test]
+fn a_read_marks_a_note_stale_once_its_text_changed() {
+    let server = Server::start("annotations-read-stale");
+    let id = seed(&server, "notes", "旧い本文。");
+    note(&server, &id, Some(0), "要確認");
+    import_passage(&server, &id, Some("新しい本文。"));
+
+    let cited = server.ok(
+        "POST",
+        &format!("/contexts/{id}/citations"),
+        Some(json!({"source_id": "doc.md", "paragraph": 0})),
+    );
+    assert_eq!(cited["annotations"][0]["stale"], json!(true), "{cited}");
+}
+
+#[test]
+fn a_repeated_search_shows_a_new_note_and_drops_a_deleted_one() {
+    let server = Server::start("annotations-search-cache");
+    let id = seed(&server, "notes", "杜氏は高瀬。");
+    let before = search(&server, &id, "杜氏");
+    assert!(before["hits"][0].get("annotations").is_none(), "{before}");
+
+    let annotation_id = note(&server, &id, Some(0), "交代済み");
+    let annotated = search(&server, &id, "杜氏");
+    assert_eq!(bodies(&annotated["hits"][0]["annotations"]), ["交代済み"]);
+
+    server.ok(
+        "POST",
+        &format!("/contexts/{id}/annotations/delete"),
+        Some(json!({"annotation_id": annotation_id})),
+    );
+    let after = search(&server, &id, "杜氏");
+    assert!(after["hits"][0].get("annotations").is_none(), "{after}");
+}
+
+#[test]
+fn a_read_shows_the_ten_newest_notes_and_counts_the_rest() {
+    let server = Server::start("annotations-shown-cap");
+    let id = seed(&server, "notes", "杜氏は高瀬。");
+    for n in 0..12 {
+        note(&server, &id, Some(0), &format!("メモ{n}"));
+    }
+    let newest: Vec<String> = (2..12).rev().map(|n| format!("メモ{n}")).collect();
+
+    let cited = server.ok(
+        "POST",
+        &format!("/contexts/{id}/citations"),
+        Some(json!({"source_id": "doc.md", "paragraph": 0})),
+    );
+    assert_eq!(bodies(&cited["annotations"]), newest);
+    assert_eq!(cited["annotations_omitted"], json!(2));
+
+    let hit = &search(&server, &id, "杜氏")["hits"][0];
+    assert_eq!(bodies(&hit["annotations"]), newest);
+    assert_eq!(hit["annotations_omitted"], json!(2));
+
+    let lookup = server.ok(
+        "POST",
+        &format!("/contexts/{id}/sources/lookup"),
+        Some(json!({"source_ids": ["doc.md"]})),
+    );
+    assert_eq!(bodies(&lookup["annotations"]["doc.md"]), newest);
+    assert_eq!(lookup["annotations_omitted"], json!({"doc.md": 2}));
+    assert_eq!(listed(&server, &id, "doc.md").len(), 12);
+}
+
+#[test]
+fn a_cross_context_search_shows_each_contexts_own_notes() {
+    let server = Server::start("annotations-cross-search");
+    let annotated = seed(&server, "annotated", "杜氏は高瀬。");
+    let bare = seed(&server, "bare", "杜氏は佐藤。");
+    note(&server, &annotated, Some(0), "交代済み");
+
+    let page = server.ok(
+        "POST",
+        "/sources/search",
+        Some(json!({"context_ids": [annotated, bare], "query": "杜氏"})),
+    );
+    let hits = page["hits"].as_array().unwrap();
+    let by_text = |text: &str| {
+        hits.iter()
+            .find(|hit| hit["text"] == json!(text))
+            .unwrap_or_else(|| panic!("{text} not in {page}"))
+    };
+    assert_eq!(
+        bodies(&by_text("杜氏は高瀬。")["annotations"]),
+        ["交代済み"]
+    );
+    assert!(
+        by_text("杜氏は佐藤。").get("annotations").is_none(),
+        "{page}"
+    );
+}
+
+fn seed_evidence(server: &Server, name: &str) -> String {
+    let id = seed(server, name, "青嶺酒造の杜氏は高瀬である。");
+    server.ok(
+        "POST",
+        &format!("/contexts/{id}/associations"),
+        Some(json!([
+            {"subject": "青嶺酒造", "label": "杜氏", "object": "高瀬", "weight": 1.0,
+             "source_id": "doc.md", "paragraph": 0},
+        ])),
+    );
+    id
+}
+
+#[test]
+fn assembled_evidence_carries_notes_and_charges_them_to_the_budget() {
+    let server = Server::start("annotations-evidence");
+    let id = seed_evidence(&server, "notes");
+    let assemble = || {
+        server.ok(
+            "POST",
+            &format!("/contexts/{id}/evidence"),
+            Some(json!({"origins": ["青嶺酒造"]})),
+        )
+    };
+    let before = assemble();
+    let note_body = "2024年に杜氏交代";
+    note(&server, &id, Some(0), note_body);
+    let after = assemble();
+
+    let passage = after["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|item| item["kind"] == json!("passage"))
+        .unwrap_or_else(|| panic!("no passage item in {after}"));
+    assert_eq!(bodies(&passage["passage"]["annotations"]), [note_body]);
+    assert_eq!(
+        bodies(&after["citations"][0]["citation"]["annotations"]),
+        [note_body]
+    );
+    let used = |package: &Value| package["budget"]["bytes_used"].as_u64().unwrap();
+    assert!(
+        used(&after) > used(&before) + 2 * note_body.len() as u64,
+        "{before}\n{after}"
+    );
+}
+
+#[test]
+fn retrieve_over_mcp_passes_notes_through_on_citations_and_hits() {
+    let server = Server::start("annotations-retrieve");
+    let id = seed_evidence(&server, "notes");
+    note(&server, &id, Some(0), "交代済み");
+
+    let reply = server.call_tool(
+        1,
+        "retrieve",
+        json!({
+            "context_id": id, "origins": ["青嶺酒造"],
+            "text_fallback_query": "杜氏は高瀬である",
+            "text_fallback_only_if_empty": false
+        }),
+    );
+    assert!(reply.get("isError").is_none(), "{reply}");
+    let envelope: Value =
+        serde_json::from_str(reply["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(
+        bodies(&envelope["citations"][0]["citation"]["annotations"]),
+        ["交代済み"]
+    );
+    assert_eq!(
+        bodies(&envelope["passage_hits"][0]["annotations"]),
+        ["交代済み"]
+    );
+}

@@ -15,6 +15,7 @@ use crate::registry::{
 };
 
 use super::aliases::{KeysetQuery, keyset_bounds};
+use super::annotations::{AnnotationOut, shown};
 use super::recall::cross_targets;
 use super::{
     AppJson, AppQuery, ContextIdPath, CrossMatch, ErrorCode, Issue, MAX_LOCATOR_KIND_BYTES,
@@ -52,6 +53,10 @@ pub(super) fn invalid_source(field: &str, source: &str, started_at: Instant) -> 
 pub struct PassageLookup {
     pub passages: BTreeMap<String, String>,
     pub missing: Vec<String>,
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub annotations: BTreeMap<String, Vec<AnnotationOut>>,
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub annotations_omitted: BTreeMap<String, usize>,
 }
 
 pub async fn lookup_passages(
@@ -79,9 +84,26 @@ pub async fn lookup_passages(
     // worker like every other passage-search entry.
     match tokio::task::block_in_place(|| state.lookup_passages(&id, &request.source_ids)) {
         None => not_found(&id, started_at),
-        Some(Ok((passages, missing))) => {
+        Some(Ok((passages, missing, on_sources))) => {
             state.note_read(&id, passages.is_empty());
-            ok(PassageLookup { passages, missing }, started_at)
+            let mut annotations = BTreeMap::new();
+            let mut annotations_omitted = BTreeMap::new();
+            for (source, views) in on_sources {
+                let (shown, omitted) = shown(views);
+                if omitted > 0 {
+                    annotations_omitted.insert(source.clone(), omitted);
+                }
+                annotations.insert(source, shown);
+            }
+            ok(
+                PassageLookup {
+                    passages,
+                    missing,
+                    annotations,
+                    annotations_omitted,
+                },
+                started_at,
+            )
         }
         Some(Err(io_error)) => passages_unreadable(&state, io_error, started_at),
     }
@@ -112,6 +134,30 @@ pub struct Citation {
     pub source_id: String,
     pub section: Option<String>,
     pub locator: Option<crate::passages::Locator>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub annotations: Vec<AnnotationOut>,
+    #[serde(default, skip_serializing_if = "super::is_zero")]
+    pub annotations_omitted: usize,
+}
+
+impl Citation {
+    pub(crate) fn found(
+        source_id: String,
+        text: String,
+        section: Option<String>,
+        locator: Option<crate::passages::Locator>,
+        annotations: Vec<crate::passages::AnnotationView>,
+    ) -> Self {
+        let (annotations, annotations_omitted) = shown(annotations);
+        Self {
+            text,
+            source_id,
+            section,
+            locator,
+            annotations,
+            annotations_omitted,
+        }
+    }
 }
 
 pub async fn citation(
@@ -156,15 +202,11 @@ pub async fn citation(
             text,
             section,
             locator,
+            annotations,
         })) => {
             state.note_read(&id, false);
             ok(
-                Citation {
-                    text,
-                    source_id: request.source_id,
-                    section,
-                    locator,
-                },
+                Citation::found(request.source_id, text, section, locator, annotations),
                 started_at,
             )
         }
@@ -595,6 +637,10 @@ pub struct PassageHit {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub locator: Option<crate::passages::Locator>,
     pub lanes: PassageLanes,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub annotations: Vec<AnnotationOut>,
+    #[serde(default, skip_serializing_if = "super::is_zero")]
+    pub annotations_omitted: usize,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -628,6 +674,7 @@ impl From<crate::registry::PassageSearchHit> for PassageHit {
             .section_for(hit.index as usize)
             .map(str::to_string);
         let locator = hit.record.locator_for(hit.index as usize).cloned();
+        let (annotations, annotations_omitted) = shown(hit.annotations);
         Self {
             source_id: hit.source,
             paragraph: hit.index,
@@ -639,6 +686,8 @@ impl From<crate::registry::PassageSearchHit> for PassageHit {
                 bm25: LaneEvidence::from_lane(hit.bm25),
                 vector: LaneEvidence::from_lane(hit.vector),
             },
+            annotations,
+            annotations_omitted,
         }
     }
 }

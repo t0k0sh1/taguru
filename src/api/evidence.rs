@@ -736,6 +736,8 @@ mod tests {
                     score: 1.0,
                 }),
             },
+            annotations: Vec::new(),
+            annotations_omitted: 0,
         }
     }
 
@@ -1087,6 +1089,8 @@ mod tests {
                 source_id: "book.txt".to_string(),
                 section: None,
                 locator: None,
+                annotations: Vec::new(),
+                annotations_omitted: 0,
             }
         }
         let mut collector = CitationCollector::new();

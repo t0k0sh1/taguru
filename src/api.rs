@@ -1639,6 +1639,11 @@ pub(crate) const MAX_SECTION_BYTES: usize = 512;
 /// paragraph, never a second copy of the document.
 pub(crate) const MAX_ANNOTATION_BYTES: usize = 4096;
 
+/// How many annotations one hit, citation, or looked-up source carries
+/// (#1208), newest first; the rest are counted, and `list_annotations`
+/// returns them all.
+pub(crate) const MAX_ANNOTATIONS_SHOWN: usize = 10;
+
 /// Byte cap on a locator's `kind` (ADR 0007 §7.1) — an open but short
 /// tag like `"page"`/`"slide"`/`"sheet"`, never a document.
 pub(crate) const MAX_LOCATOR_KIND_BYTES: usize = 64;

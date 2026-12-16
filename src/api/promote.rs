@@ -716,7 +716,7 @@ mod tests {
         // The claim checked against what actually landed: the first
         // source moved, the ones after the cut did not.
         let wanted = vec!["s0".to_string(), "s1".to_string(), "s2".to_string()];
-        let (passages, missing) = state.lookup_passages(&perm, &wanted).unwrap().unwrap();
+        let (passages, missing, _) = state.lookup_passages(&perm, &wanted).unwrap().unwrap();
         assert!(passages.contains_key("s0"), "{passages:?}");
         assert_eq!(missing, ["s1", "s2"], "{passages:?}");
     }

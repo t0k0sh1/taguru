@@ -1,6 +1,6 @@
 # 0067. Reader annotations live beside the passage
 
-- **Status**: Proposed
+- **Status**: Accepted
 - **Date**: 2026-12-16
 - **Issue**: #1208
 - **Related**: ADR 0018 (graph-path promotion), ADR 0057 (the export is
@@ -81,6 +81,27 @@ text.**
    BM25 or embedded. The export does not carry them, so an export →
    import round trip loses them; changing the export, which ADR 0057
    treats as migration input, is its own decision.
+8. **Reading.** The read surfaces that return passage text
+   (`cite_passage`, `search_passages`, `lookup_passages`, `retrieve`,
+   `assemble_evidence`) carry annotations in an `annotations` field beside
+   the text, never inside it, and leave the key out when there are none.
+   A paragraph (a citation, a search hit, an evidence item) shows the
+   annotations on that paragraph and those on its whole source, so a
+   note about the whole document is not missed by a reader who arrived at
+   one paragraph. A whole-source lookup shows all of the source's
+   annotations. Each item shows at most 10, newest first by write order
+   (`created_at` has only second resolution), and counts the rest in
+   `annotations_omitted`; `list_annotations` returns them all. Staleness
+   is judged against the same record the served text was read from. In
+   `assemble_evidence` the annotations are part of the item and citation
+   bytes, so they count toward the budget. Writing, copying or deleting
+   an annotation advances an in-memory annotation revision that the
+   passage-search cache keys on, so a cached search never serves the
+   annotations from before the change. It is kept apart from the
+   passage revision, which is the log watermark and would also publish a
+   concurrent passage write whose search index is not updated yet; a
+   retraction that drops annotations removes the passage too, so the
+   passage revision already covers it.
 
 ## 3. Consequences
 
@@ -95,10 +116,9 @@ text.**
   log truncation succeeded. A failed truncation is only logged as a
   warning, and the `annotate`/`unannotate` ops it leaves in the log
   still make an older binary refuse the store.
-- The read surfaces that return paragraphs (`cite_passage`,
-  `lookup_passages`, `search_passages`, `retrieve`, `assemble_evidence`)
-  do not show annotations yet; that is the next step of #1208. Writing or
-  deleting an annotation does not advance the passage revision. That
-  revision is the log watermark, and it would also publish a concurrent
-  passage write whose search index is not updated yet.
+- A reader of a heavily annotated source sees only the 10 newest notes
+  per item; anything older is reachable through `list_annotations`, and
+  `annotations_omitted` says it exists.
+- A whole-source note repeats on every hit from that source, so a search
+  returning several paragraphs of one source carries it several times.
 - The SDKs gain annotation methods in their own change.

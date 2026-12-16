@@ -1127,7 +1127,10 @@ fn fuse_passage_lanes(
         .into_iter()
         .filter_map(|ranked| {
             let (_, text) = ranked.record.paragraph(ranked.index as usize)?;
+            let annotations =
+                store.annotations_on(&ranked.source, Some(ranked.index), &ranked.record);
             Some(PassageSearchHit {
+                annotations,
                 source: ranked.source,
                 index: ranked.index,
                 score: ranked.score,

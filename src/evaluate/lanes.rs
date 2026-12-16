@@ -124,6 +124,8 @@ pub(crate) fn extract_passages(
                 bm25: None,
                 vector: None,
             },
+            annotations: Vec::new(),
+            annotations_omitted: 0,
         });
     }
     Ok((hits, None))

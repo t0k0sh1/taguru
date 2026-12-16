@@ -452,6 +452,17 @@ pub(crate) struct Annotation {
     pub(crate) author: Option<String>,
 }
 
+fn staleness(record: Option<&PassageRecord>) -> impl FnMut(&Annotation) -> bool + '_ {
+    let mut current: HashMap<Option<u32>, Option<String>> = HashMap::new();
+    move |annotation| {
+        current
+            .entry(annotation.paragraph)
+            .or_insert_with(|| annotated_text_sha256(record, annotation.paragraph))
+            .as_deref()
+            != Some(annotation.text_sha256.as_str())
+    }
+}
+
 fn annotated_text_sha256(record: Option<&PassageRecord>, paragraph: Option<u32>) -> Option<String> {
     let record = record?;
     let text = match paragraph {
@@ -998,16 +1009,11 @@ impl PassageStore {
             .iter()
             .filter(|(on, _)| source.is_none_or(|wanted| wanted == on.as_str()))
             .flat_map(|(on, list)| {
-                let record = inner.sources.get(on).map(Arc::as_ref);
-                let mut current: HashMap<Option<u32>, Option<String>> = HashMap::new();
+                let mut is_stale = staleness(inner.sources.get(on).map(Arc::as_ref));
                 list.iter().map(move |annotation| AnnotationView {
                     source: on.clone(),
                     annotation: annotation.clone(),
-                    stale: current
-                        .entry(annotation.paragraph)
-                        .or_insert_with(|| annotated_text_sha256(record, annotation.paragraph))
-                        .as_deref()
-                        != Some(annotation.text_sha256.as_str()),
+                    stale: is_stale(annotation),
                 })
             })
             .collect()
@@ -1020,6 +1026,30 @@ impl PassageStore {
             .get(source)
             .cloned()
             .unwrap_or_default()
+    }
+
+    pub(crate) fn annotations_on(
+        &self,
+        source: &str,
+        paragraph: Option<u32>,
+        record: &PassageRecord,
+    ) -> Vec<AnnotationView> {
+        let inner = self.inner.read();
+        let Some(list) = inner.annotations.get(source) else {
+            return Vec::new();
+        };
+        let mut is_stale = staleness(Some(record));
+        list.iter()
+            .rev()
+            .filter(|annotation| {
+                paragraph.is_none() || annotation.paragraph.is_none_or(|on| Some(on) == paragraph)
+            })
+            .map(|annotation| AnnotationView {
+                source: source.to_string(),
+                annotation: annotation.clone(),
+                stale: is_stale(annotation),
+            })
+            .collect()
     }
 
     /// The backstop ceiling on the pending log (see `max_log_bytes`):
