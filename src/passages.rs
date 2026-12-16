@@ -737,9 +737,8 @@ impl PassageStore {
                 tracing::error!("passage log at {} unreadable: {error}", log_path.display());
                 io::Error::new(
                     error.kind(),
-                    error
-                        .to_string()
-                        .replace(&log_path.display().to_string(), "the passage log"),
+                    "the passage log is unreadable — the server log names the record; restore \
+                     the context from backup",
                 )
             })?;
             (ops, top, None, 0)
@@ -3725,10 +3724,10 @@ mod tests {
     }
 
     #[test]
-    fn a_corrupt_log_is_reported_without_its_path() {
+    fn a_corrupt_log_is_reported_without_its_path_or_contents() {
         let dir = scratch_dir("passages-wal-path");
         let log_path = dir.join("t.passages.wal.jsonl");
-        fs::write(&log_path, "not a record\n").unwrap();
+        fs::write(&log_path, "{\"seq\":\"leaked-value\"}\n").unwrap();
         wal::append_batch(
             &log_path,
             1,
@@ -3749,8 +3748,11 @@ mod tests {
             panic!("a record that does not parse refuses the load");
         };
         let message = error.to_string();
-        assert!(!message.contains(&dir.display().to_string()), "{message}");
-        assert!(message.contains("the passage log"), "{message}");
+        assert_eq!(
+            message,
+            "the passage log is unreadable — the server log names the record; restore the \
+             context from backup"
+        );
     }
 
     #[test]

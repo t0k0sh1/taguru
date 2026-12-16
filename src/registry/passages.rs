@@ -375,21 +375,17 @@ impl AppState {
 
     /// Copies `source`'s annotations from one `context` into another,
     /// verbatim and idempotently — promotion's way of moving a source
-    /// whole (#1208).
-    pub fn carry_annotations(
-        &self,
-        from: &str,
-        into: &str,
-        source: &str,
-    ) -> Result<(), PassagesWriteError> {
+    /// whole (#1208). Not quota-gated: the copy is part of a batch the
+    /// destination's gates already admitted, and a refusal here would
+    /// leave that batch half-applied.
+    pub fn carry_annotations(&self, from: &str, into: &str, source: &str) -> io::Result<()> {
         let annotations = match self.lookup_id(from) {
             None => return Ok(()),
             Some(entry) => {
                 let Some(_fence) = entry.read_unless_deleted() else {
                     return Ok(());
                 };
-                self.entry_passages(&entry, &entry.id)
-                    .map_err(PassagesWriteError::Io)?
+                self.entry_passages(&entry, &entry.id)?
                     .annotations_to_copy(source)
             }
         };
@@ -399,19 +395,11 @@ impl AppState {
         let Some(entry) = self.lookup_id(into) else {
             return Ok(());
         };
-        let Some(fence) = entry.read_unless_deleted() else {
+        let Some(_fence) = entry.read_unless_deleted() else {
             return Ok(());
         };
-        let _admission = entry.passages_admission.lock();
-        if let Some((used, ceiling)) = self.storage_quota_excess(&fence, &entry) {
-            self.0.metrics.record_storage_quota_refusal();
-            return Err(PassagesWriteError::QuotaExceeded(
-                super::storage_quota_message(&fence.name, &entry.id, used, ceiling),
-            ));
-        }
         self.entry_passages(&entry, &entry.id)
             .and_then(|store| store.put_annotations(source, annotations))
-            .map_err(PassagesWriteError::Io)
     }
 
     /// Deletes one annotation by id; `Ok(None)` when the `context` has

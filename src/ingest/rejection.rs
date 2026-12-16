@@ -790,14 +790,11 @@ pub(crate) fn apply_batch(
     {
         state
             .carry_annotations(from, &context_id, &batch.source)
-            .map_err(|error| match error {
-                crate::registry::PassagesWriteError::QuotaExceeded(message) => {
-                    ApplyRefusal::Access(AccessError::QuotaExceeded(message))
-                }
-                crate::registry::PassagesWriteError::Io(error) => ApplyRefusal::Io(format!(
+            .map_err(|error| {
+                ApplyRefusal::Io(format!(
                     "the passage and associations are applied, but the annotations were not \
                      carried: {error} — re-run promote, which carries them again exactly"
-                )),
+                ))
             })?;
     }
 

@@ -51,9 +51,11 @@ text.**
    keeping id, hash, time, and author, into the destination after the
    source's passage and associations apply and before the batch's
    import marker clears, so a copy that fails leaves the marker open
-   like any other partly applied batch. The copy passes the
-   destination's storage-quota gate, and writes nothing when the
-   destination source has no passage. A copy with an existing id
+   like any other partly applied batch. The copy does not pass the
+   destination's storage-quota gate: the batch it belongs to was
+   already admitted, and a refusal after its passage landed would leave
+   that batch half-applied. It writes nothing when the destination
+   source has no passage. A copy with an existing id
    replaces it, so a re-promotion is idempotent.
 4. **Operations.** Add, list (one source at a time), and delete by id.
    There is no edit: a correction is a delete and a new annotation.
@@ -69,8 +71,9 @@ text.**
    (absent means false, which is what every pre-annotation log meant).
    A snapshot that holds annotations is written as `TAGURUS7`:
    `TAGURUS6` plus a trailing annotation table. A snapshot with none is
-   still written as `TAGURUS6`. Annotations count toward the resident footprint and
-   pass the same storage-quota gate and log backstop as passage writes.
+   still written as `TAGURUS6`. Annotations count toward the resident
+   footprint, and a new one passes the same storage-quota gate and log
+   backstop as passage writes.
    Because they live in the passage store's own files, replication,
    shipping, hydration and context deletion cover them with no new file
    kind.
