@@ -425,7 +425,12 @@ mod tests {
         // Retract "第1章" from the STORE only (bypassing refresh_bm25
         // entirely, so the resident BM25 index still thinks it's
         // live) — the setup for the next call to find a real change.
-        assert!(store.retract("第1章").unwrap());
+        assert!(
+            store
+                .retract("第1章", crate::passages::AnnotationsOnRetract::Drop)
+                .unwrap()
+                .passage
+        );
         state.refresh_bm25(&entry, &store, &["第1章".to_string()]);
         assert!(
             entry.bm25_dirty.load(Ordering::Relaxed),

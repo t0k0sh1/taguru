@@ -3,6 +3,7 @@ use std::io;
 use std::sync::atomic::Ordering;
 
 use super::{AppState, CitationLookup, Markers};
+use crate::passages::{AnnotateError, Annotation, AnnotationView};
 
 // Test-only fault injection for `store_passages`'s quota-check-to-write
 // window — the same shape as `storage::fail_persistence_ops_after`
@@ -326,6 +327,128 @@ impl AppState {
                 .map(|store| store.source_entries()),
         )
     }
+
+    /// Writes a reader's annotation on `source` (or one of its
+    /// paragraphs) — a growth write, so it passes the same admission
+    /// lock and storage-quota gate as [`Self::store_passages`]. Bumps
+    /// the passage revision, so no cached read keeps serving the
+    /// annotation-less answer.
+    pub fn annotate(
+        &self,
+        id: &str,
+        source: &str,
+        paragraph: Option<u32>,
+        body: String,
+        author: Option<String>,
+    ) -> Option<Result<Annotation, AnnotationWriteError>> {
+        let entry = self.lookup_id(id)?;
+        let fence = entry.read_unless_deleted()?;
+        let admission = entry.passages_admission.lock();
+        if let Some((used, ceiling)) = self.storage_quota_excess(&fence, &entry) {
+            self.0.metrics.record_storage_quota_refusal();
+            return Some(Err(AnnotationWriteError::QuotaExceeded(
+                super::storage_quota_message(&fence.name, &entry.id, used, ceiling),
+            )));
+        }
+        let outcome = match self.entry_passages(&entry, &entry.id) {
+            Ok(store) => {
+                let written = store
+                    .annotate(source, paragraph, body, author, mint_annotation_id())
+                    .map_err(AnnotationWriteError::Annotate);
+                drop(admission);
+                if written.is_ok() {
+                    entry
+                        .passage_revision
+                        .fetch_max(store.watermark(), Ordering::Relaxed);
+                }
+                written
+            }
+            Err(error) => Err(AnnotationWriteError::Annotate(AnnotateError::Io(error))),
+        };
+        drop(fence);
+        self.enforce_budget(&entry.id);
+        Some(outcome)
+    }
+
+    /// `source`'s annotations, in write order.
+    pub fn annotations(&self, id: &str, source: &str) -> Option<io::Result<Vec<AnnotationView>>> {
+        let entry = self.lookup_id(id)?;
+        let _fence = entry.read_unless_deleted()?;
+        Some(
+            self.entry_passages(&entry, &entry.id)
+                .map(|store| store.annotations(Some(source))),
+        )
+    }
+
+    /// Copies `source`'s annotations from one `context` into another,
+    /// verbatim and idempotently — promotion's way of moving a source
+    /// whole (#1208).
+    pub fn carry_annotations(&self, from: &str, into: &str, source: &str) -> io::Result<()> {
+        let annotations: Vec<Annotation> = match self.annotations(from, source) {
+            None => return Ok(()),
+            Some(views) => views?.into_iter().map(|view| view.annotation).collect(),
+        };
+        if annotations.is_empty() {
+            return Ok(());
+        }
+        let Some(entry) = self.lookup_id(into) else {
+            return Ok(());
+        };
+        let Some(_fence) = entry.read_unless_deleted() else {
+            return Ok(());
+        };
+        let store = self.entry_passages(&entry, &entry.id)?;
+        store.put_annotations(source, annotations)?;
+        entry
+            .passage_revision
+            .fetch_max(store.watermark(), Ordering::Relaxed);
+        Ok(())
+    }
+
+    /// Deletes one annotation by id; `Ok(None)` when the `context` has
+    /// no annotation with that id.
+    pub fn delete_annotation(
+        &self,
+        id: &str,
+        annotation_id: &str,
+    ) -> Option<io::Result<Option<String>>> {
+        let entry = self.lookup_id(id)?;
+        let _fence = entry.read_unless_deleted()?;
+        let store = match self.entry_passages(&entry, &entry.id) {
+            Ok(store) => store,
+            Err(error) => return Some(Err(error)),
+        };
+        let deleted = store.unannotate(annotation_id);
+        if matches!(deleted, Ok(Some(_))) {
+            entry
+                .passage_revision
+                .fetch_max(store.watermark(), Ordering::Relaxed);
+        }
+        Some(deleted)
+    }
+}
+
+/// Why an annotation write was refused: the store's own refusal, or
+/// the `context`'s storage quota — kept apart for the same 507-versus-
+/// 4xx/500 split as [`PassagesWriteError`].
+#[derive(Debug)]
+pub enum AnnotationWriteError {
+    Annotate(AnnotateError),
+    QuotaExceeded(String),
+}
+
+/// Mints an annotation id: a UUID v4, with the same
+/// `TAGURU_TEST_DETERMINISTIC_IDS` hook as `mint_context_id` on a
+/// counter of its own (variant nibble `a`), so minting annotations
+/// never shifts the context ids committed wire fixtures carry.
+fn mint_annotation_id() -> String {
+    if std::env::var_os("TAGURU_TEST_DETERMINISTIC_IDS").is_some() {
+        use std::sync::atomic::AtomicU64;
+        static NEXT: AtomicU64 = AtomicU64::new(1);
+        let n = NEXT.fetch_add(1, Ordering::Relaxed);
+        return format!("00000000-0000-4000-a000-{n:012x}");
+    }
+    uuid::Uuid::new_v4().to_string()
 }
 
 #[cfg(test)]

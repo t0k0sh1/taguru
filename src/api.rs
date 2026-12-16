@@ -23,6 +23,8 @@ use crate::registry::{
 
 #[path = "api/aliases.rs"]
 mod aliases;
+#[path = "api/annotations.rs"]
+mod annotations;
 #[path = "api/associations.rs"]
 mod associations;
 #[path = "api/changes.rs"]
@@ -73,6 +75,7 @@ pub(crate) mod sources;
 mod vocabulary;
 
 pub use aliases::{add_aliases, list_aliases, remove_aliases};
+pub use annotations::{annotate, delete_annotation, list_annotations};
 pub use associations::{add_associations, retract_association};
 pub use changes::changes;
 pub use communities::{analyze_communities, search_communities};
@@ -1631,6 +1634,10 @@ pub(crate) const MAX_QUESTIONS_PER_PARAGRAPH: usize = 8;
 /// paragraph index. Unlike questions, sections are never embedded, so
 /// there is no per-paragraph cap to match `MAX_QUESTIONS_PER_PARAGRAPH`.
 pub(crate) const MAX_SECTION_BYTES: usize = 512;
+
+/// Byte cap on one annotation's body (#1208): a reader's note on a
+/// paragraph, never a second copy of the document.
+pub(crate) const MAX_ANNOTATION_BYTES: usize = 4096;
 
 /// Byte cap on a locator's `kind` (ADR 0007 §7.1) — an open but short
 /// tag like `"page"`/`"slide"`/`"sheet"`, never a document.

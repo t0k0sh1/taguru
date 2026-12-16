@@ -422,7 +422,138 @@ pub(crate) enum PassageOp {
     },
     Retract {
         source: String,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        keep_annotations: bool,
     },
+    Annotate {
+        source: String,
+        annotation: Annotation,
+    },
+    Unannotate {
+        source: String,
+        id: String,
+    },
+}
+
+/// A reader's comment on one source, or on one of its paragraphs
+/// (#1208, ADR 0067). Lives beside the passage record, never inside it,
+/// so re-storing the source leaves it in place; `text_sha256` is the
+/// annotated text's hash at writing time, which is how a read tells a
+/// still-current annotation from a stale one.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct Annotation {
+    pub(crate) id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) paragraph: Option<u32>,
+    pub(crate) body: String,
+    pub(crate) text_sha256: String,
+    pub(crate) created_at: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) author: Option<String>,
+}
+
+impl Annotation {
+    pub(crate) fn is_stale(&self, record: Option<&PassageRecord>) -> bool {
+        annotated_text_sha256(record, self.paragraph).as_deref() != Some(&self.text_sha256)
+    }
+}
+
+fn annotated_text_sha256(record: Option<&PassageRecord>, paragraph: Option<u32>) -> Option<String> {
+    let record = record?;
+    let text = match paragraph {
+        None => &*record.text,
+        Some(index) => record.paragraph(index as usize)?.1,
+    };
+    Some(crate::sha256::sha256_hex(text.as_bytes()))
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum AnnotationsOnRetract {
+    Keep,
+    Drop,
+}
+
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Retracted {
+    pub(crate) passage: bool,
+    pub(crate) annotations: usize,
+}
+
+#[derive(Debug)]
+pub(crate) enum AnnotateError {
+    UnknownSource,
+    ParagraphOutOfRange { paragraphs: usize },
+    Io(io::Error),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct AnnotationView {
+    pub(crate) source: String,
+    pub(crate) annotation: Annotation,
+    pub(crate) stale: bool,
+}
+
+fn annotation_bytes(source: &str, annotation: &Annotation) -> usize {
+    source.len()
+        + annotation.id.len()
+        + annotation.body.len()
+        + annotation.text_sha256.len()
+        + annotation.author.as_ref().map_or(0, String::len)
+        + SOURCE_OVERHEAD
+}
+
+fn apply_to_annotations(
+    annotations: &mut BTreeMap<String, Vec<Annotation>>,
+    op: &PassageOp,
+) -> (usize, usize) {
+    match op {
+        PassageOp::Store { .. }
+        | PassageOp::Retract {
+            keep_annotations: true,
+            ..
+        } => (0, 0),
+        PassageOp::Retract { source, .. } => {
+            let removed = annotations.remove(source).unwrap_or_default();
+            (
+                0,
+                removed
+                    .iter()
+                    .map(|annotation| annotation_bytes(source, annotation))
+                    .sum(),
+            )
+        }
+        PassageOp::Annotate { source, annotation } => {
+            let list = annotations.entry(source.clone()).or_default();
+            let added = annotation_bytes(source, annotation);
+            match list
+                .iter_mut()
+                .find(|existing| existing.id == annotation.id)
+            {
+                Some(existing) => {
+                    let removed = annotation_bytes(source, existing);
+                    *existing = annotation.clone();
+                    (added, removed)
+                }
+                None => {
+                    list.push(annotation.clone());
+                    (added, 0)
+                }
+            }
+        }
+        PassageOp::Unannotate { source, id } => {
+            let Some(list) = annotations.get_mut(source) else {
+                return (0, 0);
+            };
+            let Some(position) = list.iter().position(|existing| &existing.id == id) else {
+                return (0, 0);
+            };
+            let removed = list.remove(position);
+            if list.is_empty() {
+                annotations.remove(source);
+            }
+            (0, annotation_bytes(source, &removed))
+        }
+    }
 }
 
 /// The wall clock as epoch seconds — the one place the passage store
@@ -447,7 +578,8 @@ const COMPACT_FLOOR_BYTES: u64 = 4 * 1024 * 1024;
 /// (see the module doc for why a ratio, never a fixed threshold).
 const COMPACT_RATIO: u64 = 1;
 
-const SNAPSHOT_MAGIC: &[u8; 8] = b"TAGURUS6";
+const SNAPSHOT_MAGIC: &[u8; 8] = b"TAGURUS7";
+const S6_SNAPSHOT_MAGIC: &[u8; 8] = b"TAGURUS6";
 /// The pre-locator snapshot format: S6's layout minus the per-source
 /// locator block (ADR 0007 §7). Read forever, written never again.
 const S5_SNAPSHOT_MAGIC: &[u8; 8] = b"TAGURUS5";
@@ -472,6 +604,7 @@ struct PassageStoreInner {
     /// spans). `Arc` so a bulk reader clones handles, not text, and
     /// walks them without holding this lock.
     sources: BTreeMap<String, Arc<PassageRecord>>,
+    annotations: BTreeMap<String, Vec<Annotation>>,
     /// The next log sequence this store hands out. Lives INSIDE this
     /// lock, beside the map it numbers: compaction must read "the map
     /// and how far the log got" as one consistent snapshot, or it could
@@ -559,24 +692,25 @@ impl PassageStore {
         max_log_bytes: usize,
         heal: bool,
     ) -> io::Result<(Self, Option<wal::TornTail>, usize)> {
-        let (sources, watermark, snapshot_bytes) = match fs::read(&snapshot_path) {
+        let (sources, mut annotations, watermark, snapshot_bytes) = match fs::read(&snapshot_path) {
             Ok(bytes) => {
                 let size = bytes.len() as u64;
-                let (sources, watermark) = snapshot_from_bytes(&bytes).ok_or_else(|| {
-                    // The path goes to the log, not into the error: this
-                    // one travels all the way out to a client as the body
-                    // of `passages_unreadable`'s 500, and the server's
-                    // filesystem layout is not the caller's business. The
-                    // operator reading the log gets the whole story; the
-                    // caller gets what it can act on.
-                    tracing::error!("corrupt passage snapshot at {}", snapshot_path.display());
-                    io::Error::new(
-                        io::ErrorKind::InvalidData,
-                        "corrupt passage snapshot — it holds acknowledged passages, restore \
+                let (sources, annotations, watermark) =
+                    snapshot_from_bytes(&bytes).ok_or_else(|| {
+                        // The path goes to the log, not into the error: this
+                        // one travels all the way out to a client as the body
+                        // of `passages_unreadable`'s 500, and the server's
+                        // filesystem layout is not the caller's business. The
+                        // operator reading the log gets the whole story; the
+                        // caller gets what it can act on.
+                        tracing::error!("corrupt passage snapshot at {}", snapshot_path.display());
+                        io::Error::new(
+                            io::ErrorKind::InvalidData,
+                            "corrupt passage snapshot — it holds acknowledged passages, restore \
                          it from backup",
-                    )
-                })?;
-                (sources, watermark, size)
+                        )
+                    })?;
+                (sources, annotations, watermark, size)
             }
             Err(error) if error.kind() == io::ErrorKind::NotFound => {
                 let mut sources = BTreeMap::new();
@@ -594,7 +728,7 @@ impl PassageStore {
                         .0,
                     );
                 }
-                (sources, 0, 0)
+                (sources, BTreeMap::new(), 0, 0)
             }
             Err(error) => return Err(error),
         };
@@ -611,6 +745,7 @@ impl PassageStore {
             wal::replay_readonly::<PassageOp>(&log_path, watermark)?
         };
         for op in ops {
+            apply_to_annotations(&mut annotations, &op);
             match op {
                 PassageOp::Store {
                     source,
@@ -639,9 +774,10 @@ impl PassageStore {
                         .0,
                     );
                 }
-                PassageOp::Retract { source } => {
+                PassageOp::Retract { source, .. } => {
                     sources.remove(&source);
                 }
+                PassageOp::Annotate { .. } | PassageOp::Unannotate { .. } => {}
             }
         }
         let log_bytes = match fs::metadata(&log_path) {
@@ -651,13 +787,19 @@ impl PassageStore {
         let resident_bytes = sources
             .iter()
             .map(|(source, record)| record_bytes(source, record))
-            .sum();
+            .sum::<usize>()
+            + annotations
+                .iter()
+                .flat_map(|(source, list)| list.iter().map(move |annotation| (source, annotation)))
+                .map(|(source, annotation)| annotation_bytes(source, annotation))
+                .sum::<usize>();
 
         Ok((
             Self {
                 writer: Mutex::new(()),
                 inner: RwLock::new(PassageStoreInner {
                     sources,
+                    annotations,
                     next_seq: top + 1,
                     log_bytes,
                     snapshot_bytes,
@@ -724,26 +866,7 @@ impl PassageStore {
             return Ok(StoreOutcome::default());
         }
         let writer = self.writer.lock();
-        // The backstop, checked under `writer` so it is exact: refuse
-        // growth only when the log is past the operator ceiling AND
-        // past 2× the last snapshot — the second condition keeps a big
-        // context approaching its NATURAL ratio trigger from being
-        // refused; both together mean compaction has demonstrably been
-        // failing (each failure already warned). Retractions stay
-        // allowed: they are how an operator shrinks the store.
-        {
-            let inner = self.inner.read();
-            if self.max_log_bytes > 0
-                && inner.log_bytes >= self.max_log_bytes
-                && inner.log_bytes >= 2 * inner.snapshot_bytes
-            {
-                return Err(io::Error::other(format!(
-                    "the passage log is at {} bytes (cap {}) with compaction failing — \
-                     check disk space and the server log",
-                    inner.log_bytes, self.max_log_bytes
-                )));
-            }
-        }
+        self.refuse_growth_past_backstop()?;
         let counts = self.append_and_apply_locked(&writer, &ops)?;
         Ok(StoreOutcome {
             stored: count,
@@ -756,19 +879,152 @@ impl PassageStore {
         })
     }
 
-    /// Withdraws one source's passage. Returns whether one existed —
-    /// an absent source appends nothing (the check is stable: `writer`
-    /// is held across check and append).
-    pub(crate) fn retract(&self, source: &str) -> io::Result<bool> {
+    pub(crate) fn retract(
+        &self,
+        source: &str,
+        annotations: AnnotationsOnRetract,
+    ) -> io::Result<Retracted> {
         let writer = self.writer.lock();
-        if !self.inner.read().sources.contains_key(source) {
-            return Ok(false);
+        let retracted = {
+            let inner = self.inner.read();
+            Retracted {
+                passage: inner.sources.contains_key(source),
+                annotations: match annotations {
+                    AnnotationsOnRetract::Keep => 0,
+                    AnnotationsOnRetract::Drop => inner.annotations.get(source).map_or(0, Vec::len),
+                },
+            }
+        };
+        if retracted == Retracted::default() {
+            return Ok(retracted);
         }
         let ops = [PassageOp::Retract {
             source: source.to_string(),
+            keep_annotations: annotations == AnnotationsOnRetract::Keep,
         }];
         self.append_and_apply_locked(&writer, &ops)?;
-        Ok(true)
+        Ok(retracted)
+    }
+
+    pub(crate) fn annotate(
+        &self,
+        source: &str,
+        paragraph: Option<u32>,
+        body: String,
+        author: Option<String>,
+        id: String,
+    ) -> Result<Annotation, AnnotateError> {
+        let writer = self.writer.lock();
+        let text_sha256 = {
+            let inner = self.inner.read();
+            let record = inner
+                .sources
+                .get(source)
+                .ok_or(AnnotateError::UnknownSource)?;
+            annotated_text_sha256(Some(record), paragraph).ok_or(
+                AnnotateError::ParagraphOutOfRange {
+                    paragraphs: record.paragraphs.len(),
+                },
+            )?
+        };
+        self.refuse_growth_past_backstop()
+            .map_err(AnnotateError::Io)?;
+        let annotation = Annotation {
+            id,
+            paragraph,
+            body,
+            text_sha256,
+            created_at: now_epoch_secs(),
+            author,
+        };
+        let ops = [PassageOp::Annotate {
+            source: source.to_string(),
+            annotation: annotation.clone(),
+        }];
+        self.append_and_apply_locked(&writer, &ops)
+            .map_err(AnnotateError::Io)?;
+        Ok(annotation)
+    }
+
+    pub(crate) fn put_annotations(
+        &self,
+        source: &str,
+        annotations: Vec<Annotation>,
+    ) -> io::Result<()> {
+        if annotations.is_empty() {
+            return Ok(());
+        }
+        let writer = self.writer.lock();
+        self.refuse_growth_past_backstop()?;
+        let ops: Vec<PassageOp> = annotations
+            .into_iter()
+            .map(|annotation| PassageOp::Annotate {
+                source: source.to_string(),
+                annotation,
+            })
+            .collect();
+        self.append_and_apply_locked(&writer, &ops)?;
+        Ok(())
+    }
+
+    pub(crate) fn unannotate(&self, id: &str) -> io::Result<Option<String>> {
+        let writer = self.writer.lock();
+        let Some(source) = self
+            .inner
+            .read()
+            .annotations
+            .iter()
+            .find(|(_, list)| list.iter().any(|annotation| annotation.id == id))
+            .map(|(source, _)| source.clone())
+        else {
+            return Ok(None);
+        };
+        let ops = [PassageOp::Unannotate {
+            source: source.clone(),
+            id: id.to_string(),
+        }];
+        self.append_and_apply_locked(&writer, &ops)?;
+        Ok(Some(source))
+    }
+
+    pub(crate) fn annotations(&self, source: Option<&str>) -> Vec<AnnotationView> {
+        let inner = self.inner.read();
+        inner
+            .annotations
+            .iter()
+            .filter(|(on, _)| source.is_none_or(|wanted| wanted == on.as_str()))
+            .flat_map(|(on, list)| {
+                let record = inner.sources.get(on).map(Arc::as_ref);
+                list.iter().map(move |annotation| AnnotationView {
+                    source: on.clone(),
+                    annotation: annotation.clone(),
+                    stale: annotation.is_stale(record),
+                })
+            })
+            .collect()
+    }
+
+    /// The backstop ceiling on the pending log (see `max_log_bytes`):
+    /// refuse growth only when the log is past the operator ceiling AND
+    /// past 2× the last snapshot — the second condition keeps a big
+    /// context approaching its NATURAL ratio trigger from being
+    /// refused; both together mean compaction has demonstrably been
+    /// failing (each failure already warned). Retractions never call
+    /// this: they are how an operator shrinks the store. Callers hold
+    /// `writer`, so the check is exact.
+    fn refuse_growth_past_backstop(&self) -> io::Result<()> {
+        let inner = self.inner.read();
+        if self.max_log_bytes > 0
+            && inner.log_bytes >= self.max_log_bytes
+            && inner.log_bytes >= 2 * inner.snapshot_bytes
+        {
+            return Err(io::Error::other(format!(
+                "the passage log is at {} bytes (cap {}) with compaction failing — \
+                 check disk space and the server log",
+                inner.log_bytes, self.max_log_bytes
+            )));
+        }
+        Ok(())
     }
 
     fn append_and_apply_locked(
@@ -782,6 +1038,8 @@ impl PassageStore {
         let over_ratio = {
             let mut inner = self.inner.write();
             for op in ops {
+                let (added, removed) = apply_to_annotations(&mut inner.annotations, op);
+                inner.resident_bytes = inner.resident_bytes + added - removed;
                 match op {
                     PassageOp::Store {
                         source,
@@ -815,11 +1073,12 @@ impl PassageStore {
                             inner.resident_bytes -= record_bytes(source, &previous);
                         }
                     }
-                    PassageOp::Retract { source } => {
+                    PassageOp::Retract { source, .. } => {
                         if let Some(previous) = inner.sources.remove(source) {
                             inner.resident_bytes -= record_bytes(source, &previous);
                         }
                     }
+                    PassageOp::Annotate { .. } | PassageOp::Unannotate { .. } => {}
                 }
             }
             inner.next_seq = first_seq + ops.len() as u64;
@@ -902,9 +1161,13 @@ impl PassageStore {
     /// cheap clone, and megabytes of text land on disk while readers
     /// proceed (writers wait behind `writer`, same as any mutator).
     fn compact_locked(&self, _writer: &MutexGuard<'_, ()>) -> io::Result<()> {
-        let (sources, seen_seq) = {
+        let (sources, annotations, seen_seq) = {
             let inner = self.inner.read();
-            (inner.sources.clone(), inner.next_seq)
+            (
+                inner.sources.clone(),
+                inner.annotations.clone(),
+                inner.next_seq,
+            )
         };
         #[cfg(test)]
         COMPACT_PAUSE_AFTER_READ.with(|cell| {
@@ -912,7 +1175,7 @@ impl PassageStore {
                 hook();
             }
         });
-        let bytes = snapshot_to_bytes(&sources, seen_seq - 1);
+        let bytes = snapshot_to_bytes(&sources, &annotations, seen_seq - 1);
         crate::storage::write_atomic(&self.snapshot_path, &bytes)?;
 
         // The snapshot's rename is durable, so the legacy file's
@@ -1118,9 +1381,17 @@ pub(crate) fn record_bytes(source: &str, record: &PassageRecord) -> usize {
         + SOURCE_OVERHEAD
 }
 
-fn snapshot_to_bytes(sources: &BTreeMap<String, Arc<PassageRecord>>, watermark: u64) -> Vec<u8> {
+fn snapshot_to_bytes(
+    sources: &BTreeMap<String, Arc<PassageRecord>>,
+    annotations: &BTreeMap<String, Vec<Annotation>>,
+    watermark: u64,
+) -> Vec<u8> {
     let mut out = Vec::new();
-    out.extend_from_slice(SNAPSHOT_MAGIC);
+    out.extend_from_slice(if annotations.is_empty() {
+        S6_SNAPSHOT_MAGIC
+    } else {
+        SNAPSHOT_MAGIC
+    });
     out.extend_from_slice(&watermark.to_le_bytes());
     out.extend_from_slice(&(sources.len() as u32).to_le_bytes());
     // BTreeMap iterates sorted (and a record's questions/sections/
@@ -1156,6 +1427,27 @@ fn snapshot_to_bytes(sources: &BTreeMap<String, Arc<PassageRecord>>, watermark: 
             write_chunk(&mut out, locator.value.as_bytes());
         }
     }
+    if !annotations.is_empty() {
+        out.extend_from_slice(&(annotations.len() as u32).to_le_bytes());
+    }
+    for (source, list) in annotations {
+        write_chunk(&mut out, source.as_bytes());
+        out.extend_from_slice(&(list.len() as u32).to_le_bytes());
+        for annotation in list {
+            write_chunk(&mut out, annotation.id.as_bytes());
+            write_opt_u64(&mut out, annotation.paragraph.map(u64::from));
+            write_chunk(&mut out, annotation.body.as_bytes());
+            write_chunk(&mut out, annotation.text_sha256.as_bytes());
+            out.extend_from_slice(&annotation.created_at.to_le_bytes());
+            match &annotation.author {
+                Some(author) => {
+                    out.push(1);
+                    write_chunk(&mut out, author.as_bytes());
+                }
+                None => out.push(0),
+            }
+        }
+    }
     // The CRC-32C footer, same discipline as the context image: the
     // snapshot holds acknowledged passages with no other copy, and
     // structural parsing alone cannot tell bit-rot from truth.
@@ -1164,16 +1456,25 @@ fn snapshot_to_bytes(sources: &BTreeMap<String, Arc<PassageRecord>>, watermark: 
     out
 }
 
-fn snapshot_from_bytes(bytes: &[u8]) -> Option<(BTreeMap<String, Arc<PassageRecord>>, u64)> {
+#[allow(clippy::type_complexity)]
+fn snapshot_from_bytes(
+    bytes: &[u8],
+) -> Option<(
+    BTreeMap<String, Arc<PassageRecord>>,
+    BTreeMap<String, Vec<Annotation>>,
+    u64,
+)> {
     let mut pos = 0usize;
     let magic = bytes.get(..8)?;
     // TAGURUS1 predates questions and sections; TAGURUS2 predates only
     // sections; TAGURUS3 predates the checksum footer; TAGURUS4
     // predates the source metadata block; TAGURUS5 predates the
-    // locator block. Each older layout is the newest one minus its
-    // trailing pieces, so one parser reads all six.
+    // locator block; TAGURUS6 predates the annotation block. Each older
+    // layout is the newest one minus its trailing pieces, so one parser
+    // reads all seven.
+    let annotations_on_disk = magic == SNAPSHOT_MAGIC;
     let (questions_on_disk, sections_on_disk, meta_on_disk, locators_on_disk, checksummed) =
-        if magic == SNAPSHOT_MAGIC {
+        if magic == SNAPSHOT_MAGIC || magic == S6_SNAPSHOT_MAGIC {
             (true, true, true, true, true)
         } else if magic == S5_SNAPSHOT_MAGIC {
             (true, true, true, false, true)
@@ -1251,7 +1552,44 @@ fn snapshot_from_bytes(bytes: &[u8]) -> Option<(BTreeMap<String, Arc<PassageReco
             PassageRecord::new(Arc::from(text), questions, sections, locators, meta).0,
         );
     }
-    (pos == bytes.len()).then_some((sources, watermark))
+    let mut annotations = BTreeMap::new();
+    if annotations_on_disk {
+        let source_count = read_u32(bytes, &mut pos)? as usize;
+        for _ in 0..source_count {
+            let source = read_string(bytes, &mut pos)?;
+            let annotation_count = read_u32(bytes, &mut pos)? as usize;
+            let mut list = Vec::new();
+            for _ in 0..annotation_count {
+                let id = read_string(bytes, &mut pos)?;
+                let paragraph = match read_opt_u64(bytes, &mut pos)? {
+                    Some(paragraph) => Some(u32::try_from(paragraph).ok()?),
+                    None => None,
+                };
+                let body = read_string(bytes, &mut pos)?;
+                let text_sha256 = read_string(bytes, &mut pos)?;
+                let created_at = read_u64(bytes, &mut pos)?;
+                let author = match take(bytes, &mut pos, 1)?[0] {
+                    0 => None,
+                    1 => Some(read_string(bytes, &mut pos)?),
+                    _ => return None,
+                };
+                list.push(Annotation {
+                    id,
+                    paragraph,
+                    body,
+                    text_sha256,
+                    created_at,
+                    author,
+                });
+            }
+            annotations.insert(source, list);
+        }
+    }
+    (pos == bytes.len()).then_some((sources, annotations, watermark))
+}
+
+fn read_string(bytes: &[u8], pos: &mut usize) -> Option<String> {
+    String::from_utf8(read_chunk(bytes, pos)?.to_vec()).ok()
 }
 
 fn write_chunk(out: &mut Vec<u8>, bytes: &[u8]) {
@@ -1410,10 +1748,10 @@ mod tests {
         let s2 = record_bytes("s2", &store.get("s2").unwrap());
         assert_eq!(store.footprint(), s1_long + s2);
 
-        store.retract("s1").unwrap();
+        store.retract("s1", AnnotationsOnRetract::Drop).unwrap();
         assert_eq!(store.footprint(), s2);
 
-        store.retract("s2").unwrap();
+        store.retract("s2", AnnotationsOnRetract::Drop).unwrap();
         assert_eq!(store.footprint(), 0);
     }
 
@@ -1422,13 +1760,26 @@ mod tests {
         let dir = scratch_dir("retract");
         let store = open(&dir);
         store.store(batch(&[("a", "text")])).unwrap();
-        assert!(store.retract("a").unwrap());
+        assert!(
+            store
+                .retract("a", AnnotationsOnRetract::Drop)
+                .unwrap()
+                .passage
+        );
         assert!(store.get("a").is_none());
         assert!(
-            !store.retract("a").unwrap(),
+            !store
+                .retract("a", AnnotationsOnRetract::Drop)
+                .unwrap()
+                .passage,
             "absent means false, not an error"
         );
-        assert!(!store.retract("never-stored").unwrap());
+        assert!(
+            !store
+                .retract("never-stored", AnnotationsOnRetract::Drop)
+                .unwrap()
+                .passage
+        );
     }
 
     #[test]
@@ -1439,7 +1790,7 @@ mod tests {
             store
                 .store(batch(&[("a", "первый"), ("b", "第二")]))
                 .unwrap();
-            store.retract("a").unwrap();
+            store.retract("a", AnnotationsOnRetract::Drop).unwrap();
             // Dropped without any compaction — everything lives in the
             // log alone, exactly the state a crash leaves behind.
             assert!(!dir.join("t.passages.bin").exists());
@@ -2415,8 +2766,8 @@ mod tests {
         )]
         .into_iter()
         .collect();
-        let bytes = snapshot_to_bytes(&sources, 7);
-        let (parsed, watermark) = snapshot_from_bytes(&bytes).unwrap();
+        let bytes = snapshot_to_bytes(&sources, &BTreeMap::new(), 7);
+        let (parsed, _, watermark) = snapshot_from_bytes(&bytes).unwrap();
         assert_eq!(watermark, 7);
         assert_eq!(parsed["a"].text.as_ref(), "text");
         assert_eq!(parsed["a"].questions, vec![(0, "何のtext?".to_string())]);
@@ -2446,8 +2797,11 @@ mod tests {
         )]
         .into_iter()
         .collect();
-        let bytes = snapshot_to_bytes(&sources, 7);
-        assert!(bytes.starts_with(SNAPSHOT_MAGIC));
+        let bytes = snapshot_to_bytes(&sources, &BTreeMap::new(), 7);
+        assert!(
+            bytes.starts_with(S6_SNAPSHOT_MAGIC),
+            "no annotations, no new format"
+        );
         assert!(snapshot_from_bytes(&bytes).is_some());
 
         // Flip one watermark byte: structurally the snapshot still
@@ -2469,7 +2823,7 @@ mod tests {
         s5[..8].copy_from_slice(S5_SNAPSHOT_MAGIC);
         let crc = crate::crc32c::crc32c(&s5);
         s5.extend_from_slice(&crc.to_le_bytes());
-        let (parsed, watermark) = snapshot_from_bytes(&s5).expect("S5 must keep loading");
+        let (parsed, _, watermark) = snapshot_from_bytes(&s5).expect("S5 must keep loading");
         assert_eq!(watermark, 7);
         assert_eq!(parsed["doc"].text.as_ref(), "第1段落。");
         assert!(parsed["doc"].locators.is_empty());
@@ -2484,7 +2838,7 @@ mod tests {
         s4[..8].copy_from_slice(S4_SNAPSHOT_MAGIC);
         let crc = crate::crc32c::crc32c(&s4);
         s4.extend_from_slice(&crc.to_le_bytes());
-        let (parsed, watermark) = snapshot_from_bytes(&s4).expect("S4 must keep loading");
+        let (parsed, _, watermark) = snapshot_from_bytes(&s4).expect("S4 must keep loading");
         assert_eq!(watermark, 7);
         assert_eq!(parsed["doc"].text.as_ref(), "第1段落。");
         assert_eq!(parsed["doc"].meta, SourceMeta::default());
@@ -2494,7 +2848,7 @@ mod tests {
         // parsed, unverifiable.
         let mut s3 = bytes[..bytes.len() - 4 - 4 - 6].to_vec();
         s3[..8].copy_from_slice(S3_SNAPSHOT_MAGIC);
-        let (parsed, watermark) = snapshot_from_bytes(&s3).expect("S3 must keep loading");
+        let (parsed, _, watermark) = snapshot_from_bytes(&s3).expect("S3 must keep loading");
         assert_eq!(watermark, 7);
         assert_eq!(parsed["doc"].text.as_ref(), "第1段落。");
     }
@@ -2514,8 +2868,8 @@ mod tests {
         )]
         .into_iter()
         .collect();
-        let bytes = snapshot_to_bytes(&sources, 3);
-        let (parsed, watermark) = snapshot_from_bytes(&bytes).unwrap();
+        let bytes = snapshot_to_bytes(&sources, &BTreeMap::new(), 3);
+        let (parsed, _, watermark) = snapshot_from_bytes(&bytes).unwrap();
         assert_eq!(watermark, 3);
         assert_eq!(parsed["a"].sections, vec![(1, "本編".to_string())]);
     }
@@ -2541,8 +2895,8 @@ mod tests {
         )]
         .into_iter()
         .collect();
-        let bytes = snapshot_to_bytes(&sources, 3);
-        let (parsed, watermark) = snapshot_from_bytes(&bytes).unwrap();
+        let bytes = snapshot_to_bytes(&sources, &BTreeMap::new(), 3);
+        let (parsed, _, watermark) = snapshot_from_bytes(&bytes).unwrap();
         assert_eq!(watermark, 3);
         assert_eq!(
             parsed["a"].locators,
@@ -2575,8 +2929,8 @@ mod tests {
         )]
         .into_iter()
         .collect();
-        let bytes = snapshot_to_bytes(&sources, 5);
-        let (parsed, watermark) = snapshot_from_bytes(&bytes).unwrap();
+        let bytes = snapshot_to_bytes(&sources, &BTreeMap::new(), 5);
+        let (parsed, _, watermark) = snapshot_from_bytes(&bytes).unwrap();
         assert_eq!(watermark, 5);
         assert_eq!(
             parsed["a"].meta,
@@ -2686,7 +3040,13 @@ mod tests {
         // and reading are not.
         let error = store.store(batch(&[("c", "本文C")])).unwrap_err();
         assert!(error.to_string().contains("cap 1"), "{error}");
-        assert!(store.retract("b").unwrap(), "retracts must stay allowed");
+        assert!(
+            store
+                .retract("b", AnnotationsOnRetract::Drop)
+                .unwrap()
+                .passage,
+            "retracts must stay allowed"
+        );
         assert_eq!(text(&store, "a").as_deref(), Some("本文A"));
 
         // A compaction that finally lands truncates the log; stores flow
@@ -3076,8 +3436,8 @@ mod tests {
                 sources in corpus_strategy(),
                 watermark in any::<u64>(),
             ) {
-                let bytes = snapshot_to_bytes(&sources, watermark);
-                let (restored, restored_watermark) = snapshot_from_bytes(&bytes)
+                let bytes = snapshot_to_bytes(&sources, &BTreeMap::new(), watermark);
+                let (restored, _, restored_watermark) = snapshot_from_bytes(&bytes)
                     .expect("a freshly serialized snapshot must always decode");
                 prop_assert_eq!(restored_watermark, watermark);
                 prop_assert_eq!(restored.len(), sources.len());
@@ -3105,7 +3465,7 @@ mod tests {
                 watermark in any::<u64>(),
                 mutations in prop::collection::vec((any::<prop::sample::Index>(), any::<u8>()), 0..24),
             ) {
-                let mut bytes = snapshot_to_bytes(&sources, watermark);
+                let mut bytes = snapshot_to_bytes(&sources, &BTreeMap::new(), watermark);
                 for (pick, value) in mutations {
                     *pick.get_mut(&mut bytes) = value;
                 }
@@ -3119,7 +3479,7 @@ mod tests {
                 watermark in any::<u64>(),
                 mutations in prop::collection::vec((any::<prop::sample::Index>(), any::<u8>()), 0..24),
             ) {
-                let sealed = snapshot_to_bytes(&sources, watermark);
+                let sealed = snapshot_to_bytes(&sources, &BTreeMap::new(), watermark);
                 let mut bytes = sealed[..sealed.len() - 4].to_vec();
                 bytes[..8].copy_from_slice(S3_SNAPSHOT_MAGIC);
                 for (pick, value) in mutations {
@@ -3128,5 +3488,316 @@ mod tests {
                 let _ = snapshot_from_bytes(&bytes);
             }
         }
+    }
+
+    fn annotate(
+        store: &PassageStore,
+        source: &str,
+        paragraph: Option<u32>,
+        id: &str,
+    ) -> Annotation {
+        store
+            .annotate(
+                source,
+                paragraph,
+                format!("note {id}"),
+                Some("ci".into()),
+                id.into(),
+            )
+            .unwrap()
+    }
+
+    fn notes(store: &PassageStore, source: &str) -> Vec<(String, bool)> {
+        store
+            .annotations(Some(source))
+            .into_iter()
+            .map(|view| (view.annotation.id, view.stale))
+            .collect()
+    }
+
+    #[test]
+    fn annotations_survive_replay_and_compaction_byte_for_byte() {
+        let dir = scratch_dir("annotations-durable");
+        let store = open(&dir);
+        store
+            .store(batch(&[("doc", "第1段落。\n\n第2段落。")]))
+            .unwrap();
+        let on_paragraph = annotate(&store, "doc", Some(1), "a1");
+        let on_source = store
+            .annotate("doc", None, "whole".into(), None, "a2".into())
+            .unwrap();
+        assert_eq!(
+            on_paragraph.text_sha256,
+            crate::sha256::sha256_hex("第2段落。".as_bytes())
+        );
+        assert_eq!(
+            on_source.text_sha256,
+            crate::sha256::sha256_hex("第1段落。\n\n第2段落。".as_bytes())
+        );
+        let written = store.annotations(None);
+        drop(store);
+
+        let replayed = open(&dir);
+        assert_eq!(replayed.annotations(None), written);
+        replayed.compact().unwrap();
+        drop(replayed);
+
+        let from_snapshot = open(&dir);
+        assert_eq!(from_snapshot.annotations(None), written);
+        assert_eq!(
+            fs::metadata(dir.join("t.passages.wal.jsonl")).map_or(0, |meta| meta.len()),
+            0,
+            "the snapshot alone carries them"
+        );
+    }
+
+    #[test]
+    fn a_changed_text_reads_back_stale_and_an_unchanged_one_does_not() {
+        let dir = scratch_dir("annotations-stale");
+        let store = open(&dir);
+        store.store(batch(&[("doc", "一。\n\n二。")])).unwrap();
+        annotate(&store, "doc", Some(0), "p0");
+        annotate(&store, "doc", Some(1), "p1");
+        annotate(&store, "doc", None, "whole");
+
+        store.store(batch(&[("doc", "一。\n\n二。")])).unwrap();
+        assert_eq!(
+            notes(&store, "doc"),
+            [
+                ("p0".into(), false),
+                ("p1".into(), false),
+                ("whole".into(), false)
+            ]
+        );
+
+        store.store(batch(&[("doc", "一。\n\n弐。")])).unwrap();
+        assert_eq!(
+            notes(&store, "doc"),
+            [
+                ("p0".into(), false),
+                ("p1".into(), true),
+                ("whole".into(), true)
+            ]
+        );
+
+        store.store(batch(&[("doc", "一。")])).unwrap();
+        assert_eq!(
+            notes(&store, "doc")[1],
+            ("p1".into(), true),
+            "a paragraph that no longer exists is stale"
+        );
+    }
+
+    #[test]
+    fn retract_drops_or_keeps_annotations_as_told() {
+        let dir = scratch_dir("annotations-retract");
+        let store = open(&dir);
+        store
+            .store(batch(&[("kept", "本文。"), ("dropped", "本文。")]))
+            .unwrap();
+        annotate(&store, "kept", None, "k1");
+        annotate(&store, "kept", None, "k2");
+        annotate(&store, "dropped", None, "d1");
+
+        assert_eq!(
+            store.retract("kept", AnnotationsOnRetract::Keep).unwrap(),
+            Retracted {
+                passage: true,
+                annotations: 0
+            }
+        );
+        assert_eq!(
+            store
+                .retract("dropped", AnnotationsOnRetract::Drop)
+                .unwrap(),
+            Retracted {
+                passage: true,
+                annotations: 1
+            }
+        );
+        assert_eq!(
+            notes(&store, "kept"),
+            [("k1".into(), true), ("k2".into(), true)]
+        );
+        assert!(notes(&store, "dropped").is_empty());
+
+        assert_eq!(
+            store.retract("kept", AnnotationsOnRetract::Keep).unwrap(),
+            Retracted::default(),
+            "nothing left to remove appends nothing"
+        );
+        assert_eq!(
+            store.retract("kept", AnnotationsOnRetract::Drop).unwrap(),
+            Retracted {
+                passage: false,
+                annotations: 2
+            },
+            "annotations outliving their passage still come off"
+        );
+        drop(store);
+        assert!(open(&dir).annotations(None).is_empty());
+    }
+
+    #[test]
+    fn annotate_refuses_an_unknown_source_and_an_out_of_range_paragraph() {
+        let dir = scratch_dir("annotations-refuse");
+        let store = open(&dir);
+        store.store(batch(&[("doc", "一。\n\n二。")])).unwrap();
+        assert!(matches!(
+            store.annotate("missing", None, "x".into(), None, "a".into()),
+            Err(AnnotateError::UnknownSource)
+        ));
+        assert!(matches!(
+            store.annotate("doc", Some(2), "x".into(), None, "a".into()),
+            Err(AnnotateError::ParagraphOutOfRange { paragraphs: 2 })
+        ));
+        assert!(store.annotations(None).is_empty());
+        assert_eq!(store.watermark(), 1, "a refusal appends nothing");
+    }
+
+    #[test]
+    fn unannotate_removes_by_id_durably_and_reports_absence() {
+        let dir = scratch_dir("annotations-unannotate");
+        let store = open(&dir);
+        store.store(batch(&[("doc", "本文。")])).unwrap();
+        annotate(&store, "doc", None, "a1");
+        annotate(&store, "doc", None, "a2");
+        let watermark = store.watermark();
+
+        assert_eq!(store.unannotate("a1").unwrap().as_deref(), Some("doc"));
+        assert_eq!(store.unannotate("a1").unwrap(), None);
+        assert_eq!(store.watermark(), watermark + 1);
+        drop(store);
+        assert_eq!(notes(&open(&dir), "doc"), [("a2".into(), false)]);
+    }
+
+    #[test]
+    fn put_annotations_replaces_by_id_so_a_repeat_is_idempotent() {
+        let dir = scratch_dir("annotations-put");
+        let store = open(&dir);
+        store.store(batch(&[("doc", "本文。")])).unwrap();
+        let original = annotate(&store, "doc", None, "a1");
+        let mut edited = original.clone();
+        edited.body = "replaced".into();
+
+        store.put_annotations("doc", vec![edited.clone()]).unwrap();
+        store.put_annotations("doc", vec![edited.clone()]).unwrap();
+        let views = store.annotations(Some("doc"));
+        assert_eq!(views.len(), 1);
+        assert_eq!(views[0].annotation, edited);
+
+        let watermark = store.watermark();
+        store.put_annotations("doc", Vec::new()).unwrap();
+        assert_eq!(store.watermark(), watermark, "an empty put appends nothing");
+    }
+
+    #[test]
+    fn the_footprint_counts_annotations_and_releases_them() {
+        let dir = scratch_dir("annotations-footprint");
+        let store = open(&dir);
+        store.store(batch(&[("doc", "本文。")])).unwrap();
+        let baseline = store.footprint();
+
+        let annotation = annotate(&store, "doc", None, "a1");
+        let one = annotation_bytes("doc", &annotation);
+        assert_eq!(store.footprint(), baseline + one);
+
+        let mut longer = annotation.clone();
+        longer.body.push_str("ずっと長い本文");
+        store.put_annotations("doc", vec![longer.clone()]).unwrap();
+        assert_eq!(
+            store.footprint(),
+            baseline + annotation_bytes("doc", &longer),
+            "a replacement swaps its bytes, never adds them"
+        );
+        drop(store);
+        assert_eq!(
+            open(&dir).footprint(),
+            baseline + annotation_bytes("doc", &longer),
+            "the reload counts them the same way"
+        );
+
+        let store = open(&dir);
+        store.unannotate("a1").unwrap();
+        assert_eq!(store.footprint(), baseline);
+        annotate(&store, "doc", None, "a2");
+        store.retract("doc", AnnotationsOnRetract::Drop).unwrap();
+        assert_eq!(store.footprint(), 0);
+    }
+
+    #[test]
+    fn annotation_bytes_counts_every_field() {
+        let annotation = Annotation {
+            id: "id".into(),
+            paragraph: Some(3),
+            body: "body!".into(),
+            text_sha256: "hash".into(),
+            created_at: 1,
+            author: Some("key".into()),
+        };
+        assert_eq!(
+            annotation_bytes("src", &annotation),
+            3 + 2 + 5 + 4 + 3 + SOURCE_OVERHEAD
+        );
+    }
+
+    #[test]
+    fn annotation_snapshot_round_trips_every_field_and_rejects_a_bad_author_flag() {
+        let sources: BTreeMap<String, Arc<PassageRecord>> =
+            [("doc".to_string(), PassageRecord::for_tests("本文。"))]
+                .into_iter()
+                .collect();
+        let annotations: BTreeMap<String, Vec<Annotation>> = [(
+            "doc".to_string(),
+            vec![
+                Annotation {
+                    id: "a1".into(),
+                    paragraph: Some(0),
+                    body: "段落の注釈".into(),
+                    text_sha256: "h1".into(),
+                    created_at: 1_700_000_000,
+                    author: Some("ci".into()),
+                },
+                Annotation {
+                    id: "a2".into(),
+                    paragraph: None,
+                    body: "全体".into(),
+                    text_sha256: "h2".into(),
+                    created_at: 0,
+                    author: None,
+                },
+            ],
+        )]
+        .into_iter()
+        .collect();
+        let bytes = snapshot_to_bytes(&sources, &annotations, 9);
+        assert!(bytes.starts_with(SNAPSHOT_MAGIC));
+        let (_, parsed, watermark) = snapshot_from_bytes(&bytes).unwrap();
+        assert_eq!(watermark, 9);
+        assert_eq!(parsed, annotations);
+
+        let body = &bytes[..bytes.len() - 4];
+        let flag = body.len() - 1;
+        assert_eq!(body[flag], 0, "the last byte is a2's absent-author flag");
+        let mut bad = body.to_vec();
+        bad[flag] = 2;
+        let crc = crate::crc32c::crc32c(&bad);
+        bad.extend_from_slice(&crc.to_le_bytes());
+        assert!(snapshot_from_bytes(&bad).is_none());
+    }
+
+    #[test]
+    fn the_snapshot_is_s7_only_while_an_annotation_exists() {
+        let dir = scratch_dir("annotations-format");
+        let store = open(&dir);
+        store.store(batch(&[("doc", "本文。")])).unwrap();
+        let magic = |store: &PassageStore| {
+            store.compact().unwrap();
+            fs::read(dir.join("t.passages.bin")).unwrap()[..8].to_vec()
+        };
+        annotate(&store, "doc", None, "a1");
+        assert_eq!(magic(&store), b"TAGURUS7");
+        store.unannotate("a1").unwrap();
+        assert_eq!(magic(&store), b"TAGURUS6");
     }
 }

@@ -38,7 +38,7 @@ pub struct LookupPassagesRequest {
 /// `lookup_passages`, `citation`, `retract_source`, and
 /// `explain_search_passages`; `field` names the request field in the
 /// refusal.
-fn invalid_source(field: &str, source: &str, started_at: Instant) -> Option<Response> {
+pub(super) fn invalid_source(field: &str, source: &str, started_at: Instant) -> Option<Response> {
     if let Some(refusal) = empty(field, source, started_at) {
         return Some(refusal);
     }

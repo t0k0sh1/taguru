@@ -463,6 +463,33 @@ pub fn route_tool(
             need(arguments, "source_id")?;
             ("POST", path, Some(pick(arguments, &["source_id"])))
         }
+        "annotate_passage" => {
+            let path = format!("{}/annotations", context_path("context_id")?);
+            need(arguments, "source_id")?;
+            need(arguments, "body")?;
+            (
+                "POST",
+                path,
+                Some(pick(arguments, &["source_id", "paragraph", "body"])),
+            )
+        }
+        "list_annotations" => {
+            need(arguments, "source_id")?;
+            (
+                "GET",
+                format!(
+                    "{}/annotations{}",
+                    context_path("context_id")?,
+                    query_string(arguments, &["source_id"])?
+                ),
+                None,
+            )
+        }
+        "delete_annotation" => {
+            let path = format!("{}/annotations/delete", context_path("context_id")?);
+            need(arguments, "annotation_id")?;
+            ("POST", path, Some(pick(arguments, &["annotation_id"])))
+        }
         "retract_association" => {
             let path = format!("{}/associations/retract", context_path("context_id")?);
             need(arguments, "subject")?;

@@ -7,6 +7,27 @@ Entries that change an on-disk format or a response shape say so.
 
 ## [Unreleased]
 
+### Added
+
+- Reader annotations (#1208, ADR 0067): a note on a stored source, or on
+  one of its paragraphs, written without changing the passage.
+  `POST /contexts/{id}/annotations` (`{source_id, paragraph?, body}`,
+  write role) adds one, `GET /contexts/{id}/annotations?source_id=`
+  lists a source's notes, and `POST /contexts/{id}/annotations/delete`
+  (`{annotation_id}`, write role) deletes one; the MCP tools are
+  `annotate_passage`, `list_annotations` and `delete_annotation`. Each
+  note records the hash of the text it was written against and reads
+  back `stale: true` once that text changes. A re-import that brings a
+  replacement passage keeps the notes; `retract_source`, an import that
+  leaves no passage, and context deletion remove them; `promote` copies
+  them. Exports do not carry them, and the SDKs do not expose them yet.
+  **On-disk format**: the passage log gains `annotate`/`unannotate` ops,
+  and a passage snapshot that holds annotations is written as
+  `TAGURUS7`. **Downgrade hazard**: an older binary refuses, as
+  corruption, a passage store whose log still holds one of those ops or
+  whose snapshot holds annotations; a context that never had an
+  annotation is unaffected.
+
 ## [0.12.1] - 2026-12-12
 
 A patch release of dependency updates that the server binary runs with.

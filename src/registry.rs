@@ -113,7 +113,7 @@ pub(crate) mod test_support;
 mod wal_replay;
 
 pub use changes::{ChangeEvent, ChangeKind, ChangesOutcome};
-pub use passages::PassagesWriteError;
+pub use passages::{AnnotationWriteError, PassagesWriteError};
 
 pub(crate) use concurrency::{Semaphore, dispatch_chunks_concurrently, parallel_map};
 #[allow(unused_imports)] // consumed by the taguru-code binary only

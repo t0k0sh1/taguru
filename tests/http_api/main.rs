@@ -9,6 +9,7 @@
 
 mod support;
 
+mod annotations;
 mod associations;
 mod auth;
 mod benchmark;

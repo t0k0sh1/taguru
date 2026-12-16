@@ -943,6 +943,14 @@ fn routes(
         )
         .route("/contexts/{id}/evidence", post(api::assemble_evidence))
         .route("/contexts/{id}/sources/retract", post(api::retract_source))
+        .route(
+            "/contexts/{id}/annotations",
+            get(api::list_annotations).post(api::annotate),
+        )
+        .route(
+            "/contexts/{id}/annotations/delete",
+            post(api::delete_annotation),
+        )
         .route("/contexts/{id}/citations", post(api::citation))
         .route("/contexts/{id}/embeddings", get(api::embeddings_status))
         .route(
