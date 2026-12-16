@@ -188,7 +188,7 @@ impl AppState {
         &self,
         id: &str,
         sources: &[String],
-    ) -> Option<io::Result<(BTreeMap<String, String>, Vec<String>)>> {
+    ) -> Option<io::Result<FoundPassages>> {
         let entry = self.lookup_id(id)?;
         let _fence = entry.read_unless_deleted()?;
         let store = match self.entry_passages(&entry, &entry.id) {
@@ -197,15 +197,20 @@ impl AppState {
         };
         let mut passages = BTreeMap::new();
         let mut missing = Vec::new();
+        let mut annotations = BTreeMap::new();
         for source in sources {
             match store.get(source) {
                 Some(record) => {
                     passages.insert(source.clone(), record.text.to_string());
+                    let on_source = store.annotations_on(source, None, &record);
+                    if !on_source.is_empty() {
+                        annotations.insert(source.clone(), on_source);
+                    }
                 }
                 None => missing.push(source.clone()),
             }
         }
-        Some(Ok((passages, missing)))
+        Some(Ok((passages, missing, annotations)))
     }
 
     /// Resolves one `(source, paragraph index)` pair to its verbatim
@@ -236,10 +241,12 @@ impl AppState {
         };
         let section = record.section_for(index as usize).map(str::to_string);
         let locator = record.locator_for(index as usize).cloned();
+        let annotations = store.annotations_on(source, Some(index), &record);
         Some(Ok(CitationLookup::Found {
             text: text.to_string(),
             section,
             locator,
+            annotations,
         }))
     }
 
@@ -354,6 +361,9 @@ impl AppState {
                     .annotate(source, paragraph, body, author, mint_annotation_id())
                     .map_err(AnnotationWriteError::Annotate);
                 drop(admission);
+                if written.is_ok() {
+                    entry.annotation_revision.fetch_add(1, Ordering::Relaxed);
+                }
                 written
             }
             Err(error) => Err(AnnotationWriteError::Annotate(AnnotateError::Io(error))),
@@ -399,7 +409,9 @@ impl AppState {
             return Ok(());
         };
         self.entry_passages(&entry, &entry.id)
-            .and_then(|store| store.put_annotations(source, annotations))
+            .and_then(|store| store.put_annotations(source, annotations))?;
+        entry.annotation_revision.fetch_add(1, Ordering::Relaxed);
+        Ok(())
     }
 
     /// Deletes one annotation by id; `Ok(None)` when the `context` has
@@ -415,9 +427,19 @@ impl AppState {
             Ok(store) => store,
             Err(error) => return Some(Err(error)),
         };
-        Some(store.unannotate(annotation_id))
+        let deleted = store.unannotate(annotation_id);
+        if matches!(deleted, Ok(Some(_))) {
+            entry.annotation_revision.fetch_add(1, Ordering::Relaxed);
+        }
+        Some(deleted)
     }
 }
+
+pub type FoundPassages = (
+    BTreeMap<String, String>,
+    Vec<String>,
+    BTreeMap<String, Vec<AnnotationView>>,
+);
 
 /// Why an annotation write was refused: the store's own refusal, or
 /// the `context`'s storage quota — kept apart for the same 507-versus-
@@ -481,7 +503,7 @@ mod tests {
         // A fresh boot serves the registered passage; unknown sources
         // come back as missing rather than erroring.
         let state = AppState::boot(dir.clone(), usize::MAX, None).unwrap();
-        let (passages, missing) = state
+        let (passages, missing, _) = state
             .lookup_passages(
                 &state.id_of("sake"),
                 &["第1段落".to_string(), "第9段落".to_string()],
@@ -596,7 +618,7 @@ mod tests {
         assert!(second.to_string().contains("quarantined"), "{second}");
 
         state.age_load_failures("sake", LOAD_FAILURE_RETRY);
-        let (passages, missing) = state
+        let (passages, missing, _) = state
             .lookup_passages(&state.id_of("sake"), &sources)
             .expect("registered")
             .unwrap();
@@ -631,7 +653,7 @@ mod tests {
         );
         // Durability never depended on residency: the next access
         // reloads from the log (or the snapshot the eviction wrote).
-        let (found, missing) = state
+        let (found, missing, _) = state
             .lookup_passages(&state.id_of("sake"), &["第1段落".to_string()])
             .unwrap()
             .unwrap();
@@ -899,6 +921,7 @@ mod tests {
             text,
             section,
             locator,
+            ..
         })) = state.citation(&state.id_of("sake"), "doc", 0)
         else {
             panic!("index 0 must resolve");
@@ -917,6 +940,7 @@ mod tests {
             text,
             section,
             locator,
+            ..
         })) = state.citation(&state.id_of("sake"), "doc", 1)
         else {
             panic!("index 1 must resolve");

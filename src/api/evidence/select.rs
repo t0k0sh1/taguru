@@ -965,6 +965,8 @@ mod tests {
                 }),
                 vector: None,
             },
+            annotations: Vec::new(),
+            annotations_omitted: 0,
         }
     }
 
@@ -992,6 +994,8 @@ mod tests {
             source_id: source.to_string(),
             section: section.map(|s| s.to_string()),
             locator: None,
+            annotations: Vec::new(),
+            annotations_omitted: 0,
         }
     }
 
@@ -1169,6 +1173,8 @@ mod tests {
                 }),
                 vector: None,
             },
+            annotations: Vec::new(),
+            annotations_omitted: 0,
         };
         let candidate = EvidenceCandidate::from_passage("ctx", hit, 1);
         let result = select_all(vec![candidate], &empty_lookup());

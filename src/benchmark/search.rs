@@ -923,6 +923,8 @@ fn extract_hits(value: &Value) -> Result<(Vec<PassageHit>, Option<SearchContextP
                 bm25: None,
                 vector: None,
             },
+            annotations: Vec::new(),
+            annotations_omitted: 0,
         });
     }
     Ok((hits, None))

@@ -559,7 +559,7 @@ mod tests {
                 attributions_gone,
                 "retry at step {failure} did not retract the association"
             );
-            let (found, missing) = state
+            let (found, missing, _) = state
                 .lookup_passages(&state.id_of("sake"), &["doc".to_string()])
                 .unwrap()
                 .unwrap();

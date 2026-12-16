@@ -1112,7 +1112,7 @@ mod tests {
         // the write. Restart from disk and dereference it back.
         drop(state);
         let reopened = AppState::boot(dir.clone(), usize::MAX, None).unwrap();
-        let (passages, missing) = reopened
+        let (passages, missing, _) = reopened
             .lookup_passages(&reopened.id_of("sake"), &["a.md".to_string()])
             .unwrap()
             .unwrap();

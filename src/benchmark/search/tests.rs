@@ -18,6 +18,8 @@ fn hit(source: &str, paragraph: u32, text: &str) -> PassageHit {
             bm25: None,
             vector: None,
         },
+        annotations: Vec::new(),
+        annotations_omitted: 0,
     }
 }
 

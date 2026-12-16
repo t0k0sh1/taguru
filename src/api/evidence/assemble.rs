@@ -644,15 +644,11 @@ fn resolve_citations(
                 text,
                 section,
                 locator,
+                annotations,
             })) => {
                 citation_lookup.insert(
                     (source.clone(), paragraph),
-                    Citation {
-                        text,
-                        source_id: source,
-                        section,
-                        locator,
-                    },
+                    Citation::found(source, text, section, locator, annotations),
                 );
             }
         }

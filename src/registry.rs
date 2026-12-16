@@ -595,6 +595,11 @@ pub struct Entry {
     /// `fetch_max` — store batches finish out of order, and a stale
     /// watermark read must never overwrite a newer one.
     passage_revision: AtomicU64,
+    /// Advanced by every annotation write (#1208) and keyed into the
+    /// passage-search cache, apart from [`Self::passage_revision`]: the
+    /// log watermark would also publish a concurrent passage write whose
+    /// BM25 refresh has not landed. In memory only, like the cache.
+    annotation_revision: AtomicU64,
     /// Flush-time snapshot of this `context`'s non-WAL on-disk bytes —
     /// written by [`AppState::refresh_disk_usage`], read by
     /// `gauge_snapshot` (so a scrape never stats the data directory)
@@ -712,6 +717,7 @@ impl Entry {
             passages_load_failure: Mutex::new(None),
             passages_admission: Mutex::new(()),
             passage_revision: AtomicU64::new(revision.passages),
+            annotation_revision: AtomicU64::new(0),
             disk: Mutex::new(ContextDiskUsage::default()),
             schema_violations: AtomicU64::new(0),
             changes: Mutex::new(changes::ChangeRing::default()),
@@ -1685,6 +1691,7 @@ pub struct PassageSearchHit {
     /// its summary's fingerprint tag) can never pair one write's text
     /// with another write's metadata. A moved `Arc`, never a copy.
     pub(crate) record: std::sync::Arc<crate::passages::PassageRecord>,
+    pub(crate) annotations: Vec<crate::passages::AnnotationView>,
 }
 
 /// One passage search's whole account: the served hits plus what each
@@ -1828,6 +1835,7 @@ pub(crate) enum CitationLookup {
         text: String,
         section: Option<String>,
         locator: Option<crate::passages::Locator>,
+        annotations: Vec<crate::passages::AnnotationView>,
     },
     UnknownSource,
     IndexOutOfRange,

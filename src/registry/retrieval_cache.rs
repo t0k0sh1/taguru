@@ -36,6 +36,7 @@
 
 use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
+use std::sync::atomic::Ordering;
 
 use serde_json::value::RawValue;
 
@@ -91,6 +92,9 @@ pub(crate) struct TargetFingerprint {
     pub identity: u64,
     /// [`op_lanes`]' pair, in that fixed per-op order.
     pub lanes: [u64; 2],
+    /// The annotation revision, for the one op whose response carries
+    /// annotations (passage search); 0 for the rest.
+    pub annotations: u64,
 }
 
 /// The whole key: operation, the resolved target list in effective
@@ -308,6 +312,11 @@ impl AppState {
                     name: inner.name.clone(),
                     identity: inner.cache_identity,
                     lanes: op_lanes(op, entry.revision_snapshot(&inner)),
+                    annotations: if matches!(op, RetrievalCacheOp::SearchPassages) {
+                        entry.annotation_revision.load(Ordering::Relaxed)
+                    } else {
+                        0
+                    },
                 })
             })
             .collect::<Option<Box<[_]>>>()?;
@@ -361,6 +370,7 @@ mod tests {
                 name: "c".to_string(),
                 identity: 1,
                 lanes: [0, 0],
+                annotations: 0,
             }]),
             params: params.to_string(),
         }

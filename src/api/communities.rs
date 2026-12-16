@@ -471,7 +471,7 @@ pub(crate) fn community_hits(
     let manifest = match manifest {
         None => return Ok(no_artifact_context()),
         Some(Err(io_error)) => return Err(passages_unreadable(state, io_error, started_at)),
-        Some(Ok((mut passages, _missing))) => match passages.remove(MANIFEST_SOURCE) {
+        Some(Ok((mut passages, _missing, _))) => match passages.remove(MANIFEST_SOURCE) {
             None => {
                 return Ok(CommunityLaneOutcome::NoArtifact(format!(
                     "context '{derived}' holds no '{MANIFEST_SOURCE}' record — run \

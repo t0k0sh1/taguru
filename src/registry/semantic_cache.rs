@@ -817,6 +817,7 @@ mod tests {
                 name: "c".to_string(),
                 identity: 1,
                 lanes: [0, 0],
+                annotations: 0,
             }]),
             params: "p".to_string(),
         };
