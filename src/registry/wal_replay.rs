@@ -14,6 +14,14 @@ use std::cell::Cell;
 pub(super) fn apply_in_order(context: &mut Context, ops: &[WalOp]) -> Result<usize, PartialWrite> {
     let mut applied = 0usize;
     for op in ops {
+        #[cfg(test)]
+        if take_forced_write_rejection(op, applied) {
+            return Err(PartialWrite {
+                applied,
+                message: "forced capacity loss".to_string(),
+                full: true,
+            });
+        }
         if let Err((message, full)) = apply_op(context, op) {
             return Err(PartialWrite {
                 applied,
@@ -44,6 +52,28 @@ pub(super) fn applied_count(result: &Result<usize, PartialWrite>) -> usize {
 thread_local! {
     static FORCE_PANIC_AT_OP: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
     static FORCE_CAPACITY_LOSS_AT_OP: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
+    static FORCE_WRITE_REJECTION: std::cell::Cell<Option<(bool, usize)>> = const { std::cell::Cell::new(None) };
+}
+
+/// The write-path twin of [`force_capacity_loss_at_op`]: the next
+/// [`apply_in_order`] batch of alias ops (`alias`) or of association
+/// ops (`!alias`) rejects its op at `index` as a capacity loss, once.
+/// A real one needs a multi-billion-record `Context`.
+#[cfg(test)]
+pub(crate) fn force_write_rejection_at_op(alias: bool, index: usize) {
+    FORCE_WRITE_REJECTION.with(|cell| cell.set(Some((alias, index))));
+}
+
+#[cfg(test)]
+fn take_forced_write_rejection(op: &WalOp, index: usize) -> bool {
+    let alias = matches!(op, WalOp::AliasConcept { .. } | WalOp::AliasLabel { .. });
+    FORCE_WRITE_REJECTION.with(|cell| {
+        let hit = cell.get() == Some((alias, index));
+        if hit {
+            cell.set(None);
+        }
+        hit
+    })
 }
 
 /// A genuine panic mid-replay (a bug in some op's own application

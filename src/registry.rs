@@ -122,6 +122,8 @@ use meta_io::{MetaFile, read_meta_file, save_files, write_meta};
 pub(crate) use meta_io::{ScannedMeta, read_scanned_meta};
 pub(crate) use meta_io::{context_files, schema_digest_of};
 use paths::wal_lane_bytes;
+#[cfg(test)]
+pub(crate) use wal_replay::force_write_rejection_at_op;
 // Consumed by taguru-code's sync only; the server binaries never derive an id.
 #[allow(unused_imports)]
 pub(crate) use paths::derived_context_id;
