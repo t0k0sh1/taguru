@@ -2401,3 +2401,155 @@ fn an_explicit_null_version_is_refused_not_read_as_absent() {
         );
     }
 }
+
+#[test]
+fn every_refusal_after_the_first_write_says_it_wrote_something() {
+    assert!(
+        ApplyRefusal::Partial {
+            applied: 2,
+            message: "boom".to_string(),
+            full: true,
+        }
+        .wrote_anything()
+    );
+    assert!(ApplyRefusal::Io("boom".to_string()).wrote_anything());
+    assert!(ApplyRefusal::Access(AccessError::DeadlineExceeded).wrote_anything());
+    assert!(!ApplyRefusal::NoContext("sake".to_string()).wrote_anything());
+}
+
+fn booted(tag: &str) -> (std::path::PathBuf, AppState) {
+    let dir = std::env::temp_dir().join(format!("taguru-ingest-{tag}-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    let state = AppState::boot(dir.clone(), usize::MAX, None).unwrap();
+    (dir, state)
+}
+
+const CREATING_HEADER: &str = "{\"type\": \"source\", \"context_id\": \"cef2e28b-43f0-4b6c-8201-abab0785399f\", \"id\": \"doc-1\", \"create\": {\"name\": \"sake\"}}";
+
+const THREE_ASSOCIATIONS: &str = "{\"subject\": \"蔵\", \"label\": \"杜氏\", \"object\": \"高瀬\", \"weight\": 1.0}\n\
+     {\"subject\": \"蔵\", \"label\": \"産地\", \"object\": \"灘\", \"weight\": 1.0}\n\
+     {\"subject\": \"蔵\", \"label\": \"銘柄\", \"object\": \"青嶺\", \"weight\": 1.0}\n";
+
+#[test]
+fn a_partial_association_write_reports_the_ops_that_landed() {
+    let (dir, state) = booted("partial-associations");
+    let batch = parse(&format!("{CREATING_HEADER}\n{THREE_ASSOCIATIONS}")).unwrap();
+
+    crate::registry::force_write_rejection_at_op(false, 2);
+    let refusal = apply_batch(&state, &batch, Deadline::unbounded()).unwrap_err();
+
+    assert!(
+        matches!(
+            refusal,
+            ApplyRefusal::Partial {
+                applied: 2,
+                full: true,
+                ..
+            }
+        ),
+        "{refusal:?}"
+    );
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn a_partial_alias_write_reports_the_associations_and_aliases_that_landed() {
+    let (dir, state) = booted("partial-aliases");
+    let batch = parse(&format!(
+        "{CREATING_HEADER}\n{THREE_ASSOCIATIONS}\
+         {{\"alias\": \"酒蔵\", \"canonical\": \"蔵\", \"kind\": \"concept\"}}\n\
+         {{\"alias\": \"高瀬杜氏\", \"canonical\": \"高瀬\", \"kind\": \"concept\"}}\n\
+         {{\"alias\": \"蔵人頭\", \"canonical\": \"杜氏\", \"kind\": \"label\"}}\n"
+    ))
+    .unwrap();
+
+    crate::registry::force_write_rejection_at_op(true, 1);
+    let refusal = apply_batch(&state, &batch, Deadline::unbounded()).unwrap_err();
+
+    assert!(
+        matches!(
+            refusal,
+            ApplyRefusal::Partial {
+                applied: 4,
+                full: true,
+                ..
+            }
+        ),
+        "{refusal:?}"
+    );
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn a_batch_with_only_concept_or_only_label_aliases_applies_them() {
+    let (dir, state) = booted("one-sided-aliases");
+    let concepts = parse(&format!(
+        "{CREATING_HEADER}\n{THREE_ASSOCIATIONS}\
+         {{\"alias\": \"酒蔵\", \"canonical\": \"蔵\", \"kind\": \"concept\"}}\n"
+    ))
+    .unwrap();
+    assert_eq!(
+        apply_batch(&state, &concepts, Deadline::unbounded())
+            .unwrap()
+            .aliases,
+        1
+    );
+
+    let labels = parse(&format!(
+        "{CREATING_HEADER}\n{THREE_ASSOCIATIONS}\
+         {{\"alias\": \"蔵人頭\", \"canonical\": \"杜氏\", \"kind\": \"label\"}}\n\
+         {{\"alias\": \"生産地\", \"canonical\": \"産地\", \"kind\": \"label\"}}\n"
+    ))
+    .unwrap();
+    assert_eq!(
+        apply_batch(&state, &labels, Deadline::unbounded())
+            .unwrap()
+            .aliases,
+        2
+    );
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn a_preview_counts_what_the_batch_would_store_and_drop() {
+    let (dir, state) = booted("preview-counts");
+    let batch = parse(&format!(
+        "{CREATING_HEADER}\n{THREE_ASSOCIATIONS}\
+         {{\"passage\": \"一。\\n\\n二。\\n\\n三。\"}}\n\
+         {{\"paragraph\": 0, \"question\": \"一?\"}}\n\
+         {{\"paragraph\": 1, \"question\": \"二?\"}}\n\
+         {{\"paragraph\": 7, \"question\": \"七?\"}}\n\
+         {{\"paragraph\": 0, \"section\": \"序\"}}\n\
+         {{\"paragraph\": 1, \"section\": \"本編\"}}\n\
+         {{\"paragraph\": 2, \"section\": \"結\"}}\n\
+         {{\"paragraph\": 8, \"section\": \"付録\"}}\n\
+         {{\"paragraph\": 0, \"locator\": {{\"kind\": \"page\", \"value\": \"1\"}}}}\n\
+         {{\"paragraph\": 1, \"locator\": {{\"kind\": \"page\", \"value\": \"2\"}}}}\n\
+         {{\"paragraph\": 2, \"locator\": {{\"kind\": \"page\", \"value\": \"3\"}}}}\n\
+         {{\"paragraph\": 8, \"locator\": {{\"kind\": \"page\", \"value\": \"8\"}}}}\n\
+         {{\"paragraph\": 9, \"locator\": {{\"kind\": \"page\", \"value\": \"9\"}}}}\n\
+         {{\"alias\": \"酒蔵\", \"canonical\": \"蔵\", \"kind\": \"concept\"}}\n\
+         {{\"alias\": \"高瀬杜氏\", \"canonical\": \"高瀬\", \"kind\": \"concept\"}}\n\
+         {{\"alias\": \"蔵人頭\", \"canonical\": \"杜氏\", \"kind\": \"label\"}}\n\
+         {{\"alias\": \"生産地\", \"canonical\": \"産地\", \"kind\": \"label\"}}\n\
+         {{\"alias\": \"ブランド\", \"canonical\": \"銘柄\", \"kind\": \"label\"}}\n"
+    ))
+    .unwrap();
+
+    let previewed = preview_batch(&state, &batch, &PreviewSeeds::default()).unwrap();
+
+    assert_eq!(previewed.aliases, 5);
+    assert_eq!(
+        (previewed.questions_stored, previewed.questions_dropped),
+        (2, 1)
+    );
+    assert_eq!(
+        (previewed.sections_stored, previewed.sections_dropped),
+        (3, 1)
+    );
+    assert_eq!(
+        (previewed.locators_stored, previewed.locators_dropped),
+        (3, 2)
+    );
+    let _ = fs::remove_dir_all(&dir);
+}

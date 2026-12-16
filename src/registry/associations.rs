@@ -1167,4 +1167,51 @@ mod tests {
 
         let _ = fs::remove_dir_all(&dir);
     }
+
+    fn warnings_while(run: impl FnOnce()) -> String {
+        #[derive(Clone)]
+        struct Captured(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
+        impl std::io::Write for Captured {
+            fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+                self.0.lock().unwrap().extend_from_slice(bytes);
+                Ok(bytes.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        let captured = Captured(std::sync::Arc::default());
+        let writer = captured.clone();
+        let subscriber = tracing_subscriber::fmt()
+            .with_max_level(tracing::Level::WARN)
+            .with_ansi(false)
+            .with_writer(move || writer.clone())
+            .finish();
+        tracing::subscriber::with_default(subscriber, run);
+        let bytes = captured.0.lock().unwrap().clone();
+        String::from_utf8(bytes).unwrap()
+    }
+
+    #[test]
+    fn clearing_a_marker_warns_only_when_the_removal_fails_for_another_reason() {
+        let dir = scratch_dir("clear-marker-warning");
+        let state = AppState::boot(dir.clone(), usize::MAX, None).unwrap();
+        state.create("sake", ContextMeta::default()).unwrap();
+        let id = state.id_of("sake");
+        let marker = import_marker_path(&dir, &state.stem_of("sake").unwrap(), "doc");
+
+        let absent = warnings_while(|| state.clear_import_marker(&id, "doc"));
+        assert_eq!(absent, "", "no marker to remove is not a failure");
+
+        state.open_import_marker(&id, "doc").unwrap();
+        fail_persistence_ops_after(0);
+        let refused = warnings_while(|| state.clear_import_marker(&id, "doc"));
+        clear_persistence_fault();
+        assert!(refused.contains("import marker not removed"), "{refused}");
+        assert!(marker.exists());
+
+        let cleared = warnings_while(|| state.clear_import_marker(&id, "doc"));
+        assert_eq!(cleared, "");
+        assert!(!marker.exists());
+    }
 }
