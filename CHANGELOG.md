@@ -20,7 +20,7 @@ Entries that change an on-disk format or a response shape say so.
   back `stale: true` once that text changes. A re-import that brings a
   replacement passage keeps the notes; `retract_source`, an import that
   leaves no passage, and context deletion remove them; `promote` copies
-  them. Exports do not carry them. Both SDKs add `annotate_passage`,
+  them. Both SDKs add `annotate_passage`,
   `list_annotations` and `delete_annotation` (`annotatePassage`,
   `listAnnotations`, `deleteAnnotation` in TypeScript) on a context, and
   their citation, search-hit and lookup types gain the `annotations`
@@ -40,6 +40,21 @@ Entries that change an on-disk format or a response shape say so.
   corruption, a passage store whose log still holds one of those ops or
   whose snapshot holds annotations; a context that never had an
   annotation is unaffected.
+
+- Exports carry reader annotations (ADR 0068). `taguru export` and
+  `GET /contexts/{id}/export` write each source's annotations after its
+  passage as `annotation` lines that keep the id, time, author and the
+  hash of the annotated text, so a stale note stays stale after a
+  restore. Import adds only the annotations whose id the context does
+  not already hold, so a repeat import adds nothing and a note deleted
+  after the export comes back. Each `POST /import` and `promote` batch
+  row gains `annotations_stored`, which counts the notes added, and both
+  SDKs' import and promote outcome types gain the field. Promotion
+  carries annotations through the same lines and keeps a note the
+  destination already holds under the same id. **Downgrade hazard**: an
+  older binary refuses a stream that contains an annotation line, at
+  that line; a context with no annotations exports the same stream as
+  before.
 
 ### Fixed
 

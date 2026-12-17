@@ -514,6 +514,7 @@ describe("transfer and maintenance", () => {
     const contextId = await seed(name);
     const ctx = client.context(contextId);
     await ctx.addAliases({ concepts: { Aomine: "青嶺酒造" } });
+    const note = await ctx.annotatePassage("docs/aomine.md", "架空の酒蔵", { paragraph: 0 });
     const stream = await ctx.export();
 
     // The stream names its context by id (#965): a restore under a fresh id
@@ -525,10 +526,14 @@ describe("transfer and maintenance", () => {
       .replaceAll(`"${name}"`, `"${restoredName}"`);
     const outcomes = await client.importBatches(renamed);
     expect(outcomes.batches.every((o) => o.context_id === restoredId)).toBe(true);
+    // The annotation rides the stream whole (ADR 0067).
+    expect(outcomes.batches.map((o) => o.annotations_stored ?? 0).reduce((a, b) => a + b)).toBe(1);
 
     const restored = client.context(restoredId);
+    expect((await restored.listAnnotations("docs/aomine.md")).annotations).toEqual([note]);
     const before = (await restored.query({ subject: "青嶺酒造", label: "杜氏" })).matches[0]!;
-    await client.importBatches(renamed);
+    const repeated = await client.importBatches(renamed);
+    expect(repeated.batches.every((o) => o.annotations_stored === 0)).toBe(true);
     const after = (await restored.query({ subject: "青嶺酒造", label: "杜氏" })).matches[0]!;
     expect(after.weight).toBe(before.weight);
     expect(after.count).toBe(before.count);

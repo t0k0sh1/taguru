@@ -7,7 +7,7 @@ use super::*;
 pub(super) fn report(batch: &Batch, applied: &Applied) -> String {
     format!(
         "context '{}'{} ← source '{}' ({} association(s) retracted): +{} \
-         association(s), +{} alias(es){}{}{}{}{}{}",
+         association(s), +{} alias(es){}{}{}{}{}{}{}",
         batch.label(),
         if applied.created { " (created)" } else { "" },
         batch.source,
@@ -39,6 +39,10 @@ pub(super) fn report(batch: &Batch, applied: &Applied) -> String {
             (stored, dropped) => {
                 format!(", +{stored} locator(s) ({dropped} dropped: no such paragraph)")
             }
+        },
+        match applied.annotations_stored {
+            0 => String::new(),
+            stored => format!(", +{stored} annotation(s)"),
         },
         match applied.association_paragraphs_dropped {
             0 => String::new(),

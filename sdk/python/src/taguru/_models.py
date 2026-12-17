@@ -1199,6 +1199,10 @@ class ImportOutcome:
     #: ``warn``-mode schema violations this source's associations raised
     #: (ADR 0009 §8.3). Defaulted for a server predating this field.
     schema_violations: int = 0
+    #: Annotations the source brought whose id the ``context`` did not
+    #: already hold (ADR 0067); a repeat import reports 0. Defaulted for a
+    #: server predating this field.
+    annotations_stored: int = 0
 
 
 @dataclass(slots=True, frozen=True)

@@ -305,7 +305,6 @@ pub async fn promote_sources(
                 }
                 previewed
             } else {
-                batch.carry_annotations_from(&id);
                 crate::ingest::apply_batch(&state, batch, deadline)
             };
             match applied {

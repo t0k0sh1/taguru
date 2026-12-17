@@ -48,6 +48,11 @@
 //!   is dropped (and counted): the import contract interns canonicals
 //!   through association lines, and an edgeless canonical has none to
 //!   ride in on.
+//! - Reader annotations (ADR 0067) ride their source's batch after its
+//!   passage lines, whole: id, time, author, and the hash of the text
+//!   each was written against, so a stale note stays stale. Import adds
+//!   only ids the `context` does not hold, so a repeat adds nothing and
+//!   a restore never rewrites a standing note.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
@@ -61,7 +66,7 @@ use taguru::context::{Association, UNSOURCED_SOURCE};
 use taguru::deadline::{Deadline, DeadlineExceeded};
 
 use crate::groups::StoredGroup;
-use crate::passages::PassageRecord;
+use crate::passages::{Annotation, PassageRecord};
 use crate::registry::{AccessError, AppState, ContextMeta};
 use crate::remote::Api;
 
@@ -132,6 +137,8 @@ pub(crate) struct ExportSnapshot {
     /// (alias, canonical) pairs, label namespace.
     pub(crate) label_aliases: Vec<(String, String)>,
     pub(crate) passages: Vec<(String, Arc<PassageRecord>)>,
+    /// Reader annotations by source, in write order (ADR 0067).
+    pub(crate) annotations: BTreeMap<String, Vec<Annotation>>,
     /// The installed schema, if any — `render` emits a `schema`
     /// record for it only when `mode != off` (ADR 0009 §13): a schema
     /// left in `off` while its types are drafted is not carried across
@@ -152,6 +159,7 @@ pub(crate) struct Rendered {
     /// silent.
     pub(crate) aliases_dropped: usize,
     pub(crate) passages: usize,
+    pub(crate) annotations: usize,
 }
 
 #[derive(Serialize)]
@@ -213,6 +221,22 @@ struct SectionLine<'a> {
 struct LocatorLine<'a> {
     paragraph: u32,
     locator: &'a crate::passages::Locator,
+}
+
+/// A reader annotation (ADR 0067), whole: import restores it with
+/// its id, time, author and the hash of the text it was written
+/// against, so a stale note stays stale and a repeat import adds
+/// nothing.
+#[derive(Serialize)]
+struct AnnotationLine<'a> {
+    annotation: &'a str,
+    id: &'a str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    paragraph: Option<u32>,
+    text_sha256: &'a str,
+    created_at: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    author: Option<&'a str>,
 }
 
 #[derive(Serialize)]
@@ -364,6 +388,11 @@ pub(crate) fn filter_to_sources(
         label_aliases: snapshot.label_aliases,
         passages: snapshot
             .passages
+            .into_iter()
+            .filter(|(source, _)| sources.contains(source))
+            .collect(),
+        annotations: snapshot
+            .annotations
             .into_iter()
             .filter(|(source, _)| sources.contains(source))
             .collect(),
@@ -557,6 +586,7 @@ pub(crate) fn render(
     }
     let mut association_lines = 0usize;
     let mut passages = 0usize;
+    let mut annotations = 0usize;
     let batch_count = buckets.len().max(1);
     if buckets.is_empty() {
         // Nothing to carry the create block: emit a header-only batch
@@ -624,6 +654,10 @@ pub(crate) fn render(
                         },
                     );
                 }
+                annotations += push_annotations(
+                    &mut stream,
+                    snapshot.annotations.get(*source).map_or(&[], Vec::as_slice),
+                );
             }
             association_lines += bucket.lines.len();
             for (line_index, line) in bucket.lines.iter().enumerate() {
@@ -647,7 +681,27 @@ pub(crate) fn render(
         aliases: aliases.len(),
         aliases_dropped,
         passages,
+        annotations,
     })
+}
+
+/// A source's annotations, after its passage's lines: a note attaches
+/// to a stored passage, so import refuses one in a batch without it.
+fn push_annotations(stream: &mut String, annotations: &[Annotation]) -> usize {
+    for annotation in annotations {
+        push_line(
+            stream,
+            &AnnotationLine {
+                annotation: &annotation.body,
+                id: &annotation.id,
+                paragraph: annotation.paragraph,
+                text_sha256: &annotation.text_sha256,
+                created_at: annotation.created_at,
+                author: annotation.author.as_deref(),
+            },
+        );
+    }
+    annotations.len()
 }
 
 /// How often a `count`-bounded loop rechecks `deadline` instead of on
@@ -1406,7 +1460,7 @@ fn export_one(
     crate::storage::write_atomic(&path, rendered.stream.as_bytes())
         .map_err(|error| format!("cannot write {}: {error}", path.display()))?;
     Ok(format!(
-        "{}: context '{name}' → {} source(s), {} association line(s), {} alias(es){}{}",
+        "{}: context '{name}' → {} source(s), {} association line(s), {} alias(es){}{}{}",
         path.display(),
         rendered.batches,
         rendered.association_lines,
@@ -1414,6 +1468,10 @@ fn export_one(
         match rendered.passages {
             0 => String::new(),
             stored => format!(", {stored} passage(s)"),
+        },
+        match rendered.annotations {
+            0 => String::new(),
+            annotations => format!(", {annotations} annotation(s)"),
         },
         match rendered.aliases_dropped {
             0 => String::new(),
@@ -1862,6 +1920,165 @@ mod tests {
         );
     }
 
+    fn apply_stream(state: &AppState, stream: &str) -> usize {
+        ingest::parse_stream(stream.as_bytes())
+            .unwrap()
+            .batches
+            .iter()
+            .map(|batch| {
+                ingest::apply_batch(state, batch, Deadline::unbounded())
+                    .map_err(|refusal| refusal.text())
+                    .unwrap()
+                    .annotations_stored
+            })
+            .sum()
+    }
+
+    fn exported(state: &AppState, id: &str) -> Rendered {
+        render(
+            id,
+            &state.export_context(id, Deadline::unbounded()).unwrap(),
+            Deadline::unbounded(),
+        )
+        .unwrap()
+    }
+
+    fn note_views(state: &AppState, id: &str) -> Vec<(String, Option<u32>, bool)> {
+        state
+            .annotations(id, "a.md")
+            .unwrap()
+            .unwrap()
+            .into_iter()
+            .map(|view| (view.annotation.body, view.annotation.paragraph, view.stale))
+            .collect()
+    }
+
+    /// ADR 0068: every annotation rides
+    /// its source's batch whole, so a restore reproduces it — a stale
+    /// note stays stale — and a repeat import adds only the ids the
+    /// `context` does not hold.
+    #[test]
+    fn annotations_round_trip_whole_and_a_restore_adds_only_missing_ids() {
+        let state_a = AppState::boot(scratch_dir("annotations-a"), usize::MAX, None).unwrap();
+        state_a
+            .create("sake", ContextMeta::default())
+            .map_err(|_| "create")
+            .unwrap();
+        let id = state_a.id_of("sake");
+        let header = format!("{{\"type\":\"source\",\"id\":\"a.md\",\"context_id\":\"{id}\"}}");
+        apply_stream(
+            &state_a,
+            &format!("{header}\n{{\"passage\":\"壱。\\n\\n弐。\"}}\n"),
+        );
+        for (paragraph, body, author) in [
+            (Some(0), "first paragraph", Some("ci")),
+            (None, "whole source", None),
+            (Some(1), "goes stale", Some("ci")),
+        ] {
+            state_a
+                .annotate(
+                    &id,
+                    "a.md",
+                    paragraph,
+                    body.to_string(),
+                    author.map(str::to_string),
+                )
+                .unwrap()
+                .unwrap();
+        }
+        apply_stream(
+            &state_a,
+            &format!("{header}\n{{\"passage\":\"壱。\\n\\n改。\"}}\n"),
+        );
+        let expected = vec![
+            ("first paragraph".to_string(), Some(0), false),
+            ("whole source".to_string(), None, true),
+            ("goes stale".to_string(), Some(1), true),
+        ];
+        assert_eq!(note_views(&state_a, &id), expected);
+
+        let rendered = exported(&state_a, &id);
+        assert_eq!(rendered.annotations, 3);
+        let stream = rendered.stream;
+        let lines: Vec<Value> = stream
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect();
+        assert_eq!(lines[1]["passage"], "壱。\n\n改。");
+        let notes: Vec<&Value> = lines
+            .iter()
+            .filter(|line| line.get("annotation").is_some())
+            .collect();
+        assert_eq!(notes.len(), 3, "{stream}");
+        assert_eq!(notes[0]["author"], "ci");
+        assert_eq!(notes[0]["paragraph"], 0);
+        assert!(notes[1].get("author").is_none() && notes[1].get("paragraph").is_none());
+        assert_eq!(
+            notes[0]["text_sha256"],
+            crate::sha256::sha256_hex("壱。".as_bytes())
+        );
+
+        let state_b = AppState::boot(scratch_dir("annotations-b"), usize::MAX, None).unwrap();
+        assert_eq!(apply_stream(&state_b, &stream), 3);
+        assert_eq!(
+            note_views(&state_b, &id),
+            expected,
+            "a stale note stays stale"
+        );
+        assert_eq!(
+            exported(&state_b, &id).stream,
+            stream,
+            "the stream is a fixed point"
+        );
+
+        assert_eq!(apply_stream(&state_b, &stream), 0, "a repeat adds nothing");
+        state_b
+            .annotate(&id, "a.md", None, "local".to_string(), None)
+            .unwrap()
+            .unwrap();
+        let first_id = state_b.annotations(&id, "a.md").unwrap().unwrap()[0]
+            .annotation
+            .id
+            .clone();
+        state_b.delete_annotation(&id, &first_id).unwrap().unwrap();
+        assert_eq!(
+            apply_stream(&state_b, &stream),
+            1,
+            "the deleted note comes back"
+        );
+        let bodies: Vec<String> = note_views(&state_b, &id)
+            .into_iter()
+            .map(|(body, _, _)| body)
+            .collect();
+        assert_eq!(
+            bodies,
+            ["whole source", "goes stale", "local", "first paragraph"],
+            "a standing note survives, and a restored one lands last"
+        );
+    }
+
+    #[test]
+    fn filtering_to_sources_keeps_only_their_annotations() {
+        let note = |id: &str| Annotation {
+            id: id.to_string(),
+            paragraph: None,
+            body: "note".to_string(),
+            text_sha256: "0".repeat(64),
+            created_at: 1,
+            author: None,
+        };
+        let mut snap = snapshot(Vec::new());
+        snap.annotations = BTreeMap::from([
+            ("keep.md".to_string(), vec![note("k")]),
+            ("drop.md".to_string(), vec![note("d")]),
+        ]);
+        let filtered = filter_to_sources(snap, &BTreeSet::from(["keep.md".to_string()]));
+        assert_eq!(
+            filtered.annotations,
+            BTreeMap::from([("keep.md".to_string(), vec![note("k")])])
+        );
+    }
+
     fn snapshot(associations: Vec<Association>) -> ExportSnapshot {
         ExportSnapshot {
             name: "テスト".to_string(),
@@ -1875,6 +2092,7 @@ mod tests {
             concept_aliases: Vec::new(),
             label_aliases: Vec::new(),
             passages: Vec::new(),
+            annotations: BTreeMap::new(),
             schema: None,
         }
     }

@@ -20,7 +20,7 @@
 //! most (1 + RATIO)× the previous snapshot, so total rewrite cost stays
 //! linear in total stored bytes.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
@@ -507,6 +507,21 @@ fn annotation_bytes(source: &str, annotation: &Annotation) -> usize {
         + SOURCE_OVERHEAD
 }
 
+/// Every passage as (source, record-handle), and every annotation by
+/// source in write order.
+pub(crate) type PassagesWithAnnotations = (
+    Vec<(String, Arc<PassageRecord>)>,
+    BTreeMap<String, Vec<Annotation>>,
+);
+
+fn held_annotation_ids(annotations: &BTreeMap<String, Vec<Annotation>>) -> HashSet<&str> {
+    annotations
+        .values()
+        .flatten()
+        .map(|annotation| annotation.id.as_str())
+        .collect()
+}
+
 fn apply_to_annotations(
     annotations: &mut BTreeMap<String, Vec<Annotation>>,
     op: &PassageOp,
@@ -629,6 +644,15 @@ struct PassageStoreInner {
     /// test pins the latter against total stored bytes.
     compactions: u64,
     snapshot_bytes_written: u64,
+}
+
+impl PassageStoreInner {
+    fn passage_handles(&self) -> Vec<(String, Arc<PassageRecord>)> {
+        self.sources
+            .iter()
+            .map(|(source, record)| (source.clone(), Arc::clone(record)))
+            .collect()
+    }
 }
 
 /// One `context`'s passages. `writer` serializes mutators so log order
@@ -958,28 +982,45 @@ impl PassageStore {
         Ok(annotation)
     }
 
-    pub(crate) fn put_annotations(
+    /// Adds the annotations whose id this store does not already hold
+    /// on any source, in order, and returns how many it added. A
+    /// standing annotation is never rewritten, so a repeat adds
+    /// nothing. A source with no passage takes none.
+    pub(crate) fn merge_annotations(
         &self,
         source: &str,
-        annotations: Vec<Annotation>,
-    ) -> io::Result<()> {
-        if annotations.is_empty() {
-            return Ok(());
-        }
+        annotations: &[Annotation],
+    ) -> io::Result<usize> {
         let writer = self.writer.lock();
-        if !self.inner.read().sources.contains_key(source) {
-            return Ok(());
+        let ops: Vec<PassageOp> = {
+            let inner = self.inner.read();
+            if !inner.sources.contains_key(source) {
+                return Ok(0);
+            }
+            let held = held_annotation_ids(&inner.annotations);
+            annotations
+                .iter()
+                .filter(|annotation| !held.contains(annotation.id.as_str()))
+                .map(|annotation| PassageOp::Annotate {
+                    source: source.to_string(),
+                    annotation: annotation.clone(),
+                })
+                .collect()
+        };
+        if ops.is_empty() {
+            return Ok(0);
         }
         self.refuse_growth_past_backstop()?;
-        let ops: Vec<PassageOp> = annotations
-            .into_iter()
-            .map(|annotation| PassageOp::Annotate {
-                source: source.to_string(),
-                annotation,
-            })
-            .collect();
         self.append_and_apply_locked(&writer, &ops)?;
-        Ok(())
+        Ok(ops.len())
+    }
+
+    /// How many of `ids` this store holds on no source — what
+    /// [`Self::merge_annotations`] would add, for a dry run.
+    pub(crate) fn unheld_annotation_ids<'a>(&self, ids: impl Iterator<Item = &'a str>) -> usize {
+        let inner = self.inner.read();
+        let held = held_annotation_ids(&inner.annotations);
+        ids.filter(|id| !held.contains(id)).count()
     }
 
     pub(crate) fn unannotate(&self, id: &str) -> io::Result<Option<String>> {
@@ -1017,15 +1058,6 @@ impl PassageStore {
                 })
             })
             .collect()
-    }
-
-    pub(crate) fn annotations_to_copy(&self, source: &str) -> Vec<Annotation> {
-        self.inner
-            .read()
-            .annotations
-            .get(source)
-            .cloned()
-            .unwrap_or_default()
     }
 
     pub(crate) fn annotations_on(
@@ -1324,12 +1356,15 @@ impl PassageStore {
     /// entrance. The lock is held for the clone only; text and spans
     /// ride out as `Arc` handles, never copies.
     pub(crate) fn snapshot(&self) -> Vec<(String, Arc<PassageRecord>)> {
-        self.inner
-            .read()
-            .sources
-            .iter()
-            .map(|(source, record)| (source.clone(), Arc::clone(record)))
-            .collect()
+        self.inner.read().passage_handles()
+    }
+
+    /// [`Self::snapshot`] plus every annotation, by source in write
+    /// order, read under the one lock so the two cannot shear — the
+    /// export's entrance.
+    pub(crate) fn snapshot_with_annotations(&self) -> PassagesWithAnnotations {
+        let inner = self.inner.read();
+        (inner.passage_handles(), inner.annotations.clone())
     }
 
     /// Rough resident bytes, for the cache budget and the gauges.
@@ -3720,37 +3755,104 @@ mod tests {
     }
 
     #[test]
-    fn put_annotations_replaces_by_id_so_a_repeat_is_idempotent() {
-        let dir = scratch_dir("annotations-put");
+    fn merge_annotations_adds_only_ids_no_source_holds_and_never_rewrites() {
+        let dir = scratch_dir("annotations-merge");
         let store = open(&dir);
-        store.store(batch(&[("doc", "本文。")])).unwrap();
-        let original = annotate(&store, "doc", None, "a1");
-        let mut edited = original.clone();
+        store
+            .store(batch(&[("doc", "本文。"), ("other", "別。")]))
+            .unwrap();
+        let standing = annotate(&store, "doc", None, "a1");
+        let on_other = annotate(&store, "other", None, "a2");
+        let mut edited = standing.clone();
         edited.body = "replaced".into();
+        let mut fresh = standing.clone();
+        fresh.id = "a3".into();
+        let mut moved = on_other.clone();
+        moved.body = "moved".into();
 
-        store.put_annotations("doc", vec![edited.clone()]).unwrap();
-        store.put_annotations("doc", vec![edited.clone()]).unwrap();
-        let views = store.annotations(Some("doc"));
-        assert_eq!(views.len(), 1);
-        assert_eq!(views[0].annotation, edited);
+        assert_eq!(
+            store
+                .merge_annotations("doc", &[edited, moved, fresh.clone()])
+                .unwrap(),
+            1
+        );
+        assert_eq!(
+            store
+                .annotations(Some("doc"))
+                .into_iter()
+                .map(|view| view.annotation)
+                .collect::<Vec<_>>(),
+            [standing, fresh.clone()]
+        );
+        assert_eq!(notes(&store, "other"), [("a2".into(), false)]);
 
         let watermark = store.watermark();
-        store.put_annotations("doc", Vec::new()).unwrap();
-        assert_eq!(store.watermark(), watermark, "an empty put appends nothing");
+        assert_eq!(store.merge_annotations("doc", &[fresh]).unwrap(), 0);
+        assert_eq!(store.merge_annotations("doc", &[]).unwrap(), 0);
+        assert_eq!(store.watermark(), watermark, "nothing new appends nothing");
+        drop(store);
+        assert_eq!(
+            notes(&open(&dir), "doc"),
+            [("a1".into(), false), ("a3".into(), false)]
+        );
     }
 
     #[test]
-    fn put_annotations_writes_nothing_once_the_source_is_gone() {
-        let dir = scratch_dir("annotations-put-orphan");
+    fn merge_annotations_writes_nothing_once_the_source_is_gone() {
+        let dir = scratch_dir("annotations-merge-orphan");
         let store = open(&dir);
         store.store(batch(&[("doc", "本文。")])).unwrap();
         let annotation = annotate(&store, "doc", None, "a1");
         store.retract("doc", AnnotationsOnRetract::Drop).unwrap();
         let watermark = store.watermark();
 
-        store.put_annotations("doc", vec![annotation]).unwrap();
+        assert_eq!(store.merge_annotations("doc", &[annotation]).unwrap(), 0);
         assert_eq!(store.watermark(), watermark);
         assert!(store.annotations(Some("doc")).is_empty());
+    }
+
+    #[test]
+    fn unheld_annotation_ids_counts_ids_on_no_source() {
+        let dir = scratch_dir("annotations-unheld");
+        let store = open(&dir);
+        store
+            .store(batch(&[("doc", "本文。"), ("other", "別。")]))
+            .unwrap();
+        annotate(&store, "doc", None, "a1");
+        annotate(&store, "other", None, "a2");
+        assert_eq!(
+            store.unheld_annotation_ids(["a1", "a2", "a3", "a4"].into_iter()),
+            2
+        );
+        assert_eq!(store.unheld_annotation_ids(std::iter::empty()), 0);
+    }
+
+    #[test]
+    fn snapshot_with_annotations_reads_every_source_in_write_order() {
+        let dir = scratch_dir("annotations-snapshot");
+        let store = open(&dir);
+        store
+            .store(batch(&[("doc", "本文。"), ("other", "別。")]))
+            .unwrap();
+        let first = annotate(&store, "doc", None, "b");
+        let second = annotate(&store, "doc", None, "a");
+        let elsewhere = annotate(&store, "other", None, "c");
+
+        let (passages, annotations) = store.snapshot_with_annotations();
+        assert_eq!(
+            passages
+                .iter()
+                .map(|(source, _)| source.as_str())
+                .collect::<Vec<_>>(),
+            ["doc", "other"]
+        );
+        assert_eq!(
+            annotations,
+            BTreeMap::from([
+                ("doc".to_string(), vec![first, second]),
+                ("other".to_string(), vec![elsewhere]),
+            ])
+        );
     }
 
     #[test]
@@ -3798,7 +3900,17 @@ mod tests {
 
         let mut longer = annotation.clone();
         longer.body.push_str("ずっと長い本文");
-        store.put_annotations("doc", vec![longer.clone()]).unwrap();
+        let writer = store.writer.lock();
+        store
+            .append_and_apply_locked(
+                &writer,
+                &[PassageOp::Annotate {
+                    source: "doc".into(),
+                    annotation: longer.clone(),
+                }],
+            )
+            .unwrap();
+        drop(writer);
         assert_eq!(
             store.footprint(),
             baseline + annotation_bytes("doc", &longer),

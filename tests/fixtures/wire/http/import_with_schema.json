@@ -8,6 +8,7 @@
       "batches": [
         {
           "aliases": 0,
+          "annotations_stored": 0,
           "association_paragraphs_dropped": 0,
           "associations": 1,
           "context_id": "aae8fff9-33c6-451f-bbe7-41ec6bb9d2bb",

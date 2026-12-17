@@ -712,6 +712,7 @@ fn dry_run_outcome_of(batch: &Batch) -> crate::api::ImportOutcome {
         sections_dropped: 0,
         locators_stored: batch.locators.len(),
         locators_dropped: 0,
+        annotations_stored: batch.annotations.len(),
         association_paragraphs_dropped: 0,
         // Same rationale as every other field above: a real schema
         // judgment needs a booted state (`predicted_schema_rejection`

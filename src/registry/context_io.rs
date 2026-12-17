@@ -206,10 +206,10 @@ impl AppState {
         if deadline.expired() {
             return Err(AccessError::DeadlineExceeded);
         }
-        let passages = self
+        let (passages, annotations) = self
             .entry_passages(entry, stem)
             .map_err(|error| AccessError::Load(format!("passage store: {error}")))?
-            .snapshot();
+            .snapshot_with_annotations();
         let owned = |pairs: Vec<(&str, &str)>| -> Vec<(String, String)> {
             pairs
                 .into_iter()
@@ -227,6 +227,7 @@ impl AppState {
                 .as_deref()
                 .map(|installed| installed.document().clone()),
             passages,
+            annotations,
         })
     }
 

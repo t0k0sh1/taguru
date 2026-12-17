@@ -352,6 +352,26 @@ taguru import --refuse-sensitive --redact-rules rules.tsv sources/
       hit's <code>locator</code> (left out when absent), exactly like <code>section</code>.
     </p>
 
+    <h3 id="annotation-lines">Annotation lines</h3>
+    <p>
+      <code>annotation</code> / <code>id</code> / <code>text_sha256</code> /
+      <code>created_at</code>, with optional <code>paragraph</code> and <code>author</code>: a
+      reader annotation (ADR 0067, ADR 0068), written by <code>taguru export</code> and
+      <code>GET /contexts/{id}/export</code> after its source's passage lines so that a restore
+      brings the notes back whole. <code>annotation</code> is the note's body,
+      <code>paragraph</code> (0-based) is absent for a whole-source note, and
+      <code>text_sha256</code> is the hash of the text the note was written against, so a note
+      that was stale before the export reads back stale after the import. A source file that
+      carries annotation lines must also carry a passage line, and a note's id must not repeat
+      within one source file. Import adds only the notes whose <code>id</code> the
+      <code>context</code> does not already hold. A note already present is left as it is, a
+      repeat import adds nothing, and a note deleted after the export comes back. Restored notes
+      come after the ones already there, so they read as the newest. The import report counts
+      what it added in <code>annotations_stored</code>. A source file without annotation lines
+      leaves the source's notes alone, as before. A taguru older than this change refuses a
+      stream that contains an annotation line, at that line.
+    </p>
+
     <h3>Schema records</h3>
     <p class="note">
       This is the record's on-the-wire shape only. For what the document means, the three modes,
