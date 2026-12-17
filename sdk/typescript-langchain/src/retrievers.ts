@@ -24,6 +24,7 @@ import {
   Taguru,
   citationKey,
   type Activation,
+  type Annotation,
   type Citation,
   type GroupEntry,
   type Locator,
@@ -98,10 +99,13 @@ function nextStorey(
  * Retrieve Documents from Taguru `contexts`, graph lane + text lane.
  *
  * Passage-backed hits carry `page_content` = the verbatim paragraph and
- * metadata `{context, source, paragraph, section, lane, associations?,
- * score?, lanes?}`. Graph facts with no stored passage still become Documents
- * (`page_content` = "subject label object") when `include_graph_only_facts`
- * is on.
+ * metadata `{context, source, paragraph, section, lane, annotations,
+ * annotations_omitted, associations?, score?, lanes?}`. `annotations` are
+ * readers' notes on the paragraph and on its whole source (newest first, at
+ * most 10; `annotations_omitted` counts the rest), kept out of `page_content`
+ * so it stays the verbatim paragraph. Graph facts with no stored passage still
+ * become Documents (`page_content` = "subject label object", no annotations)
+ * when `include_graph_only_facts` is on.
  */
 export class TaguruRetriever extends BaseRetriever {
   static lc_name(): string {
@@ -493,6 +497,7 @@ function graphDocuments(
               section: citation.section,
               locator: locatorMeta(citation.locator),
               lane: "graph",
+              ...annotationsMeta(citation.annotations, citation.annotations_omitted),
               associations: [associationMeta(activation)],
             },
           });
@@ -517,6 +522,7 @@ function graphDocuments(
             section: null,
             locator: null,
             lane: "graph",
+            ...annotationsMeta(undefined, undefined),
             associations: [associationMeta(activation)],
           },
         }),
@@ -560,6 +566,36 @@ function locatorMeta(locator: Locator | null | undefined): { kind: string; value
   return locator == null ? null : { kind: locator.kind, value: locator.value };
 }
 
+/** One reader's note as Document metadata. */
+interface AnnotationMeta {
+  id: string;
+  body: string;
+  paragraph: number | null;
+  author: string | null;
+  stale: boolean;
+  created_at: number;
+}
+
+/** Readers' notes (taguru ADR 0067) as plain metadata beside the text — never
+ * inside `pageContent` — so a vector store can keep them. The wire leaves
+ * both keys out when there are none; the metadata always carries them. */
+function annotationsMeta(
+  annotations: Annotation[] | undefined,
+  omitted: number | undefined,
+): { annotations: AnnotationMeta[]; annotations_omitted: number } {
+  return {
+    annotations: (annotations ?? []).map((annotation) => ({
+      id: annotation.id,
+      body: annotation.body,
+      paragraph: annotation.paragraph ?? null,
+      author: annotation.author ?? null,
+      stale: annotation.stale,
+      created_at: annotation.created_at,
+    })),
+    annotations_omitted: omitted ?? 0,
+  };
+}
+
 function textDocument(hit: PassageHit, context: string | undefined): Document {
   const lanes: Record<string, { rank: number; score: number }> = {};
   if (hit.lanes.bm25 !== undefined) {
@@ -577,6 +613,7 @@ function textDocument(hit: PassageHit, context: string | undefined): Document {
       section: hit.section ?? null,
       locator: locatorMeta(hit.locator),
       lane: "text",
+      ...annotationsMeta(hit.annotations, hit.annotations_omitted),
       score: hit.score,
       lanes,
     },

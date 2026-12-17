@@ -47,6 +47,18 @@ def test_both_lanes_merge_and_dedup(sync_client: Taguru, async_client: AsyncTagu
     assert top.metadata["locator"] == {"kind": "page", "value": "3"}  # ... and its locator
     assert top.metadata["associations"][0]["label"] == "杜氏"
     assert top.metadata["lanes"]["bm25"]["rank"] == 0
+    # ADR 0067: readers' notes ride beside the verbatim text, never in it.
+    assert top.metadata["annotations"] == [
+        {
+            "id": "note-toji",
+            "body": "高瀬は二代目",
+            "paragraph": 1,
+            "author": "reader",
+            "stale": True,
+            "created_at": 1,
+        }
+    ]
+    assert top.metadata["annotations_omitted"] == 2
     # Dual-lane evidence outranks everything single-lane.
     assert documents[0] is top
 
@@ -65,6 +77,19 @@ def test_both_lanes_merge_and_dedup(sync_client: Taguru, async_client: AsyncTagu
     assert text_only[0].metadata["locator"] == {"kind": "table", "value": "2"}
     assert facts[0].metadata["section"] is None
     assert facts[0].metadata["locator"] is None
+    assert facts[0].metadata["annotations"] == []
+    assert facts[0].metadata["annotations_omitted"] == 0
+    assert text_only[0].metadata["annotations"] == [
+        {
+            "id": "note-other",
+            "body": "表は2019年版",
+            "paragraph": None,
+            "author": None,
+            "stale": False,
+            "created_at": 2,
+        }
+    ]
+    assert text_only[0].metadata["annotations_omitted"] == 0
 
 
 async def test_async_lane_matches_sync(sync_client: Taguru, async_client: AsyncTaguru) -> None:

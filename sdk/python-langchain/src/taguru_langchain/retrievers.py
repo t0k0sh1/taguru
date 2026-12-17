@@ -40,6 +40,7 @@ from langchain_core.retrievers import BaseRetriever
 from pydantic import ConfigDict, PrivateAttr, model_validator
 from taguru import (
     Activation,
+    Annotation,
     AsyncTaguru,
     Citation,
     GroupEntry,
@@ -79,9 +80,13 @@ class TaguruRetriever(BaseRetriever):
     """Retrieve Documents from Taguru ``contexts``, graph lane + text lane.
 
     Passage-backed hits carry ``page_content`` = the verbatim paragraph and
-    metadata ``{context, source, paragraph, section, lane, associations?,
-    score?, lanes?}``. Graph facts whose attribution has no stored passage
-    still become Documents (``page_content`` = "subject label object") when
+    metadata ``{context, source, paragraph, section, lane, annotations,
+    annotations_omitted, associations?, score?, lanes?}``. ``annotations``
+    are readers' notes on the paragraph and on its whole source (newest
+    first, at most 10; ``annotations_omitted`` counts the rest), kept out of
+    ``page_content`` so it stays the verbatim paragraph. Graph facts whose
+    attribution has no stored passage still become Documents
+    (``page_content`` = "subject label object", no annotations) when
     ``include_graph_only_facts`` is on, so pure-graph deployments retrieve too.
 
     Name at least one target: ``context_id`` (one context id — the ``id``
@@ -640,6 +645,7 @@ def _graph_documents(
                             "section": citation.section,
                             "locator": _locator_meta(citation.locator),
                             "lane": "graph",
+                            **_annotations_meta(citation.annotations, citation.annotations_omitted),
                             "associations": [_association_meta(activation)],
                         },
                     )
@@ -663,6 +669,7 @@ def _graph_documents(
                         "section": None,
                         "locator": None,
                         "lane": "graph",
+                        **_annotations_meta([], 0),
                         "associations": [_association_meta(activation)],
                     },
                 )
@@ -698,6 +705,25 @@ def _locator_meta(locator: Locator | None) -> dict[str, str] | None:
     return {"kind": locator.kind, "value": locator.value}
 
 
+def _annotations_meta(annotations: list[Annotation], omitted: int) -> dict[str, Any]:
+    """Readers' notes (taguru ADR 0067) as plain metadata beside the text —
+    never inside ``page_content`` — so a vector store can keep them."""
+    return {
+        "annotations": [
+            {
+                "id": annotation.id,
+                "body": annotation.body,
+                "paragraph": annotation.paragraph,
+                "author": annotation.author,
+                "stale": annotation.stale,
+                "created_at": annotation.created_at,
+            }
+            for annotation in annotations
+        ],
+        "annotations_omitted": omitted,
+    }
+
+
 def _text_document(hit: PassageHit, context: str | None) -> Document:
     lanes: dict[str, Any] = {}
     if hit.lanes.bm25 is not None:
@@ -713,6 +739,7 @@ def _text_document(hit: PassageHit, context: str | None) -> Document:
             "section": hit.section,
             "locator": _locator_meta(hit.locator),
             "lane": "text",
+            **_annotations_meta(hit.annotations, hit.annotations_omitted),
             "score": hit.score,
             "lanes": lanes,
         },
