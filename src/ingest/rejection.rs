@@ -151,8 +151,10 @@ impl AliasRejection {
 impl ApplyRefusal {
     /// Whether the batch may have durably written anything before the
     /// refusal. Only [`ApplyRefusal::NoContext`], [`ApplyRefusal::Rejected`],
-    /// and [`ApplyRefusal::Schema`] provably precede the first write —
-    /// all three are predicted before the `context` is even created.
+    /// [`ApplyRefusal::Schema`], and a storage-quota refusal provably
+    /// precede the first write — all four are decided before the
+    /// `context` is even created, the quota one by the batch's single
+    /// admission (its writes then skip the gate).
     /// Everything past that point starts with the source retraction,
     /// itself a durable write, so a later refusal (a passage that
     /// would not persist, a partial prefix of associations or aliases)
@@ -163,7 +165,10 @@ impl ApplyRefusal {
     pub(crate) fn wrote_anything(&self) -> bool {
         !matches!(
             self,
-            Self::NoContext(_) | Self::Rejected(_) | Self::Schema(_)
+            Self::NoContext(_)
+                | Self::Rejected(_)
+                | Self::Schema(_)
+                | Self::Access(AccessError::QuotaExceeded(_))
         )
     }
 
@@ -598,6 +603,25 @@ pub(crate) fn apply_batch(
     let schema_warnings =
         predicted_schema_rejection(state, batch, &corrected, CheckPurpose::Apply)?;
 
+    // The one storage-quota admission for the whole batch, before its
+    // first write: past it, the passage, associations, and aliases land
+    // with the gate skipped, so a batch is refused whole or not at all.
+    // A header-only batch only retracts and passes at the ceiling. A
+    // `context` this batch is about to create has no usage to judge.
+    if batch.carries_growth()
+        && let Some((used, ceiling)) = state.storage_quota_refusal(&batch.context_id)
+    {
+        state.metrics().record_storage_quota_refusal();
+        return Err(ApplyRefusal::Access(AccessError::QuotaExceeded(
+            crate::registry::storage_quota_message(
+                &batch.display_name(state),
+                &batch.context_id,
+                used,
+                ceiling,
+            ),
+        )));
+    }
+
     let mut created = false;
     if !state.context_id_exists(&batch.context_id) {
         let Some(spec) = &batch.create else {
@@ -688,7 +712,7 @@ pub(crate) fn apply_batch(
     let mut locators_dropped = 0;
     if let Some(text) = &batch.passage {
         let outcome = state
-            .store_passages(
+            .store_passages_under(
                 &context_id,
                 BTreeMap::from([(
                     batch.source.clone(),
@@ -704,6 +728,7 @@ pub(crate) fn apply_batch(
                         },
                     },
                 )]),
+                QuotaGate::Admitted,
             )
             .ok_or(ApplyRefusal::Access(AccessError::NotFound))?
             .map_err(|error| match error {
@@ -739,7 +764,7 @@ pub(crate) fn apply_batch(
     let mut associations = 0;
     for chunk in associations_to_apply.chunks(MAX_ASSOCIATIONS_PER_REQUEST) {
         match state
-            .add_associations(&context_id, chunk.to_vec(), deadline)
+            .add_associations_under(&context_id, chunk.to_vec(), deadline, QuotaGate::Admitted)
             .map_err(ApplyRefusal::Access)?
         {
             Ok(applied) => associations += applied,
@@ -761,7 +786,12 @@ pub(crate) fn apply_batch(
     let mut aliases = 0;
     if !batch.concepts.is_empty() || !batch.labels.is_empty() {
         match state
-            .add_aliases(&context_id, &batch.concepts, &batch.labels)
+            .add_aliases_under(
+                &context_id,
+                &batch.concepts,
+                &batch.labels,
+                QuotaGate::Admitted,
+            )
             .map_err(ApplyRefusal::Access)?
         {
             Ok(applied) => aliases += applied,

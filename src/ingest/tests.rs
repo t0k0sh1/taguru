@@ -2553,3 +2553,97 @@ fn a_preview_counts_what_the_batch_would_store_and_drop() {
     );
     let _ = fs::remove_dir_all(&dir);
 }
+
+const SAKE_ID: &str = "cef2e28b-43f0-4b6c-8201-abab0785399f";
+
+fn capped(tag: &str) -> (std::path::PathBuf, AppState) {
+    let dir = std::env::temp_dir().join(format!("taguru-ingest-{tag}-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    let state = AppState::boot_with(
+        dir.clone(),
+        usize::MAX,
+        None,
+        crate::registry::BootOptions {
+            context_quotas: std::collections::HashMap::from([(
+                SAKE_ID.to_string(),
+                crate::registry::ContextQuota {
+                    storage_bytes: Some(1),
+                    cache_bytes: None,
+                },
+            )]),
+            ..crate::registry::BootOptions::default()
+        },
+    )
+    .unwrap();
+    (dir, state)
+}
+
+fn stored_passages(state: &AppState) -> Vec<String> {
+    let (found, _, _) = state
+        .lookup_passages(SAKE_ID, &["doc-1".to_string()])
+        .unwrap()
+        .unwrap();
+    found.into_values().collect()
+}
+
+#[test]
+fn a_batch_admitted_under_the_ceiling_lands_whole_though_its_passage_crosses_it() {
+    let (dir, state) = capped("admitted-whole");
+    let batch = parse(&format!(
+        "{CREATING_HEADER}\n{{\"passage\": \"蔵の記録。\"}}\n{THREE_ASSOCIATIONS}\
+         {{\"alias\": \"酒蔵\", \"canonical\": \"蔵\", \"kind\": \"concept\"}}\n"
+    ))
+    .unwrap();
+
+    let applied = apply_batch(&state, &batch, Deadline::unbounded()).unwrap();
+
+    assert!(applied.passage_stored);
+    assert_eq!(applied.associations, 3);
+    assert_eq!(applied.aliases, 1);
+    assert!(
+        state.storage_quota_refusal(SAKE_ID).is_some(),
+        "the batch's own growth crossed the 1-byte ceiling"
+    );
+    assert!(crate::registry::import_marker_paths(&dir, SAKE_ID).is_empty());
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn a_batch_over_the_ceiling_is_refused_before_its_first_write() {
+    let (dir, state) = capped("refused-at-admission");
+    let first = parse(&format!(
+        "{CREATING_HEADER}\n{{\"passage\": \"蔵の記録。\"}}\n{THREE_ASSOCIATIONS}"
+    ))
+    .unwrap();
+    apply_batch(&state, &first, Deadline::unbounded()).unwrap();
+
+    let replacement = parse(&format!(
+        "{CREATING_HEADER}\n{{\"passage\": \"差し替え。\"}}\n{THREE_ASSOCIATIONS}"
+    ))
+    .unwrap();
+    let refusal = apply_batch(&state, &replacement, Deadline::unbounded()).unwrap_err();
+
+    assert!(
+        matches!(
+            &refusal,
+            ApplyRefusal::Access(AccessError::QuotaExceeded(message))
+                if message.contains("storage quota")
+        ),
+        "{refusal:?}"
+    );
+    assert!(!refusal.wrote_anything());
+    assert_eq!(
+        stored_passages(&state),
+        ["蔵の記録。"],
+        "the refused batch neither retracted nor replaced the source"
+    );
+    assert!(crate::registry::import_marker_paths(&dir, SAKE_ID).is_empty());
+
+    let retraction = parse(CREATING_HEADER).unwrap();
+    let retracted = apply_batch(&state, &retraction, Deadline::unbounded()).unwrap();
+    assert_eq!(
+        retracted.retracted, 3,
+        "a header-only batch passes at the ceiling"
+    );
+    let _ = fs::remove_dir_all(&dir);
+}

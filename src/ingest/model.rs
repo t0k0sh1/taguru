@@ -143,7 +143,7 @@ impl Batch {
     /// passage).
     /// A header-only batch is a pure source retraction — plus, at
     /// most, a create — which is the import-shaped way DOWN in size,
-    /// so the storage-quota pre-check must let it through exactly as
+    /// so the storage-quota admission must let it through exactly as
     /// the write path lets retract/unalias through.
     pub(crate) fn carries_growth(&self) -> bool {
         self.passage.is_some()

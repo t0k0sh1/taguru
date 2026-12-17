@@ -37,6 +37,19 @@ Entries that change an on-disk format or a response shape say so.
   whose snapshot holds annotations; a context that never had an
   annotation is unaffected.
 
+### Fixed
+
+- An import or promote source file is admitted against its context's
+  storage quota once, before its first write, and then lands whole
+  (#1212). Before, a source file whose passage took the context to its
+  ceiling was refused at its associations, left half-applied under an
+  open import marker, and the 507 claimed `integrity:
+  "nothing_written"`. A 507 `storage_full` now always means the refused
+  source file wrote nothing. A context can overshoot its ceiling by one
+  source file per import running into it at once. A refused source file that did write part of itself now
+  leaves a `taguru::audit` line (`import source refused` /
+  `promote source refused`).
+
 ## [0.12.1] - 2026-12-12
 
 A patch release of dependency updates that the server binary runs with.

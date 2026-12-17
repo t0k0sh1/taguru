@@ -766,9 +766,7 @@ pub(super) fn stream_refusal(
 
 /// The advisory `stream_refusal`'s two halves take when a batch was
 /// refused for being over its `context`'s storage quota (issue #623
-/// finding 6) — shared between the pre-check below and
-/// [`quota_refusal_from_apply`], which reaches the same condition mid-
-/// apply, after the pre-check's own window has passed. Never
+/// finding 6), given by [`quota_refusal_from_apply`]. Never
 /// correction-shaped like `import_refusal`'s generic advisory: unlike
 /// every other stream refusal, nothing about the request itself is
 /// wrong, so the advice only ever shrinks the target or raises its
@@ -780,9 +778,9 @@ const QUOTA_NEXT_STEP: (&str, &str) = (
      predecessor)",
 );
 
-/// Reroutes a deep-write-path storage-quota refusal onto the same
-/// [`stream_refusal`] shape the pre-check above uses (issue #623
-/// finding 6), instead of `import_refusal`'s generic `Access` arm —
+/// Reroutes `apply_batch`'s storage-quota refusal onto the
+/// [`stream_refusal`] shape (issue #623 finding 6), instead of
+/// `import_refusal`'s generic `Access` arm —
 /// bare message, no structured `integrity`/`durable_batches`, and a
 /// correction-shaped advisory that doesn't fit an uncorrectable
 /// condition. `None` for every other [`crate::ingest::ApplyRefusal`],
@@ -1083,42 +1081,6 @@ pub async fn import_batch(
                     started_at,
                 )));
             }
-            // The storage-quota pre-check (issue #136), batch-granular
-            // like the deadline above and skipped on dry runs — a
-            // preview's capacity answers are documented as advisory
-            // ("can only surface by actually applying"). Only batches
-            // that CARRY GROWTH are gated: a header-only batch is a
-            // pure source retraction, the import-shaped way down in
-            // size, and must stay open at the ceiling exactly as the
-            // write path keeps retract/unalias open. The WAL lanes
-            // behind the check are live, so re-checking per batch IS
-            // the running remaining-budget check: used bytes advance
-            // as batches land, and the import stops at the first batch
-            // past the line — a resumable prefix, like a spent
-            // deadline. The gates inside the write path still stand
-            // behind this for the batch that crosses mid-apply.
-            if !query.dry_run
-                && batch.carries_growth()
-                && let Some((used, ceiling)) = state.storage_quota_refusal(&batch.context_id)
-            {
-                state.metrics().record_storage_quota_refusal();
-                return Err(Box::new(stream_refusal(
-                    index,
-                    total,
-                    batch,
-                    outcomes.len(),
-                    query.dry_run,
-                    ErrorCode::StorageFull,
-                    crate::registry::storage_quota_message(
-                        &batch.display_name(&state),
-                        &batch.context_id,
-                        used,
-                        ceiling,
-                    ),
-                    QUOTA_NEXT_STEP,
-                    started_at,
-                )));
-            }
             let applied = if query.dry_run {
                 let previewed = crate::ingest::preview_batch(&state, batch, &seeds);
                 if previewed.is_ok() {
@@ -1153,17 +1115,32 @@ pub async fn import_batch(
                     }
                 }
                 Err(refusal) => {
+                    // The success line's twin (#1212): a refused batch
+                    // past its first write leaves the source half-
+                    // applied under an open import marker, and the
+                    // context and source still live only in the body.
+                    if !query.dry_run && refusal.wrote_anything() {
+                        tracing::info!(
+                            target: "taguru::audit",
+                            key = %key_name(&key),
+                            context = %batch.context_id,
+                            source = %batch.source,
+                            ops_written = refusal.ops_written(),
+                            reason = %refusal.text(),
+                            "import source refused",
+                        );
+                    }
                     // Caught here, not by the generic Access arm below
-                    // (issue #623 finding 6): the pre-check above can
-                    // race a concurrent writer on the same context
-                    // between its read and this batch's actual WAL
-                    // append, so the deep write path's own quota gate
-                    // is this stream's only backstop for that window —
-                    // and it deserves the SAME advisory and structured
-                    // detail the pre-check gives, not the generic
-                    // Access arm's bare message and correction-shaped
-                    // "fixing the stream" wording, which does not fit a
-                    // condition no request edit can correct.
+                    // (issue #623 finding 6): `apply_batch` admits each
+                    // growing batch against the storage quota once,
+                    // before its first write (issue #136's batch-
+                    // granular check, #1212's whole-batch admission),
+                    // so the stop is a resumable prefix like a spent
+                    // deadline — and it deserves that structured
+                    // detail, not the generic Access arm's bare message
+                    // and correction-shaped "fixing the stream"
+                    // wording, which does not fit a condition no
+                    // request edit can correct.
                     if let Some(response) = quota_refusal_from_apply(
                         &refusal,
                         index,
@@ -1869,12 +1846,12 @@ mod tests {
         stream.batches.into_iter().next().unwrap()
     }
 
-    /// issue #623 finding 6: the deep write path's own `QuotaExceeded`
-    /// reroutes onto `stream_refusal`'s shape — same code, structured
+    /// issue #623 finding 6: `apply_batch`'s `QuotaExceeded` reroutes
+    /// onto `stream_refusal`'s shape — same code, structured
     /// `integrity`/`durable_batches`, and advisory — instead of the
     /// generic `Access` arm's bare message.
     #[tokio::test]
-    async fn quota_refusal_from_apply_reroutes_a_deep_write_path_quota_refusal() {
+    async fn quota_refusal_from_apply_reroutes_an_apply_quota_refusal() {
         let batch = one_batch("cef2e28b-43f0-4b6c-8201-abab0785399f");
         let refusal = crate::ingest::ApplyRefusal::Access(AccessError::QuotaExceeded(
             "context 'sake' is at its storage quota".to_string(),
@@ -2002,5 +1979,58 @@ mod tests {
         );
         assert_eq!(body["schema_violations"], 5, "{body}");
         assert_eq!(body["issues"].as_array().unwrap().len(), 5, "{body}");
+    }
+
+    /// #1212: a batch refused after its first write leaves the source
+    /// half-applied, so it leaves an audit line as a landed one does;
+    /// a refusal that wrote nothing, or a dry run, leaves none.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_batch_refused_after_its_first_write_leaves_an_audit_line() {
+        let state = scratch_state("refused-audit");
+        let header = "{\"type\": \"source\", \"context_id\": \
+                      \"cef2e28b-43f0-4b6c-8201-abab0785399f\", \"id\": \"doc-1\"";
+        let associations = "{\"subject\": \"蔵\", \"label\": \"杜氏\", \"object\": \"高瀬\", \
+                            \"weight\": 1.0}\n\
+                            {\"subject\": \"蔵\", \"label\": \"産地\", \"object\": \"灘\", \
+                            \"weight\": 1.0}\n";
+        let creating = format!("{header}, \"create\": {{\"name\": \"sake\"}}}}\n{associations}");
+        let uncreated = format!("{header}}}\n{associations}");
+        let logs = crate::registry::test_support::capture_logs(tracing::Level::INFO);
+
+        let preview = import_batch(
+            State(state.clone()),
+            None,
+            None,
+            axum::Extension(Deadline::unbounded()),
+            AppQuery(ImportQuery { dry_run: true }),
+            AppBytes(axum::body::Bytes::from(uncreated.clone())),
+        )
+        .await;
+        assert_eq!(preview.status(), StatusCode::NOT_FOUND);
+        let absent = call_import(&state, &uncreated).await;
+        assert_eq!(absent.status(), StatusCode::NOT_FOUND);
+        assert!(
+            !logs.text().contains("import source refused"),
+            "{}",
+            logs.text()
+        );
+
+        crate::registry::force_write_rejection_at_op(false, 1);
+        let refused = call_import(&state, &creating).await;
+        assert_eq!(refused.status(), StatusCode::INSUFFICIENT_STORAGE);
+        let text = logs.text();
+        let line = text
+            .lines()
+            .find(|line| line.contains("import source refused"))
+            .unwrap_or_else(|| panic!("{text}"));
+        assert!(line.contains("taguru::audit"), "{line}");
+        assert!(line.contains("key=-"), "{line}");
+        assert!(
+            line.contains("context=cef2e28b-43f0-4b6c-8201-abab0785399f"),
+            "{line}"
+        );
+        assert!(line.contains("source=doc-1"), "{line}");
+        assert!(line.contains("ops_written=1"), "{line}");
+        assert!(line.contains("reason=applied 1 association(s)"), "{line}");
     }
 }

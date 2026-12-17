@@ -177,8 +177,8 @@ pub struct Metrics {
     auto_compact_last_success_epoch: AtomicU64,
     /// Growth writes refused at a declared storage ceiling
     /// (`TAGURU_CONTEXT_QUOTAS`, issue #136) — every gate counts here:
-    /// the graph write path, the passage store path, and the import
-    /// loop's per-batch pre-check. Deliberately not an `errors_*`
+    /// the graph write path, the passage store path, and an import
+    /// batch's admission. Deliberately not an `errors_*`
     /// counter: a refusal at the ceiling is the policy working, and
     /// hammering one already-full `context` should read as its own
     /// signal, not as server trouble.

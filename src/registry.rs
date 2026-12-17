@@ -115,6 +115,21 @@ mod wal_replay;
 pub use changes::{ChangeEvent, ChangeKind, ChangesOutcome};
 pub use passages::{AnnotationWriteError, PassagesWriteError};
 
+/// Whether a growing write passes the storage-quota gate itself or
+/// rides an admission its caller already made. An import batch is
+/// admitted once, before its first write (`ingest::apply_batch`), and
+/// then lands whole: its passage, associations, and aliases each skip
+/// the gate, so a batch can never be refused halfway for crossing the
+/// ceiling its own passage reached (#1212). The admission is a read,
+/// not a reservation: imports of different sources running at once
+/// into one `context` can each be admitted, so the ceiling can be
+/// overshot by one source file per import in flight.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum QuotaGate {
+    Check,
+    Admitted,
+}
+
 pub(crate) use concurrency::{Semaphore, dispatch_chunks_concurrently, parallel_map};
 #[allow(unused_imports)] // consumed by the taguru-code binary only
 pub(crate) use meta_io::stems_named;
@@ -1471,7 +1486,7 @@ pub enum AccessError {
 }
 
 /// The one refusal message every storage-quota gate serves (the write
-/// path's two gates and the import loop's pre-check), naming the ways
+/// path's two gates and an import batch's admission), naming the ways
 /// down so a refused client is never stranded at the ceiling. The quota
 /// entry is keyed by `id` (#966), so the message carries it beside the
 /// display `name`.
@@ -2747,7 +2762,7 @@ struct StateInner {
     /// Declared per-`context` ceilings (`TAGURU_CONTEXT_QUOTAS`, issue
     /// #136). Storage ceilings gate the three growth entrances
     /// ([`AppState::logged_write`], [`AppState::store_passages`], the
-    /// import loop's per-batch pre-check) and widen
+    /// admission each import batch passes once) and widen
     /// [`AppState::refresh_disk_usage`]'s sweep condition; cache
     /// ceilings reorder [`AppState::enforce_budget`]'s eviction. Both
     /// surface on the per-`context` gauge rows. Empty on every offline

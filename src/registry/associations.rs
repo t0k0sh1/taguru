@@ -10,8 +10,8 @@ use crate::storage::{remove_persisted_file, write_atomic};
 use crate::wal::WalOp;
 
 use super::{
-    AccessError, AppState, AssocOp, ChangeKind, ImportMarker, PartialWrite, applied_count,
-    apply_in_order, import_marker_path,
+    AccessError, AppState, AssocOp, ChangeKind, ImportMarker, PartialWrite, QuotaGate,
+    applied_count, apply_in_order, import_marker_path,
 };
 
 impl AppState {
@@ -303,14 +303,27 @@ impl AppState {
         ops: Vec<AssocOp>,
         deadline: Deadline,
     ) -> Result<Result<usize, PartialWrite>, AccessError> {
+        self.add_associations_under(id, ops, deadline, QuotaGate::Check)
+    }
+
+    /// [`Self::add_associations`] with the storage-quota gate chosen by
+    /// the caller (see [`QuotaGate`]).
+    pub(crate) fn add_associations_under(
+        &self,
+        id: &str,
+        ops: Vec<AssocOp>,
+        deadline: Deadline,
+        gate: QuotaGate,
+    ) -> Result<Result<usize, PartialWrite>, AccessError> {
         if deadline.expired() {
             return Err(AccessError::DeadlineExceeded);
         }
         let ops = self.clamp_out_of_range_paragraphs(id, ops);
         let wal_ops: Vec<WalOp> = ops.into_iter().map(WalOp::Associate).collect();
-        self.logged_write(
+        self.logged_write_under(
             id,
             &wal_ops,
+            gate,
             |context| apply_in_order(context, &wal_ops),
             applied_count,
         )
@@ -372,6 +385,18 @@ impl AppState {
         concepts: &BTreeMap<String, String>,
         labels: &BTreeMap<String, String>,
     ) -> Result<Result<usize, PartialWrite>, AccessError> {
+        self.add_aliases_under(id, concepts, labels, QuotaGate::Check)
+    }
+
+    /// [`Self::add_aliases`] with the storage-quota gate chosen by the
+    /// caller (see [`QuotaGate`]).
+    pub(crate) fn add_aliases_under(
+        &self,
+        id: &str,
+        concepts: &BTreeMap<String, String>,
+        labels: &BTreeMap<String, String>,
+        gate: QuotaGate,
+    ) -> Result<Result<usize, PartialWrite>, AccessError> {
         let mut wal_ops = Vec::with_capacity(concepts.len() + labels.len());
         for (alias, canonical) in concepts {
             wal_ops.push(WalOp::AliasConcept {
@@ -385,9 +410,10 @@ impl AppState {
                 canonical: canonical.clone(),
             });
         }
-        self.logged_write(
+        self.logged_write_under(
             id,
             &wal_ops,
+            gate,
             |context| apply_in_order(context, &wal_ops),
             applied_count,
         )
@@ -1169,27 +1195,9 @@ mod tests {
     }
 
     fn warnings_while(run: impl FnOnce()) -> String {
-        #[derive(Clone)]
-        struct Captured(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
-        impl std::io::Write for Captured {
-            fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
-                self.0.lock().unwrap().extend_from_slice(bytes);
-                Ok(bytes.len())
-            }
-            fn flush(&mut self) -> std::io::Result<()> {
-                Ok(())
-            }
-        }
-        let captured = Captured(std::sync::Arc::default());
-        let writer = captured.clone();
-        let subscriber = tracing_subscriber::fmt()
-            .with_max_level(tracing::Level::WARN)
-            .with_ansi(false)
-            .with_writer(move || writer.clone())
-            .finish();
-        tracing::subscriber::with_default(subscriber, run);
-        let bytes = captured.0.lock().unwrap().clone();
-        String::from_utf8(bytes).unwrap()
+        let logs = crate::registry::test_support::capture_logs(tracing::Level::WARN);
+        run();
+        logs.text()
     }
 
     #[test]

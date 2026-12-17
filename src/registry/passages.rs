@@ -2,7 +2,7 @@ use std::collections::{BTreeMap, HashMap};
 use std::io;
 use std::sync::atomic::Ordering;
 
-use super::{AppState, CitationLookup, Markers};
+use super::{AppState, CitationLookup, Markers, QuotaGate};
 use crate::passages::{AnnotateError, Annotation, AnnotationView};
 
 // Test-only fault injection for `store_passages`'s quota-check-to-write
@@ -71,6 +71,17 @@ impl AppState {
         id: &str,
         passages: BTreeMap<String, crate::passages::PassageSubmission>,
     ) -> Option<Result<crate::passages::StoreOutcome, PassagesWriteError>> {
+        self.store_passages_under(id, passages, QuotaGate::Check)
+    }
+
+    /// [`Self::store_passages`] with the storage-quota gate chosen by
+    /// the caller (see [`QuotaGate`]).
+    pub(crate) fn store_passages_under(
+        &self,
+        id: &str,
+        passages: BTreeMap<String, crate::passages::PassageSubmission>,
+        gate: QuotaGate,
+    ) -> Option<Result<crate::passages::StoreOutcome, PassagesWriteError>> {
         let entry = self.lookup_id(id)?;
         let fence = entry.read_unless_deleted()?;
         // The storage-quota gate, before the store is even loaded: this
@@ -83,7 +94,9 @@ impl AppState {
         // pass, and only then serialize at the store's writer mutex —
         // already past the gate (see `Entry::passages_admission`).
         let admission = entry.passages_admission.lock();
-        if let Some((used, ceiling)) = self.storage_quota_excess(&fence, &entry) {
+        if gate == QuotaGate::Check
+            && let Some((used, ceiling)) = self.storage_quota_excess(&fence, &entry)
+        {
             self.0.metrics.record_storage_quota_refusal();
             return Some(Err(PassagesWriteError::QuotaExceeded(
                 super::storage_quota_message(&fence.name, &entry.id, used, ceiling),

@@ -192,7 +192,7 @@ fn import_stops_at_the_capped_batch_as_a_resumable_prefix() {
     assert_eq!(free["stats"]["associations"], json!(1), "{free}");
 
     // A header-only batch is a pure source retraction — the
-    // import-shaped way down in size — so it passes the pre-check at
+    // import-shaped way down in size — so it passes the admission at
     // the very ceiling that refused the growth batch above.
     let retract_stream = "{\"type\": \"source\", \"context_id\": \"5a194219-907f-4bed-a835-23b4776c9948\", \"id\": \"keep.md\"}\n";
     let (status, retracted) = post_import(&server, retract_stream, None);

@@ -298,25 +298,6 @@ pub async fn promote_sources(
                     started_at,
                 )));
             }
-            // The destination's storage-quota pre-check, `/import`'s
-            // own batch-granular discipline: only growth is gated, the
-            // lanes are live, and the stop is a resumable prefix.
-            if !query.dry_run
-                && batch.carries_growth()
-                && let Some((used, ceiling)) = state.storage_quota_refusal(&batch.context_id)
-            {
-                state.metrics().record_storage_quota_refusal();
-                return Err(Box::new(quota_refusal(
-                    index,
-                    total,
-                    batch,
-                    &batch.display_name(&state),
-                    outcomes.len(),
-                    used,
-                    ceiling,
-                    started_at,
-                )));
-            }
             let applied = if query.dry_run {
                 let previewed = crate::ingest::preview_batch(&state, batch, &seeds);
                 if previewed.is_ok() {
@@ -356,18 +337,29 @@ pub async fn promote_sources(
                     warn_issues.truncate(crate::api::MAX_LISTED_ISSUES);
                 }
                 Err(refusal) => {
+                    // The success line's twin (#1212): a refused batch
+                    // past its first write leaves the source half-
+                    // applied under an open import marker, and the
+                    // context and source still live only in the body.
+                    if !query.dry_run && refusal.wrote_anything() {
+                        tracing::info!(
+                            target: "taguru::audit",
+                            key = %key_name(&key),
+                        from = %id,
+                            context = %batch.context_id,
+                            source = %batch.source,
+                            ops_written = refusal.ops_written(),
+                            reason = %refusal.text(),
+                            "promote source refused",
+                        );
+                    }
                     // Caught here, not by the generic Access arm below
                     // (issue #623 finding 6), for the same reason
-                    // `import.rs`'s own loop catches it: `quota_refusal`
-                    // above only pre-checks, so a concurrent writer on
-                    // the same destination can still cross the ceiling
-                    // between that read and this batch's actual WAL
-                    // append. That race deserves the SAME advisory and
-                    // structured detail the pre-check gives, not the
+                    // `import.rs`'s own loop catches it: an over-quota
+                    // destination is no fault of the request, so the
                     // generic Access arm's bare message and
-                    // correction-shaped "fixing the scratch" wording,
-                    // which does not fit a condition no request edit
-                    // can correct.
+                    // correction-shaped "fixing the scratch" wording
+                    // do not fit it.
                     if let Some(response) = quota_refusal_from_apply(
                         &refusal,
                         index,
@@ -520,10 +512,7 @@ fn render_refusal(message: String, deadline: Deadline, started_at: Instant) -> R
 
 /// The advisory `stream_refusal`'s two halves take when a promote
 /// batch was refused for being over its destination's storage quota
-/// (issue #623 finding 6) — shared between `quota_refusal` below and
-/// the deep-write-path interceptor in the apply loop, which reaches
-/// the same condition mid-apply, after `quota_refusal`'s own pre-check
-/// window has passed. `import.rs`'s own `QUOTA_NEXT_STEP` says
+/// (issue #623 finding 6). `import.rs`'s own `QUOTA_NEXT_STEP` says
 /// "context"/"re-POSTing the remaining stream"; this says
 /// "destination"/"re-calling promote" — the two never merge into one
 /// shared constant since promote's target is never the source stream's
@@ -533,38 +522,6 @@ const QUOTA_NEXT_STEP: (&str, &str) = (
     "retracting or compacting the destination (or raising its quota), then \
      re-calling promote is exact (each source file replaces its predecessor)",
 );
-
-/// The destination-over-quota refusal, `/import`'s own batch-granular
-/// pre-check report. Every promote batch targets ONE destination and
-/// always carries growth: the `nothing_written` shape fires when the
-/// destination is already over its ceiling before batch 1 (tested),
-/// and the `durable_prefix` shape fires when an earlier batch's own
-/// growth tips the ceiling for the batch after it (also tested) —
-/// `storage_quota_refusal` reads only the destination's current disk
-/// usage, never wall-clock time, so both shapes are deterministic.
-#[allow(clippy::too_many_arguments)]
-fn quota_refusal(
-    index: usize,
-    total: usize,
-    batch: &crate::ingest::Batch,
-    destination: &str,
-    landed: usize,
-    used: u64,
-    ceiling: u64,
-    started_at: Instant,
-) -> Response {
-    stream_refusal(
-        index,
-        total,
-        batch,
-        landed,
-        false,
-        ErrorCode::StorageFull,
-        crate::registry::storage_quota_message(destination, &batch.context_id, used, ceiling),
-        QUOTA_NEXT_STEP,
-        started_at,
-    )
-}
 
 // Test-only countdown that makes the apply loop's deadline check report
 // expired after `remaining` batches have landed — `import.rs`'s
@@ -719,5 +676,98 @@ mod tests {
         let (passages, missing, _) = state.lookup_passages(&perm, &wanted).unwrap().unwrap();
         assert!(passages.contains_key("s0"), "{passages:?}");
         assert_eq!(missing, ["s1", "s2"], "{passages:?}");
+    }
+
+    /// #1212: a promoted batch refused after its first write leaves an
+    /// audit line naming the scratch it came from, as a landed one does;
+    /// one refused at its quota admission, having written nothing,
+    /// leaves none.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_batch_refused_after_its_first_write_leaves_an_audit_line() {
+        const CAPPED: &str = "cef2e28b-43f0-4b6c-8201-abab0785399f";
+        let dir = std::env::temp_dir().join(format!(
+            "taguru-api-promote-refused-audit-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let state = AppState::boot_with(
+            dir,
+            usize::MAX,
+            None,
+            crate::registry::BootOptions {
+                context_quotas: std::collections::HashMap::from([(
+                    CAPPED.to_string(),
+                    crate::registry::ContextQuota {
+                        storage_bytes: Some(1),
+                        cache_bytes: None,
+                    },
+                )]),
+                ..crate::registry::BootOptions::default()
+            },
+        )
+        .unwrap();
+        state.create("scratch", ContextMeta::default()).unwrap();
+        state.create("perm", ContextMeta::default()).unwrap();
+        state
+            .create_if_absent(CAPPED, "capped", ContextMeta::default())
+            .map_err(|_| "create")
+            .unwrap();
+        let scratch = state.id_of("scratch");
+        let perm = state.id_of("perm");
+        let promote = |into: String| {
+            promote_sources(
+                State(state.clone()),
+                ContextIdPath(scratch.clone()),
+                None,
+                None,
+                axum::Extension(Deadline::unbounded()),
+                axum::Extension(HeavyOpsLimiter::new(1)),
+                AppQuery(PromoteQuery::default()),
+                AppJson(PromoteRequest {
+                    into,
+                    source_ids: vec!["s0".into()],
+                    audit: Some(false),
+                }),
+            )
+        };
+        let seeded = super::super::import::import_batch(
+            State(state.clone()),
+            None,
+            None,
+            axum::Extension(Deadline::unbounded()),
+            AppQuery(super::super::import::ImportQuery::default()),
+            super::super::AppBytes(axum::body::Bytes::from(format!(
+                "{{\"type\": \"source\", \"context_id\": \"{scratch}\", \"id\": \"s0\"}}\n\
+                 {{\"subject\": \"蔵\", \"label\": \"杜氏\", \"object\": \"高瀬\", \"weight\": 1.0}}\n\
+                 {{\"subject\": \"蔵\", \"label\": \"産地\", \"object\": \"灘\", \"weight\": 1.0}}\n"
+            ))),
+        )
+        .await;
+        assert_eq!(seeded.status(), 200);
+        assert_eq!(promote(CAPPED.to_string()).await.status(), 200);
+        let logs = crate::registry::test_support::capture_logs(tracing::Level::INFO);
+
+        let over_quota = promote(CAPPED.to_string()).await;
+        assert_eq!(over_quota.status(), 507);
+        assert!(
+            !logs.text().contains("promote source refused"),
+            "a batch refused before its first write leaves no line: {}",
+            logs.text()
+        );
+
+        crate::registry::force_write_rejection_at_op(false, 1);
+        let response = promote(perm.clone()).await;
+
+        assert_eq!(response.status(), 507);
+        let text = logs.text();
+        let line = text
+            .lines()
+            .find(|line| line.contains("promote source refused"))
+            .unwrap_or_else(|| panic!("{text}"));
+        assert!(line.contains("taguru::audit"), "{line}");
+        assert!(line.contains(&format!("from={scratch}")), "{line}");
+        assert!(line.contains(&format!("context={perm}")), "{line}");
+        assert!(line.contains("source=s0"), "{line}");
+        assert!(line.contains("ops_written=1"), "{line}");
     }
 }
