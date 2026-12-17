@@ -20,7 +20,11 @@ Entries that change an on-disk format or a response shape say so.
   back `stale: true` once that text changes. A re-import that brings a
   replacement passage keeps the notes; `retract_source`, an import that
   leaves no passage, and context deletion remove them; `promote` copies
-  them. Exports do not carry them, and the SDKs do not expose them yet.
+  them. Exports do not carry them. Both SDKs add `annotate_passage`,
+  `list_annotations` and `delete_annotation` (`annotatePassage`,
+  `listAnnotations`, `deleteAnnotation` in TypeScript) on a context, and
+  their citation, search-hit and lookup types gain the `annotations`
+  and `annotations_omitted` fields.
   Citations, search hits, `retrieve` and `assemble_evidence` show a
   paragraph's notes and its source's whole-source notes, and
   `sources/lookup`, which returns the whole source, shows all of the

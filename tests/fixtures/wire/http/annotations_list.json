@@ -1,0 +1,34 @@
+{
+  "contract": "http_contract",
+  "method": "GET",
+  "operation": "annotations_list",
+  "request": null,
+  "response": {
+    "result": {
+      "annotations": [
+        {
+          "author": null,
+          "body": "所在地は町史と一致する",
+          "created_at": 0,
+          "id": "00000000-0000-4000-a000-000000000001",
+          "paragraph": 0,
+          "source_id": "doc.md",
+          "stale": false
+        },
+        {
+          "author": null,
+          "body": "出典は蔵元の公式資料",
+          "created_at": 0,
+          "id": "00000000-0000-4000-a000-000000000002",
+          "paragraph": null,
+          "source_id": "doc.md",
+          "stale": false
+        }
+      ]
+    },
+    "status": "ok",
+    "time": 0.0
+  },
+  "route": "/contexts/{id}/annotations",
+  "status": 200
+}

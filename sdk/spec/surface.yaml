@@ -161,6 +161,14 @@ classes:
     list_sources: { route: "GET /contexts/{id}/sources", options: [limit, after, prefix] }
     iter_sources: { route: "GET /contexts/{id}/sources", options: [limit, prefix] }
     cite_passage: { route: "POST /contexts/{id}/citations", args: [source_id, paragraph] }
+    annotate_passage:
+      route: "POST /contexts/{id}/annotations"
+      args: [source_id, body]
+      options: [paragraph]
+    list_annotations: { route: "GET /contexts/{id}/annotations", args: [source_id] }
+    delete_annotation:
+      route: "POST /contexts/{id}/annotations/delete"
+      args: [annotation_id]
     get_aliases: { route: "GET /contexts/{id}/aliases", options: [limit, after, prefix] }
     iter_aliases: { route: "GET /contexts/{id}/aliases", options: [limit, prefix] }
     add_aliases: { route: "POST /contexts/{id}/aliases", options: [concepts, labels] }

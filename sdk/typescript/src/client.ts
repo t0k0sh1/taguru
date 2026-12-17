@@ -19,6 +19,8 @@ import type {
   AddAssociationsResult,
   AliasEntry,
   AliasPage,
+  Annotation,
+  AnnotationList,
   AssocOp,
   Association,
   BatchApplyResult,
@@ -33,6 +35,7 @@ import type {
   CrossMatchCursor,
   CrossMatchPage,
   CrossPassagePage,
+  DeleteAnnotationOutcome,
   DirectoryEntry,
   DriftAudit,
   EmbeddingsStatus,
@@ -1612,6 +1615,54 @@ export class Context {
   async citePassage(sourceId: string, paragraph: number): Promise<Citation> {
     const result = await this.post("/citations", { source_id: sourceId, paragraph });
     return result as Citation;
+  }
+
+  // -- annotations -------------------------------------------------------------
+
+  /**
+   * Leave a note on a stored source without changing it (#1208).
+   *
+   * `paragraph` (0-based) pins the note to one paragraph; without it the note
+   * covers the whole source. Citations, search hits, lookups, `retrieve` and
+   * `assembleEvidence` show the note beside the text, and it reads back
+   * `stale: true` once that text changes. Notes cannot be edited: delete one
+   * and write another. Never blindly retried after an ambiguous transport
+   * failure: there is no idempotency key, so a repeat would leave the note
+   * twice.
+   */
+  async annotatePassage(
+    sourceId: string,
+    body: string,
+    options: { paragraph?: number } = {},
+  ): Promise<Annotation> {
+    const result = await this.post(
+      "/annotations",
+      { source_id: sourceId, paragraph: options.paragraph, body },
+      "unsafe_on_ambiguous",
+    );
+    return result as Annotation;
+  }
+
+  /** Every note on one source, paragraph and whole-source alike, oldest first. */
+  async listAnnotations(sourceId: string): Promise<AnnotationList> {
+    const result = await this.client.requestJson("GET", `${this.path}/annotations`, {
+      params: { source_id: sourceId },
+    });
+    return result as AnnotationList;
+  }
+
+  /**
+   * Delete one note by id; `deleted: false` means no note had that id. Never
+   * blindly retried after an ambiguous transport failure: a repeat of an
+   * applied delete answers `deleted: false`.
+   */
+  async deleteAnnotation(annotationId: string): Promise<DeleteAnnotationOutcome> {
+    const result = await this.post(
+      "/annotations/delete",
+      { annotation_id: annotationId },
+      "unsafe_on_ambiguous",
+    );
+    return result as DeleteAnnotationOutcome;
   }
 
   // -- aliases -----------------------------------------------------------------

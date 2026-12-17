@@ -71,7 +71,7 @@ fn normalize_volatile(value: &mut Value) {
             {
                 map.insert("version".to_string(), json!("0.0.0"));
             }
-            for key in ["last_read_epoch", "last_write_epoch"] {
+            for key in ["last_read_epoch", "last_write_epoch", "created_at"] {
                 if matches!(map.get(key), Some(Value::Number(_))) {
                     map.insert(key.to_string(), json!(0));
                 }
@@ -533,6 +533,156 @@ fn sources_search_passage_page() {
         "sources_search",
         "POST",
         "/contexts/{id}/sources/search",
+        Some(request),
+        status,
+        body,
+    );
+}
+
+/// Reader annotations (#1208, ADR 0067): the write, list and delete
+/// shapes, plus a note riding on each read surface the SDKs decode — a
+/// citation, a lookup (keyed by source) and a search hit.
+#[test]
+fn annotations_write_list_read_and_delete() {
+    let server = Server::start_with_env(
+        "contract-annotations",
+        &[("TAGURU_TEST_DETERMINISTIC_IDS", "1")],
+    );
+    server.ok("POST", "/contexts", Some(json!({"name": "corpus-n"})));
+    let cx = server.cx("corpus-n");
+    server.ok(
+        "POST",
+        &format!("/contexts/{cx}/sources"),
+        Some(json!({"passages": {"doc.md": "青嶺酒造は霧沢町にある。\n\n創業は明治元年。"}})),
+    );
+
+    let request = json!({"source_id": "doc.md", "paragraph": 0, "body": "所在地は町史と一致する"});
+    let (status, body) = server.call(
+        "POST",
+        &format!("/contexts/{cx}/annotations"),
+        Some(request.clone()),
+    );
+    assert_eq!(status, 200, "{body}");
+    let annotation_id = body["result"]["id"]
+        .as_str()
+        .expect("annotation id")
+        .to_string();
+    http_fixture(
+        "annotations_write",
+        "POST",
+        "/contexts/{id}/annotations",
+        Some(request),
+        status,
+        body,
+    );
+    server.ok(
+        "POST",
+        &format!("/contexts/{cx}/annotations"),
+        Some(json!({"source_id": "doc.md", "body": "出典は蔵元の公式資料"})),
+    );
+
+    let (status, body) = server.call(
+        "GET",
+        &format!("/contexts/{cx}/annotations?source_id=doc.md"),
+        None,
+    );
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(
+        body["result"]["annotations"].as_array().unwrap().len(),
+        2,
+        "{body}"
+    );
+    http_fixture(
+        "annotations_list",
+        "GET",
+        "/contexts/{id}/annotations",
+        None,
+        status,
+        body,
+    );
+
+    let request = json!({"source_id": "doc.md", "paragraph": 0});
+    let (status, body) = server.call(
+        "POST",
+        &format!("/contexts/{cx}/citations"),
+        Some(request.clone()),
+    );
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(
+        body["result"]["annotations"].as_array().unwrap().len(),
+        2,
+        "{body}"
+    );
+    http_fixture(
+        "citation_annotated",
+        "POST",
+        "/contexts/{id}/citations",
+        Some(request),
+        status,
+        body,
+    );
+
+    let request = json!({"source_ids": ["doc.md", "absent.md"]});
+    let (status, body) = server.call(
+        "POST",
+        &format!("/contexts/{cx}/sources/lookup"),
+        Some(request.clone()),
+    );
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(
+        body["result"]["annotations"]["doc.md"]
+            .as_array()
+            .unwrap()
+            .len(),
+        2,
+        "{body}"
+    );
+    http_fixture(
+        "sources_lookup_annotated",
+        "POST",
+        "/contexts/{id}/sources/lookup",
+        Some(request),
+        status,
+        body,
+    );
+
+    let request = json!({"query": "霧沢町"});
+    let (status, body) = server.call(
+        "POST",
+        &format!("/contexts/{cx}/sources/search"),
+        Some(request.clone()),
+    );
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(body["result"]["hits"][0]["paragraph"], json!(0), "{body}");
+    assert_eq!(
+        body["result"]["hits"][0]["annotations"]
+            .as_array()
+            .unwrap()
+            .len(),
+        2,
+        "{body}"
+    );
+    http_fixture(
+        "sources_search_annotated",
+        "POST",
+        "/contexts/{id}/sources/search",
+        Some(request),
+        status,
+        body,
+    );
+
+    let request = json!({"annotation_id": annotation_id});
+    let (status, body) = server.call(
+        "POST",
+        &format!("/contexts/{cx}/annotations/delete"),
+        Some(request.clone()),
+    );
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(body["result"]["deleted"], json!(true), "{body}");
+    http_fixture(
+        "annotations_delete",
+        "POST",
+        "/contexts/{id}/annotations/delete",
         Some(request),
         status,
         body,

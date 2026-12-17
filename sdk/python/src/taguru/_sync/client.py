@@ -33,6 +33,8 @@ from .._models import (
     AddAssociationsResult,
     AliasEntry,
     AliasPage,
+    Annotation,
+    AnnotationList,
     Association,
     BatchApplyResult,
     ChangesPage,
@@ -44,6 +46,7 @@ from .._models import (
     ContextPage,
     CrossMatchPage,
     CrossPassagePage,
+    DeleteAnnotationOutcome,
     DirectoryEntry,
     DriftAudit,
     EmbeddingsStatus,
@@ -1543,6 +1546,46 @@ class Context:
         """One verbatim paragraph by source id and paragraph locator."""
         result = self._post("/citations", {"source_id": source_id, "paragraph": paragraph})
         return decode(Citation, result)  # type: ignore[no-any-return]
+
+    # -- annotations -------------------------------------------------------------
+
+    def annotate_passage(
+        self, source_id: str, body: str, *, paragraph: int | None = None
+    ) -> Annotation:
+        """Leave a note on a stored source without changing it (#1208).
+
+        ``paragraph`` (0-based) pins the note to one paragraph; without it
+        the note covers the whole source. Citations, search hits,
+        lookups, ``retrieve`` and ``assemble_evidence`` show the note
+        beside the text, and it reads back ``stale=True`` once that text
+        changes. Notes cannot be edited: delete one and write another.
+        """
+        # No idempotency key: a phantom retry after an ambiguous transport
+        # failure would leave the same note twice.
+        result = self._post(
+            "/annotations",
+            drop_none({"source_id": source_id, "paragraph": paragraph, "body": body}),
+            retry=RetryClass.UNSAFE_ON_AMBIGUOUS,
+        )
+        return decode(Annotation, result)  # type: ignore[no-any-return]
+
+    def list_annotations(self, source_id: str) -> AnnotationList:
+        """Every note on one source, paragraph and whole-source alike, oldest first."""
+        result = self._client._request_json(
+            "GET", self._path + "/annotations", params={"source_id": source_id}
+        )
+        return decode(AnnotationList, result)  # type: ignore[no-any-return]
+
+    def delete_annotation(self, annotation_id: str) -> DeleteAnnotationOutcome:
+        """Delete one note by id; ``deleted=False`` means no note had that id."""
+        # A phantom retry of an applied delete answers ``deleted=False``, so
+        # an ambiguous failure is not retried.
+        result = self._post(
+            "/annotations/delete",
+            {"annotation_id": annotation_id},
+            retry=RetryClass.UNSAFE_ON_AMBIGUOUS,
+        )
+        return decode(DeleteAnnotationOutcome, result)  # type: ignore[no-any-return]
 
     # -- aliases -----------------------------------------------------------------
 

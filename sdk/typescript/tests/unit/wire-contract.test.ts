@@ -26,7 +26,7 @@ import { fileURLToPath } from "node:url";
 
 import { describe, expect, it } from "vitest";
 
-import type { PassagePage } from "../../src/models.js";
+import type { Citation, PassageLookup, PassagePage } from "../../src/models.js";
 import { unwrapEnvelope } from "../../src/transport.js";
 
 // tests/unit/wire-contract.test.ts -> repo root: same depth as the
@@ -122,6 +122,12 @@ const TYPED_OPERATIONS = [
   "evidence_duplicate_passage",
   "evidence_contradiction_group",
   "evidence_communities_degrade_and_rerank_reason",
+  "annotations_write",
+  "annotations_list",
+  "annotations_delete",
+  "citation_annotated",
+  "sources_lookup_annotated",
+  "sources_search_annotated",
 ];
 
 describe("golden wire-contract fixtures (#301)", () => {
@@ -168,5 +174,26 @@ describe("passage hit placement", () => {
     const hit = page.hits[0]!;
     expect(hit.section).toBe("蔵元一覧");
     expect(hit.locator).toEqual({ kind: "table", value: "1" });
+  });
+});
+
+describe("annotations on the read surfaces", () => {
+  // #1208: the citation, the lookup (keyed by source) and the search hit
+  // goldens each carry the paragraph note and the whole-source note.
+  function result(stem: string): unknown {
+    const fixture = JSON.parse(readFileSync(join(WIRE_DIR, "http", `${stem}.json`), "utf-8")) as Fixture;
+    return unwrapEnvelope(fixture.status, JSON.stringify(fixture.response));
+  }
+
+  it("every read surface carries its notes", () => {
+    const citation = result("citation_annotated") as Citation;
+    const lookup = result("sources_lookup_annotated") as PassageLookup;
+    const hit = (result("sources_search_annotated") as PassagePage).hits[0]!;
+    for (const notes of [citation.annotations, lookup.annotations?.["doc.md"], hit.annotations]) {
+      expect(notes?.map((note) => [note.paragraph, note.stale])).toEqual([
+        [null, false],
+        [0, false],
+      ]);
+    }
   });
 });

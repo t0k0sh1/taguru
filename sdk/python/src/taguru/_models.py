@@ -20,6 +20,8 @@ __all__ = [
     "AddAssociationsResult",
     "AliasEntry",
     "AliasPage",
+    "Annotation",
+    "AnnotationList",
     "Association",
     "Attribution",
     "AuditAliases",
@@ -49,6 +51,7 @@ __all__ = [
     "CrossMatchPage",
     "CrossPassageHit",
     "CrossPassagePage",
+    "DeleteAnnotationOutcome",
     "DirectoryEntry",
     "DriftAudit",
     "EmbeddingsGlossesStatus",
@@ -688,9 +691,48 @@ class StoredPassages:
 
 
 @dataclass(slots=True, frozen=True)
+class Annotation:
+    """A reader's note on a stored source (#1208, ADR 0067), written without
+    changing the passage. ``paragraph`` is ``None`` for a whole-source note.
+    ``stale`` turns true once the text the note was written against changes.
+    ``author`` names the API key that wrote it, ``None`` on a server without
+    keys. ``created_at`` is epoch seconds."""
+
+    id: str
+    source_id: str
+    body: str
+    created_at: int
+    paragraph: int | None = None
+    author: str | None = None
+    stale: bool = False
+
+
+@dataclass(slots=True, frozen=True)
+class AnnotationList:
+    """Every note on one source, in write order (oldest first), with no cap."""
+
+    annotations: list[Annotation] = field(default_factory=list)
+
+
+@dataclass(slots=True, frozen=True)
+class DeleteAnnotationOutcome:
+    """``deleted=False`` means no note had that id; ``source_id`` names the
+    source the deleted note was on."""
+
+    deleted: bool
+    source_id: str | None = None
+
+
+@dataclass(slots=True, frozen=True)
 class PassageLookup:
+    """Whole passages by source id. ``annotations`` holds every note on each
+    returned source, paragraph and whole-source alike (newest first, at most
+    10 per source; ``annotations_omitted`` counts the rest)."""
+
     passages: dict[str, str]
     missing: list[str]
+    annotations: dict[str, list[Annotation]] = field(default_factory=dict)
+    annotations_omitted: dict[str, int] = field(default_factory=dict)
 
 
 @dataclass(slots=True, frozen=True)
@@ -712,7 +754,9 @@ class PassageHit:
     """One paragraph hit from ``search_passages``. ``text`` is that paragraph alone.
     ``section``/``locator`` place the paragraph in its source as
     :class:`Attribution` does (a ``table`` locator: the hit is a table's rows);
-    ``None`` when the paragraph has none."""
+    ``None`` when the paragraph has none. ``annotations`` are the paragraph's
+    notes and its source's whole-source notes (newest first, at most 10;
+    ``annotations_omitted`` counts the rest)."""
 
     source_id: str
     paragraph: int
@@ -721,6 +765,8 @@ class PassageHit:
     lanes: PassageLanes = field(default_factory=PassageLanes)
     section: str | None = None
     locator: Locator | None = None
+    annotations: list[Annotation] = field(default_factory=list)
+    annotations_omitted: int = 0
 
 
 @dataclass(slots=True, frozen=True)
@@ -937,12 +983,16 @@ class SearchExplanation:
 
 @dataclass(slots=True, frozen=True)
 class Citation:
-    """One verbatim paragraph. ``section``/``locator`` are null when absent."""
+    """One verbatim paragraph. ``section``/``locator`` are null when absent.
+    ``annotations`` are the paragraph's notes and its source's whole-source
+    notes (newest first, at most 10; ``annotations_omitted`` counts the rest)."""
 
     text: str
     source_id: str
     section: str | None = None
     locator: Locator | None = None
+    annotations: list[Annotation] = field(default_factory=list)
+    annotations_omitted: int = 0
 
 
 @dataclass(slots=True, frozen=True)
