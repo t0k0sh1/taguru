@@ -657,7 +657,8 @@ pub(crate) fn render(
                 annotations += push_annotations(
                     &mut stream,
                     snapshot.annotations.get(*source).map_or(&[], Vec::as_slice),
-                );
+                    deadline,
+                )?;
             }
             association_lines += bucket.lines.len();
             for (line_index, line) in bucket.lines.iter().enumerate() {
@@ -687,8 +688,15 @@ pub(crate) fn render(
 
 /// A source's annotations, after its passage's lines: a note attaches
 /// to a stored passage, so import refuses one in a batch without it.
-fn push_annotations(stream: &mut String, annotations: &[Annotation]) -> usize {
-    for annotation in annotations {
+fn push_annotations(
+    stream: &mut String,
+    annotations: &[Annotation],
+    deadline: Deadline,
+) -> Result<usize, String> {
+    for (index, annotation) in annotations.iter().enumerate() {
+        if (index as u64).is_multiple_of(DEADLINE_CHECK_STRIDE) && deadline.expired() {
+            return Err(DeadlineExceeded.to_string());
+        }
         push_line(
             stream,
             &AnnotationLine {
@@ -701,7 +709,7 @@ fn push_annotations(stream: &mut String, annotations: &[Annotation]) -> usize {
             },
         );
     }
-    annotations.len()
+    Ok(annotations.len())
 }
 
 /// How often a `count`-bounded loop rechecks `deadline` instead of on
@@ -2715,6 +2723,34 @@ mod tests {
                 "{reaches}: {refusal}"
             );
         }
+    }
+
+    /// Through `render` the passage loop catches an expired deadline
+    /// before a source's annotations, so their loop is driven directly.
+    #[test]
+    fn push_annotations_refuses_an_expired_deadline() {
+        let notes = vec![Annotation {
+            id: "n1".to_string(),
+            paragraph: None,
+            body: "note".to_string(),
+            text_sha256: crate::sha256::sha256_hex(b"x"),
+            created_at: 1,
+            author: None,
+        }];
+        let mut stream = String::new();
+        let refusal = push_annotations(
+            &mut stream,
+            &notes,
+            Deadline::after(std::time::Duration::ZERO),
+        )
+        .unwrap_err();
+        assert!(refusal.contains("deadline exceeded"), "{refusal}");
+        assert_eq!(stream, "");
+        assert_eq!(
+            push_annotations(&mut stream, &notes, Deadline::unbounded()),
+            Ok(1)
+        );
+        assert_eq!(stream.lines().count(), 1);
     }
 
     /// Through `render` an already-expired deadline is always caught

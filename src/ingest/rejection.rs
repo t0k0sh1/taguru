@@ -367,12 +367,21 @@ pub(crate) struct PreviewSeeds {
 }
 
 /// One `context`'s share of a [`PreviewSeeds`]: the names its earlier
-/// batches would intern.
+/// batches would intern, the annotation ids they would bring by
+/// source, and the sources they would leave with no passage (whose
+/// standing annotations the apply drops).
 #[derive(Default)]
 pub(crate) struct ContextSeeds {
     concepts: BTreeSet<String>,
     labels: BTreeSet<String>,
-    annotations: BTreeSet<String>,
+    annotations: BTreeMap<String, BTreeSet<String>>,
+    emptied_sources: BTreeSet<String>,
+}
+
+impl ContextSeeds {
+    fn brings_annotation(&self, id: &str) -> bool {
+        self.annotations.values().any(|ids| ids.contains(id))
+    }
 }
 
 impl PreviewSeeds {
@@ -382,12 +391,21 @@ impl PreviewSeeds {
         let seeds = self.contexts.entry(batch.context_id.clone()).or_default();
         seeds.concepts.extend(batch.concept_vocabulary());
         seeds.labels.extend(batch.label_vocabulary());
-        seeds.annotations.extend(
-            batch
+        if batch.passage.is_none() {
+            seeds.annotations.remove(&batch.source);
+            seeds.emptied_sources.insert(batch.source.clone());
+        } else {
+            seeds
                 .annotations
-                .iter()
-                .map(|annotation| annotation.id.clone()),
-        );
+                .entry(batch.source.clone())
+                .or_default()
+                .extend(
+                    batch
+                        .annotations
+                        .iter()
+                        .map(|annotation| annotation.id.clone()),
+                );
+        }
     }
 
     /// Whether an earlier batch of this previewed stream already
@@ -404,29 +422,31 @@ impl PreviewSeeds {
 }
 
 /// How many of `batch`'s annotations a real apply would add: those
-/// whose id neither the `context` nor an earlier batch of this
-/// previewed stream holds. A passage-store read that fails counts
-/// every one, the optimistic direction the capacity counts take.
+/// whose id neither the `context` (outside the sources an earlier
+/// batch of this previewed stream leaves with no passage) nor such an
+/// earlier batch holds. A passage-store read that fails counts every
+/// one, the optimistic direction the capacity counts take.
 fn previewed_annotations(
     state: &AppState,
     context_id: Option<&str>,
     batch: &Batch,
     seeds: &PreviewSeeds,
 ) -> usize {
-    let seeded = seeds
-        .interned_in(&batch.context_id)
-        .map(|seeds| &seeds.annotations);
+    let seeded = seeds.interned_in(&batch.context_id);
     let fresh = batch
         .annotations
         .iter()
         .map(|annotation| annotation.id.as_str())
-        .filter(|id| seeded.is_none_or(|seeded| !seeded.contains(*id)))
+        .filter(|id| seeded.is_none_or(|seeded| !seeded.brings_annotation(id)))
         .collect::<Vec<_>>();
     if fresh.is_empty() {
         return 0;
     }
+    let emptied = seeded.map(|seeded| &seeded.emptied_sources);
     context_id
-        .and_then(|context_id| state.unheld_annotation_ids(context_id, fresh.iter().copied()))
+        .and_then(|context_id| {
+            state.unheld_annotation_ids(context_id, fresh.iter().copied(), emptied)
+        })
         .and_then(Result::ok)
         .unwrap_or(fresh.len())
 }

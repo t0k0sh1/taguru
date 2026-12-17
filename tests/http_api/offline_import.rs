@@ -524,9 +524,10 @@ fn an_offline_import_json_represents_a_refused_batch_in_failed_batches() {
 }
 
 /// `import --dry-run --json` offline never boots the registry, so it
-/// cannot know `created`/`retracted` the way a real apply (or the
-/// server's own `?dry_run=true`, which does boot) can — those report
-/// as 0/false rather than a guess, and `groups` stays absent even when
+/// cannot know `created`/`retracted`/`annotations_stored` the way a
+/// real apply (or the server's own `?dry_run=true`, which does boot)
+/// can — those report as 0/false rather than a guess, and `groups`
+/// stays absent even when
 /// the stream carries one, per the `--help` text's own honesty
 /// commitment.
 #[test]
@@ -537,6 +538,8 @@ fn an_offline_dry_run_json_reports_pre_apply_counts_only() {
         &file,
         "{\"type\": \"source\", \"context_id\": \"cef2e28b-43f0-4b6c-8201-abab0785399f\", \"id\": \"doc-guide\", \
          \"create\": {\"name\": \"sake\", \"description\": \"d\"}}\n\
+         {\"passage\": \"蔵の杜氏は高瀬。\"}\n\
+         {\"annotation\": \"note\", \"id\": \"n1\", \"text_sha256\": \"0000000000000000000000000000000000000000000000000000000000000000\", \"created_at\": 1}\n\
          {\"subject\": \"蔵\", \"label\": \"杜氏\", \"object\": \"高瀬\", \"weight\": 2.0}\n\
          {\"alias\": \"Aomine\", \"canonical\": \"蔵\", \"kind\": \"concept\"}\n\
          {\"type\": \"group\", \"id\": \"00000000-0000-4000-9000-627265776572\", \"name\": \"brewers\", \"context_ids\": [\"cef2e28b-43f0-4b6c-8201-abab0785399f\"]}\n",
@@ -567,6 +570,11 @@ fn an_offline_dry_run_json_reports_pre_apply_counts_only() {
         "unknowable without a boot — must not guess: {outcome}"
     );
     assert_eq!(outcome["retracted"], json!(0), "{outcome}");
+    assert_eq!(
+        outcome["annotations_stored"],
+        json!(0),
+        "which ids the context already holds is unknowable without a boot: {outcome}"
+    );
     assert!(
         report.get("groups").is_none(),
         "a dry run never previews group restoration: {report}"

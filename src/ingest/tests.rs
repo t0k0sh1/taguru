@@ -2824,3 +2824,75 @@ fn preview_counts_the_annotations_a_restore_would_add() {
     );
     let _ = fs::remove_dir_all(&dir);
 }
+
+/// A batch that leaves its source with no passage drops that source's
+/// annotations, so a later batch of the same stream that brings one of
+/// those ids adds it again — the preview counts it as the apply does,
+/// whether the id stood in the `context` or an earlier batch brought it.
+#[test]
+fn preview_counts_an_annotation_an_earlier_batch_drops() {
+    let dir = std::env::temp_dir().join(format!(
+        "taguru-ingest-preview-dropped-annotations-{}",
+        std::process::id()
+    ));
+    let _ = fs::remove_dir_all(&dir);
+    let state = AppState::boot(dir.clone(), usize::MAX, None).unwrap();
+    let context = "cef2e28b-43f0-4b6c-8201-abab0785399f";
+    let header = |create: &str| {
+        format!("{{\"type\": \"source\", \"context_id\": \"{context}\", \"id\": \"a.md\"{create}}}")
+    };
+    let with_passage = |create: &str, id: &str| {
+        parse(&format!(
+            "{}\n{{\"passage\": \"本文。\"}}\n{}\n",
+            header(create),
+            annotation_line(id, "")
+        ))
+        .unwrap()
+    };
+    let without_passage = parse(&format!(
+        "{}\n{{\"subject\": \"蔵\", \"label\": \"杜氏\", \"object\": \"高瀬\", \"weight\": 1.0}}\n",
+        header("")
+    ))
+    .unwrap();
+    apply_batch(
+        &state,
+        &with_passage(", \"create\": {\"name\": \"sake\"}", "x"),
+        Deadline::unbounded(),
+    )
+    .unwrap();
+
+    let restore_x = with_passage("", "x");
+    let mut seeds = PreviewSeeds::default();
+    preview_batch(&state, &without_passage, &seeds).unwrap();
+    seeds.absorb(&without_passage);
+    assert_eq!(
+        preview_batch(&state, &restore_x, &seeds)
+            .unwrap()
+            .annotations_stored,
+        1,
+        "x stood on a source the earlier batch empties"
+    );
+
+    let bring_y = with_passage("", "y");
+    let restore_y = with_passage("", "y");
+    let mut seeds = PreviewSeeds::default();
+    seeds.absorb(&bring_y);
+    seeds.absorb(&without_passage);
+    assert_eq!(
+        preview_batch(&state, &restore_y, &seeds)
+            .unwrap()
+            .annotations_stored,
+        1,
+        "y came from an earlier batch whose source a later one empties"
+    );
+
+    for batch in [&without_passage, &restore_x] {
+        apply_batch(&state, batch, Deadline::unbounded()).unwrap();
+    }
+    assert_eq!(
+        state.annotations(context, "a.md").unwrap().unwrap().len(),
+        1,
+        "the apply the preview predicts"
+    );
+    let _ = fs::remove_dir_all(&dir);
+}

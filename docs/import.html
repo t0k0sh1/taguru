@@ -158,8 +158,9 @@ taguru import --refuse-sensitive --redact-rules rules.tsv sources/
       a real apply runs (<code>preview_batch</code> under <code>--dry-run</code>). Offline, a real
       (non-dry-run) run is exact the same way; offline <code>--dry-run</code> is the one exception
       — it never boots the registry (so it needs no directory lock to validate files), and without
-      a boot it cannot know <code>created</code>/<code>retracted</code> or any
-      <code>*_dropped</code> count the way a real apply can. Those fields read
+      a boot it cannot know <code>created</code>/<code>retracted</code>,
+      <code>annotations_stored</code> or any <code>*_dropped</code> count the way a real apply
+      can. Those fields read
       <code>0</code>/<code>false</code> rather than a guess, and <code>schemas</code>/
       <code>groups</code> are always absent for the same reason the HTTP endpoint's own
       <code>?dry_run=true</code> omits them: neither installing a schema nor restoring a <code>group</code> has
@@ -367,8 +368,9 @@ taguru import --refuse-sensitive --redact-rules rules.tsv sources/
       <code>context</code> does not already hold. A note already present is left as it is, a
       repeat import adds nothing, and a note deleted after the export comes back. Restored notes
       come after the ones already there, so they read as the newest. The import report counts
-      what it added in <code>annotations_stored</code>. A source file without annotation lines
-      leaves the source's notes alone, as before. A taguru older than this change refuses a
+      what it added in <code>annotations_stored</code>. A source file that brings a passage but
+      no annotation lines leaves the source's notes alone; one without a passage removes them,
+      as before. A taguru older than this change refuses a
       stream that contains an annotation line, at that line.
     </p>
 

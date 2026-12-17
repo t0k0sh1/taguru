@@ -20,7 +20,7 @@
 //! most (1 + RATIO)× the previous snapshot, so total rewrite cost stays
 //! linear in total stored bytes.
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
@@ -1015,11 +1015,22 @@ impl PassageStore {
         Ok(ops.len())
     }
 
-    /// How many of `ids` this store holds on no source — what
-    /// [`Self::merge_annotations`] would add, for a dry run.
-    pub(crate) fn unheld_annotation_ids<'a>(&self, ids: impl Iterator<Item = &'a str>) -> usize {
+    /// How many of `ids` this store holds on no source outside
+    /// `emptied` — what [`Self::merge_annotations`] would add once the
+    /// `emptied` sources' annotations are dropped, for a dry run.
+    pub(crate) fn unheld_annotation_ids<'a>(
+        &self,
+        ids: impl Iterator<Item = &'a str>,
+        emptied: Option<&BTreeSet<String>>,
+    ) -> usize {
         let inner = self.inner.read();
-        let held = held_annotation_ids(&inner.annotations);
+        let held: HashSet<&str> = inner
+            .annotations
+            .iter()
+            .filter(|(source, _)| emptied.is_none_or(|emptied| !emptied.contains(*source)))
+            .flat_map(|(_, annotations)| annotations)
+            .map(|annotation| annotation.id.as_str())
+            .collect();
         ids.filter(|id| !held.contains(id)).count()
     }
 
@@ -3821,10 +3832,16 @@ mod tests {
         annotate(&store, "doc", None, "a1");
         annotate(&store, "other", None, "a2");
         assert_eq!(
-            store.unheld_annotation_ids(["a1", "a2", "a3", "a4"].into_iter()),
+            store.unheld_annotation_ids(["a1", "a2", "a3", "a4"].into_iter(), None),
             2
         );
-        assert_eq!(store.unheld_annotation_ids(std::iter::empty()), 0);
+        assert_eq!(store.unheld_annotation_ids(std::iter::empty(), None), 0);
+        let emptied = BTreeSet::from(["other".to_string()]);
+        assert_eq!(
+            store.unheld_annotation_ids(["a1", "a2"].into_iter(), Some(&emptied)),
+            1,
+            "an emptied source's annotations count as gone"
+        );
     }
 
     #[test]

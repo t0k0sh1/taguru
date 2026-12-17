@@ -40,18 +40,24 @@ annotations whose id the context does not already hold.**
    source of the context holds, after the batch's passage, associations
    and aliases apply and before its import marker clears. It never
    rewrites or deletes a standing annotation. A repeat import adds
-   nothing, a note deleted after the export comes back, and a stream
-   without annotation lines leaves the context's notes as they are.
+   nothing, and a note deleted after the export comes back. A source
+   file that brings a passage but no annotation lines leaves the
+   source's notes as they are; one without a passage still removes them
+   (ADR 0067 §3).
    Like ADR 0067's promotion copy, the write does not pass the storage
    quota gate again: the batch was already admitted.
-4. **Validation.** An annotation line must follow a passage line in its
-   source file. Its body is 1–4096 bytes, its id and author at most
+4. **Validation.** A source file with an annotation line must also
+   carry a passage line, in any order, as for question, section and
+   locator lines. Its body is 1–4096 bytes, its id and author at most
    1024 bytes, its `text_sha256` 64 lowercase hex digits, and its id
    appears once per source file. Unknown keys are refused.
 5. **Counting.** Each `POST /import` and `promote` batch row gains
    `annotations_stored`, the number of annotations added. A dry run
-   counts exactly: it leaves out ids the context or an earlier batch of
-   the same stream already holds.
+   leaves out ids the context or an earlier batch of the same stream
+   already holds, and counts an id as gone once an earlier batch leaves
+   its source with no passage. An offline `taguru import --dry-run`,
+   which never opens the context, reports 0, like its other counts
+   that need state.
 6. **Always on, no version bump.** Every export carries annotations, and
    `FORMAT_VERSION` stays as it is. A context with no annotations
    exports the same stream as before.

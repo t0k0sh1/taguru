@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::io;
 use std::sync::atomic::Ordering;
 
@@ -425,18 +425,20 @@ impl AppState {
     }
 
     /// How many of `ids` the `context` holds on no source — what
-    /// [`Self::restore_annotations`] would add, for a dry run; `None`
-    /// when the `context` does not exist (yet).
+    /// [`Self::restore_annotations`] would add, for a dry run, counting
+    /// the annotations on `emptied` sources as gone; `None` when the
+    /// `context` does not exist (yet).
     pub fn unheld_annotation_ids<'a>(
         &self,
         id: &str,
         ids: impl Iterator<Item = &'a str>,
+        emptied: Option<&BTreeSet<String>>,
     ) -> Option<io::Result<usize>> {
         let entry = self.lookup_id(id)?;
         let _fence = entry.read_unless_deleted()?;
         Some(
             self.entry_passages(&entry, &entry.id)
-                .map(|store| store.unheld_annotation_ids(ids)),
+                .map(|store| store.unheld_annotation_ids(ids, emptied)),
         )
     }
 
