@@ -71,9 +71,14 @@ pub(crate) enum ApplyRefusal {
     /// The `context` does not exist and the batch brought no create
     /// block (404 over HTTP).
     NoContext(String),
-    /// Filesystem trouble creating the `context` or persisting the
-    /// passage (500).
+    /// Filesystem trouble after the batch's first write — persisting
+    /// the passage, carrying annotations — that may leave it partly
+    /// applied (500).
     Io(String),
+    /// Filesystem trouble before the batch's first write — reading the
+    /// schema, creating the `context`, opening the import marker
+    /// (500). Nothing of the batch landed.
+    IoBeforeWrite(String),
     /// The registry refused access (mapped like every other write).
     Access(AccessError),
     /// The library rejected an op partway; `applied` counts what
@@ -150,22 +155,21 @@ impl AliasRejection {
 
 impl ApplyRefusal {
     /// Whether the batch may have durably written anything before the
-    /// refusal. Only [`ApplyRefusal::NoContext`], [`ApplyRefusal::Rejected`],
-    /// [`ApplyRefusal::Schema`], and a storage-quota refusal provably
-    /// precede the first write — all four are decided before the
-    /// `context` is even created, the quota one by the batch's single
-    /// admission (its writes then skip the gate).
+    /// refusal. [`ApplyRefusal::NoContext`], [`ApplyRefusal::Rejected`],
+    /// [`ApplyRefusal::Schema`], and a storage-quota refusal are decided
+    /// before the `context` is even created — the quota one by the
+    /// batch's single admission (its writes then skip the gate) — and
+    /// [`ApplyRefusal::IoBeforeWrite`] stops at the create or the import
+    /// marker, before the first write to the source.
     /// Everything past that point starts with the source retraction,
     /// itself a durable write, so a later refusal (a passage that
     /// would not persist, a partial prefix of associations or aliases)
-    /// leaves real changes behind. `Io` from a failed create or a
-    /// failed batch-marker write is the over-approximation (both
-    /// precede the first graph write); the refresh pass answers an
-    /// absent `context` with its no-op `None` arm anyway.
+    /// leaves real changes behind.
     pub(crate) fn wrote_anything(&self) -> bool {
         !matches!(
             self,
             Self::NoContext(_)
+                | Self::IoBeforeWrite(_)
                 | Self::Rejected(_)
                 | Self::Schema(_)
                 | Self::Access(AccessError::QuotaExceeded(_))
@@ -182,7 +186,11 @@ impl ApplyRefusal {
     pub(crate) fn ops_written(&self) -> usize {
         match self {
             Self::Partial { applied, .. } => *applied,
-            Self::NoContext(_) | Self::Io(_) | Self::Access(_) | Self::Rejected(_) => 0,
+            Self::NoContext(_)
+            | Self::Io(_)
+            | Self::IoBeforeWrite(_)
+            | Self::Access(_)
+            | Self::Rejected(_) => 0,
             Self::Schema(_) => 0,
         }
     }
@@ -194,7 +202,7 @@ impl ApplyRefusal {
                     "context '{context}' does not exist and the source file brought no create block"
                 )
             }
-            Self::Io(message) => message.clone(),
+            Self::Io(message) | Self::IoBeforeWrite(message) => message.clone(),
             Self::Access(AccessError::NotFound) => {
                 "the context was deleted out from under the import".to_string()
             }
@@ -493,7 +501,7 @@ fn predicted_schema_rejection(
         None | Some(Ok(None)) => return Ok(SchemaWarnings::none()),
         Some(Ok(Some(schema))) => schema,
         Some(Err(message)) => {
-            return Err(ApplyRefusal::Io(format!(
+            return Err(ApplyRefusal::IoBeforeWrite(format!(
                 "schema for context '{}' could not be read: {message}",
                 batch.display_name(state)
             )));
@@ -605,7 +613,8 @@ pub(crate) fn apply_batch(
 
     // The one storage-quota admission for the whole batch, before its
     // first write: past it, the passage, associations, and aliases land
-    // with the gate skipped, so a batch is refused whole or not at all.
+    // with the gate skipped, so the quota refuses a batch whole or not
+    // at all.
     // A header-only batch only retracts and passes at the ceiling. A
     // `context` this batch is about to create has no usage to judge.
     if batch.carries_growth()
@@ -638,13 +647,13 @@ pub(crate) fn apply_batch(
             // empty create name — but the registry guards it too, so the
             // match must speak for it.
             Err(CreateError::InvalidName) => {
-                return Err(ApplyRefusal::Io(format!(
+                return Err(ApplyRefusal::IoBeforeWrite(format!(
                     "context name '{}' is not usable (empty)",
                     spec.name
                 )));
             }
             Err(CreateError::Io(io_error)) => {
-                return Err(ApplyRefusal::Io(format!(
+                return Err(ApplyRefusal::IoBeforeWrite(format!(
                     "creating context '{}' ({}): {io_error}",
                     spec.name, batch.context_id
                 )));
@@ -663,7 +672,7 @@ pub(crate) fn apply_batch(
     // run: starting untracked would silently reopen the exact
     // undetectable-tear window it exists to close.
     if let Err(error) = state.open_import_marker(&context_id, &batch.source) {
-        return Err(ApplyRefusal::Io(format!(
+        return Err(ApplyRefusal::IoBeforeWrite(format!(
             "import marker not persisted: {error} — nothing was applied"
         )));
     }

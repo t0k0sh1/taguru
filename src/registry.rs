@@ -117,10 +117,10 @@ pub use passages::{AnnotationWriteError, PassagesWriteError};
 
 /// Whether a growing write passes the storage-quota gate itself or
 /// rides an admission its caller already made. An import batch is
-/// admitted once, before its first write (`ingest::apply_batch`), and
-/// then lands whole: its passage, associations, and aliases each skip
-/// the gate, so a batch can never be refused halfway for crossing the
-/// ceiling its own passage reached (#1212). The admission is a read,
+/// admitted once, before its first write (`ingest::apply_batch`): its
+/// passage, associations, and aliases then each skip the gate, so a
+/// batch is never refused halfway for crossing the ceiling its own
+/// passage reached (#1212). The admission is a read,
 /// not a reservation: imports of different sources running at once
 /// into one `context` can each be admitted, so the ceiling can be
 /// overshot by one source file per import in flight.

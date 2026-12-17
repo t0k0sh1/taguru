@@ -2415,6 +2415,7 @@ fn every_refusal_after_the_first_write_says_it_wrote_something() {
     assert!(ApplyRefusal::Io("boom".to_string()).wrote_anything());
     assert!(ApplyRefusal::Access(AccessError::DeadlineExceeded).wrote_anything());
     assert!(!ApplyRefusal::NoContext("sake".to_string()).wrote_anything());
+    assert!(!ApplyRefusal::IoBeforeWrite("boom".to_string()).wrote_anything());
 }
 
 fn booted(tag: &str) -> (std::path::PathBuf, AppState) {

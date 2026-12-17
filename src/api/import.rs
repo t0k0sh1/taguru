@@ -311,7 +311,8 @@ pub(super) fn import_refusal(
                 started_at,
             )
         }
-        refusal @ crate::ingest::ApplyRefusal::Io(_) => {
+        refusal @ (crate::ingest::ApplyRefusal::Io(_)
+        | crate::ingest::ApplyRefusal::IoBeforeWrite(_)) => {
             state.metrics().record_error(ErrorKind::Io);
             error(
                 ErrorCode::Internal,
@@ -1983,7 +1984,8 @@ mod tests {
 
     /// #1212: a batch refused after its first write leaves the source
     /// half-applied, so it leaves an audit line as a landed one does;
-    /// a refusal that wrote nothing, or a dry run, leaves none.
+    /// a refusal that wrote nothing — an absent context, an import
+    /// marker that would not persist — or a dry run leaves none.
     #[tokio::test(flavor = "multi_thread")]
     async fn a_batch_refused_after_its_first_write_leaves_an_audit_line() {
         let state = scratch_state("refused-audit");
@@ -2032,5 +2034,24 @@ mod tests {
         assert!(line.contains("source=doc-1"), "{line}");
         assert!(line.contains("ops_written=1"), "{line}");
         assert!(line.contains("reason=applied 1 association(s)"), "{line}");
+
+        crate::storage::fail_persistence_ops_after(0);
+        let unmarked = call_import(&state, &uncreated).await;
+        crate::storage::clear_persistence_fault();
+        assert_eq!(unmarked.status(), StatusCode::INTERNAL_SERVER_ERROR);
+        let body = json_body(unmarked).await;
+        assert!(
+            body["error"]
+                .as_str()
+                .unwrap()
+                .contains("import marker not persisted"),
+            "{body}"
+        );
+        assert_eq!(
+            logs.text().matches("import source refused").count(),
+            1,
+            "a refusal before the first write adds no line: {}",
+            logs.text()
+        );
     }
 }
