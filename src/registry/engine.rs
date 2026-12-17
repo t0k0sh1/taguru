@@ -352,10 +352,10 @@ impl AppState {
     }
 
     /// [`Self::storage_quota_excess`] for a caller holding no entry
-    /// lock — the import loop's per-batch pre-check. `None` for an
-    /// unknown `context` too: creation is never quota-gated (a declared
-    /// name may not exist yet), and the growth gates inside the write
-    /// path cover everything a fresh batch then writes.
+    /// lock — `ingest::apply_batch`'s whole-batch admission. `None` for
+    /// an unknown `context` too: creation is never quota-gated (a
+    /// declared name may not exist yet), and a `context` the batch is
+    /// about to create holds nothing yet to be over a ceiling with.
     pub fn storage_quota_refusal(&self, id: &str) -> Option<(u64, u64)> {
         let entry = self.lookup_id(id)?;
         let inner = entry.read_unless_deleted()?;
@@ -384,6 +384,20 @@ impl AppState {
         &self,
         id: &str,
         ops: &[WalOp],
+        operate: impl FnOnce(&mut Context) -> T,
+        applied: impl FnOnce(&T) -> usize,
+    ) -> Result<T, AccessError> {
+        self.logged_write_under(id, ops, QuotaGate::Check, operate, applied)
+    }
+
+    /// [`Self::logged_write`] with the storage-quota gate chosen by the
+    /// caller: [`QuotaGate::Admitted`] skips it for a batch already
+    /// admitted whole.
+    pub(crate) fn logged_write_under<T>(
+        &self,
+        id: &str,
+        ops: &[WalOp],
+        gate: QuotaGate,
         operate: impl FnOnce(&mut Context) -> T,
         applied: impl FnOnce(&T) -> usize,
     ) -> Result<T, AccessError> {
@@ -428,7 +442,8 @@ impl AppState {
             // draws the same line). If both this and the WAL cap hold, the
             // refusal names the quota; the failing flush behind the cap is
             // already warned about from the flusher itself every tick.
-            if ops.iter().any(WalOp::grows)
+            if gate == QuotaGate::Check
+                && ops.iter().any(WalOp::grows)
                 && let Some((used, ceiling)) = self.storage_quota_excess(&inner, &entry)
             {
                 self.0.metrics.record_storage_quota_refusal();
@@ -1163,7 +1178,7 @@ mod tests {
             ),
             Err(AccessError::QuotaExceeded(_))
         ));
-        // The lock-free read the import pre-check uses agrees.
+        // The lock-free read the import admission uses agrees.
         assert!(
             state
                 .storage_quota_refusal(&state.id_of("capped"))

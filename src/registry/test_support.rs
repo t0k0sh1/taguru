@@ -2,6 +2,46 @@ use std::sync::atomic::AtomicUsize;
 
 use super::*;
 
+/// Log lines at `level` and above, captured on the calling thread for
+/// as long as this lives.
+pub(crate) struct CapturedLogs {
+    bytes: Arc<std::sync::Mutex<Vec<u8>>>,
+    _guard: tracing::subscriber::DefaultGuard,
+}
+
+impl CapturedLogs {
+    pub(crate) fn text(&self) -> String {
+        String::from_utf8(self.bytes.lock().unwrap().clone()).unwrap()
+    }
+}
+
+#[derive(Clone)]
+struct CapturedWriter(Arc<std::sync::Mutex<Vec<u8>>>);
+
+impl std::io::Write for CapturedWriter {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        self.0.lock().unwrap().extend_from_slice(bytes);
+        Ok(bytes.len())
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+pub(crate) fn capture_logs(level: tracing::Level) -> CapturedLogs {
+    let bytes: Arc<std::sync::Mutex<Vec<u8>>> = Arc::default();
+    let writer = CapturedWriter(Arc::clone(&bytes));
+    let subscriber = tracing_subscriber::fmt()
+        .with_max_level(level)
+        .with_ansi(false)
+        .with_writer(move || writer.clone())
+        .finish();
+    CapturedLogs {
+        bytes,
+        _guard: tracing::subscriber::set_default(subscriber),
+    }
+}
+
 pub(crate) fn scratch_dir(tag: &str) -> PathBuf {
     let dir = std::env::temp_dir().join(format!("taguru-registry-{tag}-{}", std::process::id()));
     let _ = fs::remove_dir_all(&dir);

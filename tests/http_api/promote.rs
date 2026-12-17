@@ -523,7 +523,7 @@ fn the_destination_quota_gates_growth_before_the_batch_is_attempted() {
     seed(&server);
     // Put the destination at its ceiling before the promotion — the
     // quotas.rs pattern: the direct write's WAL bytes are what the
-    // live-lane pre-check reads.
+    // batch's live-lane admission reads.
     server.ok(
         "POST",
         &format!("/contexts/{}/associations", server.cx("perm")),
@@ -569,60 +569,18 @@ fn the_destination_quota_gates_growth_before_the_batch_is_attempted() {
 /// usage a test sees would depend on how long its setup took.
 const NO_FLUSH: (&str, &str) = ("TAGURU_FLUSH_SECS", "3600");
 
-/// Sums the five on-disk lanes `AppState::storage_quota_excess` gates
-/// on (`src/registry/engine.rs`) straight off `/metrics`, requiring
-/// `TAGURU_METRICS_PER_CONTEXT`.
-fn disk_total_bytes(server: &Server, context: &str) -> u64 {
-    let (status, body) = server.call("GET", "/metrics", None);
-    assert_eq!(status, 200);
-    let text = body.as_str().expect("metrics body is text, not JSON");
-    ["image", "passages", "passages_wal", "sidecars", "wal"]
-        .iter()
-        .map(|file| {
-            let prefix = format!(
-                "taguru_context_disk_bytes{{context=\"{context}\",context_id=\"{}\",file=\"{file}\"}} ",
-                server.cx(context)
-            );
-            text.lines()
-                .find_map(|line| line.strip_prefix(prefix.as_str()))
-                .and_then(|value| value.trim().parse::<u64>().ok())
-                .unwrap_or(0)
-        })
-        .sum()
-}
-
 /// The other half of the ceiling test above: when the destination
 /// clears its ceiling for the FIRST promoted batch but that batch's
 /// own growth tips it over, the SECOND batch's refusal reports a
-/// durable prefix — `quota_refusal`'s `landed > 0` shape, unreachable
-/// from the `nothing_written` path both this file's earlier test and
-/// `quotas.rs` already cover. `storage_quota_refusal` is a pure
-/// function of the destination's CURRENT disk usage, never wall-clock
-/// time, so the boundary is deterministic once the periodic flush is
-/// held off on both servers (NO_FLUSH): measure what landing batch 0
-/// alone costs on an uncapped probe server, then reproduce the
-/// identical scenario on a fresh server whose ceiling sits exactly at
-/// that measured usage.
+/// durable prefix. The first batch is admitted whole even though it
+/// crosses the ceiling on its way (#1212): admission is judged once,
+/// before a batch's first write. An empty destination with the flush
+/// held off (NO_FLUSH) uses 0 bytes, so a 1-byte ceiling admits batch
+/// 1 and refuses batch 2 deterministically.
 #[test]
 fn quota_refusal_reports_a_durable_prefix_when_the_first_landed_batch_tips_the_ceiling() {
-    let probe = Server::start_with_env(
-        "promote-quota-probe",
-        &[("TAGURU_METRICS_PER_CONTEXT", "1"), NO_FLUSH],
-    );
-    seed(&probe);
-    probe.ok(
-        "POST",
-        &format!("/contexts/{}/promote", probe.cx("scratch-claude")),
-        Some(json!({"into": probe.cx("perm"), "source_ids": ["session:claude:a/note"]})),
-    );
-    let ceiling = disk_total_bytes(&probe, "perm");
-    assert!(
-        ceiling > 0,
-        "the landed batch must have grown the destination"
-    );
-
     let quotas = format!(
-        r#"{{"{}": {{"storage_bytes": {ceiling}, "cache_bytes": 1048576}}}}"#,
+        r#"{{"{}": {{"storage_bytes": 1, "cache_bytes": 1048576}}}}"#,
         fixed_id("perm")
     );
     let server = Server::start_with_env(
