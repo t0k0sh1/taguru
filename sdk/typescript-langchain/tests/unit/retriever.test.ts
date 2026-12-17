@@ -23,6 +23,18 @@ describe("TaguruRetriever", () => {
     expect(top.metadata["section"]).toBe("人物");
     expect(top.metadata["locator"]).toEqual({ kind: "page", value: "3" });
     expect((top.metadata["associations"] as Array<{ label: string }>)[0]!.label).toBe("杜氏");
+    // ADR 0067: readers' notes ride beside the verbatim text, never in it.
+    expect(top.metadata["annotations"]).toEqual([
+      {
+        id: "note-toji",
+        body: "高瀬は二代目",
+        paragraph: 1,
+        author: "reader",
+        stale: true,
+        created_at: 1,
+      },
+    ]);
+    expect(top.metadata["annotations_omitted"]).toBe(2);
     expect(documents[0]).toBe(top); // dual-lane evidence outranks single-lane
 
     const facts = documents.filter((d) => d.metadata["paragraph"] === null);
@@ -37,6 +49,21 @@ describe("TaguruRetriever", () => {
     expect(textOnly[0]!.metadata["locator"]).toEqual({ kind: "table", value: "2" });
     expect(facts[0]!.metadata["section"]).toBeNull();
     expect(facts[0]!.metadata["locator"]).toBeNull();
+    expect(facts[0]!.metadata["annotations"]).toEqual([]);
+    expect(facts[0]!.metadata["annotations_omitted"]).toBe(0);
+    // The wire leaves `paragraph`/`author` and `annotations_omitted` out when
+    // empty; the metadata always carries them.
+    expect(textOnly[0]!.metadata["annotations"]).toEqual([
+      {
+        id: "note-other",
+        body: "表は2019年版",
+        paragraph: null,
+        author: null,
+        stale: false,
+        created_at: 2,
+      },
+    ]);
+    expect(textOnly[0]!.metadata["annotations_omitted"]).toBe(0);
   });
 
   it("honors lane toggles", async () => {

@@ -24,7 +24,11 @@ Entries that change an on-disk format or a response shape say so.
   `list_annotations` and `delete_annotation` (`annotatePassage`,
   `listAnnotations`, `deleteAnnotation` in TypeScript) on a context, and
   their citation, search-hit and lookup types gain the `annotations`
-  and `annotations_omitted` fields.
+  and `annotations_omitted` fields. Both LangChain `TaguruRetriever`s
+  put them in every document's metadata as `annotations` (each note's
+  `id`, `body`, `paragraph`, `author`, `stale` and `created_at`) and
+  `annotations_omitted`, `[]` and `0` when there are none, leaving
+  `page_content` the verbatim paragraph.
   Citations, search hits, `retrieve` and `assemble_evidence` show a
   paragraph's notes and its source's whole-source notes, and
   `sources/lookup`, which returns the whole source, shows all of the

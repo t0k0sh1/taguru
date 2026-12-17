@@ -301,6 +301,18 @@ export class FakeServer {
         source_id,
         section: "人物",
         locator: { kind: "page", value: "3" },
+        annotations: [
+          {
+            id: "note-toji",
+            source_id,
+            body: "高瀬は二代目",
+            created_at: 1,
+            paragraph: 1,
+            author: "reader",
+            stale: true,
+          },
+        ],
+        annotations_omitted: 2,
       });
     }
     if (path.endsWith("/sources/search")) {
@@ -338,6 +350,15 @@ export class FakeServer {
             text: "別の文書の段落。",
             section: "比較表",
             locator: { kind: "table", value: "2" },
+            annotations: [
+              {
+                id: "note-other",
+                source_id: "docs/other.md",
+                body: "表は2019年版",
+                created_at: 2,
+                stale: false,
+              },
+            ],
             lanes: { bm25: { rank: 1, score: 1.0 } },
           },
         ],

@@ -40,6 +40,14 @@ const retriever = new TaguruRetriever({ context_id: contextId, client, k: 8 });
 const documents = await retriever.invoke("青嶺酒造");
 ```
 
+Readers' notes on a passage (`annotatePassage`) ride in each document's
+metadata, never in `pageContent`, which stays the verbatim paragraph:
+`metadata.annotations` lists the notes on the paragraph and on its whole
+source (`id`, `body`, `paragraph`, `author`, `stale`, `created_at`; newest
+first, at most 10) and `metadata.annotations_omitted` counts the rest.
+LangChain's stock chains pass only `pageContent` to the model, so render
+the notes yourself (a `documentPrompt`, say) if the model should see them.
+
 Runnable use-case examples (RAG QA with citations, governed ingestion,
 conversational long-term memory — each mirrored in Python) live in
 [examples/langchain](https://github.com/t0k0sh1/taguru/tree/main/examples/langchain);
