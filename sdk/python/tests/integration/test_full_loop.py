@@ -301,6 +301,51 @@ def test_sources_and_citations(client: Taguru, fresh_name: str) -> None:
     client.contexts.delete(context_id)
 
 
+def test_annotations_roundtrip_and_ride_on_the_read_surfaces(
+    client: Taguru, fresh_name: str
+) -> None:
+    context_id = seed(client, fresh_name)
+    ctx = client.context(context_id)
+
+    on_paragraph = ctx.annotate_passage("docs/aomine.md", "杜氏名は蔵の資料と一致", paragraph=1)
+    assert on_paragraph.source_id == "docs/aomine.md"
+    assert on_paragraph.paragraph == 1
+    assert on_paragraph.body == "杜氏名は蔵の資料と一致"
+    assert on_paragraph.stale is False
+    whole = ctx.annotate_passage("docs/aomine.md", "架空の酒蔵")
+    assert whole.paragraph is None
+
+    listed = ctx.list_annotations("docs/aomine.md")
+    assert [note.id for note in listed.annotations] == [on_paragraph.id, whole.id]
+
+    cited = ctx.cite_passage("docs/aomine.md", 1)
+    assert [note.id for note in cited.annotations] == [whole.id, on_paragraph.id]
+    assert cited.annotations_omitted == 0
+    assert [note.id for note in ctx.cite_passage("docs/aomine.md", 0).annotations] == [whole.id]
+
+    lookup = ctx.lookup_passages(["docs/aomine.md"])
+    assert [note.id for note in lookup.annotations["docs/aomine.md"]] == [
+        whole.id,
+        on_paragraph.id,
+    ]
+
+    top = ctx.search_passages("杜氏は高瀬である", limit=1).hits[0]
+    assert top.paragraph == 1
+    assert [note.id for note in top.annotations] == [whole.id, on_paragraph.id]
+
+    with pytest.raises(NotFoundError):
+        ctx.annotate_passage("missing.md", "note")
+    with pytest.raises(NotFoundError):
+        ctx.annotate_passage("docs/aomine.md", "note", paragraph=99)
+
+    deleted = ctx.delete_annotation(on_paragraph.id)
+    assert (deleted.deleted, deleted.source_id) == (True, "docs/aomine.md")
+    again = ctx.delete_annotation(on_paragraph.id)
+    assert (again.deleted, again.source_id) == (False, None)
+    assert [note.id for note in ctx.list_annotations("docs/aomine.md").annotations] == [whole.id]
+    client.contexts.delete(context_id)
+
+
 def test_source_metadata_lists_back_and_filters_search(client: Taguru, fresh_name: str) -> None:
     """Source metadata (#167): tags/dates ride the store, list back
     under ``entries`` beside the server's stamp, and pre-filter search

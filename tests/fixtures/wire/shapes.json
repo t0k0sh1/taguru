@@ -6,7 +6,8 @@
     "server",
     "version",
     "last_read_epoch",
-    "last_write_epoch"
+    "last_write_epoch",
+    "created_at"
   ],
   "required_request_fields": {
     "/contexts/{id}/recall": ["cue"],
@@ -15,7 +16,11 @@
     "/contexts/{id}/paths": ["origins", "targets"],
     "/contexts/{id}/sources/search": ["query"],
     "/contexts/{id}/communities/search": ["query"],
-    "/contexts/{id}/evidence": ["origins"]
+    "/contexts/{id}/evidence": ["origins"],
+    "/contexts/{id}/annotations": ["source_id", "body"],
+    "/contexts/{id}/annotations/delete": ["annotation_id"],
+    "/contexts/{id}/citations": ["source_id", "paragraph"],
+    "/contexts/{id}/sources/lookup": ["source_ids"]
   },
   "enums": {
     "response.resultType": ["complete"],

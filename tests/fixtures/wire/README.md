@@ -24,17 +24,18 @@ a schema-generation pivot (ADR 0005 §9).
   before a fixture is written or compared — `time` (elapsed seconds,
   different every call), `server`/`version` (this build's own
   `Cargo.toml` version, e.g. `GET /version`'s `server` and `GET
-  /health`'s `version`), and `last_read_epoch`/`last_write_epoch` (a
-  directory entry's own wall-clock usage stamps) — so a slow CI run, a
+  /health`'s `version`), `last_read_epoch`/`last_write_epoch` (a
+  directory entry's own wall-clock usage stamps), and `created_at` (an
+  annotation's wall-clock write time) — so a slow CI run, a
   routine version bump, or the literal moment a fixture happened to
   regenerate never shows up as wire drift. Applies inside an MCP tool
   result's `content[].text` too, which carries the whole HTTP body a
   second time as a JSON string (ADR 0005 §2.4's pass-through
   convention). **Documentation only** — the actual blanking is
   `tests/http_api/contract.rs`'s `normalize_volatile`, which hardcodes
-  the same five field names (each needs its own placeholder *type*:
-  `time` a float, `server`/`version` a string, the two epoch fields an
-  integer, which a flat list can't express); nothing reads this array
+  the same six field names (each needs its own placeholder *type*:
+  `time` a float, `server`/`version` a string, the two epoch fields and
+  `created_at` an integer, which a flat list can't express); nothing reads this array
   back. A new volatile field needs an entry both here and in
   `normalize_volatile` — no check ties the two together, so keep them
   in sync by hand.

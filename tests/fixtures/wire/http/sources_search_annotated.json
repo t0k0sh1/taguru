@@ -1,0 +1,67 @@
+{
+  "contract": "http_contract",
+  "method": "POST",
+  "operation": "sources_search_annotated",
+  "request": {
+    "query": "霧沢町"
+  },
+  "response": {
+    "result": {
+      "hits": [
+        {
+          "annotations": [
+            {
+              "author": null,
+              "body": "出典は蔵元の公式資料",
+              "created_at": 0,
+              "id": "00000000-0000-4000-a000-000000000002",
+              "paragraph": null,
+              "source_id": "doc.md",
+              "stale": false
+            },
+            {
+              "author": null,
+              "body": "所在地は町史と一致する",
+              "created_at": 0,
+              "id": "00000000-0000-4000-a000-000000000001",
+              "paragraph": 0,
+              "source_id": "doc.md",
+              "stale": false
+            }
+          ],
+          "lanes": {
+            "bm25": {
+              "rank": 1,
+              "score": 1.257669
+            }
+          },
+          "paragraph": 0,
+          "score": 1.257669,
+          "source_id": "doc.md",
+          "text": "青嶺酒造は霧沢町にある。"
+        }
+      ],
+      "plan": {
+        "contexts": [
+          {
+            "context_id": "00000000-0000-4000-8000-000000000001",
+            "context_name": "corpus-n",
+            "lanes": {
+              "bm25": {
+                "ran": true
+              },
+              "vector": {
+                "ran": false,
+                "reason": "no embedding provider is configured"
+              }
+            }
+          }
+        ]
+      }
+    },
+    "status": "ok",
+    "time": 0.0
+  },
+  "route": "/contexts/{id}/sources/search",
+  "status": 200
+}

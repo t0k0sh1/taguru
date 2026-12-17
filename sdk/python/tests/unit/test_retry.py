@@ -149,6 +149,29 @@ def test_ambiguous_failure_never_retries_a_retraction() -> None:
     assert handler.calls == 1
 
 
+def test_ambiguous_failure_never_retries_an_annotation_write() -> None:
+    """A note has no idempotency key, so a phantom retry would leave it twice;
+    a repeat of an applied delete answers ``deleted=False``."""
+    handler = FlakyHandler(1, lambda: httpx.ReadTimeout("mid-flight"))
+    client = sync_client(handler)
+    with pytest.raises(TransportError):
+        client.context("sake").annotate_passage("doc", "note")
+    assert handler.calls == 1
+
+    handler = FlakyHandler(1, lambda: httpx.ReadTimeout("mid-flight"))
+    client = sync_client(handler)
+    with pytest.raises(TransportError):
+        client.context("sake").delete_annotation("a1")
+    assert handler.calls == 1
+
+
+def test_ambiguous_failure_retries_an_annotation_list() -> None:
+    handler = FlakyHandler(1, lambda: httpx.ReadTimeout("mid-flight"), success={"annotations": []})
+    client = sync_client(handler)
+    assert client.context("sake").list_annotations("doc").annotations == []
+    assert handler.calls == 2
+
+
 def test_a_dry_run_retraction_retries_an_ambiguous_failure() -> None:
     """A dry run writes nothing, so its repeat reports the same preview."""
     handler = FlakyHandler(

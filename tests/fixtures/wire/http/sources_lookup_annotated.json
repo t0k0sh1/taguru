@@ -1,0 +1,47 @@
+{
+  "contract": "http_contract",
+  "method": "POST",
+  "operation": "sources_lookup_annotated",
+  "request": {
+    "source_ids": [
+      "doc.md",
+      "absent.md"
+    ]
+  },
+  "response": {
+    "result": {
+      "annotations": {
+        "doc.md": [
+          {
+            "author": null,
+            "body": "出典は蔵元の公式資料",
+            "created_at": 0,
+            "id": "00000000-0000-4000-a000-000000000002",
+            "paragraph": null,
+            "source_id": "doc.md",
+            "stale": false
+          },
+          {
+            "author": null,
+            "body": "所在地は町史と一致する",
+            "created_at": 0,
+            "id": "00000000-0000-4000-a000-000000000001",
+            "paragraph": 0,
+            "source_id": "doc.md",
+            "stale": false
+          }
+        ]
+      },
+      "missing": [
+        "absent.md"
+      ],
+      "passages": {
+        "doc.md": "青嶺酒造は霧沢町にある。\n\n創業は明治元年。"
+      }
+    },
+    "status": "ok",
+    "time": 0.0
+  },
+  "route": "/contexts/{id}/sources/lookup",
+  "status": 200
+}

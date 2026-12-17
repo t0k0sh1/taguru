@@ -317,6 +317,51 @@ describe("sources and citations", () => {
     await client.contexts.delete(contextId);
   });
 
+  it("annotates, lists, shows notes on the read surfaces, deletes (#1208)", async () => {
+    const contextId = await seed(fresh());
+    const ctx = client.context(contextId);
+
+    const onParagraph = await ctx.annotatePassage("docs/aomine.md", "杜氏名は蔵の資料と一致", {
+      paragraph: 1,
+    });
+    expect(onParagraph).toMatchObject({
+      source_id: "docs/aomine.md",
+      paragraph: 1,
+      body: "杜氏名は蔵の資料と一致",
+      stale: false,
+    });
+    const whole = await ctx.annotatePassage("docs/aomine.md", "架空の酒蔵");
+    expect(whole.paragraph).toBeNull();
+
+    const listed = await ctx.listAnnotations("docs/aomine.md");
+    expect(listed.annotations.map((note) => note.id)).toEqual([onParagraph.id, whole.id]);
+
+    const newestFirst = [whole.id, onParagraph.id];
+    const cited = await ctx.citePassage("docs/aomine.md", 1);
+    expect(cited.annotations?.map((note) => note.id)).toEqual(newestFirst);
+    expect(cited.annotations_omitted).toBeUndefined();
+    const lookup = await ctx.lookupPassages(["docs/aomine.md"]);
+    expect(lookup.annotations?.["docs/aomine.md"]?.map((note) => note.id)).toEqual(newestFirst);
+    const top = (await ctx.searchPassages("杜氏は高瀬である", { limit: 1 })).hits[0]!;
+    expect(top.paragraph).toBe(1);
+    expect(top.annotations?.map((note) => note.id)).toEqual(newestFirst);
+
+    await expect(ctx.annotatePassage("missing.md", "note")).rejects.toBeInstanceOf(NotFoundError);
+    await expect(
+      ctx.annotatePassage("docs/aomine.md", "note", { paragraph: 99 }),
+    ).rejects.toBeInstanceOf(NotFoundError);
+
+    expect(await ctx.deleteAnnotation(onParagraph.id)).toEqual({
+      deleted: true,
+      source_id: "docs/aomine.md",
+    });
+    expect(await ctx.deleteAnnotation(onParagraph.id)).toEqual({ deleted: false, source_id: null });
+    expect((await ctx.listAnnotations("docs/aomine.md")).annotations.map((note) => note.id)).toEqual([
+      whole.id,
+    ]);
+    await client.contexts.delete(contextId);
+  });
+
   it("source metadata lists back under entries and pre-filters search (#167)", async () => {
     const name = fresh();
     const contextId = (await client.contexts.create(name, { description: "metadata" })).id;

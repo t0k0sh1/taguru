@@ -1,0 +1,41 @@
+{
+  "contract": "http_contract",
+  "method": "POST",
+  "operation": "citation_annotated",
+  "request": {
+    "paragraph": 0,
+    "source_id": "doc.md"
+  },
+  "response": {
+    "result": {
+      "annotations": [
+        {
+          "author": null,
+          "body": "出典は蔵元の公式資料",
+          "created_at": 0,
+          "id": "00000000-0000-4000-a000-000000000002",
+          "paragraph": null,
+          "source_id": "doc.md",
+          "stale": false
+        },
+        {
+          "author": null,
+          "body": "所在地は町史と一致する",
+          "created_at": 0,
+          "id": "00000000-0000-4000-a000-000000000001",
+          "paragraph": 0,
+          "source_id": "doc.md",
+          "stale": false
+        }
+      ],
+      "locator": null,
+      "section": null,
+      "source_id": "doc.md",
+      "text": "青嶺酒造は霧沢町にある。"
+    },
+    "status": "ok",
+    "time": 0.0
+  },
+  "route": "/contexts/{id}/citations",
+  "status": 200
+}

@@ -699,9 +699,48 @@ export interface StoredPassages {
   locators_dropped: number;
 }
 
+/**
+ * A reader's note on a stored source (#1208, ADR 0067), written without
+ * changing the passage. `paragraph` is null for a whole-source note. `stale`
+ * turns true once the text the note was written against changes. `author`
+ * names the API key that wrote it, null on a server without keys.
+ * `created_at` is epoch seconds.
+ */
+export interface Annotation {
+  id: string;
+  source_id: string;
+  paragraph: number | null;
+  body: string;
+  created_at: number;
+  author: string | null;
+  stale: boolean;
+}
+
+/** Every note on one source, in write order (oldest first), with no cap. */
+export interface AnnotationList {
+  annotations: Annotation[];
+}
+
+/**
+ * `deleted: false` means no note had that id; `source_id` names the source
+ * the deleted note was on.
+ */
+export interface DeleteAnnotationOutcome {
+  deleted: boolean;
+  source_id: string | null;
+}
+
+/**
+ * Whole passages by source id. `annotations` holds every note on each
+ * returned source, paragraph and whole-source alike (newest first, at most 10
+ * per source; `annotations_omitted` counts the rest); both are absent when no
+ * returned source has a note.
+ */
 export interface PassageLookup {
   passages: Record<string, string>;
   missing: string[];
+  annotations?: Record<string, Annotation[]>;
+  annotations_omitted?: Record<string, number>;
 }
 
 export interface LaneEvidence {
@@ -728,6 +767,12 @@ export interface PassageHit {
   section?: string;
   locator?: Locator;
   lanes: PassageLanes;
+  /**
+   * The paragraph's notes and its source's whole-source notes (newest first,
+   * at most 10; `annotations_omitted` counts the rest); absent when none.
+   */
+  annotations?: Annotation[];
+  annotations_omitted?: number;
 }
 
 /**
@@ -942,6 +987,12 @@ export interface Citation {
   source_id: string;
   section: string | null;
   locator: Locator | null;
+  /**
+   * The paragraph's notes and its source's whole-source notes (newest first,
+   * at most 10; `annotations_omitted` counts the rest); absent when none.
+   */
+  annotations?: Annotation[];
+  annotations_omitted?: number;
 }
 
 export interface RetractOutcome {

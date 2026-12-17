@@ -33,15 +33,20 @@ import pytest
 from taguru._decode import decode
 from taguru._models import (
     ActivationPage,
+    Annotation,
+    AnnotationList,
     ChangesPage,
+    Citation,
     CommunityPage,
     ContextPage,
+    DeleteAnnotationOutcome,
     EmbeddingsStatus,
     EvidencePackage,
     ExplorePage,
     GroupEntry,
     GroupPage,
     MatchPage,
+    PassageLookup,
     PassagePage,
     PathsPage,
     PromoteOutcome,
@@ -93,6 +98,12 @@ TYPED_OPERATIONS = {
     "evidence_duplicate_passage": EvidencePackage,
     "evidence_contradiction_group": EvidencePackage,
     "evidence_communities_degrade_and_rerank_reason": EvidencePackage,
+    "annotations_write": Annotation,
+    "annotations_list": AnnotationList,
+    "annotations_delete": DeleteAnnotationOutcome,
+    "citation_annotated": Citation,
+    "sources_lookup_annotated": PassageLookup,
+    "sources_search_annotated": PassagePage,
 }
 
 
@@ -130,3 +141,18 @@ def test_a_passage_hit_decodes_its_section_and_locator() -> None:
     assert hit.section == "蔵元一覧"
     assert hit.locator is not None
     assert (hit.locator.kind, hit.locator.value) == ("table", "1")
+
+
+def test_every_read_surface_decodes_its_notes() -> None:
+    """#1208: the citation, the lookup (keyed by source) and the search hit
+    goldens each carry the paragraph note and the whole-source note."""
+
+    def response(stem: str) -> object:
+        return FIXTURES_BY_STEM[stem]["response"]["result"]
+
+    citation = decode(Citation, response("citation_annotated"))
+    lookup = decode(PassageLookup, response("sources_lookup_annotated"))
+    hit = decode(PassagePage, response("sources_search_annotated")).hits[0]
+    for notes in (citation.annotations, lookup.annotations["doc.md"], hit.annotations):
+        assert [(note.paragraph, note.stale) for note in notes] == [(None, False), (0, False)]
+        assert all(isinstance(note, Annotation) for note in notes)
