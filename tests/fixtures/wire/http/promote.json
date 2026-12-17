@@ -31,6 +31,7 @@
       "batches": [
         {
           "aliases": 1,
+          "annotations_stored": 0,
           "association_paragraphs_dropped": 0,
           "associations": 1,
           "context_id": "00000000-0000-4000-8000-000000000002",

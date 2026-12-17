@@ -6,7 +6,8 @@
 - **Related**: ADR 0018 (graph-path promotion), ADR 0057 (the export is
   migration input), ADR 0009 §5.1 (naming a downgrade hazard)
 - **Supersedes**: —
-- **Superseded by**: —
+- **Superseded by**: ADR 0068 (§7's "not exported" and §3's promotion
+  copy)
 
 Once Accepted, this document's Decision is immutable: a changed decision gets a
 new `adr/000N-*.md` that names this one in *Supersedes*, never an edit here.

@@ -588,9 +588,10 @@ pub(super) fn run_local(
 /// Offline `--dry-run`: reports what Pass 1 parsed and touches nothing.
 /// Offline never boots the registry for a dry run (that's the whole
 /// point — a validate-only pass needs no directory lock), so nothing
-/// here can know created/retracted or any of the *_dropped counts the
-/// way preview_batch (the server's own dry-run path) can; they are
-/// reported as 0/false rather than guessed — see the --help text.
+/// here can know created/retracted, annotations_stored or any of the
+/// *_dropped counts the way preview_batch (the server's own dry-run
+/// path) can; they are reported as 0/false rather than guessed — see
+/// the --help text.
 /// Schemas and groups are listed as text but always empty under
 /// --json, for the same reason POST /import's own dry run omits them:
 /// they have no read-only twin to preview through. A v0.9.7 file's
@@ -693,9 +694,11 @@ fn dry_run_report(
 /// The pre-application counts `--dry-run --json` reports offline: read
 /// straight off the parsed [`Batch`] (the same numbers `Batch::describe`
 /// already prints as text), never touching state. `created`/
-/// `retracted` and every `*_dropped` field need a real apply (or the
-/// server's `preview_batch`, which needs a boot this path deliberately
-/// avoids) to know — reported as 0/false rather than guessed.
+/// `retracted`, `annotations_stored` (which leaves out ids the
+/// `context` already holds) and every `*_dropped` field need a real
+/// apply (or the server's `preview_batch`, which needs a boot this path
+/// deliberately avoids) to know — reported as 0/false rather than
+/// guessed.
 fn dry_run_outcome_of(batch: &Batch) -> crate::api::ImportOutcome {
     crate::api::ImportOutcome {
         context_id: batch.context_id.clone(),
@@ -712,6 +715,7 @@ fn dry_run_outcome_of(batch: &Batch) -> crate::api::ImportOutcome {
         sections_dropped: 0,
         locators_stored: batch.locators.len(),
         locators_dropped: 0,
+        annotations_stored: 0,
         association_paragraphs_dropped: 0,
         // Same rationale as every other field above: a real schema
         // judgment needs a booted state (`predicted_schema_rejection`

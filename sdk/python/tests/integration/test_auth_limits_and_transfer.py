@@ -85,6 +85,7 @@ def test_export_import_round_trip(client: Taguru, fresh_name: str) -> None:
     context_id = seed(client, fresh_name)
     ctx = client.context(context_id)
     ctx.add_aliases(concepts={"Aomine": "青嶺酒造"})
+    note = ctx.annotate_passage("docs/aomine.md", "架空の酒蔵", paragraph=0)
     stream = ctx.export()
     assert stream.count('"type":"source"') >= 1
     # Everything taguru writes carries the format version (ADR 0042).
@@ -100,8 +101,11 @@ def test_export_import_round_trip(client: Taguru, fresh_name: str) -> None:
     result = client.import_batches(restore)
     assert all(outcome.context_id == restored_id for outcome in result.batches)
     assert any(outcome.created for outcome in result.batches)
+    # The annotation rides the stream whole (ADR 0067).
+    assert sum(outcome.annotations_stored for outcome in result.batches) == 1
 
     restored = client.context(restored_id)
+    assert restored.list_annotations("docs/aomine.md").annotations == [note]
     assert restored.query(subject="青嶺酒造", label="杜氏").matches[0].object == "高瀬"
     assert restored.lookup_passages(["docs/aomine.md"]).passages["docs/aomine.md"] == AOMINE_DOC
     assert restored.resolve("Aomine")[0].name == "青嶺酒造"
@@ -109,7 +113,8 @@ def test_export_import_round_trip(client: Taguru, fresh_name: str) -> None:
     # Re-importing the same stream is a per-source replace: weights must not
     # double-count.
     before = restored.query(subject="青嶺酒造", label="杜氏").matches[0]
-    client.import_batches(restore)
+    repeated = client.import_batches(restore)
+    assert all(outcome.annotations_stored == 0 for outcome in repeated.batches)
     after = restored.query(subject="青嶺酒造", label="杜氏").matches[0]
     assert after.weight == before.weight
     assert after.count == before.count

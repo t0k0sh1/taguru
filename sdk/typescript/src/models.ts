@@ -1174,6 +1174,12 @@ export interface ImportOutcome {
    * 0009 §8.3). Absent only from a server that predates the field.
    */
   schema_violations?: number;
+  /**
+   * Annotations the source brought whose id the `context` did not already
+   * hold (ADR 0067); a repeat import reports 0. Absent only from a server
+   * that predates the field.
+   */
+  annotations_stored?: number;
 }
 
 /**

@@ -212,9 +212,9 @@ does not read it. See docs/import.html#upgrading-from-0-9-7.
                the same way; offline --dry-run cannot open the data
                directory without the lock a running import would need,
                so its source counts are read straight from each file
-               (created/retracted and the *_dropped fields all report
-               0/false) and its schemas/groups arrays are always empty
-               — a preview, not the server's exact one. Every exit path
+               (created/retracted, annotations_stored and the *_dropped
+               fields all report 0/false) and its schemas/groups arrays
+               are always empty — a preview, not the server's exact one. Every exit path
                prints exactly one document, failures included: validation
                refusing every file, the
                registry refusing to boot, and a remote transport error

@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::io;
 use std::sync::atomic::Ordering;
 
@@ -396,35 +396,50 @@ impl AppState {
         )
     }
 
-    /// Copies `source`'s annotations from one `context` into another,
-    /// verbatim and idempotently — promotion's way of moving a source
-    /// whole (#1208). Not quota-gated: the copy is part of a batch the
-    /// destination's gates already admitted, and a refusal here would
-    /// leave that batch half-applied.
-    pub fn carry_annotations(&self, from: &str, into: &str, source: &str) -> io::Result<()> {
-        let annotations = match self.lookup_id(from) {
-            None => return Ok(()),
-            Some(entry) => {
-                let Some(_fence) = entry.read_unless_deleted() else {
-                    return Ok(());
-                };
-                self.entry_passages(&entry, &entry.id)?
-                    .annotations_to_copy(source)
-            }
-        };
+    /// Adds the annotations an import stream brings for `source` (an
+    /// export being restored, or a promotion), skipping every id the
+    /// `context` already holds, and returns how many it added (#1208).
+    /// Not quota-gated: the write is part of a batch the destination's
+    /// gates already admitted, and a refusal here would leave that batch
+    /// half-applied.
+    pub fn restore_annotations(
+        &self,
+        id: &str,
+        source: &str,
+        annotations: &[Annotation],
+    ) -> io::Result<usize> {
         if annotations.is_empty() {
-            return Ok(());
+            return Ok(0);
         }
-        let Some(entry) = self.lookup_id(into) else {
-            return Ok(());
+        let Some(entry) = self.lookup_id(id) else {
+            return Ok(0);
         };
         let Some(_fence) = entry.read_unless_deleted() else {
-            return Ok(());
+            return Ok(0);
         };
-        self.entry_passages(&entry, &entry.id)
-            .and_then(|store| store.put_annotations(source, annotations))?;
+        let added = self
+            .entry_passages(&entry, &entry.id)?
+            .merge_annotations(source, annotations)?;
         entry.annotation_revision.fetch_add(1, Ordering::Relaxed);
-        Ok(())
+        Ok(added)
+    }
+
+    /// How many of `ids` the `context` holds on no source — what
+    /// [`Self::restore_annotations`] would add, for a dry run, counting
+    /// the annotations on `emptied` sources as gone; `None` when the
+    /// `context` does not exist (yet).
+    pub fn unheld_annotation_ids<'a>(
+        &self,
+        id: &str,
+        ids: impl Iterator<Item = &'a str>,
+        emptied: Option<&BTreeSet<String>>,
+    ) -> Option<io::Result<usize>> {
+        let entry = self.lookup_id(id)?;
+        let _fence = entry.read_unless_deleted()?;
+        Some(
+            self.entry_passages(&entry, &entry.id)
+                .map(|store| store.unheld_annotation_ids(ids, emptied)),
+        )
     }
 
     /// Deletes one annotation by id; `Ok(None)` when the `context` has

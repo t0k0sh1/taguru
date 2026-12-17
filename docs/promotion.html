@@ -125,7 +125,7 @@
         <b>id</b> (the <code>id</code> column of <code>GET /contexts</code>), not its name —
         <code>?dry_run=true</code> to preview)
         bundles steps 4–5: each named source moves whole — passage, <code>date</code>,
-        tags, its reader annotations (copied, ADR 0067), and only its <em>own</em> share of every edge's weight — with no LLM
+        tags, its reader annotations (merged by id, ADR 0068), and only its <em>own</em> share of every edge's weight — with no LLM
         anywhere in the path. Source ids survive, so promoted citations still name the
         session; per-source retract-then-apply makes re-promotion idempotent; the
         destination must already exist and its own schema judges the incoming sources;

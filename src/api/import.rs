@@ -52,6 +52,10 @@ pub struct ImportOutcome {
     pub sections_dropped: usize,
     pub locators_stored: usize,
     pub locators_dropped: usize,
+    /// Annotations the batch brought whose id the `context` did not
+    /// already hold (ADR 0067); the rest were standing and stay as
+    /// they are, so a repeat import reports 0.
+    pub annotations_stored: usize,
     /// Association paragraph locators dropped for naming a spot the
     /// batch's passage split does not have — the association itself
     /// still landed. Reported like `questions_dropped`/`sections_dropped`.
@@ -167,6 +171,7 @@ pub(crate) fn import_outcome(
         sections_dropped: applied.sections_dropped,
         locators_stored: applied.locators_stored,
         locators_dropped: applied.locators_dropped,
+        annotations_stored: applied.annotations_stored,
         association_paragraphs_dropped: applied.association_paragraphs_dropped,
         schema_violations: applied.schema_violations,
     }

@@ -41,6 +41,9 @@ pub(crate) struct Applied {
     /// only its own paragraph, but the same one-per-paragraph
     /// last-write-wins rule applies.
     pub(crate) locators_dropped: usize,
+    /// Annotations the batch brought whose id the `context` did not
+    /// already hold — the rest were standing and stay as they are.
+    pub(crate) annotations_stored: usize,
     /// Association paragraph locators naming a spot this batch's own
     /// passage split does not have. Dropped exactly as `questions_dropped`
     /// and `sections_dropped` are — the association's fact still lands,
@@ -364,11 +367,21 @@ pub(crate) struct PreviewSeeds {
 }
 
 /// One `context`'s share of a [`PreviewSeeds`]: the names its earlier
-/// batches would intern.
+/// batches would intern, the annotation ids they would bring by
+/// source, and the sources they would leave with no passage (whose
+/// standing annotations the apply drops).
 #[derive(Default)]
 pub(crate) struct ContextSeeds {
     concepts: BTreeSet<String>,
     labels: BTreeSet<String>,
+    annotations: BTreeMap<String, BTreeSet<String>>,
+    emptied_sources: BTreeSet<String>,
+}
+
+impl ContextSeeds {
+    fn brings_annotation(&self, id: &str) -> bool {
+        self.annotations.values().any(|ids| ids.contains(id))
+    }
 }
 
 impl PreviewSeeds {
@@ -378,6 +391,21 @@ impl PreviewSeeds {
         let seeds = self.contexts.entry(batch.context_id.clone()).or_default();
         seeds.concepts.extend(batch.concept_vocabulary());
         seeds.labels.extend(batch.label_vocabulary());
+        if batch.passage.is_none() {
+            seeds.annotations.remove(&batch.source);
+            seeds.emptied_sources.insert(batch.source.clone());
+        } else {
+            seeds
+                .annotations
+                .entry(batch.source.clone())
+                .or_default()
+                .extend(
+                    batch
+                        .annotations
+                        .iter()
+                        .map(|annotation| annotation.id.clone()),
+                );
+        }
     }
 
     /// Whether an earlier batch of this previewed stream already
@@ -391,6 +419,36 @@ impl PreviewSeeds {
     fn interned_in(&self, context: &str) -> Option<&ContextSeeds> {
         self.contexts.get(context)
     }
+}
+
+/// How many of `batch`'s annotations a real apply would add: those
+/// whose id neither the `context` (outside the sources an earlier
+/// batch of this previewed stream leaves with no passage) nor such an
+/// earlier batch holds. A passage-store read that fails counts every
+/// one, the optimistic direction the capacity counts take.
+fn previewed_annotations(
+    state: &AppState,
+    context_id: Option<&str>,
+    batch: &Batch,
+    seeds: &PreviewSeeds,
+) -> usize {
+    let seeded = seeds.interned_in(&batch.context_id);
+    let fresh = batch
+        .annotations
+        .iter()
+        .map(|annotation| annotation.id.as_str())
+        .filter(|id| seeded.is_none_or(|seeded| !seeded.brings_annotation(id)))
+        .collect::<Vec<_>>();
+    if fresh.is_empty() {
+        return 0;
+    }
+    let emptied = seeded.map(|seeded| &seeded.emptied_sources);
+    context_id
+        .and_then(|context_id| {
+            state.unheld_annotation_ids(context_id, fresh.iter().copied(), emptied)
+        })
+        .and_then(Result::ok)
+        .unwrap_or(fresh.len())
 }
 
 /// `warn`-mode schema violations this batch's own associations raised
@@ -824,18 +882,14 @@ pub(crate) fn apply_batch(
         }
     }
 
-    if let Some(from) = &batch.annotations_from
-        && batch.passage.is_some()
-    {
-        state
-            .carry_annotations(from, &context_id, &batch.source)
-            .map_err(|error| {
-                ApplyRefusal::Io(format!(
-                    "the passage and associations are applied, but the annotations were not \
-                     carried: {error} — re-run promote, which carries them again exactly"
-                ))
-            })?;
-    }
+    let annotations_stored = state
+        .restore_annotations(&context_id, &batch.source, &batch.annotations)
+        .map_err(|error| {
+            ApplyRefusal::Io(format!(
+                "the passage and associations are applied, but the annotations were not: \
+                 {error} — apply the source file again, which adds exactly the missing ones"
+            ))
+        })?;
 
     // Only now is the source's stated truth fully on disk.
     state.clear_import_marker(&context_id, &batch.source);
@@ -854,6 +908,7 @@ pub(crate) fn apply_batch(
         sections_dropped,
         locators_stored,
         locators_dropped,
+        annotations_stored,
         association_paragraphs_dropped,
         schema_violations: schema_warnings.total,
         schema_issues: schema_warnings.issues,
@@ -953,6 +1008,7 @@ pub(crate) fn preview_batch(
         sections_dropped,
         locators_stored: batch.locators.len() - locators_dropped,
         locators_dropped,
+        annotations_stored: previewed_annotations(state, context_id.as_deref(), batch, seeds),
         association_paragraphs_dropped,
         schema_violations: schema_warnings.total,
         schema_issues: schema_warnings.issues,

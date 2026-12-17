@@ -1,7 +1,8 @@
 //! Reader annotations (#1208, ADR 0067): a note on a source or one of
 //! its paragraphs, written without changing the passage, that survives
 //! a re-import (stale when the text changed), goes with an explicit
-//! retraction, and travels with a promoted source.
+//! retraction, travels with a promoted source, and rides the export
+//! into a restore.
 
 use serde_json::{Value, json};
 
@@ -242,6 +243,72 @@ fn promotion_carries_annotations_idempotently() {
         Some(json!({"into": perm, "source_ids": ["doc.md"]})),
     );
     assert_eq!(listed(&server, &perm, "doc.md").len(), 1);
+}
+
+#[test]
+fn an_export_restores_its_annotations_whole_and_a_repeat_adds_none() {
+    let server = Server::start("annotations-export");
+    let id = seed(&server, "sake", "壱。\n\n弐。");
+    for body in [
+        json!({"source_id": "doc.md", "paragraph": 1, "body": "二段落目"}),
+        json!({"source_id": "doc.md", "body": "全体"}),
+    ] {
+        assert_eq!(annotate(&server, &id, body).0, 200);
+    }
+    import_passage(&server, &id, Some("壱。\n\n改。"));
+    let before = listed(&server, &id, "doc.md");
+    assert_eq!(before[0]["stale"], true);
+
+    let (status, exported) = server.call("GET", &format!("/contexts/{id}/export"), None);
+    assert_eq!(status, 200, "{exported}");
+    let stream = exported.as_str().unwrap().to_string();
+    assert_eq!(stream.matches("\"annotation\"").count(), 2, "{stream}");
+
+    server.ok("DELETE", &format!("/contexts/{id}"), None);
+    let (status, previewed) = post_import_dry_run(&server, &stream, None);
+    assert_eq!(status, 200, "{previewed}");
+    assert_eq!(previewed["result"]["batches"][0]["annotations_stored"], 2);
+    let (status, restored) = post_import(&server, &stream, None);
+    assert_eq!(status, 200, "{restored}");
+    assert_eq!(restored["result"]["batches"][0]["annotations_stored"], 2);
+    assert_eq!(
+        listed(&server, &id, "doc.md"),
+        before,
+        "ids, times and staleness return"
+    );
+
+    let (status, repeated) = post_import(&server, &stream, None);
+    assert_eq!(status, 200, "{repeated}");
+    assert_eq!(repeated["result"]["batches"][0]["annotations_stored"], 0);
+    assert_eq!(listed(&server, &id, "doc.md"), before);
+}
+
+#[test]
+fn a_promotion_dry_run_counts_the_annotations_it_would_add() {
+    let server = Server::start("annotations-promote-preview");
+    let scratch = seed(&server, "scratch", "本文。");
+    let perm = server.create_context("perm");
+    assert_eq!(
+        annotate(
+            &server,
+            &scratch,
+            json!({"source_id": "doc.md", "body": "メモ"})
+        )
+        .0,
+        200
+    );
+    let promote = |dry_run: bool| {
+        server.ok(
+            "POST",
+            &format!("/contexts/{scratch}/promote?dry_run={dry_run}"),
+            Some(json!({"into": perm, "source_ids": ["doc.md"], "audit": false})),
+        )["batches"][0]["annotations_stored"]
+            .clone()
+    };
+    assert_eq!(promote(true), 1);
+    assert_eq!(promote(false), 1);
+    assert_eq!(promote(true), 0);
+    assert_eq!(promote(false), 0);
 }
 
 #[test]

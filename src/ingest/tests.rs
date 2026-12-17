@@ -1035,6 +1035,7 @@ fn report_surfaces_a_dropped_passage_that_was_not_replaced() {
         sections_dropped: 0,
         locators_stored: 0,
         locators_dropped: 0,
+        annotations_stored: 0,
         association_paragraphs_dropped: 0,
         schema_violations: 0,
         schema_issues: Vec::new(),
@@ -1051,6 +1052,14 @@ fn report_surfaces_a_dropped_passage_that_was_not_replaced() {
     let line = report(&batch, &replaced);
     assert!(line.contains("passage stored"), "{line}");
     assert!(!line.contains("dropped"), "{line}");
+    assert!(!line.contains("annotation"), "{line}");
+
+    let restored = Applied {
+        annotations_stored: 2,
+        ..replaced
+    };
+    let line = report(&batch, &restored);
+    assert!(line.contains(", +2 annotation(s)"), "{line}");
 }
 
 #[test]
@@ -2645,6 +2654,245 @@ fn a_batch_over_the_ceiling_is_refused_before_its_first_write() {
     assert_eq!(
         retracted.retracted, 3,
         "a header-only batch passes at the ceiling"
+    );
+    let _ = fs::remove_dir_all(&dir);
+}
+
+fn annotation_line(id: &str, extra: &str) -> String {
+    format!(
+        "{{\"annotation\": \"note\", \"id\": \"{id}\", \"text_sha256\": \"{}\", \
+         \"created_at\": 1{extra}}}",
+        "a".repeat(64)
+    )
+}
+
+#[test]
+fn an_annotation_line_parses_whole() {
+    let batch = parse(&format!(
+        "{HEADER}\n{{\"passage\": \"本文。\"}}\n{}\n{}\n",
+        annotation_line("n1", ", \"paragraph\": 0, \"author\": \"ci\""),
+        annotation_line("n2", "")
+    ))
+    .unwrap();
+    assert_eq!(
+        batch.annotations,
+        [
+            crate::passages::Annotation {
+                id: "n1".into(),
+                paragraph: Some(0),
+                body: "note".into(),
+                text_sha256: "a".repeat(64),
+                created_at: 1,
+                author: Some("ci".into()),
+            },
+            crate::passages::Annotation {
+                id: "n2".into(),
+                paragraph: None,
+                body: "note".into(),
+                text_sha256: "a".repeat(64),
+                created_at: 1,
+                author: None,
+            },
+        ]
+    );
+    assert!(
+        batch.describe().ends_with(", 2 annotation(s)"),
+        "{}",
+        batch.describe()
+    );
+}
+
+#[test]
+fn annotation_lines_are_refused_by_name() {
+    let passage = "{\"passage\": \"本文。\"}";
+    let refusal = |lines: &str| parse(&format!("{HEADER}\n{lines}\n")).unwrap_err();
+    assert_eq!(
+        refusal(&annotation_line("n1", "")),
+        "line 2: 1 annotation line(s) but no passage line — annotations attach to the passage \
+         of the source headed at line 1"
+    );
+    assert_eq!(
+        refusal(&format!(
+            "{passage}\n{}\n{}",
+            annotation_line("n1", ""),
+            annotation_line("n1", "")
+        )),
+        "line 4: annotation 'n1' appears twice in this source file"
+    );
+    let bad_hash = format!(
+        "{passage}\n{{\"annotation\": \"note\", \"id\": \"n1\", \"text_sha256\": \"{}\", \
+         \"created_at\": 1}}",
+        "A".repeat(64)
+    );
+    assert!(refusal(&bad_hash).starts_with("line 3: text_sha256 must be 64 lowercase hex"));
+    let short_hash = "{\"annotation\": \"note\", \"id\": \"n1\", \"text_sha256\": \"ab\", \
+                      \"created_at\": 1}";
+    assert!(refusal(&format!("{passage}\n{short_hash}")).starts_with("line 3: text_sha256"));
+    assert!(
+        refusal(&format!(
+            "{passage}\n{}",
+            annotation_line("n1", ", \"stale\": true")
+        ))
+        .starts_with("line 3: annotation: unknown field `stale`")
+    );
+    let empty = format!(
+        "{passage}\n{{\"annotation\": \"\", \"id\": \"n1\", \"text_sha256\": \"{}\", \
+         \"created_at\": 1}}",
+        "a".repeat(64)
+    );
+    assert!(
+        refusal(&empty).starts_with("line 3: annotation"),
+        "{}",
+        refusal(&empty)
+    );
+    let oversized = format!(
+        "{passage}\n{{\"annotation\": \"{}\", \"id\": \"n1\", \"text_sha256\": \"{}\", \
+         \"created_at\": 1}}",
+        "x".repeat(crate::api::MAX_ANNOTATION_BYTES + 1),
+        "a".repeat(64)
+    );
+    assert!(refusal(&oversized).contains("exceeds the 4096-byte cap"));
+    let author = annotation_line("n1", &format!(", \"author\": \"{}\"", "k".repeat(1025)));
+    assert!(refusal(&format!("{passage}\n{author}")).contains("author of 1025 bytes"));
+    let id = annotation_line(&"i".repeat(1025), "");
+    assert!(refusal(&format!("{passage}\n{id}")).contains("id of 1025 bytes"));
+    assert!(refusal(&format!("{passage}\n{}", annotation_line("", ""))).starts_with("line 3: id"));
+}
+
+#[test]
+fn preview_counts_the_annotations_a_restore_would_add() {
+    let dir = std::env::temp_dir().join(format!(
+        "taguru-ingest-preview-annotations-{}",
+        std::process::id()
+    ));
+    let _ = fs::remove_dir_all(&dir);
+    let state = AppState::boot(dir.clone(), usize::MAX, None).unwrap();
+    let context = "cef2e28b-43f0-4b6c-8201-abab0785399f";
+    let batch = |source: &str, create: &str, ids: &[&str]| {
+        let notes: Vec<String> = ids.iter().map(|id| annotation_line(id, "")).collect();
+        parse(&format!(
+            "{{\"type\": \"source\", \"context_id\": \"{context}\", \"id\": \"{source}\"{create}}}\n\
+             {{\"passage\": \"本文。\"}}\n{}\n",
+            notes.join("\n")
+        ))
+        .unwrap()
+    };
+    let first = batch("a.md", ", \"create\": {\"name\": \"sake\"}", &["n1", "n2"]);
+    let second = batch("b.md", "", &["n2", "n3", "n4"]);
+
+    let mut seeds = PreviewSeeds::default();
+    assert_eq!(
+        preview_batch(&state, &first, &seeds)
+            .unwrap()
+            .annotations_stored,
+        2,
+        "a context about to be created holds none"
+    );
+    seeds.absorb(&first);
+    assert_eq!(
+        preview_batch(&state, &second, &seeds)
+            .unwrap()
+            .annotations_stored,
+        2,
+        "an earlier batch of the stream already brings n2"
+    );
+
+    assert_eq!(
+        apply_batch(&state, &first, Deadline::unbounded())
+            .unwrap()
+            .annotations_stored,
+        2
+    );
+    assert_eq!(
+        preview_batch(&state, &second, &PreviewSeeds::default())
+            .unwrap()
+            .annotations_stored,
+        2,
+        "the context holds n2 now"
+    );
+    assert_eq!(
+        apply_batch(&state, &second, Deadline::unbounded())
+            .unwrap()
+            .annotations_stored,
+        2
+    );
+    assert_eq!(
+        preview_batch(&state, &first, &PreviewSeeds::default())
+            .unwrap()
+            .annotations_stored,
+        0
+    );
+    let _ = fs::remove_dir_all(&dir);
+}
+
+/// A batch that leaves its source with no passage drops that source's
+/// annotations, so a later batch of the same stream that brings one of
+/// those ids adds it again — the preview counts it as the apply does,
+/// whether the id stood in the `context` or an earlier batch brought it.
+#[test]
+fn preview_counts_an_annotation_an_earlier_batch_drops() {
+    let dir = std::env::temp_dir().join(format!(
+        "taguru-ingest-preview-dropped-annotations-{}",
+        std::process::id()
+    ));
+    let _ = fs::remove_dir_all(&dir);
+    let state = AppState::boot(dir.clone(), usize::MAX, None).unwrap();
+    let context = "cef2e28b-43f0-4b6c-8201-abab0785399f";
+    let header = |create: &str| {
+        format!("{{\"type\": \"source\", \"context_id\": \"{context}\", \"id\": \"a.md\"{create}}}")
+    };
+    let with_passage = |create: &str, id: &str| {
+        parse(&format!(
+            "{}\n{{\"passage\": \"本文。\"}}\n{}\n",
+            header(create),
+            annotation_line(id, "")
+        ))
+        .unwrap()
+    };
+    let without_passage = parse(&format!(
+        "{}\n{{\"subject\": \"蔵\", \"label\": \"杜氏\", \"object\": \"高瀬\", \"weight\": 1.0}}\n",
+        header("")
+    ))
+    .unwrap();
+    apply_batch(
+        &state,
+        &with_passage(", \"create\": {\"name\": \"sake\"}", "x"),
+        Deadline::unbounded(),
+    )
+    .unwrap();
+
+    let restore_x = with_passage("", "x");
+    let mut seeds = PreviewSeeds::default();
+    preview_batch(&state, &without_passage, &seeds).unwrap();
+    seeds.absorb(&without_passage);
+    assert_eq!(
+        preview_batch(&state, &restore_x, &seeds)
+            .unwrap()
+            .annotations_stored,
+        1,
+        "x stood on a source the earlier batch empties"
+    );
+
+    let bring_y = with_passage("", "y");
+    let restore_y = with_passage("", "y");
+    let mut seeds = PreviewSeeds::default();
+    seeds.absorb(&bring_y);
+    seeds.absorb(&without_passage);
+    assert_eq!(
+        preview_batch(&state, &restore_y, &seeds)
+            .unwrap()
+            .annotations_stored,
+        1,
+        "y came from an earlier batch whose source a later one empties"
+    );
+
+    for batch in [&without_passage, &restore_x] {
+        apply_batch(&state, batch, Deadline::unbounded()).unwrap();
+    }
+    assert_eq!(
+        state.annotations(context, "a.md").unwrap().unwrap().len(),
+        1,
+        "the apply the preview predicts"
     );
     let _ = fs::remove_dir_all(&dir);
 }

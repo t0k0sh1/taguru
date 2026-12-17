@@ -73,6 +73,9 @@ pub(crate) struct Batch {
     /// `questions`/`sections`, but independent of `sections`: a
     /// locator does not extend to the next paragraph.
     pub(super) locators: Vec<(u32, crate::passages::Locator)>,
+    /// Reader annotations (ADR 0067), whole as export wrote them. Apply
+    /// adds those whose id the `context` does not already hold.
+    pub(super) annotations: Vec<crate::passages::Annotation>,
     /// Source metadata (#167), riding the passage line. `stored_at`
     /// present means an export being restored — the original stamp is
     /// preserved; absent means the store stamps the import time.
@@ -91,7 +94,7 @@ pub(crate) struct Batch {
     pub(super) first_section_line: Option<usize>,
     pub(super) first_locator_line: Option<usize>,
     pub(super) first_paragraph_line: Option<usize>,
-    pub(super) annotations_from: Option<String>,
+    pub(super) first_annotation_line: Option<usize>,
 }
 
 impl Batch {
@@ -132,10 +135,6 @@ impl Batch {
     /// in an established `context`, never mints one.
     pub(crate) fn strip_create(&mut self) {
         self.create = None;
-    }
-
-    pub(crate) fn carry_annotations_from(&mut self, context_id: &str) {
-        self.annotations_from = Some(context_id.to_string());
     }
 
     /// Whether applying this batch can grow the `context`: any passage
@@ -249,7 +248,7 @@ impl Batch {
     /// since no id is settled until the import runs (ADR 0057).
     pub(super) fn describe_as(&self, context: &str) -> String {
         format!(
-            "context '{}' ← source '{}': {} association(s), {} alias(es){}{}{}{}",
+            "context '{}' ← source '{}': {} association(s), {} alias(es){}{}{}{}{}",
             context,
             self.source,
             self.associations.len(),
@@ -273,6 +272,11 @@ impl Batch {
                 String::new()
             } else {
                 format!(", {} locator(s)", self.locators.len())
+            },
+            if self.annotations.is_empty() {
+                String::new()
+            } else {
+                format!(", {} annotation(s)", self.annotations.len())
             }
         )
     }
@@ -507,6 +511,75 @@ struct SectionLine {
 struct LocatorLine {
     paragraph: u32,
     locator: crate::passages::Locator,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct AnnotationLine {
+    annotation: String,
+    id: String,
+    #[serde(default)]
+    paragraph: Option<u32>,
+    text_sha256: String,
+    created_at: u64,
+    #[serde(default)]
+    author: Option<String>,
+}
+
+/// One annotation line. Its paragraph is not checked against the
+/// passage: a note kept across a re-import may name a paragraph the
+/// new text no longer has, and reads back stale, as it did before the
+/// export.
+fn parse_annotation(
+    batch: &mut Batch,
+    value: serde_json::Value,
+    number: usize,
+) -> Result<(), String> {
+    let line: AnnotationLine = serde_json::from_value(value)
+        .map_err(|error| format!("line {number}: annotation: {error}"))?;
+    check_size(
+        number,
+        "annotation",
+        &line.annotation,
+        crate::api::MAX_ANNOTATION_BYTES,
+    )?;
+    check_nonempty(number, "annotation", &line.annotation)?;
+    check_size(number, "id", &line.id, MAX_NAME_BYTES)?;
+    check_nonempty(number, "id", &line.id)?;
+    if let Some(author) = &line.author {
+        check_size(number, "author", author, MAX_NAME_BYTES)?;
+    }
+    if line.text_sha256.len() != 64
+        || !line
+            .text_sha256
+            .bytes()
+            .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
+    {
+        return Err(format!(
+            "line {number}: text_sha256 must be 64 lowercase hex digits (the SHA-256 of the \
+             text the annotation was written against)"
+        ));
+    }
+    if batch
+        .annotations
+        .iter()
+        .any(|annotation| annotation.id == line.id)
+    {
+        return Err(format!(
+            "line {number}: annotation '{}' appears twice in this source file",
+            line.id
+        ));
+    }
+    batch.first_annotation_line.get_or_insert(number);
+    batch.annotations.push(crate::passages::Annotation {
+        id: line.id,
+        paragraph: line.paragraph,
+        body: line.annotation,
+        text_sha256: line.text_sha256,
+        created_at: line.created_at,
+        author: line.author,
+    });
+    Ok(())
 }
 
 /// Parses one single-batch file completely, or says which line refused
@@ -880,6 +953,17 @@ fn finish_batch(batch: Batch) -> Result<Batch, String> {
             batch.locators.len()
         ));
     }
+    // An annotation attaches to the stored passage, and apply retracts
+    // the source first, so a batch with no passage line leaves nothing
+    // for it to attach to.
+    if !batch.annotations.is_empty() && batch.passage.is_none() {
+        return Err(format!(
+            "line {}: {} annotation line(s) but no passage line — annotations attach to the \
+             passage of the source headed at line {header}",
+            batch.first_annotation_line.unwrap_or(header),
+            batch.annotations.len()
+        ));
+    }
     // A paragraph locator on an association names a spot in THIS batch's
     // passage, exactly as a question or section does. With no passage
     // line there is nothing to name — and `apply_batch` retracts the
@@ -966,6 +1050,7 @@ impl Batch {
             questions: Vec::new(),
             sections: Vec::new(),
             locators: Vec::new(),
+            annotations: Vec::new(),
             stored_at: None,
             date: None,
             tags: Vec::new(),
@@ -977,7 +1062,7 @@ impl Batch {
             first_section_line: None,
             first_locator_line: None,
             first_paragraph_line: None,
-            annotations_from: None,
+            first_annotation_line: None,
         }
     }
 }
@@ -1165,11 +1250,14 @@ fn parse_op(
         check_nonempty(number, "locator.value", &op.locator.value)?;
         batch.first_locator_line.get_or_insert(number);
         batch.locators.push((op.paragraph, op.locator));
+    } else if object.contains_key("annotation") {
+        parse_annotation(batch, value, number)?;
     } else {
         return Err(format!(
             "line {number}: not an association (subject/label/object/weight), an alias \
              (alias/canonical/kind), a passage line, a question (paragraph/question) line, \
-             a section (paragraph/section) line, or a locator (paragraph/locator) line"
+             a section (paragraph/section) line, a locator (paragraph/locator) line, or an \
+             annotation (annotation/id/text_sha256/created_at) line"
         ));
     }
     Ok(())
