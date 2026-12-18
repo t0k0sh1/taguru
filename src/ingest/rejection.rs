@@ -739,31 +739,25 @@ pub(crate) fn apply_batch(
     // already brackets this call along with every step that follows —
     // clearing it here too would reopen the batch to the exact gap it
     // exists to close.
-    let (retracted, passage_removed, passage_removal_errored) = state
+    let (retracted, passage_dropped, passage_removal_errored) = state
         .retract_source_unmarked(
             &context_id,
             &batch.source,
             if batch.passage.is_some() {
-                crate::passages::AnnotationsOnRetract::Keep
+                crate::passages::PassageOnRetract::LeaveForReplacement
             } else {
-                crate::passages::AnnotationsOnRetract::Drop
+                crate::passages::PassageOnRetract::Remove
             },
         )
         .map_err(ApplyRefusal::Access)?;
-    // `passage_removed` alone is unconditional — true whenever a prior
-    // passage existed and was removed, with no notion of a forthcoming
-    // replacement. `Applied::passage_dropped` promises the narrower
-    // "and the batch carried no replacement," same as `preview_batch`.
-    let passage_dropped = passage_removed && batch.passage.is_none();
-
-    // A genuine passage-store failure here only self-heals when this
-    // batch carries a replacement passage: `store_passages` below then
-    // overwrites whatever stale copy the failed retraction left
-    // behind. With no replacement coming, that stale passage would
-    // survive under a marker this function is about to clear as if
-    // the source's truth were fully applied — refuse instead, leaving
-    // the marker (and the documented repair) in place.
-    if passage_removal_errored && batch.passage.is_none() {
+    // A batch carrying a replacement passage leaves the old one for
+    // `store_passages` below to overwrite, so both flags speak only for
+    // a batch that leaves the source with no passage. A stale passage
+    // a failed removal left would survive under a marker this function
+    // is about to clear as if the source's truth were fully applied —
+    // refuse instead, leaving the marker (and the documented repair)
+    // in place.
+    if passage_removal_errored {
         return Err(ApplyRefusal::Io(format!(
             "old passage for source '{}' could not be retracted and this source file carries no \
              replacement passage to overwrite it with — its truth may be half-applied",

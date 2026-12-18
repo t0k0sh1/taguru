@@ -5,7 +5,7 @@ use std::sync::atomic::Ordering;
 use taguru::context::Context;
 use taguru::deadline::Deadline;
 
-use crate::passages::AnnotationsOnRetract;
+use crate::passages::PassageOnRetract;
 use crate::storage::{remove_persisted_file, write_atomic};
 use crate::wal::WalOp;
 
@@ -72,7 +72,7 @@ impl AppState {
             ))
         })?;
         let (touched, passage_removed, passage_removal_errored) =
-            self.retract_source_unmarked(id, source, AnnotationsOnRetract::Drop)?;
+            self.retract_source_unmarked(id, source, PassageOnRetract::Remove)?;
         // A genuine passage-store failure must leave the marker in
         // place: clearing it here would erase the only surviving
         // witness (surfaced by boot and `taguru inspect`) that this
@@ -124,17 +124,15 @@ impl AppState {
     /// only when the passage store's own removal genuinely errored
     /// (store unavailable, or its `retract` call failed) — as opposed
     /// to `false`/`false`, which also covers "there was nothing to
-    /// remove." `apply_batch` ignores it: its own `store_passages` call
-    /// right after overwrites whatever stale passage a failed
-    /// retraction left behind, so the failure there is self-healing.
-    /// [`Self::retract_source`] is the one caller that cannot heal it
-    /// the same way and uses it to decide whether clearing its marker
-    /// is safe.
+    /// remove." Both callers use it to decide whether clearing their
+    /// marker is safe. [`PassageOnRetract::LeaveForReplacement`]
+    /// retracts the graph side only, for a batch whose own store
+    /// overwrites the passage (#1221).
     pub(crate) fn retract_source_unmarked(
         &self,
         id: &str,
         source: &str,
-        annotations: AnnotationsOnRetract,
+        passage: PassageOnRetract,
     ) -> Result<(usize, bool, bool), AccessError> {
         let op = WalOp::RetractSource {
             source: source.to_string(),
@@ -166,6 +164,9 @@ impl AppState {
                     .filter(|&touched| touched > 0)
             })?
             .unwrap_or(0);
+        if passage == PassageOnRetract::LeaveForReplacement {
+            return Ok((touched, false, false));
+        }
 
         let Some(entry) = self.lookup_id(id) else {
             // Raced with a delete; there is nothing left to clean up.
@@ -182,7 +183,7 @@ impl AppState {
         // remove" and "removal genuinely failed" apart.
         let (passage_removed, passage_removal_errored) =
             match self.entry_passages(&entry, &entry.id) {
-                Ok(store) => match store.retract(source, annotations) {
+                Ok(store) => match store.retract(source) {
                     Ok(retracted) => {
                         if retracted.passage {
                             self.refresh_bm25(
@@ -702,7 +703,7 @@ mod tests {
             let outcome = state.retract_source_unmarked(
                 &state.id_of("sake"),
                 "doc",
-                AnnotationsOnRetract::Drop,
+                PassageOnRetract::Remove,
             );
             let past_end = clear_persistence_fault();
 
