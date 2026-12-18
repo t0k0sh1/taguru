@@ -129,6 +129,11 @@ pub enum ChangeKind {
     SourceRetracted {
         source_id: String,
     },
+    /// A source's reader annotations changed: one written, deleted, or
+    /// brought back by an import (ADR 0067).
+    AnnotationsChanged {
+        source_id: String,
+    },
     /// A schema document was installed or replaced.
     SchemaUpdated {
         mode: String,

@@ -60,6 +60,13 @@ Entries that change an on-disk format or a response shape say so.
   that line; a context with no annotations exports the same stream as
   before.
 
+- The change feed reports annotation changes (#1222). `GET
+  /contexts/{id}/changes` gains an `annotations_changed{source_id}`
+  event, emitted when a note is written, when a delete removes one, and
+  when an import or promotion adds at least one; `retract_source` stays
+  a single `source_retracted`. **Response shape**: a new `type` value;
+  both SDKs already decode unknown types.
+
 ### Fixed
 
 - An import or promote source file is admitted against its context's
