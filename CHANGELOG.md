@@ -7,6 +7,21 @@ Entries that change an on-disk format or a response shape say so.
 
 ## [Unreleased]
 
+## [0.13.0] - 2026-12-18
+
+A minor release about reader annotations (#1208, ADR 0067): a note on a
+stored source, or on one of its paragraphs, written without changing the
+passage. Notes show up beside the text in citations, search hits,
+`retrieve`, `assemble_evidence` and `sources/lookup`, travel through
+exports, imports and promotion (ADR 0068), and are reported in the
+change feed. Both SDKs and both LangChain retrievers expose them. These
+are additive response changes, but the passage store and the export
+stream gain new records. **Downgrade hazard**: an older binary refuses a
+passage store or an export stream that holds annotation records (see
+**Added**); a context that never had an annotation is unaffected.
+`PROMPT_VERSION` and the connector parser versions are unchanged. See
+**Fixed** for the storage-quota admission of import and promote (#1212).
+
 ### Added
 
 - Reader annotations (#1208, ADR 0067): a note on a stored source, or on
@@ -6044,7 +6059,8 @@ OTLP tracing, OAuth for remote MCP), the MCP stdio bridge, and the
 offline tooling (`import`, `extract`, `inspect`, `estimate`).
 Published to crates.io and GHCR.
 
-[Unreleased]: https://github.com/t0k0sh1/taguru/compare/v0.12.1...HEAD
+[Unreleased]: https://github.com/t0k0sh1/taguru/compare/v0.13.0...HEAD
+[0.13.0]: https://github.com/t0k0sh1/taguru/compare/v0.12.1...v0.13.0
 [0.12.1]: https://github.com/t0k0sh1/taguru/compare/v0.12.0...v0.12.1
 [0.12.0]: https://github.com/t0k0sh1/taguru/compare/v0.11.2...v0.12.0
 [0.11.2]: https://github.com/t0k0sh1/taguru/compare/v0.11.1...v0.11.2
