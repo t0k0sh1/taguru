@@ -2,7 +2,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::io;
 use std::sync::atomic::Ordering;
 
-use super::{AppState, CitationLookup, Markers, QuotaGate};
+use super::{AppState, ChangeKind, CitationLookup, Markers, QuotaGate};
 use crate::passages::{AnnotateError, Annotation, AnnotationView};
 
 // Test-only fault injection for `store_passages`'s quota-check-to-write
@@ -376,6 +376,9 @@ impl AppState {
                 drop(admission);
                 if written.is_ok() {
                     entry.annotation_revision.fetch_add(1, Ordering::Relaxed);
+                    entry.changes.lock().push(ChangeKind::AnnotationsChanged {
+                        source_id: source.to_string(),
+                    });
                 }
                 written
             }
@@ -420,7 +423,12 @@ impl AppState {
         let added = self
             .entry_passages(&entry, &entry.id)?
             .merge_annotations(source, annotations)?;
-        entry.annotation_revision.fetch_add(1, Ordering::Relaxed);
+        if added > 0 {
+            entry.annotation_revision.fetch_add(1, Ordering::Relaxed);
+            entry.changes.lock().push(ChangeKind::AnnotationsChanged {
+                source_id: source.to_string(),
+            });
+        }
         Ok(added)
     }
 
@@ -456,8 +464,11 @@ impl AppState {
             Err(error) => return Some(Err(error)),
         };
         let deleted = store.unannotate(annotation_id);
-        if matches!(deleted, Ok(Some(_))) {
+        if let Ok(Some(source)) = &deleted {
             entry.annotation_revision.fetch_add(1, Ordering::Relaxed);
+            entry.changes.lock().push(ChangeKind::AnnotationsChanged {
+                source_id: source.clone(),
+            });
         }
         Some(deleted)
     }
@@ -1241,6 +1252,91 @@ mod tests {
         assert!(
             state.passage_source_entries(&state.id_of("nazo")).is_none(),
             "an unknown context is the outer None"
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn annotation_changes_reach_the_change_feed_once_per_real_change() {
+        let dir = scratch_dir("annotation-changes");
+        let state = AppState::boot(dir.clone(), usize::MAX, None).unwrap();
+        state
+            .create("sake", ContextMeta::default())
+            .map_err(|_| "create")
+            .unwrap();
+        let id = state.id_of("sake");
+        state
+            .store_passages(
+                &id,
+                plain(BTreeMap::from([(
+                    "doc".to_string(),
+                    "壱。\n\n弐。".to_string(),
+                )])),
+            )
+            .unwrap()
+            .unwrap();
+        let cursor = match state.context_changes(&id, None, 100).unwrap() {
+            crate::registry::ChangesOutcome::Page { next, .. } => next,
+            crate::registry::ChangesOutcome::Stale => panic!("a fresh tail is never stale"),
+        };
+
+        assert!(
+            state
+                .annotate(&id, "nope", None, "n".into(), None)
+                .unwrap()
+                .is_err()
+        );
+        assert!(
+            state
+                .annotate(&id, "doc", Some(9), "n".into(), None)
+                .unwrap()
+                .is_err()
+        );
+        let written = state
+            .annotate(&id, "doc", Some(0), "n".into(), None)
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            state.delete_annotation(&id, "missing").unwrap().unwrap(),
+            None
+        );
+        assert_eq!(
+            state.delete_annotation(&id, &written.id).unwrap().unwrap(),
+            Some("doc".to_string())
+        );
+        let restored = [Annotation {
+            id: "restored".to_string(),
+            paragraph: None,
+            body: "back".to_string(),
+            text_sha256: "0".repeat(64),
+            created_at: 1,
+            author: None,
+        }];
+        assert_eq!(state.restore_annotations(&id, "doc", &restored).unwrap(), 1);
+        assert_eq!(state.restore_annotations(&id, "doc", &restored).unwrap(), 0);
+        state.retract_source(&id, "doc").unwrap();
+
+        let events = match state.context_changes(&id, Some(&cursor), 100).unwrap() {
+            crate::registry::ChangesOutcome::Page { events, .. } => events,
+            crate::registry::ChangesOutcome::Stale => panic!("the cursor must still be live"),
+        };
+        let changed = || ChangeKind::AnnotationsChanged {
+            source_id: "doc".to_string(),
+        };
+        assert_eq!(
+            events
+                .into_iter()
+                .map(|event| event.kind)
+                .collect::<Vec<_>>(),
+            vec![
+                changed(),
+                changed(),
+                changed(),
+                ChangeKind::SourceRetracted {
+                    source_id: "doc".to_string()
+                },
+            ]
         );
 
         let _ = fs::remove_dir_all(&dir);

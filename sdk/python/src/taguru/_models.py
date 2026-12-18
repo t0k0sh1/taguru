@@ -402,7 +402,8 @@ class ChangeEvent:
     """One recorded content change. ``type`` — what the event is —
     decides which optional fields ride along: ``associations_added``/
     ``aliases_added``/``aliases_removed`` carry ``count``;
-    ``source_stored``/``source_retracted`` carry ``source_id``;
+    ``source_stored``/``source_retracted``/``annotations_changed`` carry
+    ``source_id``;
     ``association_retracted`` carries ``subject``/``label``/``object``;
     ``schema_updated`` carries ``mode``. Unknown future types decode
     too — treat them as "something changed"."""
