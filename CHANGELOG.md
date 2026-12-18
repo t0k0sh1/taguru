@@ -82,6 +82,15 @@ Entries that change an on-disk format or a response shape say so.
   refused source file that did write part of itself now leaves a
   `taguru::audit` line (`import source refused` /
   `promote source refused`).
+- A re-import or promotion whose new passage fails to store no longer
+  strands the source's reader annotations on no passage (#1221). A
+  source file carrying a passage now leaves the old one in place for
+  its own store to overwrite instead of removing it first, so a refused
+  store (disk trouble, or the passage-log backstop) keeps the old
+  passage with its annotations, and an export taken before the retry
+  carries them. Before, the notes still listed but the export left them
+  out. **Change feed**: re-importing a source with no associations now
+  reports `source_stored` alone, without a `source_retracted` first.
 
 ## [0.12.1] - 2026-12-12
 

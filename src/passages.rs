@@ -472,10 +472,14 @@ fn annotated_text_sha256(record: Option<&PassageRecord>, paragraph: Option<u32>)
     Some(crate::sha256::sha256_hex(text.as_bytes()))
 }
 
+/// Whether a source retraction removes its passage, or leaves it for
+/// the replacement the same import batch stores next (#1221): a
+/// passage removed ahead of a store that then fails would strand the
+/// source's annotations on no passage.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum AnnotationsOnRetract {
-    Keep,
-    Drop,
+pub(crate) enum PassageOnRetract {
+    Remove,
+    LeaveForReplacement,
 }
 
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
@@ -915,20 +919,13 @@ impl PassageStore {
         })
     }
 
-    pub(crate) fn retract(
-        &self,
-        source: &str,
-        annotations: AnnotationsOnRetract,
-    ) -> io::Result<Retracted> {
+    pub(crate) fn retract(&self, source: &str) -> io::Result<Retracted> {
         let writer = self.writer.lock();
         let retracted = {
             let inner = self.inner.read();
             Retracted {
                 passage: inner.sources.contains_key(source),
-                annotations: match annotations {
-                    AnnotationsOnRetract::Keep => 0,
-                    AnnotationsOnRetract::Drop => inner.annotations.get(source).map_or(0, Vec::len),
-                },
+                annotations: inner.annotations.get(source).map_or(0, Vec::len),
             }
         };
         if retracted == Retracted::default() {
@@ -936,7 +933,7 @@ impl PassageStore {
         }
         let ops = [PassageOp::Retract {
             source: source.to_string(),
-            keep_annotations: annotations == AnnotationsOnRetract::Keep,
+            keep_annotations: false,
         }];
         self.append_and_apply_locked(&writer, &ops)?;
         Ok(retracted)
@@ -1842,10 +1839,10 @@ mod tests {
         let s2 = record_bytes("s2", &store.get("s2").unwrap());
         assert_eq!(store.footprint(), s1_long + s2);
 
-        store.retract("s1", AnnotationsOnRetract::Drop).unwrap();
+        store.retract("s1").unwrap();
         assert_eq!(store.footprint(), s2);
 
-        store.retract("s2", AnnotationsOnRetract::Drop).unwrap();
+        store.retract("s2").unwrap();
         assert_eq!(store.footprint(), 0);
     }
 
@@ -1854,26 +1851,13 @@ mod tests {
         let dir = scratch_dir("retract");
         let store = open(&dir);
         store.store(batch(&[("a", "text")])).unwrap();
-        assert!(
-            store
-                .retract("a", AnnotationsOnRetract::Drop)
-                .unwrap()
-                .passage
-        );
+        assert!(store.retract("a").unwrap().passage);
         assert!(store.get("a").is_none());
         assert!(
-            !store
-                .retract("a", AnnotationsOnRetract::Drop)
-                .unwrap()
-                .passage,
+            !store.retract("a").unwrap().passage,
             "absent means false, not an error"
         );
-        assert!(
-            !store
-                .retract("never-stored", AnnotationsOnRetract::Drop)
-                .unwrap()
-                .passage
-        );
+        assert!(!store.retract("never-stored").unwrap().passage);
     }
 
     #[test]
@@ -1884,7 +1868,7 @@ mod tests {
             store
                 .store(batch(&[("a", "первый"), ("b", "第二")]))
                 .unwrap();
-            store.retract("a", AnnotationsOnRetract::Drop).unwrap();
+            store.retract("a").unwrap();
             // Dropped without any compaction — everything lives in the
             // log alone, exactly the state a crash leaves behind.
             assert!(!dir.join("t.passages.bin").exists());
@@ -3135,10 +3119,7 @@ mod tests {
         let error = store.store(batch(&[("c", "本文C")])).unwrap_err();
         assert!(error.to_string().contains("cap 1"), "{error}");
         assert!(
-            store
-                .retract("b", AnnotationsOnRetract::Drop)
-                .unwrap()
-                .passage,
+            store.retract("b").unwrap().passage,
             "retracts must stay allowed"
         );
         assert_eq!(text(&store, "a").as_deref(), Some("本文A"));
@@ -3683,53 +3664,66 @@ mod tests {
     }
 
     #[test]
-    fn retract_drops_or_keeps_annotations_as_told() {
+    fn retract_drops_the_passage_with_its_annotations() {
         let dir = scratch_dir("annotations-retract");
         let store = open(&dir);
         store
-            .store(batch(&[("kept", "本文。"), ("dropped", "本文。")]))
+            .store(batch(&[("doc", "本文。"), ("other", "本文。")]))
             .unwrap();
-        annotate(&store, "kept", None, "k1");
-        annotate(&store, "kept", None, "k2");
-        annotate(&store, "dropped", None, "d1");
+        annotate(&store, "doc", None, "d1");
+        annotate(&store, "doc", None, "d2");
+        annotate(&store, "other", None, "o1");
 
         assert_eq!(
-            store.retract("kept", AnnotationsOnRetract::Keep).unwrap(),
+            store.retract("doc").unwrap(),
             Retracted {
                 passage: true,
-                annotations: 0
+                annotations: 2
             }
         );
+        assert!(store.get("doc").is_none());
+        assert!(notes(&store, "doc").is_empty());
         assert_eq!(
-            store
-                .retract("dropped", AnnotationsOnRetract::Drop)
-                .unwrap(),
-            Retracted {
-                passage: true,
-                annotations: 1
-            }
-        );
-        assert_eq!(
-            notes(&store, "kept"),
-            [("k1".into(), true), ("k2".into(), true)]
-        );
-        assert!(notes(&store, "dropped").is_empty());
-
-        assert_eq!(
-            store.retract("kept", AnnotationsOnRetract::Keep).unwrap(),
+            store.retract("doc").unwrap(),
             Retracted::default(),
             "nothing left to remove appends nothing"
         );
+        drop(store);
+        assert_eq!(notes(&open(&dir), "other"), [("o1".into(), false)]);
+        assert!(notes(&open(&dir), "doc").is_empty());
+    }
+
+    #[test]
+    fn replay_keeps_the_annotations_a_logged_keep_annotations_retract_left() {
+        let dir = scratch_dir("annotations-replay-keep");
+        let store = open(&dir);
+        store.store(batch(&[("doc", "本文。")])).unwrap();
+        annotate(&store, "doc", None, "k1");
+        let next_seq = store.inner.read().next_seq;
+        wal::append_batch(
+            &store.log_path,
+            next_seq,
+            &[PassageOp::Retract {
+                source: "doc".into(),
+                keep_annotations: true,
+            }],
+        )
+        .unwrap();
+        drop(store);
+
+        let store = open(&dir);
+        assert!(store.get("doc").is_none());
+        assert_eq!(notes(&store, "doc"), [("k1".into(), true)]);
         assert_eq!(
-            store.retract("kept", AnnotationsOnRetract::Drop).unwrap(),
+            store.retract("doc").unwrap(),
             Retracted {
                 passage: false,
-                annotations: 2
+                annotations: 1
             },
             "annotations outliving their passage still come off"
         );
         drop(store);
-        assert!(open(&dir).annotations(None).is_empty());
+        assert!(notes(&open(&dir), "doc").is_empty());
     }
 
     #[test]
@@ -3814,7 +3808,7 @@ mod tests {
         let store = open(&dir);
         store.store(batch(&[("doc", "本文。")])).unwrap();
         let annotation = annotate(&store, "doc", None, "a1");
-        store.retract("doc", AnnotationsOnRetract::Drop).unwrap();
+        store.retract("doc").unwrap();
         let watermark = store.watermark();
 
         assert_eq!(store.merge_annotations("doc", &[annotation]).unwrap(), 0);
@@ -3944,7 +3938,7 @@ mod tests {
         store.unannotate("a1").unwrap();
         assert_eq!(store.footprint(), baseline);
         annotate(&store, "doc", None, "a2");
-        store.retract("doc", AnnotationsOnRetract::Drop).unwrap();
+        store.retract("doc").unwrap();
         assert_eq!(store.footprint(), 0);
     }
 

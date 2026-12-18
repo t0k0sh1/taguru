@@ -2065,6 +2065,70 @@ mod tests {
         );
     }
 
+    /// #1221: a re-import whose passage store is refused (here the
+    /// passage-log backstop) must not strand the source's annotations
+    /// on no passage, where the export would leave them out.
+    #[test]
+    fn a_refused_reimport_keeps_the_old_passage_and_its_annotations_exportable() {
+        let dir = scratch_dir("refused-reimport");
+        let id = {
+            let state = AppState::boot(dir.clone(), usize::MAX, None).unwrap();
+            state
+                .create("sake", ContextMeta::default())
+                .map_err(|_| "create")
+                .unwrap();
+            let id = state.id_of("sake");
+            let header = format!("{{\"type\":\"source\",\"id\":\"a.md\",\"context_id\":\"{id}\"}}");
+            apply_stream(&state, &format!("{header}\n{{\"passage\":\"壱。\"}}\n"));
+            state
+                .annotate(&id, "a.md", None, "keep me".to_string(), None)
+                .unwrap()
+                .unwrap();
+            id
+        };
+        let header = format!("{{\"type\":\"source\",\"id\":\"a.md\",\"context_id\":\"{id}\"}}");
+        let reimport = format!("{header}\n{{\"passage\":\"改。\"}}\n");
+        {
+            let state = AppState::boot_with(
+                dir.clone(),
+                usize::MAX,
+                None,
+                crate::registry::BootOptions {
+                    passages_wal_max_bytes: 1,
+                    auto_compact: None,
+                    ..crate::registry::BootOptions::default()
+                },
+            )
+            .unwrap();
+            let parsed = ingest::parse_stream(reimport.as_bytes()).unwrap();
+            assert!(
+                ingest::apply_batch(&state, &parsed.batches[0], Deadline::unbounded()).is_err(),
+                "the backstop refuses the passage store"
+            );
+            assert_eq!(
+                note_views(&state, &id),
+                vec![("keep me".to_string(), None, false)]
+            );
+            let rendered = exported(&state, &id);
+            assert_eq!(rendered.annotations, 1);
+            let lines: Vec<Value> = rendered
+                .stream
+                .lines()
+                .map(|line| serde_json::from_str(line).unwrap())
+                .collect();
+            assert_eq!(lines[1]["passage"], "壱。");
+        }
+
+        let state = AppState::boot(dir, usize::MAX, None).unwrap();
+        apply_stream(&state, &reimport);
+        assert_eq!(
+            note_views(&state, &id),
+            vec![("keep me".to_string(), None, true)],
+            "the retry lands the new passage under the kept note"
+        );
+        assert_eq!(exported(&state, &id).annotations, 1);
+    }
+
     #[test]
     fn filtering_to_sources_keeps_only_their_annotations() {
         let note = |id: &str| Annotation {
