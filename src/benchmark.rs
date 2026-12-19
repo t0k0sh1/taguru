@@ -1441,13 +1441,30 @@ fn candidate_segment_id(source: &str, corpus_root: &str) -> String {
     }
 }
 
+fn read_extracted_text(
+    path: &Path,
+    redaction: Option<&crate::sensitive::RuleSet>,
+) -> Result<String, String> {
+    let text = crate::extract::read_segment(path)?;
+    Ok(match redaction {
+        Some(rules) => {
+            let file_sha256 = crate::sha256::sha256_hex(text.as_bytes());
+            crate::sensitive::mask(&text, &file_sha256, rules).0
+        }
+        None => text,
+    })
+}
+
 /// Enumerates the corpus exactly as `crate::extract::expand_segments`
 /// will for every spawned cell (same function, same argument), then
 /// builds each segment's hash/paragraph/chunk provenance in-process
 /// via `crate::extract::chunk_plan` — the seam #262 added precisely so
 /// this dictionary never re-implements `paragraph::split`'s packing
 /// rule a second time.
-fn build_segment_dictionary(corpus: &str) -> Result<Vec<SegmentInfo>, String> {
+fn build_segment_dictionary(
+    corpus: &str,
+    redaction: Option<&crate::sensitive::RuleSet>,
+) -> Result<Vec<SegmentInfo>, String> {
     let files = crate::extract::expand_segments(&[corpus.to_string()])?;
     let mut sources = Vec::with_capacity(files.len());
     let mut candidates: BTreeMap<String, usize> = BTreeMap::new();
@@ -1455,7 +1472,7 @@ fn build_segment_dictionary(corpus: &str) -> Result<Vec<SegmentInfo>, String> {
     for path in &files {
         let source = path.to_string_lossy().into_owned();
         let text =
-            crate::extract::read_segment(path).map_err(|error| format!("{source}: {error}"))?;
+            read_extracted_text(path, redaction).map_err(|error| format!("{source}: {error}"))?;
         let sha256 = crate::sha256::sha256_hex(text.as_bytes());
         let paragraph_count = crate::paragraph::split(&text).len();
         let descriptors = crate::extract::chunk_plan(&text);
@@ -1540,7 +1557,7 @@ mod segment_dictionary_tests {
             ],
         );
         let corpus = dir.to_str().unwrap();
-        let segments = build_segment_dictionary(corpus).expect("must build");
+        let segments = build_segment_dictionary(corpus, None).expect("must build");
         assert_eq!(segments.len(), 2);
         // Distinct file stems never collide, so no suffix is added.
         assert_eq!(segments[0].segment_id, "a");
@@ -1564,7 +1581,7 @@ mod segment_dictionary_tests {
             ],
         );
         let corpus = dir.to_str().unwrap();
-        let segments = build_segment_dictionary(corpus).expect("must build");
+        let segments = build_segment_dictionary(corpus, None).expect("must build");
         assert_eq!(segments.len(), 2);
         assert_ne!(segments[0].segment_id, "a");
         assert_ne!(segments[1].segment_id, "a");
@@ -1584,7 +1601,7 @@ mod segment_dictionary_tests {
             &[("only.md", "第一段落。\n\n第二段落。\n\n第三段落。")],
         );
         let corpus = dir.to_str().unwrap();
-        let segments = build_segment_dictionary(corpus).expect("must build");
+        let segments = build_segment_dictionary(corpus, None).expect("must build");
         assert_eq!(segments.len(), 1);
         let text = fs::read_to_string(dir.join("only.md")).unwrap();
         assert_eq!(
@@ -2815,13 +2832,13 @@ impl CellRunsContext<'_> {
 /// §9.2): synthesizes a `segment`(`phase: "start"`) the first time a
 /// source is seen this session, denormalizes `chunk`/`attempt` records
 /// from the preflight-computed dictionary (never from a live `chunk`
-/// line — the dictionary is fully deterministic from the corpus alone,
-/// so this is robust to a resumed segment's checkpointed chunks never
-/// re-emitting their own `chunk` line), and closes a segment on its
-/// `segment` line. `open` tracks segment ids started but not yet
-/// closed THIS invocation; whatever remains in it once the child exits
-/// is either left alone (interrupted) or closed with `outcome: "failed"`
-/// by the caller.
+/// line — the dictionary is fully deterministic from the corpus and
+/// the redaction rules alone, so this is robust to a resumed segment's
+/// checkpointed chunks never re-emitting their own `chunk` line), and
+/// closes a segment on its `segment` line. `open` tracks segment ids
+/// started but not yet closed THIS invocation; whatever remains in it
+/// once the child exits is either left alone (interrupted) or closed
+/// with `outcome: "failed"` by the caller.
 fn transcribe_diagnostics_line(
     raw_line: &str,
     ctx: &CellRunsContext,
@@ -3679,7 +3696,33 @@ fn run_extract(args: &[String]) -> i32 {
         eprintln!("taguru: benchmark: {warning}");
     }
 
-    let segments = match build_segment_dictionary(&args.corpus) {
+    // The rules file's content digest, the same fingerprint extract
+    // folds into its own manifests (ADR 0038 §3.5): a changed file is
+    // a changed setting, so a resume under it mismatches.
+    let redact_rules_sha256 = match &args.redact_rules {
+        Some(path) => match fs::read(path) {
+            Ok(bytes) => crate::sha256::sha256_hex(&bytes),
+            Err(error) => {
+                eprintln!(
+                    "taguru: benchmark: --redact-rules: {}: {error}",
+                    path.display()
+                );
+                return 1;
+            }
+        },
+        None => String::new(),
+    };
+    let redaction = match (args.redact, &args.redact_rules) {
+        (None, _) => None,
+        (Some(groups), None) => Some(crate::sensitive::RuleSet::builtin(groups)),
+        (Some(groups), Some(path)) => {
+            match crate::sensitive::RuleSet::builtin_with_file(groups, path) {
+                Ok(rules) => Some(rules),
+                Err(message) => return subcommand_usage_error("benchmark", &message),
+            }
+        }
+    };
+    let segments = match build_segment_dictionary(&args.corpus, redaction.as_ref()) {
         Ok(segments) => segments,
         Err(message) => return subcommand_usage_error("benchmark", &message),
     };
@@ -3699,22 +3742,6 @@ fn run_extract(args: &[String]) -> i32 {
             Ok(digest) => digest,
             Err(message) => {
                 eprintln!("taguru: benchmark: --vocabulary: {message}");
-                return 1;
-            }
-        },
-        None => String::new(),
-    };
-    // The rules file's content digest, the same fingerprint extract
-    // folds into its own manifests (ADR 0038 §3.5): a changed file is
-    // a changed setting, so a resume under it mismatches.
-    let redact_rules_sha256 = match &args.redact_rules {
-        Some(path) => match fs::read(path) {
-            Ok(bytes) => crate::sha256::sha256_hex(&bytes),
-            Err(error) => {
-                eprintln!(
-                    "taguru: benchmark: --redact-rules: {}: {error}",
-                    path.display()
-                );
                 return 1;
             }
         },
