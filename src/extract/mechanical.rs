@@ -117,9 +117,9 @@ impl<'de> Deserialize<'de> for Removal {
 /// departure is mechanically judgeable are removed (recorded in
 /// `removed`) instead of flagged, so only genuinely corrective issues
 /// survive into `issues`. `segment` is the segment (chunk) text the
-/// model was shown — callers strip `user_message`'s preamble first
-/// (`user_message_segment`), so occurrence never depends on the
-/// source path. `--lossy` never calls this (its contract is
+/// model was shown — callers strip `user_message`'s first line
+/// (`user_message_occurrence_text`), so occurrence never depends on
+/// the source path. `--lossy` never calls this (its contract is
 /// byte-for-byte the pre-#199 behavior).
 pub(super) fn mechanical_interpret(
     value: &serde_json::Value,

@@ -2827,6 +2827,93 @@ fn chunk_briefing_names_pass_the_occurrence_check() {
     let _ = std::fs::remove_dir_all(&out);
 }
 
+/// #1238
+#[test]
+fn the_cross_chunk_correction_judges_occurrence_against_the_same_text_as_stage_one() {
+    let docs = batch_dir("extract-stage-two-briefing-occurrence-docs");
+    let doc = docs.join("law.md");
+    let filler = "x".repeat(600);
+    std::fs::write(
+        &doc,
+        format!("# 電子署名法\n\nfiller value- {filler}\n\n## 第三条\n\n同法の規定により alpha beta value- が定まる。"),
+    )
+    .unwrap();
+    let out = batch_dir("extract-stage-two-briefing-occurrence-out");
+    let associations = json!([
+        {"subject": "電子署名法", "label": "規定", "object": "value-"},
+        {"subject": "Ghost", "label": "規定", "object": "value-"},
+        {"subject": "alpha", "label": "rel", "object": "beta"}
+    ]);
+    let stage_one = json!({
+        "associations": associations,
+        "aliases": [{"alias": "alpha", "canonical": "beta", "kind": "concept"}]
+    })
+    .to_string();
+    let stage_two = json!({"associations": associations}).to_string();
+    let (url, captured) =
+        stub_chat_server_concurrent(move |index, attempt| match (index, attempt) {
+            (_, 0) => chat_ok(
+                &json!({
+                    "units": [{"unit": index, "summary": "A summary."}],
+                    "cast": [{"name": "Ghost", "gloss": "never in the document"}]
+                })
+                .to_string(),
+            ),
+            (0, 1) => chat_ok(
+                &json!({"associations": [
+                    {"subject": "filler", "label": "規定", "object": "value-"}
+                ]})
+                .to_string(),
+            ),
+            (1, 1) => chat_ok(&stage_one),
+            _ => chat_ok(&stage_two),
+        });
+    let (code, stdout, stderr) = run_extract(
+        &out,
+        &[
+            ("TAGURU_EXTRACT_URL", url.as_str()),
+            ("TAGURU_EXTRACT_MODEL", "stub-model"),
+        ],
+        &[
+            "--context",
+            "2e7d2c03-a950-4ae2-a5ec-f5b5356885a5",
+            "--chunk-bytes",
+            "700",
+            "--chunk-briefing",
+            "overview",
+            doc.to_str().unwrap(),
+        ],
+    );
+    assert_eq!(code, 0, "stdout: {stdout}\nstderr: {stderr}");
+    let requests = captured.lock().unwrap().clone();
+    assert_eq!(
+        requests.len(),
+        5,
+        "two overview, two extraction, one correction"
+    );
+    assert!(
+        requests[4].contains("aliases[0].alias: names something the associations already contain"),
+        "{}",
+        requests[4]
+    );
+    assert!(stdout.contains("3 association(s), 0 alias(es)"), "{stdout}");
+    assert!(
+        stderr.contains("\"Ghost\" does not appear in the segment text"),
+        "{stderr}"
+    );
+    assert!(
+        !stderr.contains("\"電子署名法\" does not appear"),
+        "{stderr}"
+    );
+    let batches = stray_batch_files(&out);
+    let batch = std::fs::read_to_string(out.join(&batches[0])).unwrap();
+    assert!(batch.contains("\"subject\":\"電子署名法\""), "{batch}");
+    assert!(!batch.contains("Ghost"), "{batch}");
+
+    let _ = std::fs::remove_dir_all(&docs);
+    let _ = std::fs::remove_dir_all(&out);
+}
+
 /// #758: document A settles on a concept spelling; document C offers
 /// that same spelling as an alias of a different name. Import would
 /// refuse the rewire (409, the stream stopping with A already
