@@ -9,6 +9,14 @@ Entries that change an on-disk format or a response shape say so.
 
 ### Fixed
 
+- `taguru extract --chunk-briefing` keeps a name through the Stage 2
+  cross-chunk correction when the chunk briefing block's segment lines
+  are the only place it occurs (#1238). Stage 1 counts those lines as
+  the segment's own text, but Stage 2 checked occurrence without the
+  whole block, so it removed such an item as unattested and recorded
+  it as removed. Both stages now check against the same text; a name
+  that appears only in the cast, synopsis or known lines is still
+  removed by both.
 - `taguru router` forwards the caller's bearer when it fetches the MCP
   manual (#1239). With API keys on the shards, `GET /protocol` through
   the router always answered 401, even for a valid key, and MCP
