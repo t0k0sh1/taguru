@@ -27,6 +27,13 @@ Entries that change an on-disk format or a response shape say so.
   changed" when one of its segments had a redaction. A `--redact-rules`
   file that extract would refuse is now a usage error (exit `2`) before
   any cell starts; before, every cell started and failed on it.
+  `taguru benchmark compare --with-text` masks each corpus file the
+  same way before it checks the file against `manifest.json`, so on a
+  `--redact` run `locator.text` in `differences.jsonl` quotes the
+  placeholders the models saw. Before, it quoted the unredacted
+  paragraph. A run made with `--redact-rules` needs the same file
+  passed to compare's new `--redact-rules FILE`, and compare refuses a
+  file whose SHA-256 differs from the one `manifest.json` records.
 
 ## [0.13.0] - 2026-12-18
 
