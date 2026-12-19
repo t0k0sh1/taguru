@@ -56,10 +56,13 @@ pub(super) async fn render_metrics(State(state): State<RouterState>) -> Response
 /// `GET /protocol`, proxied from the first shard that answers — the
 /// manual is deploy-wide and shards are expected to be homogeneous
 /// (same version, same embedding configuration); the router itself
-/// has no embedding tier to describe.
+/// has no embedding tier to describe. The caller's bearer rides along
+/// like every other proxied route: a shard with keys demands the Read
+/// role for the manual, and the router holds no key of its own (#1239).
 pub(super) async fn proxy_protocol(
     State(state): State<RouterState>,
     axum::Extension(deadline): axum::Extension<Deadline>,
+    headers: HeaderMap,
 ) -> Response {
     let started_at = Instant::now();
     let map = state.map();
@@ -71,7 +74,7 @@ pub(super) async fn proxy_protocol(
                 shard,
                 Method::GET,
                 "/protocol",
-                &HeaderMap::new(),
+                &headers,
                 None,
                 deadline,
             )

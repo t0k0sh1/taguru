@@ -1167,6 +1167,70 @@ fn mcp_instructions_skip_a_dead_shard_and_fall_back_to_local_text() {
     );
 }
 
+/// With keys on the shards, the manual is a Read-role route like any
+/// other (#1239): the router forwards the caller's bearer, so a valid
+/// key reads the shards' own manual through `GET /protocol` and MCP
+/// `initialize`, and a missing key gets the shard's 401 on the first
+/// and the router's local fallback on the second. A manual fetched
+/// under one caller's key is never cached for the next caller.
+#[test]
+fn the_manual_through_the_router_honors_the_callers_bearer() {
+    // An embedding model on the shard puts its semantic-tier paragraph
+    // in the manual: the one shard fact the router's local fallback
+    // cannot claim, so the two manuals differ and the cache check
+    // below can tell which one a caller got.
+    let keyed = &[
+        ("TAGURU_API_TOKENS", "ops:sesame"),
+        ("TAGURU_EMBED_URL", "http://127.0.0.1:9/v1/embeddings"),
+        ("TAGURU_EMBED_MODEL", "manual-mock"),
+    ][..];
+    let shard = Server::start_with_env("router-manual-keyed", keyed);
+    let router = Server::start_router(
+        "router-manual-keyed",
+        &format!("sake = {}\n", shard.base),
+        &[],
+    );
+    let (status, manual) = shard.call_with_token("GET", "/protocol", None, Some("sesame"));
+    assert_eq!(status, 200, "{manual}");
+    assert!(
+        manual
+            .as_str()
+            .is_some_and(|text| text.contains("Semantic entry is ON")),
+        "the shard's manual names its embedding model: {manual}"
+    );
+
+    let (status, body) = router.call("GET", "/protocol", None);
+    assert_eq!(
+        status, 401,
+        "no key: the shard's refusal passes through: {body}"
+    );
+    let (status, body) = router.call_with_token("GET", "/protocol", None, Some("sesame"));
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(body, manual, "a valid key reads the shard's own manual");
+
+    let initialize = json!({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}});
+    let (status, init) =
+        router.call_with_token("POST", "/mcp", Some(initialize.clone()), Some("sesame"));
+    assert_eq!(status, 200, "{init}");
+    assert_eq!(
+        init["result"]["instructions"], manual,
+        "a valid key's initialize hands out the shard's manual"
+    );
+
+    // The keyed fetch above must not have been cached for a caller
+    // with no key: that caller still gets the router's local text.
+    let (status, init) = router.call("POST", "/mcp", Some(initialize));
+    assert_eq!(status, 200, "{init}");
+    let text = init["result"]["instructions"]
+        .as_str()
+        .expect("instructions must be text");
+    assert!(!text.is_empty(), "{init}");
+    assert!(
+        !text.contains("Semantic entry is ON"),
+        "a keyed manual must not reach a caller without a key: {text}"
+    );
+}
+
 /// The preflight is what makes a multi-chunk refusal all-or-nothing:
 /// a LATER chunk's dry-run refusal must stop the whole stream before
 /// the first chunk ever ships for real — nothing lands, and the
