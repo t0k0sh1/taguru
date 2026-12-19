@@ -522,8 +522,8 @@ impl AppState {
         // The revision counters deliberately do NOT move: a rename is
         // the same content under a new name, exactly as before ids —
         // caches keyed by name stop matching on their own, and the
-        // group fingerprint still changes (the member NAME is part of
-        // its hash).
+        // group fingerprint stays the same (it hashes each member's
+        // id and these counters, never its name).
         if let Err(error) = write_meta(
             &self.0.data_dir,
             &entry.id,
