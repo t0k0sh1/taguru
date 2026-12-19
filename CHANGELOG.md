@@ -7,6 +7,22 @@ Entries that change an on-disk format or a response shape say so.
 
 ## [Unreleased]
 
+## [0.13.1] - 2026-12-19
+
+A patch release of three fixes and the dependency updates the server
+binary runs with. `taguru router` now accepts a valid API key on
+`GET /protocol` and MCP `initialize` when the shards require one
+(#1239); `taguru benchmark --redact` no longer writes digests of the
+unredacted text and names the chunks its cells actually sent (#1241);
+and `taguru extract --chunk-briefing` no longer drops, in Stage 2, a
+name that Stage 1 accepted from the briefing block's segment lines
+(#1238). A `--redact` benchmark results directory made before this
+release is refused on resume when one of its segments had a redaction
+(see **Fixed**). `tokio` 1.54.2 fixes runtime state left inconsistent
+when a waker panics, and `tree-sitter` 0.27.3 carries upstream parser
+fixes. The server's on-disk formats, HTTP response shapes and
+`PROMPT_VERSION` are unchanged, and the SDKs change only in version.
+
 ### Fixed
 
 - `taguru extract --chunk-briefing` keeps a name through the Stage 2
@@ -6098,7 +6114,8 @@ OTLP tracing, OAuth for remote MCP), the MCP stdio bridge, and the
 offline tooling (`import`, `extract`, `inspect`, `estimate`).
 Published to crates.io and GHCR.
 
-[Unreleased]: https://github.com/t0k0sh1/taguru/compare/v0.13.0...HEAD
+[Unreleased]: https://github.com/t0k0sh1/taguru/compare/v0.13.1...HEAD
+[0.13.1]: https://github.com/t0k0sh1/taguru/compare/v0.13.0...v0.13.1
 [0.13.0]: https://github.com/t0k0sh1/taguru/compare/v0.12.1...v0.13.0
 [0.12.1]: https://github.com/t0k0sh1/taguru/compare/v0.12.0...v0.12.1
 [0.12.0]: https://github.com/t0k0sh1/taguru/compare/v0.11.2...v0.12.0
