@@ -375,8 +375,10 @@ CORPUS_DIR           exactly one directory (.md/.txt, sorted by name) — every
       codes: <code>0</code> written · <code>1</code> the directory is missing, its
       <code>manifest.json</code>/<code>runs/*.jsonl</code> could not be read, or (with
       <code>--with-text</code>) a corpus file named by the manifest is unreadable or has changed
-      since the results directory was created, or a run made with <code>--redact-rules</code> is
-      not given that same file as <code>--redact-rules</code> · <code>2</code> usage error.
+      since the results directory was created, a run made with <code>--redact-rules</code> is not
+      given that same file as <code>--redact-rules</code>, or <code>--redact-rules</code> is given
+      for a run made without <code>--redact</code> · <code>2</code> usage error, including
+      <code>--redact-rules</code> without <code>--with-text</code>.
     </p>
     <p class="section-sub">measurements.json</p>
     <pre><code>{

@@ -33,7 +33,10 @@ Entries that change an on-disk format or a response shape say so.
   placeholders the models saw. Before, it quoted the unredacted
   paragraph. A run made with `--redact-rules` needs the same file
   passed to compare's new `--redact-rules FILE`, and compare refuses a
-  file whose SHA-256 differs from the one `manifest.json` records.
+  file whose SHA-256 differs from the one `manifest.json` records
+  (exit `1`). `--redact-rules` without `--with-text` is a usage error
+  (exit `2`), and on a run made without `--redact` it is refused
+  (exit `1`).
 
 ## [0.13.0] - 2026-12-18
 
