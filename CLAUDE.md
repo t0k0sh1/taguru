@@ -25,4 +25,13 @@
 ## Disk Hygiene
 
 - At the start of a session, if free disk space is under 20 GiB or `target/` exceeds 30 GiB, run `cargo clean` — but only after confirming no other build is running (another session's `cargo test`, `cargo mutants`, etc.). Otherwise leave `target/` alone: an unconditional clean forces a full rebuild and costs more than it saves.
+- Routine pruning is `scripts/sweep-target.sh`, run as a SessionStart hook: once a day it deletes artifacts untouched for 14 days from `target/` and from each `.claude/worktrees/*/target`, skipping while any cargo/rustc process runs (log: `.claude/sweep.log`). `.claude/` is never shared, so each developer installs it:
+  1. `cargo install cargo-sweep --locked`
+  2. Add to `.claude/settings.local.json` under `hooks`:
+     ```json
+     "SessionStart": [
+       { "matcher": "startup",
+         "hooks": [{ "type": "command", "command": "\"$CLAUDE_PROJECT_DIR\"/scripts/sweep-target.sh", "timeout": 10 }] }
+     ]
+     ```
 - Root cause of past 100+ GiB bloat and its fix (dev-profile `split-debuginfo`/dependency debuginfo) are documented in `Cargo.toml` above `[profile.dev]`.
