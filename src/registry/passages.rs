@@ -1313,22 +1313,27 @@ mod tests {
             created_at: 1,
             author: None,
         }];
-        assert_eq!(state.restore_annotations(&id, "doc", &restored).unwrap(), 1);
-        assert_eq!(state.restore_annotations(&id, "doc", &restored).unwrap(), 0);
-        state.retract_source(&id, "doc").unwrap();
-
-        let events = match state.context_changes(&id, Some(&cursor), 100).unwrap() {
-            crate::registry::ChangesOutcome::Page { events, .. } => events,
+        let kinds_since_cursor = || match state.context_changes(&id, Some(&cursor), 100).unwrap() {
+            crate::registry::ChangesOutcome::Page { events, .. } => events
+                .into_iter()
+                .map(|event| event.kind)
+                .collect::<Vec<_>>(),
             crate::registry::ChangesOutcome::Stale => panic!("the cursor must still be live"),
         };
         let changed = || ChangeKind::AnnotationsChanged {
             source_id: "doc".to_string(),
         };
+        // Read the feed after each restore, not only at the end: a restore
+        // that adds a note must report it, and one that adds none must not,
+        // and a single read after both cannot tell which of the two reported.
+        assert_eq!(state.restore_annotations(&id, "doc", &restored).unwrap(), 1);
+        assert_eq!(kinds_since_cursor(), vec![changed(), changed(), changed()]);
+        assert_eq!(state.restore_annotations(&id, "doc", &restored).unwrap(), 0);
+        assert_eq!(kinds_since_cursor(), vec![changed(), changed(), changed()]);
+        state.retract_source(&id, "doc").unwrap();
+
         assert_eq!(
-            events
-                .into_iter()
-                .map(|event| event.kind)
-                .collect::<Vec<_>>(),
+            kinds_since_cursor(),
             vec![
                 changed(),
                 changed(),
