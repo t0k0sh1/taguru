@@ -7,6 +7,16 @@ Entries that change an on-disk format or a response shape say so.
 
 ## [Unreleased]
 
+### Fixed
+
+- `taguru router` forwards the caller's bearer when it fetches the MCP
+  manual (#1239). With API keys on the shards, `GET /protocol` through
+  the router always answered 401, even for a valid key, and MCP
+  `initialize` handed out the router's own fallback manual, which
+  leaves out the shards' embedding configuration. A valid key now
+  reads the shards' manual both ways. A manual fetched with a key is
+  not cached, so a caller without a key still gets the fallback.
+
 ## [0.13.0] - 2026-12-18
 
 A minor release about reader annotations (#1208, ADR 0067): a note on a

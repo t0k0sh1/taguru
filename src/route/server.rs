@@ -149,7 +149,7 @@ pub(crate) async fn run(config: Option<PathBuf>) {
                     // every shard down, the probes would eat the whole
                     // deadline first).
                     let instructions = if wants_instructions(&body) {
-                        state.mcp_instructions(deadline).await
+                        state.mcp_instructions(&headers, deadline).await
                     } else {
                         Arc::new(String::new())
                     };

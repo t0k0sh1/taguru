@@ -48,11 +48,13 @@ pub(super) struct RouterInner {
     pub(super) client: reqwest::Client,
     pub(super) metrics: RouterMetrics,
     /// The MCP `initialize` manual, fetched once from the first shard
-    /// that answers `GET /protocol` — a cache of immutable-per-deploy
-    /// text, not state (shards are homogeneous, so a map reload does
-    /// not invalidate it). Until a shard answers, initialize falls
-    /// back to the local manual without the shard's configuration
-    /// trailer.
+    /// that answers `GET /protocol` with no bearer — a cache of
+    /// immutable-per-deploy text, not state (shards are homogeneous, so
+    /// a map reload does not invalidate it). Only a keyless fetch is
+    /// cached: a manual a shard gave one caller's key is that caller's
+    /// to read, not every later caller's (#1239). Until a shard
+    /// answers, initialize falls back to the local manual without the
+    /// shard's configuration trailer.
     pub(super) instructions: OnceLock<Arc<String>>,
 }
 
@@ -246,17 +248,27 @@ impl RouterState {
         futures_util::future::join_all(calls).await
     }
 
-    /// The MCP manual: the first shard's `GET /protocol`, cached for
-    /// the process lifetime once one answers; until then the local
-    /// text with the router's own version block — the same facts its
-    /// `GET /version` answers (ADR 0005 §6), which are the router
-    /// build's and so do not depend on any shard — and no semantic-tier
-    /// paragraph, since that is a shard fact this router cannot know
-    /// without one answering.
-    pub(super) async fn mcp_instructions(&self, deadline: Deadline) -> Arc<String> {
+    /// The MCP manual: the first shard's `GET /protocol`, fetched with
+    /// the MCP caller's headers so a shard with keys judges the
+    /// caller's bearer, as it does for every dispatched tool call
+    /// (#1239). A keyless fetch that succeeds means the shards demand
+    /// no key, so it is cached for the process lifetime; a fetch made
+    /// with a bearer is answered but not cached, so a caller without
+    /// a valid key never reads the manual through another's. Until a
+    /// shard answers: the local text with the router's own version
+    /// block — the same facts its `GET /version` answers (ADR 0005 §6),
+    /// which are the router build's and so do not depend on any shard —
+    /// and no semantic-tier paragraph, since that is a shard fact this
+    /// router cannot know without one answering.
+    pub(super) async fn mcp_instructions(
+        &self,
+        headers: &HeaderMap,
+        deadline: Deadline,
+    ) -> Arc<String> {
         if let Some(cached) = self.inner.instructions.get() {
             return Arc::clone(cached);
         }
+        let keyless = !headers.contains_key(header::AUTHORIZATION);
         let map = self.map();
         for shard in map.all() {
             let fetch = self
@@ -265,7 +277,7 @@ impl RouterState {
                     shard,
                     Method::GET,
                     "/protocol",
-                    &HeaderMap::new(),
+                    headers,
                     None,
                     deadline,
                 )
@@ -275,6 +287,9 @@ impl RouterState {
                 && let Ok(text) = std::str::from_utf8(&answer.body)
             {
                 let manual = Arc::new(text.to_string());
+                if !keyless {
+                    return manual;
+                }
                 let _ = self.inner.instructions.set(Arc::clone(&manual));
                 return Arc::clone(self.inner.instructions.get().unwrap_or(&manual));
             }
