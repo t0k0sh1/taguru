@@ -16,6 +16,17 @@ Entries that change an on-disk format or a response shape say so.
   leaves out the shards' embedding configuration. A valid key now
   reads the shards' manual both ways. A manual fetched with a key is
   not cached, so a caller without a key still gets the fallback.
+- `taguru benchmark extract --redact` describes the text its cells
+  extract (#1241). The segment dictionary was built from the files as
+  written, so when placeholders changed how a segment splits into
+  chunks, `attempt` rows in `runs/*.jsonl` named a chunk the cell never
+  sent, and `manifest.json` and `runs/*.jsonl` carried SHA-256 digests
+  of the unredacted text. The dictionary's digests, sizes and chunks
+  now come from the masked text. A results directory made with
+  `--redact` before this change is refused on resume as "the corpus has
+  changed" when one of its segments had a redaction. A `--redact-rules`
+  file that extract would refuse is now a usage error (exit `2`) before
+  any cell starts; before, every cell started and failed on it.
 
 ## [0.13.0] - 2026-12-18
 
