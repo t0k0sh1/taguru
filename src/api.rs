@@ -3170,6 +3170,51 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// A group record that fails to persist after some source files
+    /// landed is a resumable prefix too: the Io arm reports the same
+    /// `durable_batches` count the Timeout arm does, so a resuming
+    /// client knows how many batches to skip without parsing prose.
+    #[tokio::test]
+    async fn restore_refusal_reports_durable_batches_when_a_group_fails_to_persist() {
+        use crate::registry::RestoreGroupsError;
+
+        let dir = std::env::temp_dir().join(format!(
+            "taguru-api-restore-io-detail-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let state = AppState::boot(dir.clone(), 1 << 20, None).unwrap();
+
+        let response = restore_refusal(
+            &state,
+            RestoreGroupsError::Io {
+                group: "00000000-0000-4000-9000-00000000000a".to_string(),
+                applied: 1,
+                trimmed: 0,
+                error: std::io::Error::other("disk full"),
+            },
+            3,
+            0,
+            Instant::now(),
+        );
+        let bytes = axum::body::to_bytes(response.into_body(), 4096)
+            .await
+            .unwrap();
+        let body: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(body["code"], ErrorCode::Internal.as_str(), "{body}");
+        assert!(
+            body["error"]
+                .as_str()
+                .expect("error is a string")
+                .contains("group restore failed to persist with 3 source file(s) durable"),
+            "{body}"
+        );
+        assert_eq!(body["integrity"], "durable_prefix", "{body}");
+        assert_eq!(body["durable_batches"], 3, "{body}");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// A render refusal while the budget still stands is the conflict
     /// it says it is — a reserved export id colliding with a real
     /// source answers 409 wording the client can act on, not a timeout

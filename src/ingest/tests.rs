@@ -2896,3 +2896,142 @@ fn preview_counts_an_annotation_an_earlier_batch_drops() {
     );
     let _ = fs::remove_dir_all(&dir);
 }
+
+/// Each per-line cap in the import parser is inclusive: the limit
+/// itself parses, and only the value past it (pinned by the refusal
+/// tests above) is refused. Without the at-the-limit half, a `>`
+/// turned `>=` refuses the limit itself and every test still passes.
+#[test]
+fn every_per_line_cap_accepts_the_limit_itself() {
+    // A final line with no trailing newline sits exactly on the line
+    // cap: `read_until` stops at EOF, not at a newline, so only the
+    // length decides. (The sibling at-the-cap test ends its line with
+    // a newline, which short-circuits the length check.)
+    let json = "{\"passage\": \"本文。\"}";
+    let line = format!("{json}{}", " ".repeat(MAX_LINE_BYTES - json.len()));
+    assert_eq!(
+        line.len(),
+        MAX_LINE_BYTES,
+        "the fixture must sit ON the cap"
+    );
+    let batch = parse(&format!("{HEADER}\n{line}")).unwrap();
+    assert_eq!(batch.passage.as_deref(), Some("本文。"));
+
+    // A passage of exactly MAX_PASSAGE_BYTES.
+    let passage = "x".repeat(crate::ingest::MAX_PASSAGE_BYTES);
+    let batch = parse(&format!("{HEADER}\n{{\"passage\": \"{passage}\"}}\n")).unwrap();
+    assert_eq!(
+        batch.passage.as_deref().map(str::len),
+        Some(crate::ingest::MAX_PASSAGE_BYTES)
+    );
+
+    // Exactly MAX_TAGS_PER_SOURCE tags.
+    let tags = (0..crate::api::MAX_TAGS_PER_SOURCE)
+        .map(|i| format!("\"t{i}\""))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let batch = parse(&format!(
+        "{HEADER}\n{{\"passage\": \"本文。\", \"tags\": [{tags}]}}\n"
+    ))
+    .unwrap();
+    assert_eq!(batch.tags.len(), crate::api::MAX_TAGS_PER_SOURCE);
+
+    // An association weight of exactly ±MAX_ASSOCIATION_WEIGHT.
+    for weight in [MAX_ASSOCIATION_WEIGHT, -MAX_ASSOCIATION_WEIGHT] {
+        let batch = parse(&format!(
+            "{HEADER}\n{{\"subject\": \"蔵\", \"label\": \"杜氏\", \"object\": \"高瀬\", \"weight\": {weight:?}}}\n"
+        ))
+        .unwrap();
+        assert_eq!(batch.associations().len(), 1, "weight {weight}");
+    }
+    let past = parse(&format!(
+        "{HEADER}\n{{\"subject\": \"蔵\", \"label\": \"杜氏\", \"object\": \"高瀬\", \"weight\": {:?}}}\n",
+        MAX_ASSOCIATION_WEIGHT * 1.5
+    ))
+    .unwrap_err();
+    assert!(past.contains("line 2"), "{past}");
+
+    // A group of exactly MAX_GROUP_MEMBERS members.
+    let members: String = (0..MAX_GROUP_MEMBERS)
+        .map(|i| format!("\"00000000-0000-4000-8000-{i:012x}\""))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let stream = parse_stream(std::io::Cursor::new(format!(
+        "{{\"type\": \"group\", \"id\": \"00000000-0000-4000-9000-00000000000a\", \"name\": \"g\", \"context_ids\": [{members}]}}\n"
+    )))
+    .unwrap();
+    assert_eq!(stream.groups.len(), 1);
+    assert_eq!(stream.groups[0].context_ids.len(), MAX_GROUP_MEMBERS);
+}
+
+/// `split_batches` strips a UTF-8 BOM from the first line only, the
+/// same rule the parser applies: a BOM-stamped first header still
+/// opens the first range at byte 0, and a later line that starts with
+/// a BOM is not JSON, so it stays inside the batch it sits in instead
+/// of opening a new one.
+#[test]
+fn split_batches_strips_a_bom_from_the_first_line_only() {
+    let first = format!("\u{feff}{HEADER}\n");
+    let later = "\u{feff}{\"type\": \"source\", \"context_id\": \"1d8b4cf8-54cd-42f4-8688-49c4ce329da7\", \"id\": \"s2\"}\n";
+    let last = "{\"type\": \"source\", \"context_id\": \"1d8b4cf8-54cd-42f4-8688-49c4ce329da7\", \"id\": \"s3\"}\n";
+    let body = format!("{first}{later}{last}");
+    let split = first.len() + later.len();
+    assert_eq!(
+        split_batches(body.as_bytes()),
+        vec![0..split, split..body.len()]
+    );
+}
+
+/// Any graph payload alone makes a batch grow its `context`, so the
+/// storage-quota admission judges it: an alias-only batch (concept or
+/// label) counts, and only a header-only batch (a pure retraction)
+/// does not.
+#[test]
+fn carries_growth_counts_each_payload_kind_alone() {
+    let header_only = parse(&format!("{HEADER}\n")).unwrap();
+    assert!(!header_only.carries_growth());
+    for line in [
+        "{\"passage\": \"本文。\"}",
+        "{\"subject\": \"蔵\", \"label\": \"杜氏\", \"object\": \"高瀬\", \"weight\": 1.0}",
+        "{\"alias\": \"Aomine\", \"canonical\": \"青嶺酒造\", \"kind\": \"concept\"}",
+        "{\"alias\": \"設立年\", \"canonical\": \"創業年\", \"kind\": \"label\"}",
+    ] {
+        let batch = parse(&format!("{HEADER}\n{line}\n")).unwrap();
+        assert!(batch.carries_growth(), "{line}");
+    }
+}
+
+/// `display_name` is what a quota or schema message calls the batch's
+/// `context`: the registered name when the id exists, the create
+/// block's name when the batch is about to mint it, and the bare id
+/// otherwise.
+#[test]
+fn display_name_picks_the_registered_name_then_the_create_name_then_the_id() {
+    let dir = crate::registry::test_support::scratch_dir("ingest-display-name");
+    let state = AppState::boot(dir.clone(), usize::MAX, None).unwrap();
+    let existing = "cef2e28b-43f0-4b6c-8201-abab0785399f";
+    state
+        .create_if_absent(existing, "sake", crate::registry::ContextMeta::default())
+        .unwrap();
+
+    let registered = parse(&format!(
+        "{{\"type\": \"source\", \"context_id\": \"{existing}\", \"id\": \"doc-1\", \"create\": {{\"name\": \"other\"}}}}\n"
+    ))
+    .unwrap();
+    assert_eq!(registered.display_name(&state), "sake");
+
+    let unknown = "1d8b4cf8-54cd-42f4-8688-49c4ce329da7";
+    let minting = parse(&format!(
+        "{{\"type\": \"source\", \"context_id\": \"{unknown}\", \"id\": \"doc-1\", \"create\": {{\"name\": \"kura\"}}}}\n"
+    ))
+    .unwrap();
+    assert_eq!(minting.display_name(&state), "kura");
+
+    let bare = parse(&format!(
+        "{{\"type\": \"source\", \"context_id\": \"{unknown}\", \"id\": \"doc-1\"}}\n"
+    ))
+    .unwrap();
+    assert_eq!(bare.display_name(&state), unknown);
+
+    let _ = fs::remove_dir_all(&dir);
+}
