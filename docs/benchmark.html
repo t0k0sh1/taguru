@@ -363,7 +363,7 @@ CORPUS_DIR           exactly one directory (.md/.txt, sorted by name) — every
 
   <section id="compare">
     <h2>taguru benchmark compare</h2>
-    <pre><code>taguru benchmark compare [--with-text] results/</code></pre>
+    <pre><code>taguru benchmark compare [--with-text [--redact-rules FILE]] results/</code></pre>
     <p>
       Reads a finished results directory — <code>manifest.json</code>, <code>runs/*.jsonl</code>,
       and the written <code>cells/**</code> source files — and writes <code>measurements.json</code>,
@@ -375,7 +375,10 @@ CORPUS_DIR           exactly one directory (.md/.txt, sorted by name) — every
       codes: <code>0</code> written · <code>1</code> the directory is missing, its
       <code>manifest.json</code>/<code>runs/*.jsonl</code> could not be read, or (with
       <code>--with-text</code>) a corpus file named by the manifest is unreadable or has changed
-      since the results directory was created · <code>2</code> usage error.
+      since the results directory was created, a run made with <code>--redact-rules</code> is not
+      given that same file as <code>--redact-rules</code>, or <code>--redact-rules</code> is given
+      for a run made without <code>--redact</code> · <code>2</code> usage error, including
+      <code>--redact-rules</code> without <code>--with-text</code>.
     </p>
     <p class="section-sub">measurements.json</p>
     <pre><code>{
@@ -617,8 +620,11 @@ segment,qwen25-7b-q4,1,brewery,extraction.associations,value,41,association,1</c
       against the pinned <code>segment_sha256</code>, and slices out the paragraph — a <b>loud
       refusal</b> (naming the file and the mismatched hash, exit code <code>1</code>, nothing
       written) if the file is unreadable or the hash no longer matches, since text the models never
-      saw must never be embedded silently. Embedded text is capped at 4096 bytes (floored to a
-      character boundary), with <code>text_truncated: true</code> marking the cut.
+      saw must never be embedded silently. A run made with <code>--redact</code> pins the digest of
+      the masked text its cells extracted, so the file is masked the same way first and the quoted
+      paragraph carries the placeholders, never what they replaced. Embedded text is capped at
+      4096 bytes (floored to a character boundary), with <code>text_truncated: true</code> marking
+      the cut.
     </p>
   </section>
 

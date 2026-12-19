@@ -1756,7 +1756,10 @@ fn compute_differences_lines(dir: &Path, with_text: bool) -> Result<Vec<Value>, 
     let text = differences::compute_differences(
         &manifest,
         &loaded.doc_rows,
-        &differences::DifferencesOptions { with_text },
+        &differences::DifferencesOptions {
+            with_text,
+            redaction: None,
+        },
     )?;
     text.lines()
         .map(|line| serde_json::from_str(line).map_err(|e| e.to_string()))

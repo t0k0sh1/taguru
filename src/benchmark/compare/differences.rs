@@ -49,6 +49,7 @@ const TEXT_MAX_BYTES: usize = 4096;
 
 pub(super) struct DifferencesOptions {
     pub(super) with_text: bool,
+    pub(super) redaction: Option<crate::sensitive::RuleSet>,
 }
 
 // ============================== Header shapes ==============================
@@ -348,15 +349,17 @@ fn truncate_text(text: &str) -> (Option<String>, bool) {
 /// actually needs it. A sha256 mismatch or unreadable file is a loud
 /// refusal (the `consistency_mismatch`, src/benchmark.rs, posture): text
 /// the models never saw must never be embedded silently.
-struct TextResolver {
+struct TextResolver<'a> {
     with_text: bool,
+    redaction: Option<&'a crate::sensitive::RuleSet>,
     cache: BTreeMap<String, Result<(String, Vec<crate::paragraph::ParagraphSpan>), String>>,
 }
 
-impl TextResolver {
-    fn new(with_text: bool) -> Self {
+impl<'a> TextResolver<'a> {
+    fn new(with_text: bool, redaction: Option<&'a crate::sensitive::RuleSet>) -> Self {
         Self {
             with_text,
+            redaction,
             cache: BTreeMap::new(),
         }
     }
@@ -375,7 +378,7 @@ impl TextResolver {
         let loaded = self
             .cache
             .entry(document.segment_id.clone())
-            .or_insert_with(|| Self::load(document));
+            .or_insert_with(|| Self::load(document, self.redaction));
         let (text, spans) = match loaded.as_ref() {
             Ok(pair) => pair,
             Err(message) => return Err(message.clone()),
@@ -395,13 +398,15 @@ impl TextResolver {
 
     fn load(
         document: &super::super::SegmentInfo,
+        redaction: Option<&crate::sensitive::RuleSet>,
     ) -> Result<(String, Vec<crate::paragraph::ParagraphSpan>), String> {
-        let text = crate::extract::read_segment(Path::new(&document.path)).map_err(|error| {
-            format!(
-                "--with-text: cannot read {} for document {}: {error}",
-                document.path, document.segment_id
-            )
-        })?;
+        let text = super::super::read_extracted_text(Path::new(&document.path), redaction)
+            .map_err(|error| {
+                format!(
+                    "--with-text: cannot read {} for document {}: {error}",
+                    document.path, document.segment_id
+                )
+            })?;
         let sha256 = crate::sha256::sha256_hex(text.as_bytes());
         if sha256 != document.sha256 {
             return Err(format!(
@@ -420,7 +425,7 @@ fn build_locator(
     segment_id: &str,
     a_presence: Option<&identity::KeyPresence>,
     b_presence: Option<&identity::KeyPresence>,
-    text_resolver: &mut TextResolver,
+    text_resolver: &mut TextResolver<'_>,
 ) -> Result<Locator, String> {
     // The minimum `Some(paragraph)` across the union of both sides'
     // observations — a deterministic, earliest-mention representative.
@@ -529,7 +534,7 @@ pub(super) fn compute_differences(
     ];
 
     let empty_docs: BTreeMap<String, SidePresence> = BTreeMap::new();
-    let mut text_resolver = TextResolver::new(options.with_text);
+    let mut text_resolver = TextResolver::new(options.with_text, options.redaction.as_ref());
 
     for pair in &pairs {
         let side_a_docs = presence.get(&pair.a).unwrap_or(&empty_docs);

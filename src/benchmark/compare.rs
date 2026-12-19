@@ -44,7 +44,7 @@ fn segment_id_field(value: &Value) -> String {
 }
 
 const USAGE: &str = "\
-usage: taguru benchmark compare [--with-text] RESULTS_DIR
+usage: taguru benchmark compare [--with-text [--redact-rules FILE]] RESULTS_DIR
 
 Reads a finished results directory (manifest.json, runs/*.jsonl,
 cells/**) and derives measurements.json/measurements.csv (ADR 0003
@@ -59,7 +59,12 @@ overwrites with a fresh computation from what is on disk right now.
   --with-text   embed each differences.jsonl locator's paragraph text
                 (default: text omitted). Reads the pinned corpus files
                 from disk and refuses loudly if a file is unreadable or
-                its sha256 no longer matches manifest.json.
+                its sha256 no longer matches manifest.json. A run made
+                with --redact is masked the same way first, so the text
+                is what the models saw.
+  --redact-rules FILE  the --redact-rules file the run was made with
+                (needs --with-text); required when it had one, and
+                refused unless its sha256 matches manifest.json.
 
 Contract and discipline: docs/benchmark.html,
 adr/0003-extraction-model-benchmark.md.
@@ -95,6 +100,11 @@ fn run_compare_inner(args: &CompareArgs) -> Result<(), String> {
     for warning in rung_drift_warnings(&manifest) {
         eprintln!("taguru: benchmark: compare: {warning}");
     }
+    let redaction = if args.with_text {
+        text_redaction(&manifest.extraction_settings, args.redact_rules.as_deref())?
+    } else {
+        None
+    };
     let loaded = load_results(&args.dir, &manifest)?;
     let measurements = measurements_from(&manifest, &loaded);
     let differences_text = differences::compute_differences(
@@ -102,6 +112,7 @@ fn run_compare_inner(args: &CompareArgs) -> Result<(), String> {
         &loaded.doc_rows,
         &differences::DifferencesOptions {
             with_text: args.with_text,
+            redaction,
         },
     )?;
     write_artifacts(&args.dir, &measurements, &differences_text)
@@ -139,17 +150,78 @@ fn rung_drift_warnings(manifest: &super::BenchManifest) -> Vec<String> {
         .collect()
 }
 
+fn text_redaction(
+    settings: &super::ExtractionSettings,
+    rules_path: Option<&Path>,
+) -> Result<Option<crate::sensitive::RuleSet>, String> {
+    let groups = crate::extract::redact_env_value(&settings.redact).ok_or_else(|| {
+        format!(
+            "manifest.json's extraction_settings.redact '{}' is not a value extract takes",
+            settings.redact
+        )
+    })?;
+    match (groups, rules_path) {
+        (None, None) => Ok(None),
+        (None, Some(_)) => {
+            Err("--redact-rules: this results directory was made without --redact".to_string())
+        }
+        (Some(groups), None) if settings.redact_rules_sha256.is_empty() => {
+            Ok(Some(crate::sensitive::RuleSet::builtin(groups)))
+        }
+        (Some(_), None) => Err(
+            "--with-text: this results directory was made with --redact-rules — give the same \
+             file as --redact-rules so the text is masked as the models saw it"
+                .to_string(),
+        ),
+        (Some(groups), Some(path)) => {
+            let bytes = fs::read(path)
+                .map_err(|error| format!("--redact-rules: {}: {error}", path.display()))?;
+            let sha256 = crate::sha256::sha256_hex(&bytes);
+            if sha256 != settings.redact_rules_sha256 {
+                return Err(format!(
+                    "--redact-rules: {} is not the file this run was made with \
+                     (manifest.json pins redact_rules_sha256 {:?}, found {sha256})",
+                    path.display(),
+                    settings.redact_rules_sha256
+                ));
+            }
+            crate::sensitive::RuleSet::builtin_with_file(groups, path).map(Some)
+        }
+    }
+}
+
 struct CompareArgs {
     dir: PathBuf,
     with_text: bool,
+    redact_rules: Option<PathBuf>,
 }
 
 fn parse_args(args: &[String]) -> Result<CompareArgs, i32> {
     let mut positional: Option<&str> = None;
     let mut with_text = false;
-    for arg in args {
+    let mut redact_rules: Option<PathBuf> = None;
+    let mut rest = args.iter();
+    while let Some(arg) = rest.next() {
         if arg == "--with-text" {
             with_text = true;
+            continue;
+        }
+        if arg == "--redact-rules" {
+            match rest.next() {
+                Some(path) if redact_rules.is_none() => redact_rules = Some(PathBuf::from(path)),
+                Some(_) => {
+                    return Err(subcommand_usage_error(
+                        "benchmark",
+                        "--redact-rules given twice",
+                    ));
+                }
+                None => {
+                    return Err(subcommand_usage_error(
+                        "benchmark",
+                        "--redact-rules needs a file path",
+                    ));
+                }
+            }
             continue;
         }
         if arg.starts_with("--") {
@@ -169,7 +241,17 @@ fn parse_args(args: &[String]) -> Result<CompareArgs, i32> {
     let dir = positional.map(PathBuf::from).ok_or_else(|| {
         subcommand_usage_error("benchmark", "compare requires a RESULTS_DIR argument")
     })?;
-    Ok(CompareArgs { dir, with_text })
+    if redact_rules.is_some() && !with_text {
+        return Err(subcommand_usage_error(
+            "benchmark",
+            "--redact-rules needs --with-text — only quoted text is masked",
+        ));
+    }
+    Ok(CompareArgs {
+        dir,
+        with_text,
+        redact_rules,
+    })
 }
 
 // ============================== Value shapes ==============================
