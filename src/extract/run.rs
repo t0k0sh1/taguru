@@ -2178,7 +2178,7 @@ impl CrossChunkRound<'_> {
         match evaluate_answer(
             &response.content,
             self.rules,
-            user_message_segment(self.user),
+            &user_message_occurrence_text(self.user),
             self.vocabulary,
         ) {
             Ok(evaluated) => {
