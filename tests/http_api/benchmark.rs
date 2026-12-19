@@ -505,6 +505,145 @@ fn redact_is_forwarded_to_every_cell_and_never_inherited_from_the_shell() {
     assert_eq!(manifest["extraction_settings"]["redact"], "0");
 }
 
+/// Asserts every `attempt` row's chunk provenance equals the `chunk`
+/// record the cell wrote for the same index, and returns how many
+/// chunks the cell sent.
+fn assert_attempts_name_their_chunks(runs_text: &str) -> usize {
+    let lines: Vec<Value> = runs_text
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    let sent: Vec<&Value> = lines
+        .iter()
+        .filter(|line| line["type"] == "chunk")
+        .collect();
+    let attempts: Vec<&Value> = lines
+        .iter()
+        .filter(|line| line["type"] == "attempt")
+        .collect();
+    assert!(!attempts.is_empty(), "{lines:?}");
+    for attempt in attempts {
+        let chunk = sent
+            .iter()
+            .find(|chunk| chunk["chunk_index"] == attempt["chunk_index"])
+            .expect("every attempt follows its chunk record");
+        for field in ["chunk_sha256", "paragraph_first", "paragraph_last"] {
+            assert_eq!(attempt[field], chunk[field], "{field}: {attempt}");
+        }
+    }
+    sent.len()
+}
+
+/// #1241: under `--redact` the attempt rows' chunk provenance is the
+/// chunk the cell actually sent. The placeholders here outgrow the
+/// secrets they replace, so the redacted segment packs into one more
+/// chunk than the file as written — and no digest of the unredacted
+/// file is published.
+#[test]
+fn redacted_attempt_rows_name_the_chunk_the_cell_sent() {
+    let filler = "sake brewery notes ".repeat(1270);
+    let secrets: String = (0..12)
+        .map(|index| format!("password = hunter{index:02}xyz\n"))
+        .collect();
+    let text = format!("{filler}\n\n{secrets}");
+    let corpus = corpus_dir("redact-chunks", &[("creds.md", &text)]);
+
+    let (url, _captured) = stub_provider(vec![]);
+    let out = results_dir("redact-chunks");
+    let models = write_models_json(&out, &[("stub-a", &url)]);
+    let (code, stdout, stderr) = run_benchmark(&[
+        "--models",
+        models.to_str().unwrap(),
+        "--context",
+        "1b32c28c-b38c-4548-8ecc-c1bd60ff9702",
+        "--out",
+        out.to_str().unwrap(),
+        "--redact",
+        "secrets",
+        corpus.to_str().unwrap(),
+    ]);
+    assert_eq!(code, 0, "stdout: {stdout}\nstderr: {stderr}");
+
+    let runs_text = std::fs::read_to_string(out.join("runs/stub-a.run01.jsonl")).unwrap();
+    assert_eq!(
+        assert_attempts_name_their_chunks(&runs_text),
+        2,
+        "redaction must split the segment: {runs_text}"
+    );
+
+    let unredacted_sha256 = sha256_hex_of(&text);
+    let manifest_text = std::fs::read_to_string(out.join("manifest.json")).unwrap();
+    assert!(
+        !manifest_text.contains(&unredacted_sha256),
+        "{manifest_text}"
+    );
+    assert!(!runs_text.contains(&unredacted_sha256), "{runs_text}");
+}
+
+/// The dictionary masks with the run's own rules file too, not only
+/// the built-ins.
+#[test]
+fn attempt_rows_name_the_chunk_masked_by_the_runs_rules_file() {
+    let corpus = corpus_dir(
+        "redact-rules-chunks",
+        &[("brewery.md", "lager notes. code AOMINE-1907\n")],
+    );
+    let (url, captured) = stub_provider(vec![]);
+    let out = results_dir("redact-rules-chunks");
+    let models = write_models_json(&out, &[("stub-a", &url)]);
+    let rules = out.join("rules.txt");
+    std::fs::write(&rules, "brew_code\tAOMINE-[0-9]+\n").unwrap();
+    let (code, stdout, stderr) = run_benchmark(&[
+        "--models",
+        models.to_str().unwrap(),
+        "--context",
+        "1b32c28c-b38c-4548-8ecc-c1bd60ff9702",
+        "--out",
+        out.to_str().unwrap(),
+        "--redact",
+        "--redact-rules",
+        rules.to_str().unwrap(),
+        corpus.to_str().unwrap(),
+    ]);
+    assert_eq!(code, 0, "stdout: {stdout}\nstderr: {stderr}");
+    let bodies = captured.lock().unwrap().clone();
+    assert!(!bodies.is_empty());
+    assert!(
+        bodies.iter().all(|body| !body.contains("AOMINE-1907")),
+        "the rules file must mask the code: {bodies:?}"
+    );
+    let runs_text = std::fs::read_to_string(out.join("runs/stub-a.run01.jsonl")).unwrap();
+    assert_eq!(assert_attempts_name_their_chunks(&runs_text), 1);
+}
+
+/// The dictionary is masked with the run's rules before any cell
+/// starts, so a rules file extract would refuse is refused here first.
+#[test]
+fn a_rules_file_extract_would_refuse_is_refused_before_any_cell_runs() {
+    let (url, captured) = stub_provider(vec![]);
+    let corpus = corpus_dir("bad-rules", &[("brewery.md", "青嶺酒造は1907年創業。")]);
+    let out = results_dir("bad-rules");
+    let models = write_models_json(&out, &[("stub-a", &url)]);
+    let rules = out.join("rules.txt");
+    std::fs::write(&rules, "credential_assignment\tx\n").unwrap();
+    let (code, stdout, stderr) = run_benchmark(&[
+        "--models",
+        models.to_str().unwrap(),
+        "--context",
+        "1b32c28c-b38c-4548-8ecc-c1bd60ff9702",
+        "--out",
+        out.to_str().unwrap(),
+        "--redact",
+        "--redact-rules",
+        rules.to_str().unwrap(),
+        corpus.to_str().unwrap(),
+    ]);
+    assert_eq!(code, 2, "stdout: {stdout}\nstderr: {stderr}");
+    assert!(stderr.contains("--redact-rules"), "{stderr}");
+    assert!(!out.join("cells").exists(), "no cell may start");
+    assert!(captured.lock().unwrap().is_empty(), "no model call");
+}
+
 /// #851: a retired extract variable in benchmark's own environment is
 /// refused before any cell runs — every cell would inherit it, and each
 /// would refuse it on its own.

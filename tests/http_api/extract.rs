@@ -9537,20 +9537,6 @@ fn attempts_log_keeps_every_completions_full_prompt_and_answer() {
     let _ = std::fs::remove_dir_all(&diag_dir);
 }
 
-/// Mirrors `crate::extract::sha256_hex` without depending on the
-/// library crate from an integration test — same pattern as
-/// evaluate.rs's thresholds digest.
-fn sha256_hex_of(text: &str) -> String {
-    use sha2::{Digest, Sha256};
-    use std::fmt::Write;
-    Sha256::digest(text.as_bytes())
-        .iter()
-        .fold(String::with_capacity(64), |mut hex, byte| {
-            let _ = write!(hex, "{byte:02x}");
-            hex
-        })
-}
-
 /// A document that fails keeps its attempts log (that is what the log
 /// is for); the resumed run appends to it — `resumed: true` — rather
 /// than truncating the earlier run's attempts, so the file spans the

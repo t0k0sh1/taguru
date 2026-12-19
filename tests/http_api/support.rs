@@ -982,6 +982,17 @@ impl FakeShard {
     }
 }
 
+pub fn sha256_hex_of(text: &str) -> String {
+    use sha2::{Digest, Sha256};
+    use std::fmt::Write;
+    Sha256::digest(text.as_bytes())
+        .iter()
+        .fold(String::with_capacity(64), |mut hex, byte| {
+            let _ = write!(hex, "{byte:02x}");
+            hex
+        })
+}
+
 /// A scratch directory for batch files, separate from any data dir.
 pub fn batch_dir(tag: &str) -> PathBuf {
     let dir = common::scratch_dir(&format!("batches-{tag}"));
