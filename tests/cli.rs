@@ -1934,19 +1934,7 @@ fn benchmark_compare_with_text_embeds_paragraph_text() {
     std::fs::create_dir_all(dir.join("corpus")).unwrap();
     let text = "para0 is the one lager points at";
     std::fs::write(dir.join("corpus/brewery.md"), text).unwrap();
-    let real_sha = {
-        // Mirrors `crate::extract::sha256_hex` (src/extract.rs) without
-        // depending on the library crate from an integration test —
-        // sha2 is already a direct dependency (Cargo.toml).
-        use sha2::{Digest, Sha256};
-        use std::fmt::Write;
-        Sha256::digest(text.as_bytes())
-            .iter()
-            .fold(String::with_capacity(64), |mut hex, byte| {
-                let _ = write!(hex, "{byte:02x}");
-                hex
-            })
-    };
+    let real_sha = sha256_hex_of(text);
 
     let manifest_path = dir.join("manifest.json");
     let mut manifest: serde_json::Value =
@@ -2019,6 +2007,192 @@ fn benchmark_compare_with_text_refuses_corpus_drift() {
     assert!(!dir.join("differences.jsonl").exists());
     assert!(!dir.join("measurements.json").exists());
     assert!(!dir.join("measurements.csv").exists());
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+fn sha256_hex_of(text: &str) -> String {
+    use sha2::{Digest, Sha256};
+    use std::fmt::Write;
+    Sha256::digest(text.as_bytes())
+        .iter()
+        .fold(String::with_capacity(64), |mut hex, byte| {
+            let _ = write!(hex, "{byte:02x}");
+            hex
+        })
+}
+
+/// ADR 0038 §3.2's placeholder for `matched` in a file whose bytes
+/// hash to `file_sha256`, at the four-digit minimum.
+fn placeholder(rule: &str, file_sha256: &str, matched: &str) -> String {
+    let digest = sha256_hex_of(&format!("{file_sha256}{matched}"));
+    format!("«redacted {rule} {}»", &digest[..4])
+}
+
+/// A two-model results directory whose one segment is `text` on disk,
+/// pinned at `segment_sha256` under `extraction_settings`.
+fn with_text_results_dir(
+    tag: &str,
+    text: &str,
+    segment_sha256: &str,
+    extraction_settings: serde_json::Value,
+) -> PathBuf {
+    let dir = write_two_model_benchmark_results_dir(tag);
+    std::fs::create_dir_all(dir.join("corpus")).unwrap();
+    std::fs::write(dir.join("corpus/brewery.md"), text).unwrap();
+    let manifest_path = dir.join("manifest.json");
+    let mut manifest: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&manifest_path).unwrap()).unwrap();
+    manifest["segments"][0]["path"] =
+        serde_json::json!(dir.join("corpus/brewery.md").to_string_lossy());
+    manifest["segments"][0]["sha256"] = serde_json::json!(segment_sha256);
+    manifest["extraction_settings"] = extraction_settings;
+    std::fs::write(
+        &manifest_path,
+        serde_json::to_string_pretty(&manifest).unwrap(),
+    )
+    .unwrap();
+    dir
+}
+
+fn quoted_text(dir: &std::path::Path) -> serde_json::Value {
+    read_differences_lines(dir)
+        .into_iter()
+        .find(|l| l["type"] == "polarity_difference")
+        .expect("lager fires polarity_difference")["locator"]["text"]
+        .clone()
+}
+
+/// #1241: a `--redact` run pins the masked text's digest, so
+/// `--with-text` masks the file the same way before verifying it, and
+/// quotes the placeholder, never the secret.
+#[test]
+fn benchmark_compare_with_text_masks_a_redacted_run_like_its_cells() {
+    let text = "lager notes. password = hunter2xyz";
+    let masked = format!(
+        "lager notes. password = {}",
+        placeholder("credential_assignment", &sha256_hex_of(text), "hunter2xyz")
+    );
+    let dir = with_text_results_dir(
+        "with-text-redacted",
+        text,
+        &sha256_hex_of(&masked),
+        serde_json::json!({"redact": "secrets"}),
+    );
+
+    let output = run(&[
+        "benchmark",
+        "compare",
+        "--with-text",
+        &dir.display().to_string(),
+    ]);
+    assert_eq!(
+        output.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(quoted_text(&dir), serde_json::json!(masked));
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A run made with `--redact-rules` can only be masked with that same
+/// file: without it, or with another, nothing is written.
+#[test]
+fn benchmark_compare_with_text_masks_with_the_runs_own_rules_file() {
+    let text = "lager notes. code AOMINE-1907";
+    let rules = "brew_code\tAOMINE-[0-9]+\n";
+    let masked = format!(
+        "lager notes. code {}",
+        placeholder("brew_code", &sha256_hex_of(text), "AOMINE-1907")
+    );
+    let dir = with_text_results_dir(
+        "with-text-rules",
+        text,
+        &sha256_hex_of(&masked),
+        serde_json::json!({"redact": "secrets", "redact_rules_sha256": sha256_hex_of(rules)}),
+    );
+    let rules_path = dir.join("rules.txt");
+    std::fs::write(&rules_path, rules).unwrap();
+    let other_path = dir.join("other.txt");
+    std::fs::write(&other_path, "brew_code\tAOMINE\n").unwrap();
+    let dir_arg = dir.display().to_string();
+
+    let output = run(&["benchmark", "compare", "--with-text", &dir_arg]);
+    assert_eq!(output.status.code(), Some(1));
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains("made with --redact-rules"), "{stderr}");
+    assert!(!dir.join("differences.jsonl").exists());
+
+    let other = other_path.display().to_string();
+    let output = run(&[
+        "benchmark",
+        "compare",
+        "--with-text",
+        "--redact-rules",
+        &other,
+        &dir_arg,
+    ]);
+    assert_eq!(output.status.code(), Some(1));
+    assert!(!dir.join("differences.jsonl").exists());
+
+    let rules_arg = rules_path.display().to_string();
+    let output = run(&[
+        "benchmark",
+        "compare",
+        "--with-text",
+        "--redact-rules",
+        &rules_arg,
+        &dir_arg,
+    ]);
+    assert_eq!(
+        output.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(quoted_text(&dir), serde_json::json!(masked));
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// `--redact-rules` names how a redacted run's text is masked: it is a
+/// usage error without `--with-text`, and refused for a run made
+/// without `--redact`.
+#[test]
+fn benchmark_compare_redact_rules_needs_with_text_and_a_redacted_run() {
+    let text = "lager notes.";
+    let dir = with_text_results_dir(
+        "with-text-rules-misuse",
+        text,
+        &sha256_hex_of(text),
+        serde_json::json!({}),
+    );
+    let rules_path = dir.join("rules.txt");
+    std::fs::write(&rules_path, "brew_code\tAOMINE\n").unwrap();
+    let rules_arg = rules_path.display().to_string();
+    let dir_arg = dir.display().to_string();
+
+    let output = run(&[
+        "benchmark",
+        "compare",
+        "--redact-rules",
+        &rules_arg,
+        &dir_arg,
+    ]);
+    assert_eq!(output.status.code(), Some(2));
+
+    let output = run(&[
+        "benchmark",
+        "compare",
+        "--with-text",
+        "--redact-rules",
+        &rules_arg,
+        &dir_arg,
+    ]);
+    assert_eq!(output.status.code(), Some(1));
+    assert!(!dir.join("differences.jsonl").exists());
 
     let _ = std::fs::remove_dir_all(&dir);
 }
