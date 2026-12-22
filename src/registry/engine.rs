@@ -256,7 +256,7 @@ impl AppState {
                 // the whole log — a write that landed mid-stage sits past
                 // our watermark and its records must survive.
                 if inner.wal_seq.saturating_sub(1) == watermark {
-                    self.truncate_wal(name, stem, inner);
+                    self.truncate_wal(name, entry, inner);
                 }
                 true
             }
@@ -286,13 +286,18 @@ impl AppState {
     /// whole-image upload instead of a few log records. Bounded by the
     /// shipper's own deferral budget, so a dead bucket can never walk
     /// this log into its cap.
-    pub(super) fn truncate_wal(&self, name: &str, stem: &str, inner: &mut EntryInner) {
-        let path = wal_path(&self.0.data_dir, stem);
+    ///
+    /// The image's new size goes on the entry's books before the log's
+    /// bytes come off them, all under the caller's entry lock, so a
+    /// storage-quota check never finds the content in neither.
+    pub(super) fn truncate_wal(&self, name: &str, entry: &Entry, inner: &mut EntryInner) {
+        let path = wal_path(&self.0.data_dir, &entry.id);
         if let Some(progress) = &self.0.ship_progress
             && !progress.allows_reset(&path, inner.wal_seq.saturating_sub(1), inner.wal_bytes)
         {
             return;
         }
+        self.refresh_entry_disk_usage(name, entry);
         match wal::reset(&path) {
             Ok(()) => inner.wal_bytes = 0,
             Err(error) => {
@@ -315,9 +320,10 @@ impl AppState {
     /// `context` is AT or over a declared ceiling: at, because a line
     /// the next write would cross is a line that no longer admits
     /// growth (the WAL cap compares the same way). Content growth
-    /// lands in the live lanes, so a burst inside one flush interval
-    /// cannot outrun this check; the snapshot lanes lag at most one
-    /// flush interval and refresh the moment images land.
+    /// lands in the live lanes, and moves into the image or the passage
+    /// snapshot only together with that lane's own size, so a burst
+    /// inside one flush interval cannot outrun this check; the sidecar
+    /// lane lags at most one flush interval.
     ///
     /// The five-lane sum below and
     /// [`crate::metrics::ContextGaugeRow::disk_total_bytes`] are the
@@ -338,16 +344,13 @@ impl AppState {
             .context_quotas
             .get(entry.id.as_str())?
             .storage_bytes?;
+        let passages = entry.passages_disk_bytes(inner.passages_wal_bytes);
         let disk = *entry.disk.lock();
-        // A resident store knows its pending log; a cold one uses the
-        // scan/eviction-seeded field — the same read `gauge_snapshot`
-        // does, for the same reason.
-        let passages_wal = entry.pending_passages_wal_bytes(inner.passages_wal_bytes);
         let used = disk.image_bytes
-            + disk.passages_bytes
+            + passages.snapshot
             + disk.sidecar_bytes
             + inner.wal_bytes
-            + passages_wal;
+            + passages.log;
         (used >= ceiling).then_some((used, ceiling))
     }
 
@@ -901,7 +904,7 @@ impl AppState {
                 inner.published_graph_revision = inner.graph_revision;
                 inner.publish_unsynced = false;
                 entry.dirty.store(false, Ordering::Relaxed);
-                self.truncate_wal(name, &entry.id, inner);
+                self.truncate_wal(name, entry, inner);
             } else {
                 inner.stats = ContextStats::of(context);
             }
@@ -934,26 +937,25 @@ impl AppState {
         // the log — files the manifest owns — so there the store is
         // dropped as-is (the log replays on the next load, as it
         // always may).
-        let compacted_wal_bytes = {
-            let mut passages = entry.passages.lock();
-            match passages.take() {
-                Some(store) => {
-                    if !self.is_replica()
-                        && store.pending_log_bytes() > 0
-                        && let Err(error) = store.compact()
-                    {
-                        tracing::warn!("passages for '{name}' evicted uncompacted: {error}");
-                    }
-                    Some(store.pending_log_bytes())
-                }
-                None => None,
+        if !self.is_replica()
+            && let Some(store) = entry.passages.lock().as_ref()
+            && store.pending_log_bytes() > 0
+            && let Err(error) = store.compact()
+        {
+            tracing::warn!("passages for '{name}' evicted uncompacted: {error}");
+        }
+        {
+            let mut inner = entry.inner.write();
+            if let Some(store) = entry.passages.lock().take() {
+                freed = true;
+                // Cold from here on: readers use these cached sizes
+                // instead of re-`stat`ing the files, and the entry lock
+                // keeps them from seeing the store gone but its sizes
+                // not yet recorded.
+                let bytes = store.disk_bytes();
+                inner.passages_wal_bytes = bytes.log;
+                entry.disk.lock().passages_bytes = bytes.snapshot;
             }
-        };
-        if let Some(bytes) = compacted_wal_bytes {
-            freed = true;
-            // Cold from here on: `gauge_snapshot` reads this cached
-            // value instead of re-`stat`ing the log on every scrape.
-            entry.inner.write().passages_wal_bytes = bytes;
         }
         // Same best-effort posture for a dirty index: saving it spares
         // the next residency a re-tokenization. `flush_bm25` above
@@ -3957,7 +3959,7 @@ mod tests {
             .set_len(0)
             .unwrap();
         crate::storage::fail_persistence_ops_after(0);
-        state.truncate_wal("sake", &stem, &mut inner);
+        state.truncate_wal("sake", &entry, &mut inner);
         assert!(
             !crate::storage::clear_persistence_fault(),
             "the injected reset failure must have fired"
@@ -4201,6 +4203,149 @@ mod tests {
              agree with the quota gate's"
         );
 
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    fn boot_with_storage_ceiling(dir: &Path, storage_bytes: u64) -> AppState {
+        AppState::boot_with(
+            dir.to_path_buf(),
+            usize::MAX,
+            None,
+            BootOptions {
+                context_quotas: HashMap::from([(
+                    test_id("sake"),
+                    ContextQuota {
+                        storage_bytes: Some(storage_bytes),
+                        cache_bytes: None,
+                    },
+                )]),
+                ..BootOptions::default()
+            },
+        )
+        .unwrap()
+    }
+
+    fn create_sake_with_one_association(state: &AppState) {
+        state
+            .create_if_absent(&test_id("sake"), "sake", ContextMeta::default())
+            .map_err(|_| "create")
+            .unwrap();
+        state
+            .add_associations(
+                &state.id_of("sake"),
+                vec![assoc_op("蔵", "杜氏", "高瀬", 1.0, None)],
+                Deadline::unbounded(),
+            )
+            .unwrap()
+            .unwrap();
+    }
+
+    fn used_storage(state: &AppState) -> u64 {
+        state
+            .storage_quota_refusal(&state.id_of("sake"))
+            .map_or(0, |(used, _)| used)
+    }
+
+    fn file_len(path: PathBuf) -> u64 {
+        fs::metadata(path).map_or(0, |meta| meta.len())
+    }
+
+    #[test]
+    fn storage_quota_counts_a_flushed_image_before_the_sweep_ends() {
+        let dir = scratch_dir("quota-mid-sweep");
+        let state = boot_with_storage_ceiling(&dir, 1);
+        create_sake_with_one_association(&state);
+        let entry = state.lookup_named("sake").unwrap();
+        let stem = state.stem_of("sake").unwrap();
+
+        assert!(state.flush_entry("sake", &entry));
+
+        assert_eq!(file_len(wal_path(&dir, &stem)), 0);
+        assert_eq!(
+            used_storage(&state),
+            file_len(image_path(&dir, &stem)) + file_len(meta_path(&dir, &stem)),
+        );
+        assert!(matches!(
+            state.add_associations(
+                &state.id_of("sake"),
+                vec![assoc_op("蔵", "銘柄", "青嶺", 1.0, None)],
+                Deadline::unbounded(),
+            ),
+            Err(AccessError::QuotaExceeded(_))
+        ));
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn storage_quota_counts_an_image_saved_by_compaction_or_eviction() {
+        for (tag, publish) in [
+            (
+                "compact",
+                (|state, _| {
+                    state
+                        .compact_context(&state.id_of("sake"), Deadline::unbounded())
+                        .map_err(|_| "compact")
+                        .unwrap();
+                }) as fn(&AppState, &Entry),
+            ),
+            ("evict-fallback", |state, entry| {
+                entry.flushing.store(true, Ordering::Relaxed);
+                assert!(state.evict_entry("sake", entry));
+                entry.flushing.store(false, Ordering::Relaxed);
+            }),
+        ] {
+            let dir = scratch_dir(&format!("quota-{tag}"));
+            let state = boot_with_storage_ceiling(&dir, 1);
+            create_sake_with_one_association(&state);
+            let entry = state.lookup_named("sake").unwrap();
+            let stem = state.stem_of("sake").unwrap();
+
+            publish(&state, &entry);
+
+            assert_eq!(file_len(wal_path(&dir, &stem)), 0, "{tag}");
+            assert_eq!(
+                used_storage(&state),
+                file_len(image_path(&dir, &stem)) + file_len(meta_path(&dir, &stem)),
+                "{tag}"
+            );
+            let _ = fs::remove_dir_all(dir);
+        }
+    }
+
+    #[test]
+    fn storage_quota_counts_passages_moved_into_the_snapshot() {
+        let dir = scratch_dir("quota-passages-moved");
+        let state = boot_with_storage_ceiling(&dir, 1);
+        state
+            .create_if_absent(&test_id("sake"), "sake", ContextMeta::default())
+            .map_err(|_| "create")
+            .unwrap();
+        state
+            .store_passages(
+                &state.id_of("sake"),
+                plain(BTreeMap::from([(
+                    "第1章".to_string(),
+                    "杜氏は高瀬である。".to_string(),
+                )])),
+            )
+            .unwrap()
+            .unwrap();
+        let entry = state.lookup_named("sake").unwrap();
+        let stem = state.stem_of("sake").unwrap();
+        let snapshot = || file_len(passages_path(&dir, &stem));
+        assert_eq!(snapshot(), 0);
+
+        let store = state.entry_passages(&entry, &stem).unwrap();
+        store.compact().unwrap();
+        assert!(snapshot() > 0);
+        assert_eq!(file_len(passages_wal_path(&dir, &stem)), 0);
+        assert_eq!(used_storage(&state), snapshot(), "resident store");
+
+        drop(store);
+        assert!(state.evict_entry("sake", &entry));
+        assert!(entry.passages.lock().is_none());
+        let used = used_storage(&state);
+        assert!(used >= snapshot(), "evicted store: {used}");
         let _ = fs::remove_dir_all(dir);
     }
 

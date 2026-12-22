@@ -682,6 +682,12 @@ pub(crate) struct PassageStore {
     max_log_bytes: u64,
 }
 
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct PassagesDiskBytes {
+    pub(crate) snapshot: u64,
+    pub(crate) log: u64,
+}
+
 /// Tally from one `append_and_apply_locked` call. A named struct
 /// rather than a same-typed `usize` tuple — six positional counts
 /// this size apart are easy to transpose without the compiler
@@ -1264,7 +1270,15 @@ impl PassageStore {
             }
         });
         let bytes = snapshot_to_bytes(&sources, &annotations, seen_seq - 1);
-        crate::storage::write_atomic(&self.snapshot_path, &bytes)?;
+        let written = crate::storage::write_atomic(&self.snapshot_path, &bytes);
+        if written
+            .as_ref()
+            .err()
+            .is_none_or(crate::storage::is_published_unsynced)
+        {
+            self.inner.write().snapshot_bytes = bytes.len() as u64;
+        }
+        written?;
 
         // The snapshot's rename is durable, so the legacy file's
         // contents live there now (any base it fed is baked in) and the
@@ -1282,7 +1296,6 @@ impl PassageStore {
         }
 
         let mut inner = self.inner.write();
-        inner.snapshot_bytes = bytes.len() as u64;
         inner.compactions += 1;
         inner.snapshot_bytes_written += bytes.len() as u64;
         if inner.next_seq == seen_seq {
@@ -1307,6 +1320,16 @@ impl PassageStore {
     /// save the next load a replay.
     pub(crate) fn pending_log_bytes(&self) -> u64 {
         self.inner.read().log_bytes
+    }
+
+    /// The snapshot's and the pending log's sizes from one consistent
+    /// read: a compaction moves bytes from the second to the first.
+    pub(crate) fn disk_bytes(&self) -> PassagesDiskBytes {
+        let inner = self.inner.read();
+        PassagesDiskBytes {
+            snapshot: inner.snapshot_bytes,
+            log: inner.log_bytes,
+        }
     }
 
     /// The last log sequence this store handed out (0 = nothing ever
@@ -3057,6 +3080,25 @@ mod tests {
         assert!(store.pending_log_bytes() > 0);
         store.compact().unwrap();
         assert_eq!(store.pending_log_bytes(), 0);
+    }
+
+    #[test]
+    fn disk_bytes_match_the_files_when_a_compaction_lands_but_its_fsync_fails() {
+        let dir = scratch_dir("compact-unsynced-disk-bytes");
+        let store = open(&dir);
+        store.store(batch(&[("a", "本文")])).unwrap();
+
+        crate::storage::fail_publish_syncs_after(0);
+        store
+            .compact()
+            .expect_err("the failed sync fails the compaction");
+        assert!(!crate::storage::clear_publish_sync_fault());
+
+        let bytes = store.disk_bytes();
+        let len = |path: &Path| fs::metadata(path).unwrap().len();
+        assert!(bytes.snapshot > 0);
+        assert_eq!(bytes.snapshot, len(&store.snapshot_path));
+        assert_eq!(bytes.log, len(&store.log_path));
     }
 
     #[test]

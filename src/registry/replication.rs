@@ -171,6 +171,7 @@ impl AppState {
             &passages_wal_path(&self.0.data_dir, stem),
             inner.passages_wal_bytes,
         );
+        self.refresh_entry_disk_usage(&inner.name, &entry);
         if matches!(inner.slot, Slot::Hot(_)) {
             inner.slot = Slot::Cold;
             // The same bump eviction does: a flush that staged this
@@ -385,6 +386,27 @@ mod tests {
             before.targets[0].identity, after.targets[0].identity,
             "the identity is re-minted, so the old key can never hit again"
         );
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_replica_refresh_reports_the_tailed_image_size() {
+        let dir = scratch_dir("replica-refresh-image-bytes");
+        let state = AppState::boot_with(
+            dir.clone(),
+            usize::MAX,
+            None,
+            BootOptions {
+                per_context_metrics: PerContextMetrics::All,
+                ..BootOptions::default()
+            },
+        )
+        .unwrap();
+        state.create("sake", ContextMeta::default()).unwrap();
+        let stem = state.stem_of("sake").unwrap();
+        fs::write(image_path(&dir, &stem), [0u8; 4096]).unwrap();
+        state.replica_refresh(&stem);
+        assert_eq!(state.gauge_snapshot().per_context[0].disk_image_bytes, 4096);
         let _ = fs::remove_dir_all(dir);
     }
 

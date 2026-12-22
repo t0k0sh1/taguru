@@ -128,83 +128,89 @@ impl AppState {
     }
 
     /// Re-stats every `context`'s non-WAL files into its entry's disk
-    /// cache — the flush-time half of the per-`context` gauges (issue
-    /// #137). Free while `TAGURU_METRICS_PER_CONTEXT` is off; otherwise
-    /// it runs from boot, the flusher's tick, and `POST /flush` (all
-    /// via [`AppState::flush_dirty`]) — never from a scrape, which
-    /// must not walk the data directory. The WAL lanes are absent on
-    /// purpose: their live bookkeeping ([`EntryInner::wal_bytes`],
-    /// `passages_wal_bytes`) already serves the scrape, so the
-    /// per-`context` `wal` series sum exactly to the global gauges.
+    /// cache — the sweep behind the per-`context` gauges (issue #137)
+    /// and the storage quotas, run from boot, the flusher's tick, and
+    /// `POST /flush` (all via [`AppState::flush_dirty`]) — never from
+    /// a scrape, which must not walk the data directory. The WAL lanes
+    /// are absent on purpose: their live bookkeeping
+    /// ([`EntryInner::wal_bytes`], `passages_wal_bytes`) already serves
+    /// the scrape, so the per-`context` `wal` series sum exactly to the
+    /// global gauges.
     ///
-    /// Lag is the contract, not a bug: a size lands on the scrape up
-    /// to one flush interval after it lands on disk, the trade that
-    /// buys zero scrape-time filesystem work.
+    /// Lag is the contract, not a bug, for the sidecars: a size lands
+    /// on the scrape up to one flush interval after it lands on disk,
+    /// the trade that buys zero scrape-time filesystem work.
     pub fn refresh_disk_usage(&self) {
-        // The gauges are one reader of the snapshot this fills; a
-        // declared storage ceiling is the other — its gates sum these
-        // lanes on every growth write — so quotas keep the sweep alive
-        // even with the gauges off.
-        let quotas_need_disk = self
-            .0
-            .context_quotas
-            .values()
-            .any(|quota| quota.storage_bytes.is_some());
-        if self.0.per_context_metrics == PerContextMetrics::Off && !quotas_need_disk {
-            return;
-        }
-        let dir = &self.0.data_dir;
         for entry in self.snapshot() {
             // Logs name the context; files are addressed by id.
             let name = entry.inner.read().name.clone();
-            let stem = entry.id.as_str();
-            // `NotFound` is normal (the lane's file has never been
-            // written, e.g. a context with no schema) and reads as
-            // zero; any other error — a permission problem, EIO, a
-            // rename racing the stat — leaves `ok` false so the whole
-            // entry keeps its last-known snapshot below rather than
-            // silently substituting zero for the failed lane, which
-            // would understate a storage quota's `used` and let growth
-            // through it should have refused (issue #562 item 4).
-            let mut ok = true;
-            let mut len = |path: PathBuf| match fs::metadata(&path) {
-                Ok(meta) => meta.len(),
-                Err(error) if error.kind() == io::ErrorKind::NotFound => 0,
-                Err(error) => {
-                    tracing::warn!(
-                        context = %name,
-                        path = %path.display(),
-                        %error,
-                        "disk-usage stat failed; keeping the last known snapshot"
-                    );
-                    self.0.metrics.record_disk_stat_failure();
-                    ok = false;
-                    0
-                }
-            };
-            let usage = ContextDiskUsage {
-                image_bytes: len(image_path(dir, stem)),
-                passages_bytes: len(passages_path(dir, stem)),
-                // Meta + sources + gloss vectors + passage vectors +
-                // BM25 + schema (ADR 0009 §5.1's optional per-context
-                // document, `schema.rs`'s `write_atomic` target) —
-                // every sidecar `context_files` names, image and
-                // passages aside (their own lanes above).
-                sidecar_bytes: len(meta_path(dir, stem))
-                    + len(sources_path(dir, stem))
-                    + len(vectors_path(dir, stem))
-                    + len(pvectors_path(dir, stem))
-                    + len(bm25_path(dir, stem))
-                    + len(schema_path(dir, stem)),
-            };
-            if !ok {
-                continue;
-            }
-            // No tombstone check: stats only read, and a racing delete
-            // just leaves a snapshot nobody will render — the entry is
-            // already out of the registry the next scrape reads.
-            *entry.disk.lock() = usage;
+            self.refresh_entry_disk_usage(&name, &entry);
         }
+    }
+
+    /// One entry's half of [`Self::refresh_disk_usage`]. Free unless
+    /// something reads the numbers: the per-`context` gauges, or this
+    /// `context`'s own declared storage ceiling.
+    pub(super) fn refresh_entry_disk_usage(&self, name: &str, entry: &Entry) {
+        let quota_needs_disk = self
+            .0
+            .context_quotas
+            .get(entry.id.as_str())
+            .is_some_and(|quota| quota.storage_bytes.is_some());
+        if self.0.per_context_metrics == PerContextMetrics::Off && !quota_needs_disk {
+            return;
+        }
+        let dir = &self.0.data_dir;
+        let stem = entry.id.as_str();
+        // Held across the stats: of two concurrent refreshes, the one
+        // that stats last must also be the one that stores last.
+        let mut disk = entry.disk.lock();
+        // `NotFound` is normal (the lane's file has never been
+        // written, e.g. a context with no schema) and reads as
+        // zero; any other error — a permission problem, EIO, a
+        // rename racing the stat — leaves `ok` false so the whole
+        // entry keeps its last-known snapshot below rather than
+        // silently substituting zero for the failed lane, which
+        // would understate a storage quota's `used` and let growth
+        // through it should have refused (issue #562 item 4).
+        let mut ok = true;
+        let mut len = |path: PathBuf| match fs::metadata(&path) {
+            Ok(meta) => meta.len(),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => 0,
+            Err(error) => {
+                tracing::warn!(
+                    context = %name,
+                    path = %path.display(),
+                    %error,
+                    "disk-usage stat failed; keeping the last known snapshot"
+                );
+                self.0.metrics.record_disk_stat_failure();
+                ok = false;
+                0
+            }
+        };
+        let usage = ContextDiskUsage {
+            image_bytes: len(image_path(dir, stem)),
+            passages_bytes: len(passages_path(dir, stem)),
+            // Meta + sources + gloss vectors + passage vectors +
+            // BM25 + schema (ADR 0009 §5.1's optional per-context
+            // document, `schema.rs`'s `write_atomic` target) —
+            // every sidecar `context_files` names, image and
+            // passages aside (their own lanes above).
+            sidecar_bytes: len(meta_path(dir, stem))
+                + len(sources_path(dir, stem))
+                + len(vectors_path(dir, stem))
+                + len(pvectors_path(dir, stem))
+                + len(bm25_path(dir, stem))
+                + len(schema_path(dir, stem)),
+        };
+        if !ok {
+            return;
+        }
+        // No tombstone check: stats only read, and a racing delete
+        // just leaves a snapshot nobody will render — the entry is
+        // already out of the registry the next scrape reads.
+        *disk = usage;
     }
 
     /// Point-in-time gauges for a scrape, computed from the registry
@@ -290,13 +296,12 @@ impl AppState {
             drop(inner);
             let cache_footprint = entry.cache_footprint() as u64;
             resident_bytes += cache_footprint;
-            // A resident store knows its pending log; a cold one uses
-            // the value `evict_entry` cached on the way down — the
+            // A resident store knows its own sizes; a cold one uses
+            // the values `evict_entry` cached on the way down — the
             // gauge must not go blind just because a context was
-            // evicted, nor re-`stat` the log on every scrape.
-            let entry_passages_wal_bytes =
-                entry.pending_passages_wal_bytes(cold_passages_wal_bytes);
-            passages_wal_bytes += entry_passages_wal_bytes;
+            // evicted, nor re-`stat` the files on every scrape.
+            let passages_disk = entry.passages_disk_bytes(cold_passages_wal_bytes);
+            passages_wal_bytes += passages_disk.log;
             if collect_rows {
                 let disk = *entry.disk.lock();
                 // Declared ceilings ride the row (issue #136) so
@@ -310,8 +315,8 @@ impl AppState {
                     resident_bytes: graph_footprint + cache_footprint,
                     disk_image_bytes: disk.image_bytes,
                     disk_wal_bytes: entry_wal_bytes,
-                    disk_passages_bytes: disk.passages_bytes,
-                    disk_passages_wal_bytes: entry_passages_wal_bytes,
+                    disk_passages_bytes: passages_disk.snapshot,
+                    disk_passages_wal_bytes: passages_disk.log,
                     disk_sidecar_bytes: disk.sidecar_bytes,
                     quota_storage_bytes: quota.and_then(|quota| quota.storage_bytes),
                     quota_cache_bytes: quota.and_then(|quota| quota.cache_bytes),
