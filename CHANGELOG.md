@@ -9,12 +9,13 @@ Entries that change an on-disk format or a response shape say so.
 
 ### Fixed
 
-- `taguru import --refuse-sensitive` also checks each annotation's body,
-  offline and with `--url`. Annotation lines (new in 0.13.0) went past
-  the gate, so a source whose only secret or personal data sat in a
-  reader's note was applied or sent without a word. A hit is named
-  `batches[b].annotations[n]`; an annotation's `id` and `author` are not
-  checked.
+- `taguru import --refuse-sensitive` also checks section labels,
+  locators, tags and annotation bodies, offline and with `--url`. They
+  went past the gate, so a source whose only secret or personal data sat
+  in one of them was applied or sent without a word. A hit is named like
+  the others: `batches[b].sections[s]`, `.locators[l].value`,
+  `.tags[t]`, `.annotations[n]`. An annotation's `id` and `author` are
+  not checked.
 - An import or promotion refused partway reports how much of the source
   landed. When a later chunk of associations, the aliases or the
   annotations failed on the deadline, the WAL or the disk, the
@@ -22,8 +23,8 @@ Entries that change an on-disk format or a response shape say so.
   `ops_written=0` however many operations were already durable, and a
   WAL refusal answered "nothing was applied" although the source's old
   version was already retracted. The audit line now carries the real
-  count and the 500/408 message says what landed. Statuses and error
-  codes are unchanged.
+  count, and the 500/408 message says whether the passage is stored and
+  how many operations landed. Statuses and error codes are unchanged.
 - The served protocol (`GET /protocol`), the MCP tool descriptions and
   the docs no longer tell an agent to update a document by retracting it
   first, which has deleted the document's annotations since 0.13.0. They

@@ -87,7 +87,12 @@ pub(crate) enum ApplyRefusal {
     /// The registry refused an association chunk or the aliases after
     /// the retraction landed. `applied` counts the ops earlier calls of
     /// this batch made durable; the refused call itself landed none.
-    AccessPartway { applied: usize, error: AccessError },
+    /// `passage_stored`: the batch's own passage is durable too.
+    AccessPartway {
+        passage_stored: bool,
+        applied: usize,
+        error: AccessError,
+    },
     /// The associations and aliases (`applied` of them) are durable,
     /// but the reader annotations would not persist.
     AnnotationsUnpersisted { applied: usize, message: String },
@@ -830,6 +835,7 @@ pub(crate) fn apply_batch(
         match state
             .add_associations_under(&context_id, chunk.to_vec(), deadline, QuotaGate::Admitted)
             .map_err(|error| ApplyRefusal::AccessPartway {
+                passage_stored: batch.passage.is_some(),
                 applied: associations,
                 error,
             })? {
@@ -859,6 +865,7 @@ pub(crate) fn apply_batch(
                 QuotaGate::Admitted,
             )
             .map_err(|error| ApplyRefusal::AccessPartway {
+                passage_stored: batch.passage.is_some(),
                 applied: associations,
                 error,
             })? {
@@ -888,8 +895,9 @@ pub(crate) fn apply_batch(
         .map_err(|error| ApplyRefusal::AnnotationsUnpersisted {
             applied: associations + aliases,
             message: format!(
-                "the passage and associations are applied, but the annotations were not: \
-                 {error} — apply the source file again, which adds exactly the missing ones"
+                "the passage and {} operation(s) are applied, but the annotations were not: \
+                 {error} — apply the source file again, which adds exactly the missing ones",
+                associations + aliases
             ),
         })?;
 

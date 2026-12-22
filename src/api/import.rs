@@ -302,15 +302,21 @@ pub(super) fn import_refusal(
         // retracted its source's old version, so the shared arm's
         // "nothing was applied" would be false here.
         crate::ingest::ApplyRefusal::AccessPartway {
+            passage_stored,
             applied,
             error: failure,
         } => {
             if applied > 0 {
                 state.note_write(&batch.context_id);
             }
+            let passage = if passage_stored {
+                "its passage is stored, "
+            } else {
+                ""
+            };
             let note = format!(
-                "{note}the source's old version is retracted and {applied} operation(s) of the \
-                 new one are applied, then: "
+                "{note}the source file is applied only in part ({passage}{applied} operation(s) \
+                 are applied, and any earlier version of the source is withdrawn), then: "
             );
             match failure {
                 AccessError::Unpersisted(message) => {
@@ -1791,8 +1797,11 @@ mod tests {
             let body: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
             (status, body["error"].as_str().unwrap().to_string())
         };
-        let partway =
-            |applied, error| crate::ingest::ApplyRefusal::AccessPartway { applied, error };
+        let partway = |passage_stored, applied, error| crate::ingest::ApplyRefusal::AccessPartway {
+            passage_stored,
+            applied,
+            error,
+        };
         let unannotated = |applied| crate::ingest::ApplyRefusal::AnnotationsUnpersisted {
             applied,
             message: "annotations lost".to_string(),
@@ -1800,6 +1809,7 @@ mod tests {
         let writes = || state.directory_entry("sake").unwrap().usage.writes;
 
         let (status, message) = refuse(partway(
+            true,
             0,
             AccessError::Unpersisted("disk full".to_string()),
         ))
@@ -1807,14 +1817,15 @@ mod tests {
         assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR);
         assert_eq!(
             message,
-            "note: the source's old version is retracted and 0 operation(s) of the new one are \
-             applied, then: write not persisted: disk full"
+            "note: the source file is applied only in part (its passage is stored, 0 \
+             operation(s) are applied, and any earlier version of the source is withdrawn), \
+             then: write not persisted: disk full"
         );
         assert_eq!(writes(), 0, "no op landed: not a write");
 
-        let (status, message) = refuse(partway(3, AccessError::DeadlineExceeded)).await;
+        let (status, message) = refuse(partway(false, 3, AccessError::DeadlineExceeded)).await;
         assert_eq!(status, StatusCode::REQUEST_TIMEOUT);
-        assert!(message.contains("3 operation(s)"), "{message}");
+        assert!(message.contains("(3 operation(s)"), "{message}");
         assert!(message.contains("exceeded its budget"), "{message}");
         assert_eq!(writes(), 1);
 

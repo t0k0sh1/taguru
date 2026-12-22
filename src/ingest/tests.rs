@@ -783,6 +783,7 @@ fn apply_batch_threads_the_deadline_into_association_writes() {
         matches!(
             refused,
             ApplyRefusal::AccessPartway {
+                passage_stored: false,
                 applied: 0,
                 error: crate::registry::AccessError::DeadlineExceeded,
             }
@@ -1600,6 +1601,7 @@ fn ops_written_counts_what_landed_before_the_refusal() {
     );
     assert_eq!(
         ApplyRefusal::AccessPartway {
+            passage_stored: false,
             applied: 6,
             error: AccessError::DeadlineExceeded,
         }
@@ -2261,8 +2263,12 @@ fn sensitive_hits_name_path_rule_and_paragraph_never_content() {
          {{\"subject\": \"高瀬\", \"label\": \"連絡先\", \"object\": \"{mail} / a.b@example.org\", \"weight\": 1.0}}\n\
          {{\"alias\": \"{mail}\", \"canonical\": \"高瀬\", \"kind\": \"concept\"}}\n\
          {{\"alias\": \"Aomine\", \"canonical\": \"青嶺酒造\", \"kind\": \"concept\"}}\n\
-         {{\"passage\": \"青嶺酒造の紹介。\\n\\n連絡先は {mail}、鍵は «redacted aws_access_key 9f3a»。\"}}\n\
+         {{\"passage\": \"青嶺酒造の紹介。\\n\\n連絡先は {mail}、鍵は «redacted aws_access_key 9f3a»。\", \"tags\": [\"酒\", \"{mail}\"]}}\n\
          {{\"paragraph\": 1, \"question\": \"担当の電話番号 03-1234-5678 は?\"}}\n\
+         {{\"paragraph\": 0, \"section\": \"概要\"}}\n\
+         {{\"paragraph\": 1, \"section\": \"担当 {mail}\"}}\n\
+         {{\"paragraph\": 0, \"locator\": {{\"kind\": \"page\", \"value\": \"12\"}}}}\n\
+         {{\"paragraph\": 1, \"locator\": {{\"kind\": \"{key}\", \"value\": \"{mail}\"}}}}\n\
          {{\"annotation\": \"この段落は古い。\", \"id\": \"n1\", \"text_sha256\": \"{sha}\", \"created_at\": 1}}\n\
          {{\"annotation\": \"正しい鍵は {key}。\", \"id\": \"n2\", \"text_sha256\": \"{sha}\", \"created_at\": 1}}\n",
         sha = "0".repeat(64),
@@ -2303,6 +2309,22 @@ fn sensitive_hits_name_path_rule_and_paragraph_never_content() {
                 "phone".to_string(),
                 None
             ),
+            (
+                "batches[3].sections[1]".to_string(),
+                "email".to_string(),
+                None
+            ),
+            (
+                "batches[3].locators[1].kind".to_string(),
+                "aws_access_key".to_string(),
+                None
+            ),
+            (
+                "batches[3].locators[1].value".to_string(),
+                "email".to_string(),
+                None
+            ),
+            ("batches[3].tags[1]".to_string(), "email".to_string(), None),
             (
                 "batches[3].annotations[1]".to_string(),
                 "aws_access_key".to_string(),
@@ -2452,6 +2474,7 @@ fn every_refusal_after_the_first_write_says_it_wrote_something() {
     assert!(ApplyRefusal::Access(AccessError::DeadlineExceeded).wrote_anything());
     assert!(
         ApplyRefusal::AccessPartway {
+            passage_stored: false,
             applied: 0,
             error: AccessError::DeadlineExceeded,
         }
@@ -2532,7 +2555,7 @@ fn a_refused_alias_write_reports_the_associations_that_landed() {
     let refusals = refusals_at_every_persistence_step(
         "refused-aliases",
         &format!(
-            "{THREE_ASSOCIATIONS}\
+            "{{\"passage\": \"蔵の記録。\"}}\n{THREE_ASSOCIATIONS}\
              {{\"alias\": \"酒蔵\", \"canonical\": \"蔵\", \"kind\": \"concept\"}}\n"
         ),
     );
@@ -2540,6 +2563,7 @@ fn a_refused_alias_write_reports_the_associations_that_landed() {
         .iter()
         .filter_map(|refusal| match refusal {
             ApplyRefusal::AccessPartway {
+                passage_stored: true,
                 applied,
                 error: AccessError::Unpersisted(_),
             } => Some(*applied),
@@ -2588,7 +2612,7 @@ fn refused_annotations_report_the_associations_and_aliases_that_landed() {
         refusals.iter().any(|refusal| matches!(
             refusal,
             ApplyRefusal::AnnotationsUnpersisted { applied: 4, message }
-                if message.contains("the annotations were not")
+                if message.contains("passage and 4 operation(s) are applied, but the annotations")
         )),
         "{refusals:?}"
     );

@@ -189,8 +189,10 @@ answers back into prose are your job.
    (the stable string you choose for the document; a `source` key is
    refused — the field is `source_id`). Posting the same facts again under
    the same `source_id` ADDS weight, it does not replace them: to replace a
-   document, send it through `POST /import`, which replaces per source,
-   or retract it first (step 7 — that deletes its annotations).
+   document, send it whole through `POST /import`, which replaces per
+   source — passage included: a source file with no passage line deletes
+   the stored passage and its annotations — or retract it first (step 7),
+   which deletes them too.
    Split a larger segment across requests; for corpus-scale ingestion,
    use `POST /import` or `taguru import` instead.
    A single-association request still pays for a full durable write —
@@ -250,13 +252,18 @@ answers back into prose are your job.
    `POST /import` source file (admin role) carrying the new passage and
    facts replaces the old version's contributions (weights,
    attributions, passage) in one call and keeps the source's
-   annotations. Without the admin role,
+   annotations. Always send the passage: a source file without one
+   deletes the stored passage and the annotations. Without the admin
+   role,
    `POST /contexts/{id}/sources/retract` withdraws the old version,
    then ingest the new version normally — but retracting also DELETES
    every annotation on the source: read them first
    (`GET /contexts/{id}/annotations?source_id=`) and re-post the ones
-   that still hold. Either way concepts and edges remain; only weights
-   come down.
+   that still hold. A re-posted note is a new one: its `author` is your
+   key and its `created_at` is now, so name the original author in the
+   body where that matters, and its `paragraph` must be the number that
+   text has in the NEW passage, not the old one. Either way concepts and
+   edges remain; only weights come down.
 8. **One fact wrong?** Pick the correction that matches what happened:
    an extraction error or merge mistake — a fact that should never
    have been asserted — is withdrawn outright with
