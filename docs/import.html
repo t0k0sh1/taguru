@@ -111,13 +111,13 @@ taguru import --refuse-sensitive --redact-rules rules.tsv sources/   <span class
       credential assignments, <code>Authorization:</code> headers, URL userinfo, e-mail, phone
       numbers, 個人番号, payment cards — run over each source's <code>passage</code>, every
       association's <code>subject</code>/<code>label</code>/<code>object</code>, every alias
-      spelling, and every question before the source is applied (offline) or packed
+      spelling, every question, and every annotation's body before the source is applied (offline) or packed
       (<code>--url</code> — nothing of a refused source is sent). A hit refuses the
       <b>source</b>, the same whole-source granularity import already refuses at: it is named on stderr by path in
       <code>schema/check</code>'s shape and by rule — <code>batches[3].passage: sensitive: email
       (paragraph 2)</code>, <code>batches[3].associations[7].object: sensitive:
       aws_access_key</code> (<code>aliases[k]</code> counts concept aliases in spelling order, then
-      label aliases; <code>questions[q]</code> in file order) — never by the matched text. The
+      label aliases; <code>questions[q]</code> and <code>annotations[n]</code> in file order) — never by the matched text. The
       rest of the file still applies; the summary counts the refusals
       (<code>import: 1 source(s) refused (sensitive)</code>), <code>--json</code> lists them
       under <code>failed_batches</code> with an <code>error</code> starting
@@ -190,7 +190,7 @@ taguru import --refuse-sensitive --redact-rules rules.tsv sources/
     <p class="section-sub">Applying a file means: <b>retract that source, then apply the file</b>. This one rule buys every operational property below.</p>
     <ul>
       <li><b>Idempotent</b> — importing the same file twice lands in the same state. Weights never double-count.</li>
-      <li><b>Revisable</b> — a corrected file for the same source replaces the old facts wholesale. The same operation as the live diff-sync an agent performs (<code>retract_source</code> → re-ingest).</li>
+      <li><b>Revisable</b> — a corrected file for the same source replaces the old facts wholesale. The live equivalent is <code>retract_source</code> → re-ingest, with one difference: <code>retract_source</code> deletes the source's annotations, while a file that carries a passage keeps them.</li>
       <li><b>Retryable</b> — a file that failed midway (capacity, disk) is fixed and re-imported. The retraction is what makes the retry exact.</li>
     </ul>
     <p>

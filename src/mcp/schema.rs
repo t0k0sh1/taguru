@@ -207,7 +207,7 @@ pub(super) fn tool_definitions() -> Vec<Value> {
                                 "label": { "type": "string" },
                                 "object": { "type": "string" },
                                 "weight": { "type": "number" },
-                                "source_id": { "type": "string", "description": "the source (document) id — the stable string you chose for this document. Re-posting under it adds weight rather than replacing: retract_source first (or use import) to replace a document" },
+                                "source_id": { "type": "string", "description": "the source (document) id — the stable string you chose for this document. Re-posting under it adds weight rather than replacing: use import to replace a document (or retract_source first, which also deletes its annotations)" },
                                 "paragraph": { "type": "integer", "description": "zero-based paragraph position" }
                             },
                             "required": ["subject", "label", "object", "weight"]
@@ -594,7 +594,7 @@ pub(super) fn tool_definitions() -> Vec<Value> {
         ),
         (
             "retract_source",
-            "Withdraw one source's (document's) contributions from graph and passage store. Diff sync for updated documents: retract the old version, then re-ingest the new — or re-import the source, which replaces it in one call and keeps its annotations when the re-import carries a passage (one without a passage deletes them). Retracting deletes the source's annotations. Concepts and edges remain; only weights come down. dry_run=true previews the same {associations_touched, passage_removed} with nothing written. Full erasure (the withdrawn bytes physically off disk) is retract, then compact.",
+            "Withdraw one source's (document's) contributions from graph and passage store. Retracting deletes the source's annotations, so to update a document re-import it instead: that replaces it in one call and keeps its annotations when the re-import carries a passage (one without a passage deletes them). Without the admin role import needs, read list_annotations first, retract the old version, re-ingest the new, and re-post the notes that still hold. Concepts and edges remain; only weights come down. dry_run=true previews the same {associations_touched, passage_removed} with nothing written. Full erasure (the withdrawn bytes physically off disk) is retract, then compact.",
             object_schema(
                 json!({
                     "context_id": context,

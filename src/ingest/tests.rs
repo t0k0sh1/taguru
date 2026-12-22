@@ -782,7 +782,10 @@ fn apply_batch_threads_the_deadline_into_association_writes() {
     assert!(
         matches!(
             refused,
-            ApplyRefusal::Access(crate::registry::AccessError::DeadlineExceeded)
+            ApplyRefusal::AccessPartway {
+                applied: 0,
+                error: crate::registry::AccessError::DeadlineExceeded,
+            }
         ),
         "{refused:?}"
     );
@@ -1582,7 +1585,7 @@ fn a_predicted_alias_rejection_creates_nothing_and_applies_nothing() {
 }
 
 #[test]
-fn ops_written_counts_only_the_partial_refusal() {
+fn ops_written_counts_what_landed_before_the_refusal() {
     assert_eq!(ApplyRefusal::NoContext("sake".to_string()).ops_written(), 0);
     assert_eq!(ApplyRefusal::Io("boom".to_string()).ops_written(), 0);
     assert_eq!(ApplyRefusal::Access(AccessError::NotFound).ops_written(), 0);
@@ -1594,6 +1597,22 @@ fn ops_written_counts_only_the_partial_refusal() {
         }
         .ops_written(),
         5
+    );
+    assert_eq!(
+        ApplyRefusal::AccessPartway {
+            applied: 6,
+            error: AccessError::DeadlineExceeded,
+        }
+        .ops_written(),
+        6
+    );
+    assert_eq!(
+        ApplyRefusal::AnnotationsUnpersisted {
+            applied: 7,
+            message: "boom".to_string(),
+        }
+        .ops_written(),
+        7
     );
     assert_eq!(
         ApplyRefusal::Rejected(AliasRejection {
@@ -2243,7 +2262,10 @@ fn sensitive_hits_name_path_rule_and_paragraph_never_content() {
          {{\"alias\": \"{mail}\", \"canonical\": \"高瀬\", \"kind\": \"concept\"}}\n\
          {{\"alias\": \"Aomine\", \"canonical\": \"青嶺酒造\", \"kind\": \"concept\"}}\n\
          {{\"passage\": \"青嶺酒造の紹介。\\n\\n連絡先は {mail}、鍵は «redacted aws_access_key 9f3a»。\"}}\n\
-         {{\"paragraph\": 1, \"question\": \"担当の電話番号 03-1234-5678 は?\"}}\n"
+         {{\"paragraph\": 1, \"question\": \"担当の電話番号 03-1234-5678 は?\"}}\n\
+         {{\"annotation\": \"この段落は古い。\", \"id\": \"n1\", \"text_sha256\": \"{sha}\", \"created_at\": 1}}\n\
+         {{\"annotation\": \"正しい鍵は {key}。\", \"id\": \"n2\", \"text_sha256\": \"{sha}\", \"created_at\": 1}}\n",
+        sha = "0".repeat(64),
     );
     let batch = parse(&text).unwrap();
     let hits = sensitive_hits(&batch, 3, &rules);
@@ -2279,6 +2301,11 @@ fn sensitive_hits_name_path_rule_and_paragraph_never_content() {
             (
                 "batches[3].questions[0]".to_string(),
                 "phone".to_string(),
+                None
+            ),
+            (
+                "batches[3].annotations[1]".to_string(),
+                "aws_access_key".to_string(),
                 None
             ),
         ],
@@ -2423,6 +2450,21 @@ fn every_refusal_after_the_first_write_says_it_wrote_something() {
     );
     assert!(ApplyRefusal::Io("boom".to_string()).wrote_anything());
     assert!(ApplyRefusal::Access(AccessError::DeadlineExceeded).wrote_anything());
+    assert!(
+        ApplyRefusal::AccessPartway {
+            applied: 0,
+            error: AccessError::DeadlineExceeded,
+        }
+        .wrote_anything(),
+        "the retraction landed even when no op did"
+    );
+    assert!(
+        ApplyRefusal::AnnotationsUnpersisted {
+            applied: 0,
+            message: "boom".to_string(),
+        }
+        .wrote_anything()
+    );
     assert!(!ApplyRefusal::NoContext("sake".to_string()).wrote_anything());
     assert!(!ApplyRefusal::IoBeforeWrite("boom".to_string()).wrote_anything());
 }
@@ -2460,6 +2502,96 @@ fn a_partial_association_write_reports_the_ops_that_landed() {
         "{refusal:?}"
     );
     let _ = fs::remove_dir_all(&dir);
+}
+
+/// Applies `body` to a fresh `sake` once per persistence step, failing
+/// that step, and returns every refusal.
+fn refusals_at_every_persistence_step(tag: &str, body: &str) -> Vec<ApplyRefusal> {
+    let batch = parse(&format!("{CREATING_HEADER}\n{body}")).unwrap();
+    let mut refusals = Vec::new();
+    for step in 0..32 {
+        let (dir, state) = booted(&format!("{tag}-{step}"));
+        state
+            .create_if_absent(SAKE_ID, "sake", ContextMeta::default())
+            .unwrap();
+        crate::storage::fail_persistence_ops_after(step);
+        let outcome = apply_batch(&state, &batch, Deadline::unbounded());
+        let past_end = crate::storage::clear_persistence_fault();
+        drop(state);
+        let _ = fs::remove_dir_all(&dir);
+        refusals.extend(outcome.err());
+        if past_end {
+            return refusals;
+        }
+    }
+    panic!("32 steps did not reach the end of the import");
+}
+
+#[test]
+fn a_refused_alias_write_reports_the_associations_that_landed() {
+    let refusals = refusals_at_every_persistence_step(
+        "refused-aliases",
+        &format!(
+            "{THREE_ASSOCIATIONS}\
+             {{\"alias\": \"酒蔵\", \"canonical\": \"蔵\", \"kind\": \"concept\"}}\n"
+        ),
+    );
+    let applied: std::collections::BTreeSet<usize> = refusals
+        .iter()
+        .filter_map(|refusal| match refusal {
+            ApplyRefusal::AccessPartway {
+                applied,
+                error: AccessError::Unpersisted(_),
+            } => Some(*applied),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        applied.into_iter().collect::<Vec<_>>(),
+        [0, 3],
+        "the association write refused, then the alias write: {refusals:?}"
+    );
+}
+
+#[test]
+fn a_refused_later_chunk_reports_the_chunks_that_landed() {
+    let body: String = (0..=MAX_ASSOCIATIONS_PER_REQUEST)
+        .map(|index| {
+            format!(
+                "{{\"subject\": \"蔵\", \"label\": \"番号\", \"object\": \"{index}\", \
+                 \"weight\": 1.0}}\n"
+            )
+        })
+        .collect();
+    let refusals = refusals_at_every_persistence_step("refused-chunk", &body);
+    assert!(
+        refusals
+            .iter()
+            .any(|refusal| refusal.ops_written() == MAX_ASSOCIATIONS_PER_REQUEST),
+        "{refusals:?}"
+    );
+}
+
+#[test]
+fn refused_annotations_report_the_associations_and_aliases_that_landed() {
+    let sha = "0".repeat(64);
+    let refusals = refusals_at_every_persistence_step(
+        "refused-annotations",
+        &format!(
+            "{{\"passage\": \"蔵の記録。\"}}\n{THREE_ASSOCIATIONS}\
+             {{\"alias\": \"酒蔵\", \"canonical\": \"蔵\", \"kind\": \"concept\"}}\n\
+             {{\"annotation\": \"古い。\", \"id\": \"n1\", \"text_sha256\": \"{sha}\", \
+             \"created_at\": 1}}\n"
+        ),
+    );
+    assert!(
+        refusals.iter().any(|refusal| matches!(
+            refusal,
+            ApplyRefusal::AnnotationsUnpersisted { applied: 4, message }
+                if message.contains("the annotations were not")
+        )),
+        "{refusals:?}"
+    );
 }
 
 #[test]

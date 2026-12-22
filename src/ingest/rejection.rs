@@ -84,6 +84,13 @@ pub(crate) enum ApplyRefusal {
     IoBeforeWrite(String),
     /// The registry refused access (mapped like every other write).
     Access(AccessError),
+    /// The registry refused an association chunk or the aliases after
+    /// the retraction landed. `applied` counts the ops earlier calls of
+    /// this batch made durable; the refused call itself landed none.
+    AccessPartway { applied: usize, error: AccessError },
+    /// The associations and aliases (`applied` of them) are durable,
+    /// but the reader annotations would not persist.
+    AnnotationsUnpersisted { applied: usize, message: String },
     /// The library rejected an op partway; `applied` counts what
     /// landed first, `full` distinguishes capacity (507) from
     /// conflict (409). The retraction makes a corrected retry exact.
@@ -179,16 +186,17 @@ impl ApplyRefusal {
         )
     }
 
-    /// How many ops this refusal's batch durably wrote before failing.
-    /// Only [`ApplyRefusal::Partial`] carries a count — association or
-    /// alias ops that landed in the WAL before the op that tripped the
-    /// refusal. Feeds `ops_since_flush` in the import loop: a run
-    /// dominated by partial failures (a capacity cap hit over and
-    /// over) still needs its mid-run flushes on schedule, or the very
-    /// WAL growth `FLUSH_EVERY_OPS` exists to bound goes unwatched.
+    /// How many association and alias ops this refusal's batch durably
+    /// wrote before failing. Feeds the refused-batch audit line, and
+    /// `ops_since_flush` in the import loop: a run dominated by partial
+    /// failures (a capacity cap hit over and over) still needs its
+    /// mid-run flushes on schedule, or the very WAL growth
+    /// `FLUSH_EVERY_OPS` exists to bound goes unwatched.
     pub(crate) fn ops_written(&self) -> usize {
         match self {
-            Self::Partial { applied, .. } => *applied,
+            Self::Partial { applied, .. }
+            | Self::AccessPartway { applied, .. }
+            | Self::AnnotationsUnpersisted { applied, .. } => *applied,
             Self::NoContext(_)
             | Self::Io(_)
             | Self::IoBeforeWrite(_)
@@ -205,27 +213,22 @@ impl ApplyRefusal {
                     "context '{context}' does not exist and the source file brought no create block"
                 )
             }
-            Self::Io(message) | Self::IoBeforeWrite(message) => message.clone(),
-            Self::Access(AccessError::NotFound) => {
-                "the context was deleted out from under the import".to_string()
-            }
-            Self::Access(AccessError::Load(error)) => {
-                format!("the context image would not load: {error}")
-            }
-            Self::Access(AccessError::Unpersisted(error)) => {
-                format!("the WAL refused the write: {error}")
-            }
-            // `import_refusal` (api.rs) routes the Access variant to
-            // `access_error_noted` directly and never calls `text()`
-            // on it; the CLI import path runs with
-            // Deadline::unbounded(). Unreachable either way, kept for
-            // exhaustiveness.
-            Self::Access(AccessError::DeadlineExceeded) => "deadline exceeded".to_string(),
-            // Same unreachability, other leg: the CLI import boots with
-            // no quota declaration (offline commands run as the
-            // operator), and the HTTP path never calls `text()` on
-            // Access.
-            Self::Access(AccessError::QuotaExceeded(message)) => message.clone(),
+            Self::Io(message)
+            | Self::IoBeforeWrite(message)
+            | Self::AnnotationsUnpersisted { message, .. } => message.clone(),
+            Self::Access(error) | Self::AccessPartway { error, .. } => match error {
+                AccessError::NotFound => {
+                    "the context was deleted out from under the import".to_string()
+                }
+                AccessError::Load(error) => {
+                    format!("the context image would not load: {error}")
+                }
+                AccessError::Unpersisted(error) => {
+                    format!("the WAL refused the write: {error}")
+                }
+                AccessError::DeadlineExceeded => "deadline exceeded".to_string(),
+                AccessError::QuotaExceeded(message) => message.clone(),
+            },
             Self::Partial { message, .. } => message.clone(),
             Self::Rejected(rejection) => rejection.text(),
             Self::Schema(rejection) => rejection.text(),
@@ -826,8 +829,10 @@ pub(crate) fn apply_batch(
     for chunk in associations_to_apply.chunks(MAX_ASSOCIATIONS_PER_REQUEST) {
         match state
             .add_associations_under(&context_id, chunk.to_vec(), deadline, QuotaGate::Admitted)
-            .map_err(ApplyRefusal::Access)?
-        {
+            .map_err(|error| ApplyRefusal::AccessPartway {
+                applied: associations,
+                error,
+            })? {
             Ok(applied) => associations += applied,
             Err(partial) => {
                 let applied = associations + partial.applied;
@@ -853,8 +858,10 @@ pub(crate) fn apply_batch(
                 &batch.labels,
                 QuotaGate::Admitted,
             )
-            .map_err(ApplyRefusal::Access)?
-        {
+            .map_err(|error| ApplyRefusal::AccessPartway {
+                applied: associations,
+                error,
+            })? {
             Ok(applied) => aliases += applied,
             Err(partial) => {
                 return Err(ApplyRefusal::Partial {
@@ -878,11 +885,12 @@ pub(crate) fn apply_batch(
 
     let annotations_stored = state
         .restore_annotations(&context_id, &batch.source, &batch.annotations)
-        .map_err(|error| {
-            ApplyRefusal::Io(format!(
+        .map_err(|error| ApplyRefusal::AnnotationsUnpersisted {
+            applied: associations + aliases,
+            message: format!(
                 "the passage and associations are applied, but the annotations were not: \
                  {error} — apply the source file again, which adds exactly the missing ones"
-            ))
+            ),
         })?;
 
     // Only now is the source's stated truth fully on disk.

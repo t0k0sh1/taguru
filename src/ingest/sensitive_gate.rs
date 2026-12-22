@@ -1,8 +1,8 @@
 //! ADR 0038 §3.4: `import --refuse-sensitive` — the same rule set
 //! `extract --redact` masks with (every built-in of both groups) run
 //! over each batch's passage, association subject/label/object, alias
-//! spellings, and question text before the batch is applied locally
-//! or packed for `--url`. A hit refuses the BATCH — the unit import
+//! spellings, question text, and annotation bodies before the batch is
+//! applied locally or packed for `--url`. A hit refuses the BATCH — the unit import
 //! already refuses on; a partial batch is never written — named by
 //! path in `schema/check`'s shape (`batches[3].passage`,
 //! `batches[3].associations[7].object`), by rule, and for a passage
@@ -17,7 +17,8 @@ use super::*;
 pub(super) struct SensitiveHit {
     /// `batches[{b}].passage`, `batches[{b}].associations[{a}].object`,
     /// `batches[{b}].aliases[{k}]` (concept aliases in spelling order,
-    /// then label aliases), `batches[{b}].questions[{q}]`.
+    /// then label aliases), `batches[{b}].questions[{q}]`,
+    /// `batches[{b}].annotations[{n}]`.
     pub(super) path: String,
     pub(super) rule: String,
     /// The passage paragraph the match is in — a passage hit only.
@@ -88,6 +89,9 @@ pub(super) fn sensitive_hits(
     }
     for (index, (_, question)) in batch.questions.iter().enumerate() {
         field(format!("{prefix}.questions[{index}]"), question);
+    }
+    for (index, annotation) in batch.annotations.iter().enumerate() {
+        field(format!("{prefix}.annotations[{index}]"), &annotation.body);
     }
     hits
 }

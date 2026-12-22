@@ -48,6 +48,45 @@ fn an_offline_import_lands_facts_passage_and_aliases_the_server_serves() {
     let _ = std::fs::remove_dir_all(&batches);
 }
 
+/// A reader's note is free text a search serves back, so the gate reads
+/// it too: a source clean but for its annotation is refused whole.
+#[test]
+fn an_offline_import_refuses_a_source_whose_only_secret_is_in_an_annotation() {
+    let batches = batch_dir("import-refuse-sensitive-note");
+    let file = batches.join("noted.jsonl");
+    let key = "AKIAIOSFODNN7EXAMPLE";
+    std::fs::write(
+        &file,
+        format!(
+            "{{\"type\": \"source\", \"context_id\": \"cef2e28b-43f0-4b6c-8201-abab0785399f\", \"id\": \"noted.md\", \"create\": {{\"name\": \"sake\"}}}}\n\
+             {{\"passage\": \"青嶺酒造の杜氏は高瀬。\"}}\n\
+             {{\"annotation\": \"鍵は {key}\", \"id\": \"n1\", \"text_sha256\": \"{}\", \"created_at\": 1}}\n",
+            "0".repeat(64)
+        ),
+    )
+    .unwrap();
+    let data_dir = common::scratch_dir("http-import-refuse-sensitive-note");
+
+    let (code, stdout, stderr) =
+        run_import(&data_dir, &["--refuse-sensitive", file.to_str().unwrap()]);
+
+    assert_eq!(code, 1, "stdout: {stdout}\nstderr: {stderr}");
+    assert!(
+        stderr.contains("batches[0].annotations[0]: sensitive: aws_access_key"),
+        "{stderr}"
+    );
+    assert!(
+        stdout.contains("import: 1 source(s) refused (sensitive)"),
+        "{stdout}"
+    );
+    assert!(
+        !stdout.contains(key) && !stderr.contains(key),
+        "{stdout}\n{stderr}"
+    );
+    let _ = std::fs::remove_dir_all(&batches);
+    let _ = std::fs::remove_dir_all(&data_dir);
+}
+
 /// ADR 0038 §3.4 (#883): `--refuse-sensitive` refuses the batch that
 /// carries a secret — by path and rule, never by content — and the
 /// rest of the file still applies; `--json` names it under

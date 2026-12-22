@@ -298,6 +298,39 @@ pub(super) fn import_refusal(
         crate::ingest::ApplyRefusal::Access(failure) => {
             access_error_noted(state, failure, &batch.context_id, note, started_at)
         }
+        // The same statuses and metrics, but this batch already
+        // retracted its source's old version, so the shared arm's
+        // "nothing was applied" would be false here.
+        crate::ingest::ApplyRefusal::AccessPartway {
+            applied,
+            error: failure,
+        } => {
+            if applied > 0 {
+                state.note_write(&batch.context_id);
+            }
+            let note = format!(
+                "{note}the source's old version is retracted and {applied} operation(s) of the \
+                 new one are applied, then: "
+            );
+            match failure {
+                AccessError::Unpersisted(message) => {
+                    state.metrics().record_error(ErrorKind::WalRefused);
+                    error(
+                        ErrorCode::Internal,
+                        format!("{note}write not persisted: {message}"),
+                        started_at,
+                    )
+                }
+                failure => access_error_noted(state, failure, &batch.context_id, &note, started_at),
+            }
+        }
+        crate::ingest::ApplyRefusal::AnnotationsUnpersisted { applied, message } => {
+            if applied > 0 {
+                state.note_write(&batch.context_id);
+            }
+            state.metrics().record_error(ErrorKind::Io);
+            error(ErrorCode::Internal, format!("{note}{message}"), started_at)
+        }
         refusal @ crate::ingest::ApplyRefusal::NoContext(_) => {
             let (integrity, durable_batches) = stream_integrity(durable_batches, dry_run);
             validation_error(
@@ -1730,6 +1763,67 @@ mod tests {
         assert_eq!(writes(), 0, "nothing landed: not a write");
         refuse(3);
         assert_eq!(writes(), 1, "three ops landed: one write noted");
+    }
+
+    /// A batch the registry refused partway already retracted its
+    /// source: the answer keeps the status the plain refusal has, says
+    /// what landed, and never says "nothing was applied".
+    #[tokio::test]
+    async fn a_refusal_partway_says_what_landed_and_notes_the_write() {
+        let state = scratch_state("partway-note-write");
+        state.create("sake", ContextMeta::default()).unwrap();
+        let batch = one_batch(&state.id_of("sake"));
+        let refuse = async |refusal| {
+            let response = import_refusal(
+                &state,
+                &batch,
+                refusal,
+                "note: ",
+                0,
+                0,
+                false,
+                Instant::now(),
+            );
+            let status = response.status();
+            let bytes = axum::body::to_bytes(response.into_body(), 4096)
+                .await
+                .unwrap();
+            let body: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+            (status, body["error"].as_str().unwrap().to_string())
+        };
+        let partway =
+            |applied, error| crate::ingest::ApplyRefusal::AccessPartway { applied, error };
+        let unannotated = |applied| crate::ingest::ApplyRefusal::AnnotationsUnpersisted {
+            applied,
+            message: "annotations lost".to_string(),
+        };
+        let writes = || state.directory_entry("sake").unwrap().usage.writes;
+
+        let (status, message) = refuse(partway(
+            0,
+            AccessError::Unpersisted("disk full".to_string()),
+        ))
+        .await;
+        assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR);
+        assert_eq!(
+            message,
+            "note: the source's old version is retracted and 0 operation(s) of the new one are \
+             applied, then: write not persisted: disk full"
+        );
+        assert_eq!(writes(), 0, "no op landed: not a write");
+
+        let (status, message) = refuse(partway(3, AccessError::DeadlineExceeded)).await;
+        assert_eq!(status, StatusCode::REQUEST_TIMEOUT);
+        assert!(message.contains("3 operation(s)"), "{message}");
+        assert!(message.contains("exceeded its budget"), "{message}");
+        assert_eq!(writes(), 1);
+
+        let (status, message) = refuse(unannotated(0)).await;
+        assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR);
+        assert_eq!(message, "note: annotations lost");
+        assert_eq!(writes(), 1, "no op landed: not a write");
+        refuse(unannotated(4)).await;
+        assert_eq!(writes(), 2);
     }
 
     /// `true` once `context` has an installed schema, `false` for a

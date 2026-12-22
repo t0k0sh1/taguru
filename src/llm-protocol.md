@@ -189,8 +189,8 @@ answers back into prose are your job.
    (the stable string you choose for the document; a `source` key is
    refused — the field is `source_id`). Posting the same facts again under
    the same `source_id` ADDS weight, it does not replace them: to replace a
-   document, retract it first (step 7) or send it through `POST /import`,
-   which replaces per source.
+   document, send it through `POST /import`, which replaces per source,
+   or retract it first (step 7 — that deletes its annotations).
    Split a larger segment across requests; for corpus-scale ingestion,
    use `POST /import` or `taguru import` instead.
    A single-association request still pays for a full durable write —
@@ -246,11 +246,17 @@ answers back into prose are your job.
    mis-registered spelling is withdrawn with `DELETE` on the same
    path (exact spellings; canonical names are refused — removal
    cannot unname a record), which frees it to point elsewhere.
-7. **Segment updated? Sync the diff**:
-   `POST /contexts/{id}/sources/retract` withdraws the old version's
-   contributions (weights, attributions, passage), then ingest the new
-   version normally. Concepts and edges remain; only weights come
-   down.
+7. **Segment updated? Sync the diff**: re-import the source — a
+   `POST /import` source file (admin role) carrying the new passage and
+   facts replaces the old version's contributions (weights,
+   attributions, passage) in one call and keeps the source's
+   annotations. Without the admin role,
+   `POST /contexts/{id}/sources/retract` withdraws the old version,
+   then ingest the new version normally — but retracting also DELETES
+   every annotation on the source: read them first
+   (`GET /contexts/{id}/annotations?source_id=`) and re-post the ones
+   that still hold. Either way concepts and edges remain; only weights
+   come down.
 8. **One fact wrong?** Pick the correction that matches what happened:
    an extraction error or merge mistake — a fact that should never
    have been asserted — is withdrawn outright with
@@ -569,7 +575,8 @@ only under `warn`.
   size is only knowable after it applies. To slim a source at the
   ceiling: retract it first (over `/import`, a header-only source file —
   just `type`/`id`/`context_id` — is exactly that
-  retraction), then re-send the smaller version.
+  retraction), then re-send the smaller version. Either retraction
+  deletes the source's annotations (step 7).
 - `501` `/embeddings/refresh` without a provider configured
   (server-side TAGURU_EMBED_*). `502` embedding provider failure
   (refresh, or the semantic fallback inside resolve) — retry later.
