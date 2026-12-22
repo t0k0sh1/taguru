@@ -237,7 +237,7 @@ taguru import --dry-run sources/  <span class="c"># validate and report only; wr
     </p>
     <ul>
       <li><b>Idempotent</b>: importing the same file twice lands in the same state. Weights never double-count.</li>
-      <li><b>Revisable</b>: a corrected file replaces the old facts wholesale (the same diff-sync an agent performs live).</li>
+      <li><b>Revisable</b>: a corrected file replaces the old facts wholesale; the source's annotations stay when the file carries a passage.</li>
       <li><b>Retryable</b>: a file that failed midway is fixed and re-imported — the retraction is what makes the retry exact.</li>
     </ul>
     <pre><code><span class="c"># a source file: header first, then one operation per line</span>

@@ -344,7 +344,7 @@ pub async fn promote_sources(
                         tracing::info!(
                             target: "taguru::audit",
                             key = %key_name(&key),
-                        from = %id,
+                            from = %id,
                             context = %batch.context_id,
                             source = %batch.source,
                             ops_written = refusal.ops_written(),

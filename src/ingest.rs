@@ -167,9 +167,10 @@ does not read it. See docs/import.html#upgrading-from-0-9-7.
   --config F   read KEY=VALUE environment from F (same dialect as serve)
   --refuse-sensitive
                refuse any source file whose passage, association subject/
-               label/object, alias spelling, or question text matches
-               the sensitive-content rules `extract --redact` masks
-               with (ADR 0038; every rule of both groups). The source file is
+               label/object, alias spelling, question text, section
+               label, locator, tag, or annotation body matches the
+               sensitive-content rules `extract --redact` masks with
+               (ADR 0038; every rule of both groups). The source file is
                named by path (batches[3].passage, batches[3]
                .associations[7].object) and rule — never by the matched
                text — and skipped; the rest of the file still applies,

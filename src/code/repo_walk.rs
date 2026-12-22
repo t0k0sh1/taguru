@@ -399,7 +399,10 @@ mod tests {
         let walk = RepoWalk::discover(&repo.dir).unwrap();
         assert!(walk.head().is_err(), "no commits yet must refuse");
         repo.commit("init");
-        assert_eq!(walk.head().unwrap().len(), 40);
+        // 40 hex digits under sha1, 64 under sha256: which one `git init`
+        // picks is the machine's own `init.defaultObjectFormat`.
+        let head = walk.head().unwrap();
+        assert!(matches!(head.len(), 40 | 64), "{head}");
         // An untracked (but not ignored) file joins the listing; the
         // ignored ones never do — exactly what ripgrep would search.
         repo.write("src/untracked.rs", "fn scratch() {}\n");
