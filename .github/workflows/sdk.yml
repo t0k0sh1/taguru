@@ -25,14 +25,9 @@ env:
   CARGO_TERM_COLOR: always
   # Advisories with no fixed release yet, ignored by both pip-audit runs
   # until one ships. Remove an ID once a fixed release is locked.
-  # - PYSEC-2026-*: orjson through 3.13.0, reached only through langsmith
-  #   (#1192).
   # - CVE-2026-137940: Pillow through 13.0.0, an ImageMath crash; the OCR
   #   adapter never calls ImageMath (#1252).
   PIP_AUDIT_IGNORE: >-
-    --ignore-vuln PYSEC-2026-4403
-    --ignore-vuln PYSEC-2026-4405
-    --ignore-vuln PYSEC-2026-4406
     --ignore-vuln CVE-2026-137940
 
 jobs:
