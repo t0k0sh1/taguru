@@ -30,6 +30,15 @@ Entries that change an on-disk format or a response shape say so.
   first, which has deleted the document's annotations since 0.13.0. They
   now say to re-import it, and what to do with the notes when a key
   without the admin role has to retract.
+- A `storage_bytes` quota no longer admits a write it should refuse with
+  507 `storage_full` while content moves between files. A flush, a
+  compaction or an eviction emptied a context's WAL before the check knew
+  the new image's size, so usage could read as low as 0 until the flush
+  of every other context was done. The passage log had the same gap when
+  it was folded into its snapshot, lasting until the next flush. The
+  per-context disk gauges (`taguru_context_disk_bytes`) dipped the same
+  way, and on a replica the image and sidecar sizes stayed at their boot
+  values; they now follow each tailed update.
 
 ## [0.13.1] - 2026-12-19
 

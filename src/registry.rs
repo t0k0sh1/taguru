@@ -617,8 +617,9 @@ pub struct Entry {
     /// log watermark would also publish a concurrent passage write whose
     /// BM25 refresh has not landed. In memory only, like the cache.
     annotation_revision: AtomicU64,
-    /// Flush-time snapshot of this `context`'s non-WAL on-disk bytes —
-    /// written by [`AppState::refresh_disk_usage`], read by
+    /// Snapshot of this `context`'s non-WAL on-disk bytes — written by
+    /// [`AppState::refresh_entry_disk_usage`] on every flush sweep and
+    /// before every graph WAL truncation, read by
     /// `gauge_snapshot` (so a scrape never stats the data directory)
     /// and by the storage-quota gates (so a growth write never does
     /// either). Zeros until the first sweep — boot runs one when the
@@ -669,6 +670,8 @@ pub struct Entry {
 #[derive(Debug, Clone, Copy, Default)]
 struct ContextDiskUsage {
     image_bytes: u64,
+    /// Current only while the passage store is not resident; see
+    /// [`Entry::passages_disk_bytes`].
     passages_bytes: u64,
     /// Meta + sources + gloss vectors + passage vectors + BM25 +
     /// schema, summed.
@@ -920,19 +923,24 @@ impl Entry {
             + self.passage_vectors_footprint()
     }
 
-    /// The passage log's pending bytes: read from the resident store
-    /// when one is loaded, `cold` otherwise — the value the boot scan
-    /// or the last eviction cached on the way down. `cold` is a plain
-    /// parameter rather than `&EntryInner` on purpose:
+    /// The passage family's on-disk bytes: read from the resident store
+    /// when one is loaded, otherwise the cached values — `cold_log`
+    /// and the disk snapshot's `passages_bytes` — the boot scan or the
+    /// last eviction left behind. `cold_log` is a plain parameter
+    /// rather than `&EntryInner` on purpose:
     /// `AppState::gauge_snapshot` drops its `inner` guard before it
     /// reaches this call, and taking `&EntryInner` would silently
     /// re-extend that guard across the `passages` lock below.
-    fn pending_passages_wal_bytes(&self, cold: u64) -> u64 {
-        self.passages
+    fn passages_disk_bytes(&self, cold_log: u64) -> crate::passages::PassagesDiskBytes {
+        let resident = self
+            .passages
             .lock()
             .as_ref()
-            .map(|store| store.pending_log_bytes())
-            .unwrap_or(cold)
+            .map(|store| store.disk_bytes());
+        resident.unwrap_or_else(|| crate::passages::PassagesDiskBytes {
+            snapshot: self.disk.lock().passages_bytes,
+            log: cold_log,
+        })
     }
 }
 

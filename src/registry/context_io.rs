@@ -393,7 +393,7 @@ impl AppState {
                 // and the log is replay-inert behind its watermark.
                 entry.dirty.store(false, Ordering::Relaxed);
                 let name = inner.name.clone();
-                self.truncate_wal(&name, &entry.id, inner);
+                self.truncate_wal(&name, &entry, inner);
             } else {
                 // Durability unconfirmed: dirty makes the next flush
                 // re-publish (and fsync) this image, and writes wait for
