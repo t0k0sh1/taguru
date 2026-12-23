@@ -2943,6 +2943,207 @@ mod tests {
         let _ = std::fs::remove_dir_all(&target);
     }
 
+    type Passages = std::collections::BTreeMap<String, crate::passages::PassageSubmission>;
+
+    fn one_passage(text: &str) -> Passages {
+        std::collections::BTreeMap::from([(
+            "a.md".to_string(),
+            crate::passages::PassageSubmission {
+                text: text.to_string(),
+                questions: Vec::new(),
+                sections: Vec::new(),
+                locators: Vec::new(),
+                meta: crate::passages::SourceMeta::default(),
+            },
+        )])
+    }
+
+    fn associate_one(
+        state: &AppState,
+        object: &str,
+    ) -> Result<Result<usize, crate::registry::PartialWrite>, crate::registry::AccessError> {
+        let op = crate::registry::AssocOp {
+            subject: "蔵".to_string(),
+            label: "銘柄".to_string(),
+            object: object.to_string(),
+            weight: 1.0,
+            source: None,
+            paragraph: None,
+        };
+        state.add_associations(CTX_A, vec![op], taguru::deadline::Deadline::unbounded())
+    }
+
+    /// A retired bucket holding one real context: an image, and bytes
+    /// in both log lanes.
+    async fn real_family_bucket(tag: &str) -> PathBuf {
+        let bucket = scratch(&format!("{tag}-bucket"));
+        let writer = scratch(&format!("{tag}-writer"));
+        let state = AppState::boot(writer.clone(), 64 * 1024 * 1024, None).unwrap();
+        assert!(matches!(
+            state.create_if_absent(CTX_A, "sake", crate::registry::ContextMeta::default()),
+            Ok(true)
+        ));
+        assert!(matches!(associate_one(&state, "青嶺"), Ok(Ok(1))));
+        state.flush_dirty();
+        assert!(matches!(associate_one(&state, "高瀬"), Ok(Ok(1))));
+        assert!(matches!(
+            state.store_passages(CTX_A, one_passage("蔵の記録。")),
+            Some(Ok(_))
+        ));
+        let mut shipper = Shipper::claim(
+            local_store(&bucket),
+            StorePath::default(),
+            url_of(tag),
+            writer.clone(),
+            Arc::new(ShipProgress::new(crate::registry::DEFAULT_WAL_MAX_BYTES)),
+            state,
+            None,
+        )
+        .await
+        .unwrap();
+        shipper.cycle().await.unwrap();
+        shipper.retire_generation().await;
+        let _ = std::fs::remove_dir_all(&writer);
+        bucket
+    }
+
+    fn lazy_ceiling(target: &FsPath) -> u64 {
+        let meta = target.join(format!("{CTX_A}.meta.json"));
+        std::fs::metadata(meta).unwrap().len() + 1
+    }
+
+    /// Boots `target` lazily from `bucket` under a ceiling only the files
+    /// still in the bucket can cross: the sidecar meta is local at boot.
+    async fn lazy_boot_over_quota(tag: &str, bucket: &FsPath, target: &FsPath) -> AppState {
+        let hydrator = prepare(
+            &local_store(bucket),
+            &StorePath::default(),
+            &url_of(tag),
+            target,
+            false,
+        )
+        .await
+        .unwrap()
+        .expect("an empty directory boots lazily");
+        let ceiling = lazy_ceiling(target);
+        let state = AppState::boot_with(
+            target.to_path_buf(),
+            64 * 1024 * 1024,
+            None,
+            crate::registry::BootOptions {
+                context_quotas: std::collections::HashMap::from([(
+                    CTX_A.to_string(),
+                    crate::registry::ContextQuota {
+                        storage_bytes: Some(ceiling),
+                        cache_bytes: None,
+                    },
+                )]),
+                hydrator: Some(hydrator),
+                ..crate::registry::BootOptions::default()
+            },
+        )
+        .unwrap();
+        assert!(!target.join(format!("{CTX_A}.ctx")).exists());
+        state
+    }
+
+    fn passage_refused_by_quota(state: &AppState) -> bool {
+        matches!(
+            state.store_passages(CTX_A, one_passage("新しい記録。")),
+            Some(Err(crate::registry::PassagesWriteError::QuotaExceeded(_)))
+        )
+    }
+
+    /// Every storage-quota gate must see a lazily booted family at its
+    /// full size from the first write, not at the zero the boot scan
+    /// measured before the files arrived.
+    #[tokio::test]
+    async fn a_lazy_boot_enforces_the_storage_quota_from_the_first_write() {
+        let tag = "lazy-quota";
+        let bucket = real_family_bucket(tag).await;
+        type Refused = fn(&AppState) -> bool;
+        let gates: [(&str, Refused); 4] = [
+            ("batch", |state| {
+                state.storage_quota_refusal(CTX_A).is_some()
+            }),
+            ("associations", |state| {
+                matches!(
+                    associate_one(state, "花"),
+                    Err(crate::registry::AccessError::QuotaExceeded(_))
+                )
+            }),
+            ("passages", passage_refused_by_quota),
+            ("annotation", |state| {
+                matches!(
+                    state.annotate(CTX_A, "a.md", None, "古い。".to_string(), None),
+                    Some(Err(crate::registry::AnnotationWriteError::QuotaExceeded(_)))
+                )
+            }),
+        ];
+        for (gate, refused) in gates {
+            let target = scratch(&format!("{tag}-{gate}"));
+            let state = lazy_boot_over_quota(tag, &bucket, &target).await;
+
+            assert!(refused(&state), "{gate}");
+
+            let on_disk: u64 = std::fs::read_dir(&target)
+                .unwrap()
+                .map(|file| file.unwrap())
+                .filter(|file| file.file_name().to_string_lossy().starts_with(CTX_A))
+                .map(|file| file.metadata().unwrap().len())
+                .sum();
+            for lane in ["ctx", "wal.jsonl", "passages.wal.jsonl"] {
+                let file = target.join(format!("{CTX_A}.{lane}"));
+                assert!(std::fs::metadata(file).unwrap().len() > 0, "{gate}: {lane}");
+            }
+            assert_eq!(
+                state.storage_quota_refusal(CTX_A),
+                Some((on_disk, lazy_ceiling(&target))),
+                "{gate}"
+            );
+            drop(state);
+            let _ = std::fs::remove_dir_all(&target);
+        }
+        let _ = std::fs::remove_dir_all(&bucket);
+    }
+
+    /// The bucket failing once must not open the gate: neither a write
+    /// whose own load would fetch again and succeed, nor a passage
+    /// write while only the graph's load is quarantined.
+    #[tokio::test]
+    async fn a_failed_fetch_never_lets_a_write_past_the_storage_quota() {
+        let tag = "lazy-quota-outage";
+        let bucket = real_family_bucket(tag).await;
+        let away = bucket.with_extension("away");
+        let outage = |during: &dyn Fn()| {
+            std::fs::rename(&bucket, &away).unwrap();
+            during();
+            std::fs::rename(&away, &bucket).unwrap();
+        };
+
+        let target = scratch(&format!("{tag}-write"));
+        let state = lazy_boot_over_quota(tag, &bucket, &target).await;
+        outage(&|| assert_eq!(state.storage_quota_refusal(CTX_A), None));
+        assert!(matches!(
+            associate_one(&state, "花"),
+            Err(crate::registry::AccessError::Load(_))
+        ));
+        assert!(matches!(
+            state.store_passages(CTX_A, one_passage("新しい記録。")),
+            Some(Err(crate::registry::PassagesWriteError::Io(_)))
+        ));
+        drop(state);
+        let _ = std::fs::remove_dir_all(&target);
+
+        let target = scratch(&format!("{tag}-read"));
+        let state = lazy_boot_over_quota(tag, &bucket, &target).await;
+        outage(&|| assert!(state.read_context(CTX_A, |_| ()).is_err()));
+        assert!(passage_refused_by_quota(&state));
+        drop(state);
+        let _ = std::fs::remove_dir_all(&target);
+        let _ = std::fs::remove_dir_all(&bucket);
+    }
+
     #[tokio::test]
     async fn the_takeover_guard_demands_intent_only_while_the_writer_may_live() {
         let (bucket, _writer) = shipped_bucket("guard", false).await;

@@ -1311,6 +1311,9 @@ impl PassageStore {
                     // Harmless: the fresh watermark makes every logged
                     // record replay-inert; the log is just longer than
                     // it needs to be until the next truncation lands.
+                    // `reset` may have shrunk the file and failed only
+                    // its sync: count what is there, not what was.
+                    inner.log_bytes = wal::restat_len(&self.log_path, inner.log_bytes);
                     tracing::warn!(
                         "passage log at {} not truncated (harmless): {error}",
                         self.log_path.display()
@@ -3105,6 +3108,30 @@ mod tests {
         assert!(bytes.snapshot > 0);
         assert_eq!(bytes.snapshot, len(&store.snapshot_path));
         assert_eq!(bytes.log, len(&store.log_path));
+    }
+
+    #[test]
+    fn a_failed_log_reset_recounts_the_bytes_on_disk() {
+        let dir = scratch_dir("compact-reset-drift");
+        let store = open(&dir);
+        store.store(batch(&[("a", "本文")])).unwrap();
+        assert!(store.pending_log_bytes() > 0);
+
+        // The shrink landed; the reset then reports failure.
+        let log_path = store.log_path.clone();
+        pause_next_compact_after_read(move || {
+            fs::OpenOptions::new()
+                .write(true)
+                .open(&log_path)
+                .unwrap()
+                .set_len(0)
+                .unwrap();
+            wal::fail_truncates_after(0);
+        });
+        store.compact().unwrap();
+
+        assert_eq!(fs::metadata(&store.log_path).unwrap().len(), 0);
+        assert_eq!(store.disk_bytes().log, 0);
     }
 
     #[test]

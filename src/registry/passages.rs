@@ -83,6 +83,9 @@ impl AppState {
         gate: QuotaGate,
     ) -> Option<Result<crate::passages::StoreOutcome, PassagesWriteError>> {
         let entry = self.lookup_id(id)?;
+        if gate == QuotaGate::Check {
+            self.count_hydrated_family(&entry);
+        }
         let fence = entry.read_unless_deleted()?;
         // The storage-quota gate, before the store is even loaded: this
         // entrance only ever grows the context (retraction goes through
@@ -360,6 +363,7 @@ impl AppState {
         author: Option<String>,
     ) -> Option<Result<Annotation, AnnotationWriteError>> {
         let entry = self.lookup_id(id)?;
+        self.count_hydrated_family(&entry);
         let fence = entry.read_unless_deleted()?;
         let admission = entry.passages_admission.lock();
         if let Some((used, ceiling)) = self.storage_quota_excess(&fence, &entry) {

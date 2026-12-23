@@ -109,7 +109,7 @@ taguru import --refuse-sensitive --redact-rules rules.tsv sources/   <span class
       0038</a>; the extract half is <a href="extract.html#redact"><code>extract --redact</code></a>).
       The same rules — every built-in of both groups: API keys and tokens, key blocks, JWTs,
       credential assignments, <code>Authorization:</code> headers, URL userinfo, e-mail, phone
-      numbers, 個人番号, payment cards — run over each source's <code>passage</code>, every
+      numbers, 個人番号, payment cards — run over each source's <code>id</code>, <code>create.name</code> and <code>create.description</code>, its <code>passage</code>, every
       association's <code>subject</code>/<code>label</code>/<code>object</code>, every alias
       spelling, every question, section label, locator and tag, and every annotation's body before the source is applied (offline) or packed
       (<code>--url</code> — nothing of a refused source is sent). A hit refuses the
@@ -117,10 +117,16 @@ taguru import --refuse-sensitive --redact-rules rules.tsv sources/   <span class
       <code>schema/check</code>'s shape and by rule — <code>batches[3].passage: sensitive: email
       (paragraph 2)</code>, <code>batches[3].associations[7].object: sensitive:
       aws_access_key</code> (<code>aliases[k]</code> counts concept aliases in spelling order, then
-      label aliases; <code>questions[q]</code>, <code>sections[s]</code>, <code>locators[l]</code>, <code>tags[t]</code> and <code>annotations[n]</code> in file order) — never by the matched text. The
-      rest of the file still applies; the summary counts the refusals
+      label aliases; <code>questions[q]</code>, <code>sections[s]</code>, <code>locators[l]</code>, <code>tags[t]</code> and <code>annotations[n]</code> in file order) — never by the matched text; an <code>id</code> or a name that is itself the hit is printed masked. The
+      rest of the file still applies, except that a refused source takes its <code>create</code> block with it: the
+      sources, schemas and groups that name the context then need it to exist already. Each <code>group</code> record's
+      <code>name</code> and <code>description</code> are judged the same way: a hit
+      (<code>groups[0].description: sensitive: email</code>) refuses that record alone. The groups of a run
+      restore as one set, so if another record nests a refused group that does not exist yet, none of
+      them is restored. A schema record is not judged. The summary counts the refusals
       (<code>import: 1 source(s) refused (sensitive)</code>), <code>--json</code> lists them
-      under <code>failed_batches</code> with an <code>error</code> starting
+      under <code>failed_batches</code> (sources) and <code>failed_groups</code>
+      (<code>id</code>, <code>name</code>) with an <code>error</code> starting
       <code>sensitive: </code>, and the exit code is 1. A placeholder a redacted extract left
       (<code>«redacted …»</code>) is not a hit. Import never rewrites content — it validates or
       refuses — so the fix is to re-extract the document with <code>--redact</code>, or to edit

@@ -105,7 +105,10 @@ use remote::{expand, run_remote};
 #[cfg(test)]
 use remote::{never_sent_lines, refusal_issue_lines};
 use report::report;
-use sensitive_gate::{refused_batch_error, refused_batch_message, sensitive_hits};
+use sensitive_gate::{
+    FailedGroup, masked, masked_if, refused_batch_message, refused_error, refused_group,
+    sensitive_hits,
+};
 
 pub(crate) use legacy::{LegacyRefusal, is_legacy_stream, resolve_legacy};
 pub(crate) use model::{
@@ -166,10 +169,12 @@ does not read it. See docs/import.html#upgrading-from-0-9-7.
                once the request lands there)
   --config F   read KEY=VALUE environment from F (same dialect as serve)
   --refuse-sensitive
-               refuse any source file whose passage, association subject/
-               label/object, alias spelling, question text, section
-               label, locator, tag, or annotation body matches the
-               sensitive-content rules `extract --redact` masks with
+               refuse any source file whose id, create name or
+               description, passage, association subject/label/object,
+               alias spelling, question text, section label, locator,
+               tag, or annotation body matches the sensitive-content
+               rules `extract --redact` masks with, and any group
+               record whose name or description does
                (ADR 0038; every rule of both groups). The source file is
                named by path (batches[3].passage, batches[3]
                .associations[7].object) and rule — never by the matched
@@ -223,7 +228,8 @@ does not read it. See docs/import.html#upgrading-from-0-9-7.
                string beside whatever sources/groups already landed; a
                source file refused mid-run (offline only) is named under a
                failed_batches array instead of batches, since there is
-               no successful outcome to report for it.
+               no successful outcome to report for it; a group record
+               --refuse-sensitive refused is named under failed_groups.
 ";
 
 /// Passage cap, shared by every entrance that stores one: an import

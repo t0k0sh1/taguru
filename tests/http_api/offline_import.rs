@@ -87,6 +87,249 @@ fn an_offline_import_refuses_a_source_whose_only_secret_is_in_an_annotation() {
     let _ = std::fs::remove_dir_all(&data_dir);
 }
 
+/// Two files claiming one source are refused by a message that names
+/// it: with the gate on, that name is masked like the gate's own.
+#[test]
+fn a_duplicate_source_refusal_masks_a_sensitive_id() {
+    let mail = "takase@example.com";
+    let headers = [
+        (
+            "current",
+            format!(
+                "{{\"type\": \"source\", \"context_id\": \"cef2e28b-43f0-4b6c-8201-abab0785399f\", \"id\": \"{mail}\"}}\n"
+            ),
+        ),
+        (
+            "legacy",
+            format!("{{\"taguru_batch\": 1, \"context\": \"sake\", \"source\": \"{mail}\"}}\n"),
+        ),
+    ];
+    for (format, header) in headers {
+        let batches = batch_dir(&format!("import-duplicate-sensitive-{format}"));
+        let (a, b) = (batches.join("a.jsonl"), batches.join("b.jsonl"));
+        std::fs::write(&a, &header).unwrap();
+        std::fs::write(&b, &header).unwrap();
+        let (a, b) = (a.to_str().unwrap(), b.to_str().unwrap());
+        let data_dir = common::scratch_dir("http-import-duplicate-sensitive");
+        let mut runs = vec![vec!["--refuse-sensitive", a, b]];
+        if format == "current" {
+            // Refused during validation: nothing is ever sent.
+            runs.push(vec![
+                "--refuse-sensitive",
+                "--url",
+                "http://127.0.0.1:1",
+                a,
+                b,
+            ]);
+        }
+        for args in runs {
+            let (code, stdout, stderr) = run_import(&data_dir, &args);
+            assert_eq!(code, 1, "{args:?}: {stderr}");
+            assert!(
+                stderr.contains("already stated by an earlier file"),
+                "{stderr}"
+            );
+            assert!(stderr.contains("source '«redacted email "), "{stderr}");
+            assert!(!stdout.contains(mail) && !stderr.contains(mail), "{stderr}");
+        }
+        let _ = std::fs::remove_dir_all(&batches);
+        let _ = std::fs::remove_dir_all(&data_dir);
+    }
+}
+
+/// The gate reads a `group` record's name and description too, offline
+/// and with `--url`: the record is refused by path and rule, never
+/// stored or sent, and the clean one beside it restores.
+#[test]
+fn the_sensitive_gate_refuses_a_group_record_and_restores_the_rest() {
+    let mail = "takase@example.com";
+    let key = "AKIAIOSFODNN7EXAMPLE";
+    let context = "cef2e28b-43f0-4b6c-8201-abab0785399f";
+    let id = |last: u32| format!("00000000-0000-4000-9000-00000000000{last}");
+    let batches = batch_dir("import-sensitive-group");
+    let file = batches.join("groups.jsonl");
+    std::fs::write(
+        &file,
+        format!(
+            "{{\"type\": \"source\", \"context_id\": \"{context}\", \"id\": \"a.md\", \"create\": {{\"name\": \"sake\", \"description\": \"酒蔵\"}}}}\n\
+             {{\"passage\": \"青嶺酒造の紹介。\"}}\n\
+             {{\"type\": \"group\", \"id\": \"{}\", \"name\": \"kura\", \"description\": \"酒蔵\", \"context_ids\": [\"{context}\"]}}\n\
+             {{\"type\": \"group\", \"id\": \"{}\", \"name\": \"of {mail}\"}}\n\
+             {{\"type\": \"group\", \"id\": \"{}\", \"name\": \"ops\", \"description\": \"鍵は {key}\"}}\n",
+            id(1),
+            id(2),
+            id(3)
+        ),
+    )
+    .unwrap();
+    let file = file.to_str().unwrap();
+    let broken = batches.join("broken.jsonl");
+    std::fs::write(&broken, "not json\n").unwrap();
+    let broken = broken.to_str().unwrap();
+
+    let data_dir = common::scratch_dir("http-import-sensitive-group");
+    let remote = Server::start("import-sensitive-group-remote");
+    for url in [None, Some(remote.base.as_str())] {
+        let run = |flags: &[&str]| {
+            let mut args = vec!["--refuse-sensitive"];
+            args.extend(url.iter().flat_map(|url| ["--url", *url]));
+            args.extend(flags);
+            args.push(file);
+            let (code, stdout, stderr) = run_import(&data_dir, &args);
+            assert_eq!(code, 1, "{args:?}: {stdout}\n{stderr}");
+            for secret in [mail, key] {
+                assert!(
+                    !stdout.contains(secret) && !stderr.contains(secret),
+                    "{args:?}: {stdout}\n{stderr}"
+                );
+            }
+            (stdout, stderr)
+        };
+        let refused = |report: &Value| {
+            let rows = report["failed_groups"].as_array().unwrap();
+            assert_eq!(rows.len(), 2, "{report}");
+            assert_eq!(rows[0]["id"], json!(id(2)));
+            assert!(
+                rows[0]["name"]
+                    .as_str()
+                    .unwrap()
+                    .starts_with("of «redacted email "),
+                "{report}"
+            );
+            assert_eq!(
+                rows[0]["error"],
+                json!("sensitive: groups[1].name: sensitive: email")
+            );
+            assert_eq!(rows[1]["name"], json!("ops"));
+            assert_eq!(
+                rows[1]["error"],
+                json!("sensitive: groups[2].description: sensitive: aws_access_key")
+            );
+        };
+
+        let (stdout, stderr) = run(&["--dry-run"]);
+        assert!(
+            stdout.contains("dry run: 1 source(s) and 1 group record(s) valid"),
+            "{stdout}"
+        );
+        assert!(
+            stdout.contains("import: 2 group record(s) refused (sensitive)"),
+            "{stdout}"
+        );
+        assert!(!stdout.contains("source(s) refused"), "{stdout}");
+        assert!(
+            stderr.contains("groups[1].name: sensitive: email")
+                && stderr.contains("groups[2] (group 'ops') refused: sensitive content"),
+            "{stderr}"
+        );
+        let (stdout, _) = run(&["--dry-run", "--json"]);
+        refused(&serde_json::from_str(&stdout).unwrap());
+
+        let (stdout, _) = run(&[]);
+        assert!(
+            stdout.contains("import: 1 of 1 group record(s) restored"),
+            "{stdout}"
+        );
+        assert!(
+            stdout.contains("import: 2 group record(s) refused (sensitive)"),
+            "{stdout}"
+        );
+        assert!(!stdout.contains("source(s) refused"), "{stdout}");
+        let (stdout, _) = run(&["--json"]);
+        let report: Value = serde_json::from_str(&stdout).unwrap();
+        refused(&report);
+        assert!(report.get("failed_batches").is_none(), "{report}");
+        assert_eq!(report["groups"].as_array().unwrap().len(), 1, "{report}");
+
+        // A file that fails validation ends the run early: the document
+        // still names the refused records.
+        let (stdout, _) = run(&["--json", broken]);
+        let report: Value = serde_json::from_str(&stdout).unwrap();
+        assert!(report["error"].is_string(), "{report}");
+        refused(&report);
+    }
+
+    let local = Server::start_on("import-sensitive-group", data_dir);
+    for server in [&local, &remote] {
+        let listed = server.ok("GET", "/groups", None);
+        let listed = listed.to_string();
+        assert!(listed.contains(&id(1)), "{listed}");
+        assert!(
+            !listed.contains(&id(2)) && !listed.contains(&id(3)),
+            "{listed}"
+        );
+    }
+    let _ = std::fs::remove_dir_all(&batches);
+}
+
+/// A v0.9.7 group record is judged in a dry run and in the import, and
+/// the refusals that quote a name from the stream print it masked.
+#[test]
+fn the_sensitive_gate_reads_v097_group_records_and_masks_their_names() {
+    let mail = "takase@example.com";
+    let clean = "{\"taguru_group\": 1, \"name\": \"kura\"}\n";
+    let leaky = format!("{{\"taguru_group\": 1, \"name\": \"{mail}\"}}\n");
+    let schema = format!(
+        "{{\"taguru_schema\": 1, \"context\": \"{mail}\", \"mode\": \"warn\", \"closed_labels\": false, \"types\": {{}}, \"relations\": {{}}}}\n"
+    );
+    let batches = batch_dir("import-sensitive-v097-group");
+    let write = |name: &str, text: &str| {
+        let path = batches.join(name);
+        std::fs::write(&path, text).unwrap();
+        path.to_str().unwrap().to_string()
+    };
+    let mixed = write("mixed.jsonl", &format!("{clean}{leaky}"));
+    let (group_a, group_b) = (write("ga.jsonl", &leaky), write("gb.jsonl", &leaky));
+    let (schema_a, schema_b) = (write("sa.jsonl", &schema), write("sb.jsonl", &schema));
+    let data_dir = common::scratch_dir("http-import-sensitive-v097-group");
+    let run = |args: &[&str]| {
+        let mut all = vec!["--refuse-sensitive"];
+        all.extend(args);
+        let (code, stdout, stderr) = run_import(&data_dir, &all);
+        assert_eq!(code, 1, "{all:?}: {stdout}\n{stderr}");
+        assert!(
+            !stdout.contains(mail) && !stderr.contains(mail),
+            "{all:?}: {stdout}\n{stderr}"
+        );
+        (stdout, stderr)
+    };
+
+    let (stdout, stderr) = run(&["--dry-run", &mixed]);
+    assert!(
+        stdout.contains("dry run: 0 source(s) and 1 group record(s) valid"),
+        "{stdout}"
+    );
+    assert!(stdout.contains("group 'kura'"), "{stdout}");
+    assert!(
+        stderr.contains("groups[1].name: sensitive: email"),
+        "{stderr}"
+    );
+    let (stdout, _) = run(&[&mixed]);
+    assert!(
+        stdout.contains("import: 1 of 1 group record(s) restored"),
+        "{stdout}"
+    );
+
+    let (_, stderr) = run(&[&group_a, &group_b]);
+    assert!(
+        stderr.contains("group '«redacted email ") && stderr.contains("is already stated"),
+        "{stderr}"
+    );
+    let (_, stderr) = run(&[&schema_a, &schema_b]);
+    assert!(
+        stderr.contains("schema is already stated by an earlier file"),
+        "{stderr}"
+    );
+    // No source creates the context the schema names.
+    let (_, stderr) = run(&[&schema_a]);
+    assert!(
+        stderr.contains("context '«redacted email ") && stderr.contains("is not on this server"),
+        "{stderr}"
+    );
+    let _ = std::fs::remove_dir_all(&batches);
+    let _ = std::fs::remove_dir_all(&data_dir);
+}
+
 /// ADR 0038 §3.4 (#883): `--refuse-sensitive` refuses the batch that
 /// carries a secret — by path and rule, never by content — and the
 /// rest of the file still applies; `--json` names it under

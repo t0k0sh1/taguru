@@ -2333,11 +2333,10 @@ fn sensitive_hits_name_path_rule_and_paragraph_never_content() {
         ],
         "{hits:?}"
     );
-    for line in hits
-        .iter()
-        .map(SensitiveHit::text)
-        .chain([refused_batch_error(&hits), refused_batch_message(3, &batch)])
-    {
+    for line in hits.iter().map(SensitiveHit::text).chain([
+        refused_error(&hits),
+        refused_batch_message(3, &batch, &rules),
+    ]) {
         assert!(
             !line.contains(key) && !line.contains(mail) && !line.contains("1234"),
             "{line}"
@@ -2352,16 +2351,54 @@ fn sensitive_hits_name_path_rule_and_paragraph_never_content() {
         "batches[3].associations[1].object: sensitive: aws_access_key"
     );
     assert!(
-        refused_batch_error(&hits)
+        refused_error(&hits)
             .starts_with("sensitive: batches[3].passage: sensitive: email (paragraph 1); ")
     );
-    assert!(refused_batch_message(3, &batch).contains("--redact"));
+    assert!(refused_batch_message(3, &batch, &rules).contains("--redact"));
     // Clean, and placeholder-only: nothing.
     let clean = parse(&format!(
         "{HEADER}\n{{\"passage\": \"鍵は «redacted aws_access_key 9f3a»。\"}}\n"
     ))
     .unwrap();
     assert!(sensitive_hits(&clean, 0, &rules).is_empty());
+}
+
+/// The header is stored and served like the rest, and its `id` and
+/// name are what a refusal prints: a hit there must not echo the match.
+#[test]
+fn sensitive_hits_read_the_header_and_the_refusal_masks_it() {
+    let rules = crate::sensitive::RuleSet::builtin(crate::sensitive::Groups::BOTH);
+    let key = "AKIAIOSFODNN7EXAMPLE";
+    let mail = "takase@example.com";
+    let batch = parse(&format!(
+        "{{\"type\": \"source\", \"context_id\": \"{SAKE_ID}\", \"id\": \"mail/{mail}.md\", \
+         \"create\": {{\"name\": \"sake {mail}\", \"description\": \"鍵は {key}\"}}}}\n\
+         {{\"passage\": \"青嶺酒造の紹介。\"}}\n"
+    ))
+    .unwrap();
+    let hits = sensitive_hits(&batch, 0, &rules);
+    assert_eq!(
+        hits.iter().map(SensitiveHit::text).collect::<Vec<_>>(),
+        [
+            "batches[0].id: sensitive: email",
+            "batches[0].create.name: sensitive: email",
+            "batches[0].create.description: sensitive: aws_access_key",
+        ]
+    );
+    let message = refused_batch_message(0, &batch, &rules);
+    assert!(!message.contains(mail), "{message}");
+    assert!(
+        message.contains("source 'mail/«redacted email "),
+        "{message}"
+    );
+    assert!(
+        message.contains("only if the context already exists"),
+        "{message}"
+    );
+    assert_eq!(masked("notes/2026-12-23.md", &rules), "notes/2026-12-23.md");
+    let createless = parse(&format!("{HEADER}\n{{\"passage\": \"鍵は {key}\"}}\n")).unwrap();
+    let message = refused_batch_message(0, &createless, &rules);
+    assert!(message.ends_with("nothing of it was applied"), "{message}");
 }
 
 /// The client-side oversized-unit refusal names the unit, its size,

@@ -626,6 +626,9 @@ pub struct Entry {
     /// per-`context` gauges are on or any storage ceiling is declared;
     /// with neither reader, they stay zeros, unread.
     disk: Mutex<ContextDiskUsage>,
+    /// Whether the files a lazy bucket boot fetched are on this entry's
+    /// books yet; see [`AppState::count_hydrated_family`].
+    hydrated_family_counted: AtomicBool,
     /// Schema violations this `context`'s writes have hit since this
     /// entry was created (#388, S10 of #218's ADR 0009 split §15) —
     /// `AppState::note_schema_check`'s per-`context` half of
@@ -739,6 +742,7 @@ impl Entry {
             passage_revision: AtomicU64::new(revision.passages),
             annotation_revision: AtomicU64::new(0),
             disk: Mutex::new(ContextDiskUsage::default()),
+            hydrated_family_counted: AtomicBool::new(false),
             schema_violations: AtomicU64::new(0),
             changes: Mutex::new(changes::ChangeRing::default()),
         }
