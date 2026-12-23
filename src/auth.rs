@@ -1544,27 +1544,11 @@ mod tests {
     /// tokens v2 revoked, and, should the file turn invalid before the
     /// next tick, keeping them armed with nothing left to re-trigger.
     ///
-    /// Deterministic via a FIFO as the config file: the reader's
-    /// `open` blocks until this test opens the write end, so the
-    /// moment our `open` returns the reload thread is provably INSIDE
-    /// its read — and at that moment the lock must already be held.
-    #[cfg(unix)]
+    /// See <https://github.com/t0k0sh1/taguru/issues/1256> for why the
+    /// config here is not a FIFO.
     #[test]
     fn every_reload_reads_its_source_while_holding_the_reload_lock() {
-        use std::io::Write;
-
-        let dir = crate::registry::test_support::scratch_dir("auth-reload-read-under-lock");
-        std::fs::create_dir_all(&dir).unwrap();
-        let config = dir.join("taguru.env");
-        let status = std::process::Command::new("mkfifo")
-            .arg(&config)
-            .status()
-            .unwrap();
-        assert!(status.success(), "mkfifo failed");
-        let source = AuthSource {
-            config: Some(config.clone()),
-            from_shell: [false; AUTH_VARS.len()],
-        };
+        let (dir, config, source) = watched_config("auth-reload-read-under-lock");
         let keyring = ring(None, Some("ci:tok-old"));
 
         let sighup = || Some(reload_keyring(&keyring, &source, "test"));
@@ -1572,33 +1556,26 @@ mod tests {
         let reloads: [(&str, &(dyn Fn() -> Option<ReloadOutcome> + Sync)); 2] =
             [("sighup", &sighup), ("config-watch", &watch)];
         for (trigger, reload) in reloads {
-            let token = format!("tok-{trigger}");
-            let (locked_during_read, outcome) = std::thread::scope(|scope| {
-                let reload = scope.spawn(reload);
-                // Returns only once the reload thread has opened the
-                // read end, i.e. is mid-read.
-                let mut writer = std::fs::OpenOptions::new()
-                    .write(true)
-                    .open(&config)
-                    .unwrap();
-                let locked = keyring.reload_serial.is_locked();
-                // Finish the read either way, so a failing assertion
-                // below reports instead of hanging the reload thread.
-                writer
-                    .write_all(format!("TAGURU_API_TOKENS=ci:{token}\n").as_bytes())
-                    .unwrap();
-                drop(writer);
-                (locked, reload.join().unwrap())
-            });
-
-            assert!(
-                locked_during_read,
-                "{trigger}: the source read ran outside reload_serial, so it can race another \
-                 reload's swap"
+            let revoked = format!("tok-{trigger}-revoked");
+            let current = format!("tok-{trigger}-current");
+            let write_token = |token: &str| {
+                std::fs::write(&config, format!("TAGURU_API_TOKENS=ci:{token}\n")).unwrap();
+            };
+            write_token(&revoked);
+            let outcome = crate::registry::test_support::rewrite_while_reload_waits(
+                &keyring.reload_serial,
+                || write_token(&current),
+                reload,
             );
+
             assert_eq!(outcome, Some(ReloadOutcome::Applied), "{trigger}");
+            assert!(
+                keyring.load().authenticate(&revoked).is_none(),
+                "{trigger}: the source read ran outside reload_serial, so it armed a token the \
+                 rewrite had revoked"
+            );
             assert_eq!(
-                keyring.load().authenticate(&token).as_deref(),
+                keyring.load().authenticate(&current).as_deref(),
                 Some("ci"),
                 "{trigger}"
             );

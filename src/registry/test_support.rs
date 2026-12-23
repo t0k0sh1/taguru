@@ -48,6 +48,43 @@ pub(crate) fn scratch_dir(tag: &str) -> PathBuf {
     dir
 }
 
+pub(crate) fn rewrite_while_reload_waits<L, T: Send>(
+    reload_lock: &parking_lot::Mutex<L>,
+    rewrite: impl FnOnce(),
+    reload: impl FnOnce() -> T + Send,
+) -> T {
+    let held = reload_lock.lock();
+    std::thread::scope(|scope| {
+        let reload = scope.spawn(reload);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+        while !reload.is_finished() && !has_parked_waiter(reload_lock) {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the reload neither finished nor parked on the reload lock"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        rewrite();
+        drop(held);
+        reload.join().unwrap()
+    })
+}
+
+fn has_parked_waiter<L>(lock: &parking_lot::Mutex<L>) -> bool {
+    // SAFETY: `raw` is used only for the address parking_lot parks this
+    // mutex's waiters under. The filter unparks nobody, and neither
+    // closure panics or calls into parking_lot.
+    unsafe {
+        let key = std::ptr::from_ref(lock.raw()).addr();
+        parking_lot_core::unpark_filter(
+            key,
+            |_| parking_lot_core::FilterOp::Stop,
+            |_| parking_lot_core::DEFAULT_UNPARK_TOKEN,
+        )
+        .have_more_threads
+    }
+}
+
 /// The stem (id) of the `context` named `name` in `dir`, read back
 /// from the sidecar metas on disk — for assertions that outlive the
 /// `AppState` that created the context (a reboot boundary), where

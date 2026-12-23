@@ -125,6 +125,9 @@ fastembed = { version = "7.8.1", optional = true, default-features = false, feat
 ] }
 
 [dev-dependencies]
+# Must be the version parking_lot itself uses: each version keeps its own
+# table of parked threads, which the reload-lock tests inspect.
+parking_lot_core = "0.10"
 # Property-based tests for the hand-rolled binary formats (context
 # images, WAL records, the BM25/embedding sidecars, passage
 # snapshots): round-trip + fuzzed-corruption coverage the hand-picked

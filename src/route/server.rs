@@ -643,52 +643,35 @@ mod tests {
     /// newer v2 (recording v2 as judged): a stale map serving with
     /// nothing left to re-trigger.
     ///
-    /// Deterministic via a FIFO as the map file: the reader's `open`
-    /// blocks until this test opens the write end, so the moment our
-    /// `open` returns the reload thread is provably INSIDE its read —
-    /// and at that moment the lock must already be held.
-    #[cfg(unix)]
+    /// See <https://github.com/t0k0sh1/taguru/issues/1256> for why the
+    /// map here is not a FIFO.
     #[test]
     fn every_map_reload_reads_the_file_while_holding_the_reload_lock() {
-        use std::io::Write;
-
         let (dir, path, reloads) =
             booted_map("route-reload-read-under-lock", "sake = http://a:1\n");
-        std::fs::remove_file(&path).unwrap();
-        let status = std::process::Command::new("mkfifo")
-            .arg(&path)
-            .status()
-            .unwrap();
-        assert!(status.success(), "mkfifo failed");
         let state = state();
 
         let sighup = || reloads.reload(&state);
         let watch = || reloads.reload_if_changed(&state);
         let triggers: [(&str, &(dyn Fn() -> Option<bool> + Sync)); 2] =
             [("sighup", &sighup), ("map-watch", &watch)];
-        for (port, (trigger, reload)) in (2..).zip(triggers) {
-            let (locked_during_read, swapped) = std::thread::scope(|scope| {
-                let reload = scope.spawn(reload);
-                // Returns only once the reload thread has opened the
-                // read end, i.e. is mid-read.
-                let mut writer = std::fs::OpenOptions::new().write(true).open(&path).unwrap();
-                let locked = reloads.judged.is_locked();
-                // Finish the read either way, so a failing assertion
-                // below reports instead of hanging the reload thread.
-                writer
-                    .write_all(format!("sake = http://a:{port}\n").as_bytes())
-                    .unwrap();
-                drop(writer);
-                (locked, reload.join().unwrap())
-            });
-
-            assert!(
-                locked_during_read,
-                "{trigger}: the map read ran outside the reload lock, so it can race another \
-                 reload's swap"
+        for (trigger, reload) in triggers {
+            let write_host = |host: &str| {
+                std::fs::write(&path, format!("sake = http://{trigger}-{host}:1\n")).unwrap();
+            };
+            write_host("superseded");
+            let swapped = crate::registry::test_support::rewrite_while_reload_waits(
+                &reloads.judged,
+                || write_host("current"),
+                reload,
             );
+
             assert_eq!(swapped, Some(true), "{trigger}");
-            assert_eq!(sake_url(&state), format!("http://a:{port}"), "{trigger}");
+            assert_eq!(
+                sake_url(&state),
+                format!("http://{trigger}-current:1"),
+                "{trigger}: the map read ran outside the reload lock, so it armed a superseded map"
+            );
         }
 
         let _ = std::fs::remove_dir_all(dir);
