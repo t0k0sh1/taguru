@@ -141,6 +141,27 @@ jobs:
           BASE_REF: ${{ steps.base.outputs.ref }}
         run: python3 sdk/spec/check_contract.py --base "$BASE_REF"
 
+  # Every exclusion in .cargo/mutants.toml still matches the mutants it
+  # was written for (#1261). cargo-mutants ignores one that matches
+  # nothing, so without this a moved line silently turns it off. Runs on
+  # every PR: the edit that moves a line is rarely the one that touches
+  # the config. `--list` parses sources without building anything.
+  mutants-config:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+      # Same pin as the mutants workflows: names and columns in the
+      # listing are this version's.
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-mutants@27.1.0
+      - name: Mutation exclusions match their mutants
+        run: python3 scripts/check_mutants_config.py
+
   # Coverage and per-PR mutation testing used to run here too. Both
   # retired to keep CI at the signals that gate a merge: coverage
   # produced a report nobody's decision hung on, and diff-scoped
