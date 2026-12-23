@@ -2973,9 +2973,19 @@ mod tests {
         state.add_associations(CTX_A, vec![op], taguru::deadline::Deadline::unbounded())
     }
 
-    /// A retired bucket holding one real context: an image, and bytes
-    /// in both log lanes.
-    async fn real_family_bucket(tag: &str) -> PathBuf {
+    /// Every byte `dir` holds of the context's family.
+    fn family_bytes(dir: &FsPath) -> u64 {
+        std::fs::read_dir(dir)
+            .unwrap()
+            .map(|file| file.unwrap())
+            .filter(|file| file.file_name().to_string_lossy().starts_with(CTX_A))
+            .map(|file| file.metadata().unwrap().len())
+            .sum()
+    }
+
+    /// A retired bucket holding one real context — an image, and bytes
+    /// in both log lanes — and the family's size.
+    async fn real_family_bucket(tag: &str) -> (PathBuf, u64) {
         let bucket = scratch(&format!("{tag}-bucket"));
         let writer = scratch(&format!("{tag}-writer"));
         let state = AppState::boot(writer.clone(), 64 * 1024 * 1024, None).unwrap();
@@ -3003,18 +3013,20 @@ mod tests {
         .unwrap();
         shipper.cycle().await.unwrap();
         shipper.retire_generation().await;
+        let bytes = family_bytes(&writer);
         let _ = std::fs::remove_dir_all(&writer);
-        bucket
+        (bucket, bytes)
     }
 
-    fn lazy_ceiling(target: &FsPath) -> u64 {
-        let meta = target.join(format!("{CTX_A}.meta.json"));
-        std::fs::metadata(meta).unwrap().len() + 1
-    }
-
-    /// Boots `target` lazily from `bucket` under a ceiling only the files
-    /// still in the bucket can cross: the sidecar meta is local at boot.
-    async fn lazy_boot_over_quota(tag: &str, bucket: &FsPath, target: &FsPath) -> AppState {
+    /// Boots `target` lazily from `bucket`, under `ceiling` when given.
+    /// The family's whole size is the sharpest one: a gate that misses
+    /// any file of it reads the context as under quota.
+    async fn lazy_boot(
+        tag: &str,
+        bucket: &FsPath,
+        target: &FsPath,
+        ceiling: Option<u64>,
+    ) -> AppState {
         let hydrator = prepare(
             &local_store(bucket),
             &StorePath::default(),
@@ -3025,7 +3037,6 @@ mod tests {
         .await
         .unwrap()
         .expect("an empty directory boots lazily");
-        let ceiling = lazy_ceiling(target);
         let state = AppState::boot_with(
             target.to_path_buf(),
             64 * 1024 * 1024,
@@ -3034,7 +3045,7 @@ mod tests {
                 context_quotas: std::collections::HashMap::from([(
                     CTX_A.to_string(),
                     crate::registry::ContextQuota {
-                        storage_bytes: Some(ceiling),
+                        storage_bytes: ceiling,
                         cache_bytes: None,
                     },
                 )]),
@@ -3060,7 +3071,7 @@ mod tests {
     #[tokio::test]
     async fn a_lazy_boot_enforces_the_storage_quota_from_the_first_write() {
         let tag = "lazy-quota";
-        let bucket = real_family_bucket(tag).await;
+        let (bucket, ceiling) = real_family_bucket(tag).await;
         type Refused = fn(&AppState) -> bool;
         let gates: [(&str, Refused); 4] = [
             ("batch", |state| {
@@ -3082,28 +3093,39 @@ mod tests {
         ];
         for (gate, refused) in gates {
             let target = scratch(&format!("{tag}-{gate}"));
-            let state = lazy_boot_over_quota(tag, &bucket, &target).await;
+            let state = lazy_boot(tag, &bucket, &target, Some(ceiling)).await;
 
             assert!(refused(&state), "{gate}");
 
-            let on_disk: u64 = std::fs::read_dir(&target)
-                .unwrap()
-                .map(|file| file.unwrap())
-                .filter(|file| file.file_name().to_string_lossy().starts_with(CTX_A))
-                .map(|file| file.metadata().unwrap().len())
-                .sum();
             for lane in ["ctx", "wal.jsonl", "passages.wal.jsonl"] {
                 let file = target.join(format!("{CTX_A}.{lane}"));
                 assert!(std::fs::metadata(file).unwrap().len() > 0, "{gate}: {lane}");
             }
             assert_eq!(
                 state.storage_quota_refusal(CTX_A),
-                Some((on_disk, lazy_ceiling(&target))),
+                Some((family_bytes(&target), ceiling)),
                 "{gate}"
             );
             drop(state);
             let _ = std::fs::remove_dir_all(&target);
         }
+        let _ = std::fs::remove_dir_all(&bucket);
+    }
+
+    /// A context with no ceiling has nothing to enforce, so the gate
+    /// must not be what pulls its files down.
+    #[tokio::test]
+    async fn a_quota_check_without_a_ceiling_fetches_nothing() {
+        let tag = "lazy-no-quota";
+        let (bucket, _) = real_family_bucket(tag).await;
+        let target = scratch(&format!("{tag}-target"));
+        let state = lazy_boot(tag, &bucket, &target, None).await;
+
+        assert_eq!(state.storage_quota_refusal(CTX_A), None);
+
+        assert!(!target.join(format!("{CTX_A}.ctx")).exists());
+        drop(state);
+        let _ = std::fs::remove_dir_all(&target);
         let _ = std::fs::remove_dir_all(&bucket);
     }
 
@@ -3113,7 +3135,7 @@ mod tests {
     #[tokio::test]
     async fn a_failed_fetch_never_lets_a_write_past_the_storage_quota() {
         let tag = "lazy-quota-outage";
-        let bucket = real_family_bucket(tag).await;
+        let (bucket, ceiling) = real_family_bucket(tag).await;
         let away = bucket.with_extension("away");
         let outage = |during: &dyn Fn()| {
             std::fs::rename(&bucket, &away).unwrap();
@@ -3122,7 +3144,7 @@ mod tests {
         };
 
         let target = scratch(&format!("{tag}-write"));
-        let state = lazy_boot_over_quota(tag, &bucket, &target).await;
+        let state = lazy_boot(tag, &bucket, &target, Some(ceiling)).await;
         outage(&|| assert_eq!(state.storage_quota_refusal(CTX_A), None));
         assert!(matches!(
             associate_one(&state, "花"),
@@ -3136,7 +3158,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&target);
 
         let target = scratch(&format!("{tag}-read"));
-        let state = lazy_boot_over_quota(tag, &bucket, &target).await;
+        let state = lazy_boot(tag, &bucket, &target, Some(ceiling)).await;
         outage(&|| assert!(state.read_context(CTX_A, |_| ()).is_err()));
         assert!(passage_refused_by_quota(&state));
         drop(state);
