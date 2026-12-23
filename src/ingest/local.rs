@@ -468,7 +468,10 @@ pub(super) fn run_local(
     // still does not exist refuses every group record, batches
     // untouched (they landed above; re-importing is idempotent).
     let mut restored = 0usize;
-    let mut group_failures = 0usize;
+    // A refusal fails the run whatever its count says: a record whose
+    // rename landed but whose directory fsync failed counts as restored,
+    // so `restored` can equal the number sent.
+    let mut groups_refused = false;
     let mut json_groups: Vec<crate::api::GroupImportOutcome> = Vec::new();
     // Set on a group-restore refusal, carried into the final --json
     // document's `error` field — the whole group set was judged and
@@ -509,7 +512,7 @@ pub(super) fn run_local(
                     }
                     None => eprintln!("taguru: import: {}", refusal.text()),
                 }
-                group_failures = groups.len() - restored;
+                groups_refused = true;
                 if as_json {
                     group_restore_error = Some(refusal.text());
                 }
@@ -611,7 +614,7 @@ pub(super) fn run_local(
     if failures > 0
         || embed_failures > 0
         || schema_failures > 0
-        || group_failures > 0
+        || groups_refused
         || refused_count > 0
         || refused_group_count > 0
     {

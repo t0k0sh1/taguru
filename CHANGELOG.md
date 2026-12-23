@@ -54,6 +54,9 @@ Entries that change an on-disk format or a response shape say so.
   its ceiling accepted writes.
 - A passage log whose truncation reached the disk but failed its fsync
   no longer counts its old size against the quota and the disk gauges.
+- An offline `taguru import` exits 1 whenever restoring its `group`
+  records fails. When the last record's file was in place but the fsync
+  of its directory failed, the run printed the error and exited 0.
 
 ## [0.13.1] - 2026-12-19
 

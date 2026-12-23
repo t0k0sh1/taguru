@@ -191,10 +191,6 @@ exclude_re = [
     # sibling on `warn_total` is caught
     # (warn_violations_sum_across_every_batch_of_the_stream).
     "replace < with <= in import_batch",
-    # `group_failures` is only ever read as `> 0`; in the refusal branch
-    # fewer records were restored than sent, so `len - restored` and
-    # `len + restored` are both positive — the same exit code and output.
-    "ingest/local\\.rs:.*: replace - with \\+ in run_local",
     # `ingest::run_remote`'s split_batches / parse_stream batch-count
     # mismatch guard: both read the same validated stream and always
     # agree, so the counter it bumps is unreachable.
