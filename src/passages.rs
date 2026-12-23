@@ -3132,6 +3132,15 @@ mod tests {
 
         assert_eq!(fs::metadata(&store.log_path).unwrap().len(), 0);
         assert_eq!(store.disk_bytes().log, 0);
+
+        // The reset fails before shrinking anything: the bytes still count.
+        store.store(batch(&[("b", "別の本文")])).unwrap();
+        pause_next_compact_after_read(|| wal::fail_truncates_after(0));
+        store.compact().unwrap();
+
+        let left = fs::metadata(&store.log_path).unwrap().len();
+        assert!(left > 0);
+        assert_eq!(store.disk_bytes().log, left);
     }
 
     #[test]

@@ -121,9 +121,10 @@ taguru import --refuse-sensitive --redact-rules rules.tsv sources/   <span class
       rest of the file still applies, except that a refused source takes its <code>create</code> block with it: the
       sources, schemas and groups that name the context then need it to exist already. Each <code>group</code> record's
       <code>name</code> and <code>description</code> are judged the same way: a hit
-      (<code>groups[0].description: sensitive: email</code>) refuses that record alone. The groups of a run
-      restore as one set, so if another record nests a refused group that does not exist yet, none of
-      them is restored. A schema record is not judged. The summary counts the refusals
+      (<code>groups[0].description: sensitive: email</code>) refuses that record alone. Groups
+      restore as one set — offline the whole run's, with <code>--url</code> those of each request — so if
+      another record nests a refused group that does not exist yet, none of its set is restored. Groups
+      an earlier <code>--url</code> request restored stay. A schema record is not judged. The summary counts the refusals
       (<code>import: 1 source(s) refused (sensitive)</code>), <code>--json</code> lists them
       under <code>failed_batches</code> (sources) and <code>failed_groups</code>
       (<code>id</code>, <code>name</code>) with an <code>error</code> starting

@@ -398,11 +398,8 @@ impl AppState {
             return;
         };
         if let Err(error) = fetched {
-            let refusal = format!("context '{}' hydration failed: {error}", entry.id);
-            let now = std::time::Instant::now();
             self.0.metrics.record_cache_load(false);
-            inner.load_failure = Some((now, refusal.clone()));
-            *entry.passages_load_failure.lock() = Some((now, refusal));
+            quarantine_failed_fetch(entry, &mut inner, &error);
             return;
         }
         let dir = &self.0.data_dir;
@@ -1066,12 +1063,54 @@ fn warn_if_recovery_flush_missed(name: &str, flushed: bool) {
     }
 }
 
+/// Refuses both load lanes after a failed fetch — unless another caller's
+/// retry has fetched and counted the family since: that failure is stale,
+/// and quarantining on it would refuse writes the bucket can serve again.
+pub(super) fn quarantine_failed_fetch(
+    entry: &Entry,
+    inner: &mut EntryInner,
+    error: &std::io::Error,
+) {
+    if entry.hydrated_family_counted.load(Ordering::Relaxed) {
+        return;
+    }
+    let refusal = format!("context '{}' hydration failed: {error}", entry.id);
+    let now = std::time::Instant::now();
+    inner.load_failure = Some((now, refusal.clone()));
+    *entry.passages_load_failure.lock() = Some((now, refusal));
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::registry::test_support::{
         assoc_op, loaded_map, plain, rendered, scratch_dir, stem_on_disk, test_id,
     };
+
+    /// Two callers race the first fetch: one fails, the other retries
+    /// and counts the family before the first records its failure.
+    #[test]
+    fn a_stale_fetch_failure_does_not_quarantine_a_counted_family() {
+        let dir = scratch_dir("stale-fetch-failure");
+        let state = AppState::boot(dir.clone(), usize::MAX, None).unwrap();
+        let id = test_id("sake");
+        assert!(matches!(
+            state.create_if_absent(&id, "sake", ContextMeta::default()),
+            Ok(true)
+        ));
+        let entry = state.lookup_id(&id).unwrap();
+        let error = std::io::Error::other("bucket away");
+        for counted in [true, false] {
+            entry
+                .hydrated_family_counted
+                .store(counted, Ordering::Relaxed);
+            let mut inner = entry.lock_unless_deleted().unwrap();
+            quarantine_failed_fetch(&entry, &mut inner, &error);
+            assert_eq!(inner.load_failure.is_none(), counted);
+            assert_eq!(entry.passages_load_failure.lock().is_none(), counted);
+        }
+        let _ = fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn ensure_hot_records_hits_and_loads() {

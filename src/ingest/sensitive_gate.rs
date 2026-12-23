@@ -173,7 +173,7 @@ pub(super) struct FailedGroup {
 
 /// The gate over the `index`-th `group` record of a file: named on
 /// stderr and returned when its name or description is sensitive. The
-/// groups of a run restore as one set, so the line says what a refused
+/// groups of one request (offline, of the run) restore as one set, so the line says what a refused
 /// child does to the records that nest it.
 pub(super) fn refused_group(
     file: &Path,
@@ -197,8 +197,9 @@ pub(super) fn refused_group(
     }
     eprintln!(
         "taguru: import: {}: groups[{index}] (group '{name}') refused: sensitive content — edit \
-         the record; nothing of it was applied; if another group record of this import nests it, \
-         no group record restores unless the group already exists",
+         the record; nothing of it was applied; if another group record nests it and it does not \
+         exist yet, that record and the others restored with it (offline all of them, with \
+         --url those of the same request) are refused too",
         file.display()
     );
     Some(FailedGroup {
