@@ -48,6 +48,28 @@ pub(crate) fn scratch_dir(tag: &str) -> PathBuf {
     dir
 }
 
+pub(crate) fn rewrite_while_reload_waits<L, T: Send>(
+    reload_lock: &parking_lot::Mutex<L>,
+    rewrite: impl FnOnce(),
+    reload: impl FnOnce() -> T + Send,
+) -> T {
+    const TIME_FOR_AN_UNLOCKED_READ: std::time::Duration = std::time::Duration::from_millis(200);
+
+    let held = reload_lock.lock();
+    std::thread::scope(|scope| {
+        let (started, wait_for_start) = std::sync::mpsc::channel();
+        let reload = scope.spawn(move || {
+            started.send(()).unwrap();
+            reload()
+        });
+        wait_for_start.recv().unwrap();
+        std::thread::sleep(TIME_FOR_AN_UNLOCKED_READ);
+        rewrite();
+        drop(held);
+        reload.join().unwrap()
+    })
+}
+
 /// The stem (id) of the `context` named `name` in `dir`, read back
 /// from the sidecar metas on disk — for assertions that outlive the
 /// `AppState` that created the context (a reboot boundary), where
