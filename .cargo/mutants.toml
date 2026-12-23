@@ -14,6 +14,14 @@ timeout_multiplier = 3.0
 # containment lives in .config/nextest.toml.
 test_tool = "nextest"
 
+# scripts/check_mutants_config.py (run in CI) fails when an entry stops
+# matching, or starts matching more than, the mutants it was written for:
+# one, unless `# matches N` or `# matches any` follows it. Name the
+# function rather than a line wherever that already singles the mutant
+# out; anchor to `file.rs:line:col` only to spare siblings that must stay
+# tested. Leave `src/` off a path: the server binary lists some files a
+# second time as `src/bin/../x.rs`.
+#
 # dispatch_chunks_concurrently's `index` always comes from a fresh
 # next.fetch_add claim, and first_failure only ever holds a value some
 # earlier claim already consumed — index can never equal first_failure, so
@@ -21,23 +29,6 @@ test_tool = "nextest"
 # and `<` mutants on the same comparison are caught).
 exclude_re = [
     "replace > with >= in dispatch_chunks_concurrently",
-    # `compact_passages_if_worthwhile`'s watermark guard (issue #587):
-    # `PassageStore::load` only ever produces `watermark() == 0`
-    # together with `log_bytes == 0` and `snapshot_bytes == 0` — a
-    # fresh store, or one healed back to a clean state, never a store
-    # with pending log bytes and no watermark. With both at zero,
-    # `compact_if_log_outgrew_snapshot`'s own condition
-    # (`log_bytes > floor_bytes.max(ratio * snapshot_bytes)`) is
-    # `0 > floor_bytes.max(0)`, false for every `floor_bytes: u64`
-    # regardless of this guard — no test can observe a difference
-    # because there is none to observe.
-    "replace match guard store\\.watermark\\(\\) > 0 with true in AppState::compact_passages_if_worthwhile",
-    # Same guard, the `>` -> `>=` operator mutation specifically:
-    # `watermark(): u64` can never be negative, so `watermark() >= 0`
-    # is a tautology — identical to `true` for every possible value,
-    # not just zero. Same equivalence as the entry above, different
-    # mutation operator on the same expression.
-    "replace > with >= in AppState::compact_passages_if_worthwhile",
     # stage_bytes's real (non-injected) AlreadyExists match guard,
     # `with true` arm only (issue #587): a permanent, non-collision
     # open failure (EACCES, ENOSPC, ...) that the guard would wrongly
@@ -53,8 +44,8 @@ exclude_re = [
     # is exercised by an #[ignore]d smoke test that downloads a real
     # model — CI sweeps can never kill mutants there, and counting
     # them as missed would only be noise.
-    "LocalEmbeddings",
-    "fastembed_model",
+    "LocalEmbeddings", # matches any
+    "fastembed_model", # matches any
     # `Bm25Index::explain`'s `tf > 0.0` guard (issue #604): when
     # `tf == 0.0`, `contribution(idf, 0.0, ...)` is `idf * 0.0 / d`
     # for some nonzero `d` — exactly 0.0 for every finite, non-NaN
@@ -77,45 +68,45 @@ exclude_re = [
     # mid-loop, and `<=` computes the identical `newest` to `<` for
     # every possible listing.
     "replace < with <= in newest_fence",
-    # `ReplicateConfig::from_env`'s interval floor (issue #618): at
+    # `ReplicateConfig::from_values`'s interval floor (issue #618): at
     # `requested == 100` (the only value where `<` and `<=` disagree),
     # both arms compute the same `Duration::from_millis(100)` — the
     # floor branch explicitly, the else branch because `requested`
     # already IS 100 — so the mutant produces the identical `interval`
     # for every possible input; only the warn log (uncaptured by any
     # test here) would differ.
-    "replace < with <= in ReplicateConfig::from_env",
+    "replace < with <= in ReplicateConfig::from_values",
     # `Shipper::ship_lane`'s THREE identical `vanished_mid_cycle` call
-    # sites (issue #618, shipper.rs:390, :426, :459) — line-anchored
-    # since the guard expression is byte-identical at all three.
-    # :390's "false" arm (a genuine NotFound reaching this guard IS
-    # the vanished-mid-cycle case) is real-tested — see
+    # sites (issue #618), in order: the lane's own metadata, its read,
+    # its parent snapshot's metadata. The "false" arms are
+    # line-anchored since the guard expression is byte-identical at all
+    # three and the first one's must stay tested.
+    # The first site's "false" arm (a genuine NotFound reaching this
+    # guard IS the vanished-mid-cycle case) is real-tested — see
     # a_lane_deleted_between_the_scan_and_its_own_turn_ships_nothing_not_an_error,
     # which races an earlier `scan.changed` upload to delete the lane
     # file before the lanes loop reaches it. Excluded here:
-    # - :390 "true": distinguishing this needs a LOCAL fs error at
-    #   this exact point that is NOT NotFound (permission denied,
+    # - first site, "true": distinguishing this needs a LOCAL fs error
+    #   at this exact point that is NOT NotFound (permission denied,
     #   ELOOP, ...) — this suite has no fault-injection wrapper for
     #   `std::fs` calls (only for the `ObjectStore` trait), and the
     #   two portable ways to fake one — chmod-ing the containing
     #   directory, or a self-referential symlink — either break the
-    #   SAME pausing mechanism :390's own test relies on (chmod blocks
+    #   SAME pausing mechanism that site's own test relies on (chmod blocks
     #   every other file under it, including the upload being paused
     #   on) or are platform-fragile.
-    # - :426 and :459: no `.await` exists between `ship_lane`'s own
+    # - second and third site: no `.await` exists between `ship_lane`'s own
     #   entry and reaching them (metadata → sig check → read → prefix
-    #   check → this metadata, all synchronous) — unlike :390, nothing
+    #   check → this metadata, all synchronous) — unlike the first, nothing
     #   running on this cooperative single-threaded executor can ever
     #   land between two back-to-back non-yielding `std::fs` calls
     #   within the SAME `ship_lane` invocation.
     # A real concurrent unlink/permission change at the OS level could
     # still hit any of these windows in production; no test here can
     # pin that.
-    "src/ship/shipper\\.rs:390:27: replace match guard vanished_mid_cycle\\(&error\\) with true in Shipper::ship_lane",
-    "src/ship/shipper\\.rs:426:31: replace match guard vanished_mid_cycle\\(&error\\) with true in Shipper::ship_lane",
-    "src/ship/shipper\\.rs:426:31: replace match guard vanished_mid_cycle\\(&error\\) with false in Shipper::ship_lane",
-    "src/ship/shipper\\.rs:459:35: replace match guard vanished_mid_cycle\\(&error\\) with true in Shipper::ship_lane",
-    "src/ship/shipper\\.rs:459:35: replace match guard vanished_mid_cycle\\(&error\\) with false in Shipper::ship_lane",
+    "replace match guard vanished_mid_cycle\\(&error\\) with true in Shipper::ship_lane", # matches 3
+    "ship/shipper\\.rs:429:31: replace match guard vanished_mid_cycle\\(&error\\) with false in Shipper::ship_lane",
+    "ship/shipper\\.rs:462:35: replace match guard vanished_mid_cycle\\(&error\\) with false in Shipper::ship_lane",
     # `PassageStore::store`'s and `bounded_text`'s 4 GiB text-length
     # guards (issue #708): `>`, `>=`, and `==` all disagree only at
     # exactly `u32::MAX` bytes — allocating a ~4 GiB string to pin
@@ -163,8 +154,10 @@ exclude_re = [
     # there is none to observe. The sibling `==` and `>` mutants on
     # the same line ARE caught (see
     # passage_ann_index_build_breaks_similarity_ties_toward_the_earlier_centroid,
-    # which pins the seed reselection actually firing).
-    "replace < with <= in PassageAnnIndex::build",
+    # which pins the seed reselection actually firing). Line-anchored:
+    # the `while built < target` above it takes the same mutation, which
+    # builds one centroid too many and is caught.
+    "embedding\\.rs:1689:22: replace < with <= in PassageAnnIndex::build",
     # `PassageVectorStore::load_checked`'s legacy-vs-corrupt branch
     # (issue #708): both arms of `if bytes.get(..8) ==
     # LEGACY_PASSAGE_VECTOR_MAGIC { .. } else { .. }` return the exact
@@ -183,7 +176,7 @@ exclude_re = [
     # unit test to either sleep 300 real seconds or control the wall
     # clock, neither of which this suite does anywhere else. No
     # black-box test can deterministically hit that single instant.
-    "src/hydrate\\.rs:165:17: replace < with <= in prepare",
+    "hydrate\\.rs:.*: replace < with <= in prepare$",
     # `evaluate::truncate_message`'s char-boundary back-off loop: `end`
     # is a `usize` and `is_char_boundary(0)` is always true, so the loop
     # stops at 0 whether its guard reads `end > 0` or `end >= 0` — no
@@ -203,11 +196,11 @@ exclude_re = [
     # 100,000 ops); the run always calls `flush_dirty()` at its end, so
     # stdout, stderr, the exit code, and the final on-disk state are the
     # same whether the counter grows (`+=`), never grows (`*=` from 0),
-    # or the threshold check flips (`>=` -> `<`). Line-anchored: other
+    # or the threshold check flips (`>=` -> `<`). The `+=` ones are line-anchored: other
     # `+=` mutants in `run_local` count reported totals and are caught.
-    "src/ingest/local\\.rs:257:33: replace \\+= with \\*= in run_local",
-    "src/ingest/local\\.rs:270:33: replace \\+= with \\*= in run_local",
-    "src/ingest/local\\.rs:285:28: replace >= with < in run_local",
+    "ingest/local\\.rs:398:33: replace \\+= with \\*= in run_local",
+    "ingest/local\\.rs:411:33: replace \\+= with \\*= in run_local",
+    "ingest/local\\.rs:.*: replace >= with < in run_local",
     # Same counter, the `-=` variant: it only differs (by underflowing)
     # when a batch is refused after writing some ops, which needs an
     # injected persistence fault — those hooks exist in-process only,
@@ -215,36 +208,34 @@ exclude_re = [
     # so it is driven as a subprocess where no fault can be injected.
     # Untestable here rather than equivalent; a real partial-write
     # refusal would make the mutant panic.
-    "src/ingest/local\\.rs:270:33: replace \\+= with -= in run_local",
+    "ingest/local\\.rs:411:33: replace \\+= with -= in run_local",
     # `group_failures` is only ever read as `> 0`; in the refusal branch
     # fewer records were restored than sent, so `len - restored` and
     # `len + restored` are both positive — the same exit code and output.
-    "src/ingest/local\\.rs:371:47: replace - with \\+ in run_local",
+    "ingest/local\\.rs:.*: replace - with \\+ in run_local",
     # `ingest::run_remote`'s split_batches / parse_stream batch-count
     # mismatch guard: both read the same validated stream and always
     # agree, so the counter it bumps is unreachable.
-    "src/ingest/remote\\.rs:406:28: replace \\+= with \\*= in run_remote",
-    "src/ingest/remote\\.rs:406:28: replace \\+= with -= in run_remote",
+    "ingest/remote\\.rs:408:28: replace \\+= with \\*= in run_remote",
+    "ingest/remote\\.rs:408:28: replace \\+= with -= in run_remote",
     # `replay_cached_search`'s lane-count guard: each count is a `u64`,
     # so `> 0` -> `>= 0` makes the condition always true, and the only
     # new case (all three counts 0) calls `record_passage_hit_counts(0,
     # 0, 0)`, which is three `fetch_add(0)`s — no counter moves. The
     # `<`/`==` and `||` -> `&&` siblings on the same line are caught.
-    "src/api\\.rs:1372:18: replace > with >= in replay_cached_search",
-    "src/api\\.rs:1372:36: replace > with >= in replay_cached_search",
-    "src/api\\.rs:1372:55: replace > with >= in replay_cached_search",
+    "replace > with >= in replay_cached_search", # matches 3
     # `explore_page`'s cursor comparison: `k >= seat` differs from
     # `k > seat` only when every tuple field is equal, and the identity
     # check just above already returns `false` whenever `(k.1, k.2,
     # k.3) == (seat.1, seat.2, seat.3)`, so equal tuples never reach it.
-    "src/api\\.rs:1936:15: replace > with >= in explore_page",
+    "replace > with >= in explore_page",
     # `evaluate::runs_citation_lane` -> `true`: with no expected
     # citations, `run_citation_lane` maps over an empty list (one request
     # per entry), yielding the same empty `Vec` the `else` branch builds
     # — no request, no score, no output differs.
-    "src/evaluate/lanes\\.rs:375:5: replace runs_citation_lane -> bool with true",
+    "replace runs_citation_lane -> bool with true",
     # `score_recall`'s nDCG guard: the function returns early unless some
     # expectation has relevance >= 1, so past that point IDCG >= 1/log2(2)
     # = 1 and `idcg == 0.0` never holds — `>` and `>=` always agree.
-    "src/evaluate/lanes\\.rs:523:24: replace > with >= in score_recall",
+    "replace > with >= in score_recall",
 ]
