@@ -53,21 +53,36 @@ pub(crate) fn rewrite_while_reload_waits<L, T: Send>(
     rewrite: impl FnOnce(),
     reload: impl FnOnce() -> T + Send,
 ) -> T {
-    const TIME_FOR_AN_UNLOCKED_READ: std::time::Duration = std::time::Duration::from_millis(200);
-
     let held = reload_lock.lock();
     std::thread::scope(|scope| {
-        let (started, wait_for_start) = std::sync::mpsc::channel();
-        let reload = scope.spawn(move || {
-            started.send(()).unwrap();
-            reload()
-        });
-        wait_for_start.recv().unwrap();
-        std::thread::sleep(TIME_FOR_AN_UNLOCKED_READ);
+        let reload = scope.spawn(reload);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+        while !reload.is_finished() && !has_parked_waiter(reload_lock) {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the reload neither finished nor parked on the reload lock"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
         rewrite();
         drop(held);
         reload.join().unwrap()
     })
+}
+
+fn has_parked_waiter<L>(lock: &parking_lot::Mutex<L>) -> bool {
+    // SAFETY: `raw` is used only for the address parking_lot parks this
+    // mutex's waiters under. The filter unparks nobody, and neither
+    // closure panics or calls into parking_lot.
+    unsafe {
+        let key = std::ptr::from_ref(lock.raw()).addr();
+        parking_lot_core::unpark_filter(
+            key,
+            |_| parking_lot_core::FilterOp::Stop,
+            |_| parking_lot_core::DEFAULT_UNPARK_TOKEN,
+        )
+        .have_more_threads
+    }
 }
 
 /// The stem (id) of the `context` named `name` in `dir`, read back

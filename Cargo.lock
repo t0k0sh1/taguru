@@ -3038,6 +3038,7 @@ dependencies = [
  "opentelemetry-otlp",
  "opentelemetry_sdk",
  "parking_lot 0.13.0",
+ "parking_lot_core 0.10.0",
  "proptest",
  "regex",
  "reqwest 0.13.5",
