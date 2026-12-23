@@ -26,6 +26,7 @@ struct Admission<'a> {
     // they are met, skipped (the rest of their file still applies),
     // and reported under `failed_batches` with the exit code.
     refused: Vec<FailedBatch>,
+    refused_groups: Vec<FailedGroup>,
     // Keyed claims → the file that made them (#863): a later file's
     // duplicate is refused naming the earlier file, not just "an
     // earlier file".
@@ -55,7 +56,11 @@ impl<'a> Admission<'a> {
                 eprintln!(
                     "taguru: import: {}: {}",
                     path.display(),
-                    duplicate_source_message(batch.label(), &batch.source, earlier)
+                    duplicate_source_message(
+                        &masked_if(batch.label(), sensitive_rules),
+                        &masked_if(&batch.source, sensitive_rules),
+                        earlier
+                    )
                 );
                 file_broken = true;
                 continue;
@@ -82,7 +87,7 @@ impl<'a> Admission<'a> {
             self.schema_owners.insert(context.clone(), path.clone());
             self.schemas.push((path, context, installed));
         }
-        for record in stream.groups {
+        for (index, record) in stream.groups.into_iter().enumerate() {
             if let Some(earlier) = self.group_owners.get(&record.id) {
                 eprintln!(
                     "taguru: import: {}: {}",
@@ -93,6 +98,17 @@ impl<'a> Admission<'a> {
                 continue;
             }
             self.group_owners.insert(record.id.clone(), path.clone());
+            if let Some(refused) = refused_group(
+                path,
+                index,
+                &record.id,
+                &record.name,
+                &record.description,
+                sensitive_rules,
+            ) {
+                self.refused_groups.push(refused);
+                continue;
+            }
             self.groups.push((path, record));
         }
         file_broken
@@ -121,12 +137,12 @@ fn gate_refuses(
     eprintln!(
         "taguru: import: {}: {}",
         path.display(),
-        refused_batch_message(index, batch)
+        refused_batch_message(index, batch, rules)
     );
     refused.push(FailedBatch {
         context_id: batch.context_id.clone(),
-        source_id: batch.source.clone(),
-        error: refused_batch_error(&hits),
+        source_id: masked(&batch.source, rules),
+        error: refused_error(&hits),
     });
     true
 }
@@ -144,7 +160,12 @@ struct LegacyClaims {
 }
 
 impl LegacyClaims {
-    fn conflicts(&mut self, path: &Path, stream: &LegacyStream) -> bool {
+    fn conflicts(
+        &mut self,
+        path: &Path,
+        stream: &LegacyStream,
+        sensitive_rules: Option<&crate::sensitive::RuleSet>,
+    ) -> bool {
         let mut file_broken = false;
         for (name, batch) in &stream.batches {
             let key = (name.clone(), batch.source.clone());
@@ -152,7 +173,11 @@ impl LegacyClaims {
                 eprintln!(
                     "taguru: import: {}: {}",
                     path.display(),
-                    duplicate_source_message(name, &batch.source, earlier)
+                    duplicate_source_message(
+                        &masked_if(name, sensitive_rules),
+                        &masked_if(&batch.source, sensitive_rules),
+                        earlier
+                    )
                 );
                 file_broken = true;
             } else {
@@ -164,7 +189,7 @@ impl LegacyClaims {
                 eprintln!(
                     "taguru: import: {}: {}",
                     path.display(),
-                    duplicate_schema_message(name, earlier)
+                    duplicate_schema_message(&masked_if(name, sensitive_rules), earlier)
                 );
                 file_broken = true;
             } else {
@@ -176,7 +201,7 @@ impl LegacyClaims {
                 eprintln!(
                     "taguru: import: {}: {}",
                     path.display(),
-                    duplicate_group_message(&record.name, earlier)
+                    duplicate_group_message(&masked_if(&record.name, sensitive_rules), earlier)
                 );
                 file_broken = true;
             } else {
@@ -214,7 +239,7 @@ pub(super) fn run_local(
         let file_broken = match parsed {
             Ok(ParsedStream::Current(stream)) => admission.admit(path, stream, sensitive_rules),
             Ok(ParsedStream::Legacy(stream)) => {
-                let conflicts = legacy_claims.conflicts(path, &stream);
+                let conflicts = legacy_claims.conflicts(path, &stream, sensitive_rules);
                 legacy.push((path, stream));
                 conflicts
             }
@@ -243,6 +268,7 @@ pub(super) fn run_local(
                 Vec::new(),
                 Vec::new(),
                 admission.refused,
+                admission.refused_groups,
                 Some(message),
             );
         }
@@ -288,6 +314,7 @@ pub(super) fn run_local(
                     Vec::new(),
                     Vec::new(),
                     admission.refused,
+                    admission.refused_groups,
                     Some(error.to_string()),
                 );
             }
@@ -321,7 +348,8 @@ pub(super) fn run_local(
                     )
                 })
             }
-            Err(refusal) => Some(refusal.text()),
+            // A refusal quotes the stream's own names.
+            Err(refusal) => Some(masked_if(&refusal.text(), sensitive_rules)),
         };
         if let Some(message) = refusal {
             eprintln!("taguru: import: {message}");
@@ -332,6 +360,7 @@ pub(super) fn run_local(
                     Vec::new(),
                     Vec::new(),
                     admission.refused,
+                    admission.refused_groups,
                     Some(message),
                 );
             }
@@ -343,6 +372,7 @@ pub(super) fn run_local(
         schemas,
         groups,
         refused,
+        refused_groups,
         ..
     } = admission;
 
@@ -352,6 +382,7 @@ pub(super) fn run_local(
     let mut ops_since_flush = 0usize;
     let mut json_batches: Vec<crate::api::ImportOutcome> = Vec::new();
     let refused_count = refused.len();
+    let refused_group_count = refused_groups.len();
     let mut failed_batches: Vec<FailedBatch> = refused;
     for (path, batch) in &batches {
         // Unbounded on purpose: the offline CLI runs one command to
@@ -547,6 +578,7 @@ pub(super) fn run_local(
             json_schemas,
             json_groups,
             failed_batches,
+            refused_groups,
             group_restore_error,
         );
     } else {
@@ -572,12 +604,16 @@ pub(super) fn run_local(
                 groups.len()
             );
         }
+        if refused_group_count > 0 {
+            println!("import: {refused_group_count} group record(s) refused (sensitive)");
+        }
     }
     if failures > 0
         || embed_failures > 0
         || schema_failures > 0
         || group_failures > 0
         || refused_count > 0
+        || refused_group_count > 0
     {
         1
     } else {
@@ -609,16 +645,36 @@ fn dry_run_report(
         schemas,
         groups,
         mut refused,
+        mut refused_groups,
         ..
     } = admission;
     let mut legacy_batches: Vec<(&PathBuf, &str, &Batch)> = Vec::new();
+    let mut legacy_groups: Vec<(&PathBuf, &LegacyGroup)> = Vec::new();
     for (path, stream) in legacy {
         for (index, (name, batch)) in stream.batches.iter().enumerate() {
             if !gate_refuses(path, index, batch, sensitive_rules, &mut refused) {
                 legacy_batches.push((*path, name.as_str(), batch));
             }
         }
+        for (index, record) in stream.groups.iter().enumerate() {
+            match refused_group(
+                path,
+                index,
+                "",
+                &record.name,
+                &record.description,
+                sensitive_rules,
+            ) {
+                Some(refused) => refused_groups.push(refused),
+                None => legacy_groups.push((*path, record)),
+            }
+        }
     }
+    let exit = if refused.is_empty() && refused_groups.is_empty() {
+        0
+    } else {
+        1
+    };
     if as_json {
         let outcomes: Vec<crate::api::ImportOutcome> = batches
             .iter()
@@ -626,8 +682,15 @@ fn dry_run_report(
             .chain(legacy_batches.iter().map(|(_, _, batch)| *batch))
             .map(dry_run_outcome_of)
             .collect();
-        let exit = if refused.is_empty() { 0 } else { 1 };
-        print_import_json(true, outcomes, Vec::new(), Vec::new(), refused, None);
+        print_import_json(
+            true,
+            outcomes,
+            Vec::new(),
+            Vec::new(),
+            refused,
+            refused_groups,
+            None,
+        );
         return exit;
     }
     for (path, batch) in &batches {
@@ -657,21 +720,15 @@ fn dry_run_report(
     for (path, record) in &groups {
         println!("{}: {}", path.display(), describe_group(record));
     }
-    for (path, stream) in legacy {
-        for record in &stream.groups {
-            println!("{}: {}", path.display(), describe_legacy_group(record));
-        }
+    for (path, record) in &legacy_groups {
+        println!("{}: {}", path.display(), describe_legacy_group(record));
     }
     let schema_count = schemas.len()
         + legacy
             .iter()
             .map(|(_, stream)| stream.schemas.len())
             .sum::<usize>();
-    let group_count = groups.len()
-        + legacy
-            .iter()
-            .map(|(_, stream)| stream.groups.len())
-            .sum::<usize>();
+    let group_count = groups.len() + legacy_groups.len();
     let mut summary = format!(
         "dry run: {} source(s)",
         batches.len() + legacy_batches.len()
@@ -684,11 +741,16 @@ fn dry_run_report(
     }
     summary.push_str(" valid, nothing applied");
     println!("{summary}");
-    if refused.is_empty() {
-        return 0;
+    if !refused.is_empty() {
+        println!("import: {} source(s) refused (sensitive)", refused.len());
     }
-    println!("import: {} source(s) refused (sensitive)", refused.len());
-    1
+    if !refused_groups.is_empty() {
+        println!(
+            "import: {} group record(s) refused (sensitive)",
+            refused_groups.len()
+        );
+    }
+    exit
 }
 
 /// The pre-application counts `--dry-run --json` reports offline: read
@@ -742,12 +804,13 @@ struct FailedBatch {
 }
 
 /// `import --json`'s single shared print path for the local, typed
-/// entrance: `{dry_run, error, failed_batches, batches, schemas,
-/// groups}` — the last three the same shape [`crate::api::
+/// entrance: `{dry_run, error, failed_batches, failed_groups, batches,
+/// schemas, groups}` — the last three the same shape [`crate::api::
 /// ImportStreamOutcome`] answers with. `error` is a whole-run failure
 /// (validation refused every file, the registry wouldn't boot, `group`
 /// restoration refused); `failed_batches` is the per-batch failures
-/// the run continued past. Every `--json` exit path calls this —
+/// the run continued past, `failed_groups` the `group` records
+/// `--refuse-sensitive` refused. Every `--json` exit path calls this —
 /// including failure ones — so stdout is always exactly one
 /// parseable document, never silence.
 fn print_import_json(
@@ -756,6 +819,7 @@ fn print_import_json(
     schemas: Vec<crate::api::SchemaImportOutcome>,
     groups: Vec<crate::api::GroupImportOutcome>,
     failed_batches: Vec<FailedBatch>,
+    failed_groups: Vec<FailedGroup>,
     error: Option<String>,
 ) {
     #[derive(serde::Serialize)]
@@ -765,6 +829,8 @@ fn print_import_json(
         error: Option<String>,
         #[serde(skip_serializing_if = "Vec::is_empty")]
         failed_batches: Vec<FailedBatch>,
+        #[serde(skip_serializing_if = "Vec::is_empty")]
+        failed_groups: Vec<FailedGroup>,
         #[serde(flatten)]
         stream: crate::api::ImportStreamOutcome,
     }
@@ -772,6 +838,7 @@ fn print_import_json(
         dry_run,
         error,
         failed_batches,
+        failed_groups,
         stream: crate::api::ImportStreamOutcome {
             batches,
             schemas,

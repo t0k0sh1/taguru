@@ -357,6 +357,60 @@ impl AppState {
         (used >= ceiling).then_some((used, ceiling))
     }
 
+    /// Puts a lazily hydrated family's sizes on the entry's books before
+    /// a storage-quota gate reads them: registration and the boot sweep
+    /// both measured a disk the family was not on yet. Fetches the
+    /// family if nothing has — the write behind the gate needs it
+    /// anyway. A failed fetch quarantines both load lanes, so that write
+    /// is refused at its own load: were it to fetch again and succeed,
+    /// it would land past a gate that read zeros.
+    ///
+    /// Call with no entry lock held: this takes the write lock.
+    pub(super) fn count_hydrated_family(&self, entry: &Entry) {
+        let Some(hydrator) = &self.0.hydrator else {
+            return;
+        };
+        let has_ceiling = self
+            .0
+            .context_quotas
+            .get(entry.id.as_str())
+            .is_some_and(|quota| quota.storage_bytes.is_some());
+        if !has_ceiling || entry.hydrated_family_counted.load(Ordering::Relaxed) {
+            return;
+        }
+        // Skip the fetch only when every write is refused at its load
+        // already; one lane's quarantine does not stop the other's.
+        let graph_quarantined = match entry.read_unless_deleted() {
+            Some(inner) => {
+                matches!(&inner.load_failure, Some((failed_at, _)) if still_quarantined(failed_at))
+            }
+            None => return,
+        };
+        let passages_quarantined = matches!(
+            &*entry.passages_load_failure.lock(),
+            Some((failed_at, _)) if still_quarantined(failed_at)
+        );
+        if graph_quarantined && passages_quarantined {
+            return;
+        }
+        let fetched = hydrator.ensure_context(&entry.id);
+        let Some(mut inner) = entry.lock_unless_deleted() else {
+            return;
+        };
+        if let Err(error) = fetched {
+            self.0.metrics.record_cache_load(false);
+            quarantine_failed_fetch(entry, &mut inner, &error);
+            return;
+        }
+        let dir = &self.0.data_dir;
+        inner.wal_bytes = wal::restat_len(&wal_path(dir, &entry.id), inner.wal_bytes);
+        inner.passages_wal_bytes =
+            wal::restat_len(&passages_wal_path(dir, &entry.id), inner.passages_wal_bytes);
+        if self.refresh_entry_disk_usage(&inner.name, entry) {
+            entry.hydrated_family_counted.store(true, Ordering::Relaxed);
+        }
+    }
+
     /// [`Self::storage_quota_excess`] for a caller holding no entry
     /// lock — `ingest::apply_batch`'s whole-batch admission. `None` for
     /// an unknown `context` too: creation is never quota-gated (a
@@ -364,6 +418,7 @@ impl AppState {
     /// about to create holds nothing yet to be over a ceiling with.
     pub fn storage_quota_refusal(&self, id: &str) -> Option<(u64, u64)> {
         let entry = self.lookup_id(id)?;
+        self.count_hydrated_family(&entry);
         let inner = entry.read_unless_deleted()?;
         self.storage_quota_excess(&inner, &entry)
     }
@@ -408,6 +463,9 @@ impl AppState {
         applied: impl FnOnce(&T) -> usize,
     ) -> Result<T, AccessError> {
         let entry = self.resolved_id(id)?;
+        if gate == QuotaGate::Check && ops.iter().any(WalOp::grows) {
+            self.count_hydrated_family(&entry);
+        }
         let mut wal_behind = false;
         let result = 'write: {
             // Same tombstone rule as with_hot: a delete that beat us to
@@ -1005,12 +1063,54 @@ fn warn_if_recovery_flush_missed(name: &str, flushed: bool) {
     }
 }
 
+/// Refuses both load lanes after a failed fetch — unless another caller's
+/// retry has fetched and counted the family since: that failure is stale,
+/// and quarantining on it would refuse writes the bucket can serve again.
+pub(super) fn quarantine_failed_fetch(
+    entry: &Entry,
+    inner: &mut EntryInner,
+    error: &std::io::Error,
+) {
+    if entry.hydrated_family_counted.load(Ordering::Relaxed) {
+        return;
+    }
+    let refusal = format!("context '{}' hydration failed: {error}", entry.id);
+    let now = std::time::Instant::now();
+    inner.load_failure = Some((now, refusal.clone()));
+    *entry.passages_load_failure.lock() = Some((now, refusal));
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::registry::test_support::{
         assoc_op, loaded_map, plain, rendered, scratch_dir, stem_on_disk, test_id,
     };
+
+    /// Two callers race the first fetch: one fails, the other retries
+    /// and counts the family before the first records its failure.
+    #[test]
+    fn a_stale_fetch_failure_does_not_quarantine_a_counted_family() {
+        let dir = scratch_dir("stale-fetch-failure");
+        let state = AppState::boot(dir.clone(), usize::MAX, None).unwrap();
+        let id = test_id("sake");
+        assert!(matches!(
+            state.create_if_absent(&id, "sake", ContextMeta::default()),
+            Ok(true)
+        ));
+        let entry = state.lookup_id(&id).unwrap();
+        let error = std::io::Error::other("bucket away");
+        for counted in [true, false] {
+            entry
+                .hydrated_family_counted
+                .store(counted, Ordering::Relaxed);
+            let mut inner = entry.lock_unless_deleted().unwrap();
+            quarantine_failed_fetch(&entry, &mut inner, &error);
+            assert_eq!(inner.load_failure.is_none(), counted);
+            assert_eq!(entry.passages_load_failure.lock().is_none(), counted);
+        }
+        let _ = fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn ensure_hot_records_hits_and_loads() {

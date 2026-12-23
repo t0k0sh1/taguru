@@ -356,6 +356,7 @@ pub(super) fn run_remote(
     // they are met and never packed, so nothing of them leaves the
     // process; reported under `failed_batches` with the exit code.
     let mut refused: Vec<Value> = Vec::new();
+    let mut refused_groups: Vec<FailedGroup> = Vec::new();
     // Keyed claims → the file that made them (#863): a later file's
     // duplicate is refused naming the earlier file, not just "an
     // earlier file".
@@ -414,7 +415,11 @@ pub(super) fn run_remote(
                         eprintln!(
                             "taguru: import: {}: {}",
                             path.display(),
-                            duplicate_source_message(batch.label(), &batch.source, earlier)
+                            duplicate_source_message(
+                                &masked_if(batch.label(), sensitive_rules),
+                                &masked_if(&batch.source, sensitive_rules),
+                                earlier
+                            )
                         );
                         file_broken = true;
                         continue;
@@ -432,12 +437,12 @@ pub(super) fn run_remote(
                             eprintln!(
                                 "taguru: import: {}: {}",
                                 path.display(),
-                                refused_batch_message(index, batch)
+                                refused_batch_message(index, batch, rules)
                             );
                             refused.push(serde_json::json!({
                                 "context_id": batch.context_id,
-                                "source_id": batch.source,
-                                "error": refused_batch_error(&hits),
+                                "source_id": masked(&batch.source, rules),
+                                "error": refused_error(&hits),
                             }));
                             continue;
                         }
@@ -474,7 +479,7 @@ pub(super) fn run_remote(
                     });
                     schema_count += 1;
                 }
-                for record in &stream.groups {
+                for (index, record) in stream.groups.iter().enumerate() {
                     if let Some(earlier) = group_owners.get(&record.id) {
                         eprintln!(
                             "taguru: import: {}: {}",
@@ -485,6 +490,17 @@ pub(super) fn run_remote(
                         continue;
                     }
                     group_owners.insert(record.id.clone(), path.clone());
+                    if let Some(refused) = refused_group(
+                        path,
+                        index,
+                        &record.id,
+                        &record.name,
+                        &record.description,
+                        sensitive_rules,
+                    ) {
+                        refused_groups.push(refused);
+                        continue;
+                    }
                     group_units.push(Unit {
                         text: crate::export::render_group(record),
                         label: format!(
@@ -522,6 +538,7 @@ pub(super) fn run_remote(
                 Vec::new(),
                 Vec::new(),
                 refused,
+                refused_groups,
                 Some(message),
             );
         }
@@ -557,6 +574,7 @@ pub(super) fn run_remote(
                 Vec::new(),
                 Vec::new(),
                 refused,
+                refused_groups,
                 Some(message),
             );
         }
@@ -581,6 +599,7 @@ pub(super) fn run_remote(
                 Vec::new(),
                 Vec::new(),
                 refused,
+                refused_groups,
                 Some(message),
             );
         }
@@ -709,6 +728,7 @@ pub(super) fn run_remote(
                             json_schemas,
                             json_groups,
                             refused.clone(),
+                            refused_groups.clone(),
                             Some(message),
                         );
                     }
@@ -773,6 +793,7 @@ pub(super) fn run_remote(
                         json_schemas,
                         json_groups,
                         refused.clone(),
+                        refused_groups.clone(),
                         Some(message),
                     );
                 }
@@ -826,6 +847,7 @@ pub(super) fn run_remote(
                         json_schemas,
                         json_groups,
                         refused.clone(),
+                        refused_groups.clone(),
                         Some(message),
                     );
                 }
@@ -835,6 +857,7 @@ pub(super) fn run_remote(
     }
 
     let refused_count = refused.len();
+    let refused_group_count = refused_groups.len();
     if as_json {
         print_import_json_values(
             dry_run,
@@ -842,6 +865,7 @@ pub(super) fn run_remote(
             json_schemas,
             json_groups,
             refused,
+            refused_groups,
             None,
         );
     } else if dry_run {
@@ -856,6 +880,9 @@ pub(super) fn run_remote(
         println!("{summary}");
         if refused_count > 0 {
             println!("import: {refused_count} source(s) refused (sensitive)");
+        }
+        if refused_group_count > 0 {
+            println!("import: {refused_group_count} group record(s) refused (sensitive)");
         }
     } else {
         println!(
@@ -874,8 +901,15 @@ pub(super) fn run_remote(
         if refused_count > 0 {
             println!("import: {refused_count} source(s) refused (sensitive)");
         }
+        if refused_group_count > 0 {
+            println!("import: {refused_group_count} group record(s) refused (sensitive)");
+        }
     }
-    if refused_count > 0 { 1 } else { 0 }
+    if refused_count > 0 || refused_group_count > 0 {
+        1
+    } else {
+        0
+    }
 }
 
 /// [`super::local`]'s `print_import_json` remote twin: the server
@@ -897,6 +931,7 @@ fn print_import_json_values(
     schemas: Vec<Value>,
     groups: Vec<Value>,
     failed_batches: Vec<Value>,
+    failed_groups: Vec<FailedGroup>,
     error: Option<String>,
 ) {
     let mut report = serde_json::Map::new();
@@ -909,6 +944,12 @@ fn print_import_json_values(
     // the local path's `FailedBatch` prints, omitted when empty.
     if !failed_batches.is_empty() {
         report.insert("failed_batches".to_string(), Value::Array(failed_batches));
+    }
+    if !failed_groups.is_empty() {
+        report.insert(
+            "failed_groups".to_string(),
+            serde_json::json!(failed_groups),
+        );
     }
     report.insert("batches".to_string(), Value::Array(batches));
     // Matches ImportStreamOutcome's own `skip_serializing_if` on

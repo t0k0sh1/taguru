@@ -16,6 +16,15 @@ Entries that change an on-disk format or a response shape say so.
   the others: `batches[b].sections[s]`, `.locators[l].value`,
   `.tags[t]`, `.annotations[n]`. An annotation's `id` and `author` are
   not checked.
+- `taguru import --refuse-sensitive` also checks a source file's header:
+  its `id`, `create.name` and `create.description`. A context whose
+  description carried a secret was created with it. The refusal prints
+  an `id` or a name that is itself the hit masked, in `--json` too.
+- `taguru import --refuse-sensitive` also checks a `group` record's
+  `name` and `description`, offline and with `--url`. A hit
+  (`groups[g].description`) refuses that record, and `--json` lists it
+  under a new `failed_groups` array of `{id, name, error}`, omitted when
+  empty.
 - An import or promotion refused partway reports how much of the source
   landed. When a later chunk of associations, the aliases or the
   annotations failed on the deadline, the WAL or the disk, the
@@ -39,6 +48,12 @@ Entries that change an on-disk format or a response shape say so.
   per-context disk gauges (`taguru_context_disk_bytes`) dipped the same
   way, and on a replica the image and sidecar sizes stayed at their boot
   values; they now follow each tailed update.
+- A writer that boots from its replication bucket onto an empty disk
+  enforces `storage_bytes` from the first write. A context fetched on
+  first use counted as 0 bytes until the next flush, so one already over
+  its ceiling accepted writes.
+- A passage log whose truncation reached the disk but failed its fsync
+  no longer counts its old size against the quota and the disk gauges.
 
 ## [0.13.1] - 2026-12-19
 
