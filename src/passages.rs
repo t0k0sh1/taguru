@@ -639,8 +639,12 @@ struct PassageStoreInner {
     /// that skipped truncating (a write landed mid-serialize) must not,
     /// or the counter drifts below the file's real size.
     log_bytes: u64,
-    /// Size of the last snapshot written — the ratio trigger's base.
+    /// Size of the last snapshot whose compaction finished — the ratio
+    /// trigger's base.
     snapshot_bytes: u64,
+    /// Size of the snapshot file on disk. Ahead of `snapshot_bytes`
+    /// while a published snapshot's directory fsync has not succeeded.
+    snapshot_file_bytes: u64,
     /// Running Σ(key + text + overhead), so `footprint` is O(1).
     resident_bytes: usize,
     /// Lifetime observability: how many compactions ran, and how many
@@ -849,6 +853,7 @@ impl PassageStore {
                     next_seq: top + 1,
                     log_bytes,
                     snapshot_bytes,
+                    snapshot_file_bytes: snapshot_bytes,
                     resident_bytes,
                     compactions: 0,
                     snapshot_bytes_written: 0,
@@ -1276,7 +1281,7 @@ impl PassageStore {
             .err()
             .is_none_or(crate::storage::is_published_unsynced)
         {
-            self.inner.write().snapshot_bytes = bytes.len() as u64;
+            self.inner.write().snapshot_file_bytes = bytes.len() as u64;
         }
         written?;
 
@@ -1296,6 +1301,7 @@ impl PassageStore {
         }
 
         let mut inner = self.inner.write();
+        inner.snapshot_bytes = bytes.len() as u64;
         inner.compactions += 1;
         inner.snapshot_bytes_written += bytes.len() as u64;
         if inner.next_seq == seen_seq {
@@ -1327,7 +1333,7 @@ impl PassageStore {
     pub(crate) fn disk_bytes(&self) -> PassagesDiskBytes {
         let inner = self.inner.read();
         PassagesDiskBytes {
-            snapshot: inner.snapshot_bytes,
+            snapshot: inner.snapshot_file_bytes,
             log: inner.log_bytes,
         }
     }
@@ -3097,6 +3103,31 @@ mod tests {
         let bytes = store.disk_bytes();
         let len = |path: &Path| fs::metadata(path).unwrap().len();
         assert!(bytes.snapshot > 0);
+        assert_eq!(bytes.snapshot, len(&store.snapshot_path));
+        assert_eq!(bytes.log, len(&store.log_path));
+    }
+
+    #[test]
+    fn a_write_retries_a_compaction_that_landed_but_whose_fsync_failed() {
+        let dir = scratch_dir("compact-unsynced-retry");
+        let store = open(&dir);
+        let floor = COMPACT_FLOOR_BYTES as usize;
+        store.store(batch(&[("a", &"x".repeat(floor))])).unwrap();
+        assert_eq!(store.compaction_totals().0, 1);
+
+        crate::storage::fail_publish_syncs_after(0);
+        store
+            .store(batch(&[("b", &"y".repeat(floor + floor / 4))]))
+            .unwrap();
+        assert!(!crate::storage::clear_publish_sync_fault());
+        assert!(store.pending_log_bytes() > 0);
+        assert!(store.pending_log_bytes() < store.disk_bytes().snapshot);
+
+        store.store(batch(&[("c", "本文")])).unwrap();
+
+        assert_eq!(store.pending_log_bytes(), 0);
+        let bytes = store.disk_bytes();
+        let len = |path: &Path| fs::metadata(path).unwrap().len();
         assert_eq!(bytes.snapshot, len(&store.snapshot_path));
         assert_eq!(bytes.log, len(&store.log_path));
     }

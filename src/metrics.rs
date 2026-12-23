@@ -186,7 +186,7 @@ pub struct Metrics {
     /// A per-`context` disk-usage `fs::metadata` call (issue #562 item
     /// 4) failing for a reason other than the file simply not existing
     /// yet — a permission error, EIO, or a rename racing the stat.
-    /// `refresh_disk_usage` keeps the entry's last-known snapshot
+    /// `refresh_disk_usage` keeps the failed lane's last-known size
     /// rather than silently substituting zero for the failed lane
     /// (which would understate a storage quota's `used` and let growth
     /// through it should have refused), so this counter is the only

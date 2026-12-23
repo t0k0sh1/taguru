@@ -631,7 +631,7 @@ impl Metrics {
             &mut out,
             "taguru_disk_stat_failures_total",
             "counter",
-            "Per-context disk-usage stats that failed for a reason other than the file being absent — the entry's disk gauges and storage-quota accounting stay on their last known snapshot until this heals.",
+            "Per-context disk-usage stats that failed for a reason other than the file being absent — that lane's disk gauge and storage-quota accounting stay on the last known size until this heals.",
             self.disk_stat_failures.load(Ordering::Relaxed),
         );
         push_value(

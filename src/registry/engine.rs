@@ -289,7 +289,8 @@ impl AppState {
     ///
     /// The image's new size goes on the entry's books before the log's
     /// bytes come off them, all under the caller's entry lock, so a
-    /// storage-quota check never finds the content in neither.
+    /// storage-quota check never finds the content in neither. When
+    /// that size cannot be read, the log stays for a later truncation.
     pub(super) fn truncate_wal(&self, name: &str, entry: &Entry, inner: &mut EntryInner) {
         let path = wal_path(&self.0.data_dir, &entry.id);
         if let Some(progress) = &self.0.ship_progress
@@ -297,7 +298,9 @@ impl AppState {
         {
             return;
         }
-        self.refresh_entry_disk_usage(name, entry);
+        if !self.refresh_entry_disk_usage(name, entry) {
+            return;
+        }
         match wal::reset(&path) {
             Ok(()) => inner.wal_bytes = 0,
             Err(error) => {
@@ -4277,6 +4280,52 @@ mod tests {
     }
 
     #[test]
+    #[cfg(unix)]
+    fn storage_quota_counts_a_flushed_image_when_a_sidecar_stat_fails() {
+        let dir = scratch_dir("quota-sidecar-stat-failure");
+        let state = boot_with_storage_ceiling(&dir, 1);
+        create_sake_with_one_association(&state);
+        let entry = state.lookup_named("sake").unwrap();
+        let stem = state.stem_of("sake").unwrap();
+        let schema = schema_path(&dir, &stem);
+        std::os::unix::fs::symlink(&schema, &schema).unwrap();
+
+        assert!(state.flush_entry("sake", &entry));
+
+        assert_eq!(file_len(wal_path(&dir, &stem)), 0);
+        let image = file_len(image_path(&dir, &stem));
+        assert!(image > 0);
+        assert_eq!(used_storage(&state), image);
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn the_wal_is_kept_while_the_image_size_cannot_be_read() {
+        let dir = scratch_dir("quota-image-stat-failure");
+        let state = boot_with_storage_ceiling(&dir, 1);
+        create_sake_with_one_association(&state);
+        let entry = state.lookup_named("sake").unwrap();
+        let stem = state.stem_of("sake").unwrap();
+        let image = image_path(&dir, &stem);
+        let _ = fs::remove_file(&image);
+        std::os::unix::fs::symlink(&image, &image).unwrap();
+        let logged = file_len(wal_path(&dir, &stem));
+        assert!(logged > 0);
+
+        state.truncate_wal("sake", &entry, &mut entry.inner.write());
+
+        assert_eq!(file_len(wal_path(&dir, &stem)), logged);
+        assert!(used_storage(&state) >= logged);
+
+        fs::remove_file(&image).unwrap();
+        assert!(state.flush_entry("sake", &entry));
+        assert_eq!(file_len(wal_path(&dir, &stem)), 0);
+        assert!(used_storage(&state) >= file_len(image));
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
     fn storage_quota_counts_an_image_saved_by_compaction_or_eviction() {
         for (tag, publish) in [
             (
@@ -4341,11 +4390,20 @@ mod tests {
         assert_eq!(file_len(passages_wal_path(&dir, &stem)), 0);
         assert_eq!(used_storage(&state), snapshot(), "resident store");
 
+        store
+            .store(plain(BTreeMap::from([(
+                "第2章".to_string(),
+                "代表銘柄は青嶺である。".to_string(),
+            )])))
+            .unwrap();
         drop(store);
+        assert!(file_len(passages_wal_path(&dir, &stem)) > 0);
+        let before = snapshot();
         assert!(state.evict_entry("sake", &entry));
         assert!(entry.passages.lock().is_none());
-        let used = used_storage(&state);
-        assert!(used >= snapshot(), "evicted store: {used}");
+        assert_eq!(file_len(passages_wal_path(&dir, &stem)), 0);
+        assert!(snapshot() > before);
+        assert_eq!(used_storage(&state), snapshot(), "evicted store");
         let _ = fs::remove_dir_all(dir);
     }
 

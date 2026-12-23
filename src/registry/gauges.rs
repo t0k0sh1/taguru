@@ -151,14 +151,17 @@ impl AppState {
     /// One entry's half of [`Self::refresh_disk_usage`]. Free unless
     /// something reads the numbers: the per-`context` gauges, or this
     /// `context`'s own declared storage ceiling.
-    pub(super) fn refresh_entry_disk_usage(&self, name: &str, entry: &Entry) {
+    ///
+    /// `false` when the image's size could not be read, so the recorded
+    /// one may be stale.
+    pub(super) fn refresh_entry_disk_usage(&self, name: &str, entry: &Entry) -> bool {
         let quota_needs_disk = self
             .0
             .context_quotas
             .get(entry.id.as_str())
             .is_some_and(|quota| quota.storage_bytes.is_some());
         if self.0.per_context_metrics == PerContextMetrics::Off && !quota_needs_disk {
-            return;
+            return true;
         }
         let dir = &self.0.data_dir;
         let stem = entry.id.as_str();
@@ -168,49 +171,52 @@ impl AppState {
         // `NotFound` is normal (the lane's file has never been
         // written, e.g. a context with no schema) and reads as
         // zero; any other error — a permission problem, EIO, a
-        // rename racing the stat — leaves `ok` false so the whole
-        // entry keeps its last-known snapshot below rather than
-        // silently substituting zero for the failed lane, which
-        // would understate a storage quota's `used` and let growth
-        // through it should have refused (issue #562 item 4).
-        let mut ok = true;
-        let mut len = |path: PathBuf| match fs::metadata(&path) {
-            Ok(meta) => meta.len(),
-            Err(error) if error.kind() == io::ErrorKind::NotFound => 0,
+        // rename racing the stat — reads as `None` so that lane
+        // keeps its last-known size below rather than silently
+        // becoming zero, which would understate a storage quota's
+        // `used` and let growth through it should have refused
+        // (issue #562 item 4).
+        let len = |path: PathBuf| match fs::metadata(&path) {
+            Ok(meta) => Some(meta.len()),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Some(0),
             Err(error) => {
                 tracing::warn!(
                     context = %name,
                     path = %path.display(),
                     %error,
-                    "disk-usage stat failed; keeping the last known snapshot"
+                    "disk-usage stat failed; keeping the last known size"
                 );
                 self.0.metrics.record_disk_stat_failure();
-                ok = false;
-                0
+                None
             }
         };
-        let usage = ContextDiskUsage {
-            image_bytes: len(image_path(dir, stem)),
-            passages_bytes: len(passages_path(dir, stem)),
-            // Meta + sources + gloss vectors + passage vectors +
-            // BM25 + schema (ADR 0009 §5.1's optional per-context
-            // document, `schema.rs`'s `write_atomic` target) —
-            // every sidecar `context_files` names, image and
-            // passages aside (their own lanes above).
-            sidecar_bytes: len(meta_path(dir, stem))
-                + len(sources_path(dir, stem))
-                + len(vectors_path(dir, stem))
-                + len(pvectors_path(dir, stem))
-                + len(bm25_path(dir, stem))
-                + len(schema_path(dir, stem)),
-        };
-        if !ok {
-            return;
-        }
+        let image = len(image_path(dir, stem));
+        let passages = len(passages_path(dir, stem));
+        // Meta + sources + gloss vectors + passage vectors +
+        // BM25 + schema (ADR 0009 §5.1's optional per-context
+        // document, `schema.rs`'s `write_atomic` target) —
+        // every sidecar `context_files` names, image and
+        // passages aside (their own lanes above).
+        let sidecars = [
+            meta_path(dir, stem),
+            sources_path(dir, stem),
+            vectors_path(dir, stem),
+            pvectors_path(dir, stem),
+            bm25_path(dir, stem),
+            schema_path(dir, stem),
+        ]
+        .into_iter()
+        .map(len)
+        .sum::<Option<u64>>();
         // No tombstone check: stats only read, and a racing delete
         // just leaves a snapshot nobody will render — the entry is
         // already out of the registry the next scrape reads.
-        *disk = usage;
+        *disk = ContextDiskUsage {
+            image_bytes: image.unwrap_or(disk.image_bytes),
+            passages_bytes: passages.unwrap_or(disk.passages_bytes),
+            sidecar_bytes: sidecars.unwrap_or(disk.sidecar_bytes),
+        };
+        image.is_some()
     }
 
     /// Point-in-time gauges for a scrape, computed from the registry
@@ -1265,7 +1271,7 @@ mod tests {
     /// not be silently treated as zero bytes. `.unwrap_or(0)` used to
     /// do exactly that, letting a storage quota look like it still had
     /// headroom on the lane that actually failed to stat. The fix
-    /// keeps the entry's last-known snapshot instead and counts the
+    /// keeps that lane's last-known size instead and counts the
     /// failure, so a quota stays fail-closed rather than fail-open.
     #[test]
     #[cfg(unix)]
@@ -1315,7 +1321,7 @@ mod tests {
         );
         assert_eq!(
             after.sidecar_bytes, before.sidecar_bytes,
-            "a stat failure must keep the entry's last-known snapshot, not zero the failed lane"
+            "a stat failure must keep the failed lane's last-known size, not zero it"
         );
         assert!(
             rendered(&state).contains("taguru_disk_stat_failures_total 1"),
