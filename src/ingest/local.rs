@@ -464,58 +464,9 @@ pub(super) fn run_local(
 
     // Groups restore LAST — after every batch, whatever file carried
     // them — so a record and the member contexts it names can travel
-    // in one run in any order. One set, validated whole: a member that
-    // still does not exist refuses every group record, batches
-    // untouched (they landed above; re-importing is idempotent).
-    let mut restored = 0usize;
-    let mut group_failures = 0usize;
-    let mut json_groups: Vec<crate::api::GroupImportOutcome> = Vec::new();
-    // Set on a group-restore refusal, carried into the final --json
-    // document's `error` field — the whole group set was judged and
-    // refused as one (restore_groups's own contract), so this is a
-    // whole-run-level error the same way a validation or boot failure
-    // is, not a per-batch one `FailedBatch` would fit.
-    let mut group_restore_error: Option<String> = None;
-    if !groups.is_empty() {
-        let records: Vec<StoredGroup> = groups.iter().map(|(_, record)| record.clone()).collect();
-        match state.restore_groups(&records, Deadline::unbounded()) {
-            Ok(outcomes) => {
-                restored = outcomes.len();
-                for ((path, record), (_, outcome)) in groups.iter().zip(&outcomes) {
-                    if as_json {
-                        json_groups.push(crate::api::GroupImportOutcome::of(record, *outcome));
-                    } else {
-                        println!(
-                            "{}: {} — {}",
-                            path.display(),
-                            describe_group(record),
-                            outcome.as_str()
-                        );
-                    }
-                }
-            }
-            Err(refusal) => {
-                restored = refusal.applied();
-                // The refusal names its group; the file that carried
-                // that record is this run's to name (#863) — a refusal
-                // that names no group (an empty name, the budget) stays
-                // run-level.
-                match refusal
-                    .group()
-                    .and_then(|id| groups.iter().find(|(_, held)| held.id == id))
-                {
-                    Some((path, _)) => {
-                        eprintln!("taguru: import: {}: {}", path.display(), refusal.text());
-                    }
-                    None => eprintln!("taguru: import: {}", refusal.text()),
-                }
-                group_failures = groups.len() - restored;
-                if as_json {
-                    group_restore_error = Some(refusal.text());
-                }
-            }
-        }
-    }
+    // in one run in any order.
+    let group_restore = restore_group_records(&state, &groups, as_json);
+    let groups_refused = group_restore.error.is_some();
 
     state.flush_dirty();
     state.persist_usage();
@@ -576,10 +527,10 @@ pub(super) fn run_local(
             false,
             json_batches,
             json_schemas,
-            json_groups,
+            group_restore.outcomes,
             failed_batches,
             refused_groups,
-            group_restore_error,
+            group_restore.error,
         );
     } else {
         println!(
@@ -600,7 +551,8 @@ pub(super) fn run_local(
         }
         if !groups.is_empty() {
             println!(
-                "import: {restored} of {} group record(s) restored",
+                "import: {} of {} group record(s) restored",
+                group_restore.restored,
                 groups.len()
             );
         }
@@ -611,7 +563,7 @@ pub(super) fn run_local(
     if failures > 0
         || embed_failures > 0
         || schema_failures > 0
-        || group_failures > 0
+        || groups_refused
         || refused_count > 0
         || refused_group_count > 0
     {
@@ -619,6 +571,74 @@ pub(super) fn run_local(
     } else {
         0
     }
+}
+
+/// What [`restore_group_records`] did.
+#[derive(Default)]
+struct GroupRestore {
+    /// Records standing as sent. Not a success signal: a record whose
+    /// rename landed but whose directory fsync failed counts too, so
+    /// this can equal the number sent beside an `error`.
+    restored: usize,
+    /// Per-record outcomes, collected for the --json document only.
+    outcomes: Vec<crate::api::GroupImportOutcome>,
+    /// The refusal, which fails the run whatever `restored` says, and is
+    /// the --json document's `error` field — the whole group set was
+    /// judged and refused as one (`restore_groups`'s own contract), so
+    /// this is a whole-run-level error the same way a validation or boot
+    /// failure is, not a per-batch one `FailedBatch` would fit.
+    error: Option<String>,
+}
+
+/// Restores a run's `group` records and prints what became of them. One
+/// set, validated whole: a member that still does not exist refuses
+/// every group record, batches untouched (they landed before this;
+/// re-importing is idempotent).
+fn restore_group_records(
+    state: &AppState,
+    groups: &[(&PathBuf, StoredGroup)],
+    as_json: bool,
+) -> GroupRestore {
+    let mut done = GroupRestore::default();
+    if groups.is_empty() {
+        return done;
+    }
+    let records: Vec<StoredGroup> = groups.iter().map(|(_, record)| record.clone()).collect();
+    match state.restore_groups(&records, Deadline::unbounded()) {
+        Ok(outcomes) => {
+            done.restored = outcomes.len();
+            for ((path, record), (_, outcome)) in groups.iter().zip(&outcomes) {
+                if as_json {
+                    done.outcomes
+                        .push(crate::api::GroupImportOutcome::of(record, *outcome));
+                } else {
+                    println!(
+                        "{}: {} — {}",
+                        path.display(),
+                        describe_group(record),
+                        outcome.as_str()
+                    );
+                }
+            }
+        }
+        Err(refusal) => {
+            done.restored = refusal.applied();
+            // The refusal names its group; the file that carried that
+            // record is this run's to name (#863) — a refusal that names
+            // no group (an empty name, the budget) stays run-level.
+            match refusal
+                .group()
+                .and_then(|id| groups.iter().find(|(_, held)| held.id == id))
+            {
+                Some((path, _)) => {
+                    eprintln!("taguru: import: {}: {}", path.display(), refusal.text());
+                }
+                None => eprintln!("taguru: import: {}", refusal.text()),
+            }
+            done.error = Some(refusal.text());
+        }
+    }
+    done
 }
 
 /// Offline `--dry-run`: reports what Pass 1 parsed and touches nothing.
@@ -941,5 +961,27 @@ mod tests {
             "group 'kura' (00000000-0000-4000-9000-000000000001): 2 member context(s), \
              1 child group(s)"
         );
+    }
+
+    /// The one record is renamed into place, then its directory fsync
+    /// fails: the count alone reads as success, so the run's exit code
+    /// has to come from the error.
+    #[test]
+    fn a_group_restore_that_fails_after_its_last_rename_is_still_an_error() {
+        use crate::storage::{clear_publish_sync_fault, fail_publish_syncs_after};
+        let dir = crate::registry::test_support::scratch_dir("import-group-unsynced");
+        let state = AppState::boot(dir.clone(), 1 << 20, None).unwrap();
+        let path = PathBuf::from("g.jsonl");
+        let groups = [(
+            &path,
+            StoredGroup::empty("00000000-0000-4000-9000-00000000000a", "g"),
+        )];
+        fail_publish_syncs_after(0);
+        let done = restore_group_records(&state, &groups, true);
+        assert!(!clear_publish_sync_fault(), "the sync must fail");
+        assert_eq!(done.restored, groups.len());
+        assert!(done.error.is_some());
+        assert!(done.outcomes.is_empty());
+        let _ = fs::remove_dir_all(dir);
     }
 }

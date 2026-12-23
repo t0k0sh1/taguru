@@ -612,6 +612,75 @@ fn an_offline_import_exits_one_for_each_failure_kind_alone() {
     let _ = std::fs::remove_dir_all(&batches);
 }
 
+/// An offline run flushes every 100,000 ops it wrote, refused batches'
+/// partial writes included, so that no context's log stays at
+/// `TAGURU_WAL_MAX_BYTES`, where every write is refused. `full`'s log is
+/// brought to the cap twice; whether its next batch lands shows whether
+/// a flush came in between.
+#[test]
+fn an_offline_import_flushes_mid_run_so_a_full_log_takes_writes_again() {
+    const FULL: &str = "00000000-0000-4000-8000-000000000001";
+    const OTHER: &str = "00000000-0000-4000-8000-000000000002";
+    let batches = batch_dir("import-mid-run-flush");
+    let file = batches.join("stream.jsonl");
+    let source = |context: &str, id: &str, facts: usize| {
+        let mut lines = format!(
+            "{{\"type\": \"source\", \"context_id\": \"{context}\", \"id\": \"{id}\", \
+             \"create\": {{\"name\": \"{context}\"}}}}\n"
+        );
+        lines.push_str(
+            &"{\"subject\": \"s\", \"label\": \"l\", \"object\": \"o\", \"weight\": 1.0}\n"
+                .repeat(facts),
+        );
+        lines
+    };
+    // Facts are logged 10,000 at a time, about 1.18 MB each (the id is
+    // part of every record, so all ids are equally long). The fifth such
+    // write crosses the cap: 60,000 facts land 50,000, then refuse, and
+    // 50,000 land whole.
+    let stream = [
+        source(FULL, "full-1a", 60_000),
+        source(FULL, "full-1b", 1),
+        source(OTHER, "other-1", 50_000),
+        source(FULL, "full-1c", 1),
+        source(OTHER, "other-2", 50_000),
+        source(FULL, "full-2a", 60_000),
+        source(FULL, "full-2b", 1),
+    ]
+    .concat();
+    std::fs::write(&file, stream).unwrap();
+
+    let data_dir = common::scratch_dir("http-import-mid-run-flush");
+    let (code, stdout, stderr) = run_cli(
+        &["import", "--json", file.to_str().unwrap()],
+        &[
+            ("TAGURU_DATA_DIR", &data_dir.to_string_lossy()),
+            ("TAGURU_WAL_MAX_BYTES", "5300000"),
+        ],
+    );
+    assert_eq!(code, 1, "stdout: {stdout}\nstderr: {stderr}");
+    let report: Value = serde_json::from_str(&stdout).unwrap();
+    let sources = |key: &str| -> Vec<&str> {
+        report[key]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|batch| batch["source_id"].as_str().unwrap())
+            .collect()
+    };
+    assert_eq!(
+        sources("batches"),
+        ["other-1", "full-1c", "other-2", "full-2b"],
+        "{stderr}"
+    );
+    assert_eq!(
+        sources("failed_batches"),
+        ["full-1a", "full-1b", "full-2a"],
+        "{stderr}"
+    );
+    let _ = std::fs::remove_dir_all(&batches);
+}
+
 /// #884: `--redact-rules` joins the built-ins for the import gate; it
 /// needs `--refuse-sensitive`, and a bad file is a usage error.
 #[test]
