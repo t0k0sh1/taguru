@@ -57,7 +57,9 @@ def entries(text):
 
 def list_mutants():
     listed = subprocess.run(
-        ["cargo", "mutants", "--list", "--no-config"],
+        # CI sets CARGO_TERM_COLOR=always, which would put escape codes
+        # inside the names.
+        ["cargo", "mutants", "--list", "--no-config", "--colors=never"],
         cwd=ROOT,
         check=True,
         stdout=subprocess.PIPE,
