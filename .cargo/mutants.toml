@@ -191,24 +191,6 @@ exclude_re = [
     # sibling on `warn_total` is caught
     # (warn_violations_sum_across_every_batch_of_the_stream).
     "replace < with <= in import_batch",
-    # `ingest::run_local`'s mid-run flush cadence: `ops_since_flush` only
-    # decides how often `flush_dirty()` runs inside the loop (every
-    # 100,000 ops); the run always calls `flush_dirty()` at its end, so
-    # stdout, stderr, the exit code, and the final on-disk state are the
-    # same whether the counter grows (`+=`), never grows (`*=` from 0),
-    # or the threshold check flips (`>=` -> `<`). The `+=` ones are line-anchored: other
-    # `+=` mutants in `run_local` count reported totals and are caught.
-    "ingest/local\\.rs:398:33: replace \\+= with \\*= in run_local",
-    "ingest/local\\.rs:411:33: replace \\+= with \\*= in run_local",
-    "ingest/local\\.rs:.*: replace >= with < in run_local",
-    # Same counter, the `-=` variant: it only differs (by underflowing)
-    # when a batch is refused after writing some ops, which needs an
-    # injected persistence fault — those hooks exist in-process only,
-    # and `run_local` reads its boot config from the process environment,
-    # so it is driven as a subprocess where no fault can be injected.
-    # Untestable here rather than equivalent; a real partial-write
-    # refusal would make the mutant panic.
-    "ingest/local\\.rs:411:33: replace \\+= with -= in run_local",
     # `group_failures` is only ever read as `> 0`; in the refusal branch
     # fewer records were restored than sent, so `len - restored` and
     # `len + restored` are both positive — the same exit code and output.

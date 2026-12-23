@@ -11,7 +11,7 @@ sibling in the same function can silently fall under one.
 An entry must match exactly one mutant, unless a trailing comment on its
 line says otherwise: `# matches 3` for that many, `# matches any` for
 one or more. Files that the server binary compiles a second time (listed
-as `src/bin/../x.rs`) count once.
+as `src/bin/../x.rs`) count once, and an entry must match both copies.
 
 Needs cargo-mutants on PATH; nothing is built. Exits 1 on a mismatch.
 """
@@ -68,6 +68,11 @@ def list_mutants():
     return listed.stdout.splitlines()
 
 
+def name(mutant):
+    """The mutant's name, the same for both copies of a file."""
+    return mutant.replace("src/bin/../", "src/")
+
+
 def main():
     mutants = list_mutants()
     if not mutants:
@@ -77,19 +82,25 @@ def main():
     for number, pattern, expected in checked:
 
         def matching(regex):
-            return sorted(
-                {m.replace("src/bin/../", "src/") for m in mutants if re.search(regex, m)}
-            )
+            return sorted({name(m) for m in mutants if re.search(regex, m)})
 
         hits = matching(pattern)
-        if hits and expected in (None, len(hits)):
+        missed_copies = [
+            m for m in mutants if name(m) in hits and not re.search(pattern, m)
+        ]
+        if hits and expected in (None, len(hits)) and not missed_copies:
             continue
         failures += 1
         wanted = "at least 1" if expected is None else expected
-        print(f"{CONFIG.name}:{number}: matches {len(hits)} mutants, expected {wanted}")
+        if missed_copies:
+            print(f"{CONFIG.name}:{number}: matches only one copy of a file compiled twice")
+        else:
+            print(f"{CONFIG.name}:{number}: matches {len(hits)} mutants, expected {wanted}")
         print(f"    {pattern}")
         for hit in hits:
             print(f"    matches: {hit}")
+        for copy in missed_copies:
+            print(f"    leaves out: {copy}")
         if not hits and ANCHOR.search(pattern):
             for hit in matching(ANCHOR.sub(lambda _: r":\d+:\d+:", pattern)):
                 print(f"    same mutation elsewhere: {hit}")
