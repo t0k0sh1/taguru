@@ -3287,11 +3287,15 @@ mod tests {
             // The reader takes the entry lock, then waits for the fetch:
             // the write cannot record its failure before the reader is done.
             let deadline = Instant::now() + std::time::Duration::from_secs(60);
-            while !state.entry_write_locked(CTX_A) {
-                assert!(Instant::now() < deadline, "the reader never locked");
+            let mut locked = state.entry_write_locked(CTX_A);
+            while !locked && Instant::now() < deadline {
                 std::thread::sleep(std::time::Duration::from_millis(1));
+                locked = state.entry_write_locked(CTX_A);
             }
+            // Before the assertion: a panic here waits for both threads,
+            // and the write's fetch waits for this.
             failing.wait();
+            assert!(locked, "the reader never locked");
             assert!(read.join().unwrap(), "the reader's retry lands");
             assert!(matches!(
                 write.join().unwrap(),
