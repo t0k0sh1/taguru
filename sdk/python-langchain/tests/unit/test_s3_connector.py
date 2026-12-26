@@ -21,6 +21,7 @@ from taguru import AsyncTaguru, PermissionDeniedError, Taguru
 
 from taguru_langchain import TaguruIngester
 from taguru_langchain.ingest_connectors import (
+    DeletionPolicy,
     ImageConnector,
     ObjectNotFoundError,
     PermanentStoreError,
@@ -778,6 +779,64 @@ def test_a_listing_failure_fails_the_pass_and_never_writes_the_inventory(
 
     assert report.failed == 1
     assert not any(key.startswith("s3-inventory:") for key in checkpoints.state)
+
+
+@pytest.mark.parametrize("policy", ["report", "retract", "mirror"])
+@pytest.mark.parametrize(
+    "error", [TransientStoreError("503 SlowDown"), PermanentStoreError("ExpiredToken")]
+)
+def test_a_listing_failure_after_a_good_pass_deletes_nothing(
+    sync_client: Taguru,
+    async_client: AsyncTaguru,
+    fake_server: FakeServer,
+    policy: DeletionPolicy,
+    error: Exception,
+) -> None:
+    store = FakeObjectStore("reports")
+    store.put("a.md", b"alpha")
+    store.put("b.md", b"beta")
+    checkpoints = RecordingCheckpointStore()
+    ingester = _ingester(sync_client, async_client)
+    sync_object_storage(store, "", ingester=ingester, checkpoints=checkpoints)
+    fake_server.sources = ["s3://reports/a.md", "s3://reports/b.md"]
+    before = dict(checkpoints.state)
+
+    store.fail_list_with = error
+    report = sync_object_storage(
+        store, "", ingester=ingester, checkpoints=checkpoints, deletion_policy=policy
+    )
+
+    assert report.failed == 1
+    assert report.deleted_detected == 0
+    assert report.retracted == 0
+    assert fake_server.retracted == []
+    assert checkpoints.state == before
+
+
+def test_a_deletion_is_still_detected_once_the_listing_recovers(
+    sync_client: Taguru, async_client: AsyncTaguru, fake_server: FakeServer
+) -> None:
+    store = FakeObjectStore("reports")
+    store.put("a.md", b"alpha")
+    store.put("b.md", b"beta")
+    checkpoints = RecordingCheckpointStore()
+    ingester = _ingester(sync_client, async_client)
+    sync_object_storage(store, "", ingester=ingester, checkpoints=checkpoints)
+
+    store.delete("b.md")
+    store.fail_list_with = TransientStoreError("503 SlowDown")
+    sync_object_storage(
+        store, "", ingester=ingester, checkpoints=checkpoints, deletion_policy="retract"
+    )
+    store.fail_list_with = None
+    report = sync_object_storage(
+        store, "", ingester=ingester, checkpoints=checkpoints, deletion_policy="retract"
+    )
+
+    assert report.unchanged == 1
+    assert report.deleted_detected == 1
+    assert report.retracted == 1
+    assert fake_server.retracted == ["s3://reports/b.md"]
 
 
 def test_should_stop_before_any_fetch_still_discovers_everything_and_writes_the_inventory(

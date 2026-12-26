@@ -756,13 +756,16 @@ async function handleDeletions(options: {
     return [0, 0];
   }
 
+  if (!listingCompleted) {
+    return [0, 0];
+  }
+
   const prior = await loadInventory(checkpoints, store, prefix);
   const deleted: ReadonlySet<string> =
     prior !== null ? new Set([...prior].filter((source) => !seenSources.has(source))) : new Set();
 
   let retracted = 0;
-  const needsContext = deleted.size > 0 && (deletionPolicy === "retract" || deletionPolicy === "mirror");
-  if (needsContext || (deletionPolicy === "mirror" && listingCompleted)) {
+  if (deletionPolicy === "mirror" || (deletionPolicy === "retract" && deleted.size > 0)) {
     const client = clientOf(ingester);
     const contextId = await ingester.contextId();
     if (contextId === null) {
@@ -788,7 +791,7 @@ async function handleDeletions(options: {
       await retract(source);
       retracted += 1;
     }
-    if (deletionPolicy === "mirror" && listingCompleted) {
+    if (deletionPolicy === "mirror") {
       // Beyond the inventory diff (which only sees what THIS connector
       // itself previously listed), reconcile against the server's own
       // source list under this prefix — so `mirror` self-heals even on a
@@ -804,9 +807,7 @@ async function handleDeletions(options: {
     }
   }
 
-  if (listingCompleted) {
-    await saveInventory(checkpoints, store, prefix, seenSources);
-  }
+  await saveInventory(checkpoints, store, prefix, seenSources);
 
   return [deleted.size, retracted];
 }
@@ -879,10 +880,6 @@ export async function syncObjectStorage(
       }
     } catch (error) {
       if (error instanceof TransientStoreError || error instanceof PermanentStoreError) {
-        // The LISTING itself failed — nothing was safely enumerated this
-        // pass, so the inventory must not be overwritten (ADR 0007 §9: an
-        // incomplete pass degrades to "no prior run to compare against"
-        // next time, never a false deletion).
         listingCompleted = false;
         const listingSource = `${store.baseUri}/${prefix}`;
         recorder.discovered(listingSource);

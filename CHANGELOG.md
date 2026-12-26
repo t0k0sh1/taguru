@@ -9,6 +9,13 @@ Entries that change an on-disk format or a response shape say so.
 
 ### Fixed
 
+- `langchain-taguru` (Python and TypeScript): an object-storage sync whose
+  listing fails no longer treats every known object as deleted. One 503
+  or an expired credential made that pass retract every source under
+  `deletion_policy` `"retract"` and `"mirror"`, and count them all in
+  `deleted_detected` under `"report"`. A failed listing now detects and
+  retracts nothing, and the next complete listing is compared with the
+  last good one (#1273).
 - A `group` write through the router that any shard would refuse for a
   missing grant is applied on no shard. A context-scoped key could
   delete, rename or change a `group` on the first shards although a
