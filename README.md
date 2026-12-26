@@ -467,7 +467,9 @@ and [Internal architecture](https://t0k0sh1.github.io/taguru/architecture.html).
   shard's rate limit counts) and caches the answer, so only the first
   request naming an id (per router, and again after a map reload)
   pays a probe on every shard; `group` writes and imports always
-  probe, because they decide where data lands. `context` verbs proxy
+  probe, because they decide where data lands. A write that involves a
+  standing `group` also asks every shard for its grant verdict before
+  the first one applies it, which each shard's rate limit counts too. `context` verbs proxy
   to the owning shard, and cross-`context` `recall`/`query`/`sources/search` and `groups` span
   every shard with the exact single-instance merge semantics — the
   equivalence is pinned by an integration test, cursors included

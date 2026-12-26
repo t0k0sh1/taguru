@@ -101,12 +101,14 @@
 //! with the caller's bearer re-attached to every dispatched call.
 //!
 //! **Known divergences from one instance, on purpose:**
-//! - A context-scoped key's group write refused by shard k leaves shards <k
-//!   applied; a single instance applies nothing. A retried PATCH
-//!   converges. A create converges only when retried under the same id:
-//!   a retry without one mints a new id, so finish with the id the
-//!   refusal reports, or DELETE it when the router minted it. Import does NOT share this gap — its preflight catches
-//!   refusals before anything lands.
+//! - A group write that shard k refuses or fails leaves shards <k
+//!   applied; a single instance applies nothing. A missing grant is
+//!   not such a refusal: every shard judges it before the first one
+//!   applies, so only a member added in between can still split
+//!   the write. A retried PATCH converges. A create converges only
+//!   when retried under the same id: a retry without one mints a new
+//!   id, so finish with the id the refusal reports, or DELETE it when
+//!   the router minted it.
 //! - Multi-shard import refusals that survive preflight (mid-apply IO)
 //!   number batches within the failing chunk, not the whole stream.
 //! - `/metrics` is router-shaped (`taguru_router_*`), not server-shaped.
