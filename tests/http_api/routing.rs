@@ -2029,6 +2029,176 @@ fn an_encoded_slash_in_a_context_id_never_steers_the_owner_probe() {
     );
 }
 
+#[test]
+fn a_group_write_a_later_shard_refuses_for_its_grant_lands_on_no_shard() {
+    let (sake, glossary) = (fixed_id("sake"), fixed_id("glossary"));
+    let grants = format!(r#"{{"limited": {{"role": "admin", "contexts": ["{sake}"]}}}}"#);
+    let keyed = &[
+        ("TAGURU_API_TOKENS", "ops:sesame,limited:hush"),
+        ("TAGURU_KEY_GRANTS", grants.as_str()),
+    ][..];
+    let shard_a = Server::start_with_env("router-grant-a", keyed);
+    let shard_b = Server::start_with_env("router-grant-b", keyed);
+    let router = Server::start_router(
+        "router-grant",
+        &format!("sake = {}\nglossary = {}\n", shard_a.base, shard_b.base),
+        &[],
+    );
+    for name in ["sake", "glossary"] {
+        router.create_fixed_as(name, "", Some("sesame"));
+    }
+    let create = |token: &str, body: Value| {
+        let (status, created) = router.call_with_token("POST", "/groups", Some(body), Some(token));
+        assert_eq!(status, 200, "{created}");
+        created["result"]["id"].as_str().unwrap().to_string()
+    };
+    let listed = |shard: &Server| {
+        let (status, body) = shard.call_with_token("GET", "/groups", None, Some("sesame"));
+        assert_eq!(status, 200, "{body}");
+        body["result"].clone()
+    };
+
+    let beyond = create(
+        "sesame",
+        json!({"name": "beyond", "context_ids": [sake, glossary]}),
+    );
+    let within = create("hush", json!({"name": "within", "context_ids": [sake]}));
+    let parent = create("sesame", json!({"name": "parent", "group_ids": [beyond]}));
+    let before = (listed(&shard_a), listed(&shard_b));
+
+    for (method, path, body) in [
+        (
+            "PATCH",
+            format!("/groups/{beyond}"),
+            Some(json!({"description": "defaced"})),
+        ),
+        (
+            "PATCH",
+            format!("/groups/{parent}"),
+            Some(json!({"description": "defaced"})),
+        ),
+        (
+            "PATCH",
+            format!("/groups/{within}"),
+            Some(json!({"add_group_ids": [beyond]})),
+        ),
+        (
+            "PATCH",
+            format!("/groups/{within}"),
+            Some(json!({"description": "defaced", "remove_group_ids": [beyond]})),
+        ),
+        (
+            "POST",
+            format!("/groups/{beyond}/rename"),
+            Some(json!({"to": "defaced"})),
+        ),
+        ("DELETE", format!("/groups/{beyond}"), None),
+        (
+            "POST",
+            "/groups".to_string(),
+            Some(json!({"name": "wrapper", "group_ids": [beyond]})),
+        ),
+    ] {
+        let (status, refusal) = router.call_with_token(method, &path, body.clone(), Some("hush"));
+        assert_eq!(status, 403, "{method} {path} {body:?}: {refusal}");
+        assert_eq!(refusal["code"], "forbidden", "{refusal}");
+        assert_eq!(
+            (listed(&shard_a), listed(&shard_b)),
+            before,
+            "{method} {path} {body:?} must land nowhere"
+        );
+    }
+
+    let wrapper = create("hush", json!({"name": "wrapper", "group_ids": [within]}));
+    for (method, path, body) in [
+        (
+            "PATCH",
+            format!("/groups/{within}"),
+            Some(json!({"description": "kept"})),
+        ),
+        (
+            "PATCH",
+            format!("/groups/{wrapper}"),
+            Some(json!({"remove_group_ids": [within]})),
+        ),
+        (
+            "PATCH",
+            format!("/groups/{wrapper}"),
+            Some(json!({"add_group_ids": [within]})),
+        ),
+        (
+            "POST",
+            format!("/groups/{within}/rename"),
+            Some(json!({"to": "renamed"})),
+        ),
+    ] {
+        let (status, answer) = router.call_with_token(method, &path, body, Some("hush"));
+        assert_eq!(status, 200, "{method} {path}: {answer}");
+    }
+    for shard in [&shard_a, &shard_b] {
+        let read = |id: &str| {
+            let (status, body) =
+                shard.call_with_token("GET", &format!("/groups/{id}"), None, Some("sesame"));
+            assert_eq!(status, 200, "{body}");
+            body["result"].clone()
+        };
+        assert_eq!(read(&within)["name"], "renamed");
+        assert_eq!(read(&within)["description"], "kept");
+        assert_eq!(read(&wrapper)["group_ids"], json!([within]));
+    }
+    let (status, answer) =
+        router.call_with_token("DELETE", &format!("/groups/{within}"), None, Some("hush"));
+    assert_eq!(status, 200, "{answer}");
+    let (status, answer) =
+        router.call_with_token("DELETE", &format!("/groups/{within}"), None, Some("hush"));
+    assert_eq!(status, 404, "{answer}");
+    assert_eq!(answer["code"], "no_group", "{answer}");
+}
+
+#[test]
+fn a_group_write_lands_nowhere_when_a_later_shard_cannot_judge_it() {
+    let shard_a = Server::start("gjudge-a");
+    let standing = shard_a.create_group("standing", None);
+    let before = shard_a.ok("GET", "/groups", None);
+    let failing = FakeShard::start_with_status(
+        503,
+        json!({"status": "error", "code": "unavailable", "error": "boom"}),
+    );
+    for (tag, later, expected) in [
+        ("gjudge-fail", failing.endpoint.as_str(), 503),
+        ("gjudge-down", "http://127.0.0.1:1", 502),
+    ] {
+        let router =
+            Server::start_router(tag, &format!("a = {}\nb = {later}\n", shard_a.base), &[]);
+        for (method, path, body) in [
+            (
+                "PATCH",
+                format!("/groups/{standing}"),
+                Some(json!({"description": "changed"})),
+            ),
+            (
+                "POST",
+                format!("/groups/{standing}/rename"),
+                Some(json!({"to": "changed"})),
+            ),
+            ("DELETE", format!("/groups/{standing}"), None),
+            (
+                "POST",
+                "/groups".to_string(),
+                Some(json!({"name": "wrapper", "group_ids": [standing]})),
+            ),
+        ] {
+            let (status, refusal) = router.call(method, &path, body);
+            assert_eq!(status, expected, "{method} {path}: {refusal}");
+            assert_eq!(
+                shard_a.ok("GET", "/groups", None),
+                before,
+                "{method} {path}"
+            );
+        }
+    }
+}
+
 /// A context-scoped key naming an in-grant id that no shard holds
 /// beside an existing id outside its grant: a single instance checks
 /// the grant over the whole request before existence and answers 403,

@@ -9,6 +9,15 @@ Entries that change an on-disk format or a response shape say so.
 
 ### Fixed
 
+- A `group` write through the router that any shard would refuse for a
+  missing grant is applied on no shard. A context-scoped key could
+  delete, rename or change a `group` on the first shards although a
+  later one, holding a member outside the grant, answered 403. Creating,
+  patching, renaming and deleting now ask the later shards for their
+  verdict first, and a shard that is unreachable or answers an error
+  then stops the write before it lands anywhere. A write that involves
+  a standing `group` costs every shard but the first at least one more
+  request (#1282).
 - `taguru import --refuse-sensitive` also checks section labels,
   locators, tags and annotation bodies, offline and with `--url`. They
   went past the gate, so a source whose only secret or personal data sat

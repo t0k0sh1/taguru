@@ -141,6 +141,7 @@ async fn broadcast_group_write<F>(
     map: &RouteMap,
     method: Method,
     path: &str,
+    involved_groups: &[String],
     headers: &HeaderMap,
     body_for: F,
     deadline: Deadline,
@@ -149,6 +150,21 @@ async fn broadcast_group_write<F>(
 where
     F: Fn(usize) -> Option<Bytes>,
 {
+    if let Err(refusal) = refuse_beyond_grant_on_later_shards(
+        state,
+        map,
+        involved_groups,
+        headers,
+        deadline,
+        started_at,
+    )
+    .await
+    {
+        return Err(StoppedBroadcast {
+            refusal,
+            applied: Vec::new(),
+        });
+    }
     let mut answers = Vec::new();
     let mut applied = Vec::new();
     for shard in map.all() {
@@ -243,6 +259,73 @@ enum Unprojectable {
     Probe,
 }
 
+fn member_list(
+    base: &Value,
+    field: &str,
+    started_at: Instant,
+) -> Result<Vec<String>, Unprojectable> {
+    let members: Vec<String> = match base.get(field) {
+        None => Vec::new(),
+        Some(Value::Array(values)) => values
+            .iter()
+            .map(|value| value.as_str().map(str::to_string))
+            .collect::<Option<_>>()
+            .ok_or(Unprojectable::Probe)?,
+        Some(_) => return Err(Unprojectable::Probe),
+    };
+    match api::overlong(field, members.len(), started_at) {
+        Some(refusal) => Err(Unprojectable::Refusal(Box::new(refusal))),
+        None => Ok(members),
+    }
+}
+
+fn child_group_ids(
+    base: &Value,
+    fields: &[&str],
+    started_at: Instant,
+) -> Result<Vec<String>, Unprojectable> {
+    let mut children = Vec::new();
+    for field in fields {
+        let listed = member_list(base, field, started_at)?;
+        if let Some(refusal) = api::invalid_group_ids(field, &listed, started_at) {
+            return Err(Unprojectable::Refusal(Box::new(refusal)));
+        }
+        children.extend(listed);
+    }
+    Ok(children)
+}
+
+/// <https://github.com/t0k0sh1/taguru/issues/1282>
+async fn refuse_beyond_grant_on_later_shards(
+    state: &RouterState,
+    map: &RouteMap,
+    involved_groups: &[String],
+    headers: &HeaderMap,
+    deadline: Deadline,
+    started_at: Instant,
+) -> Result<(), Box<Response>> {
+    let later_shards: Vec<usize> = map.all().skip(1).collect();
+    let group_no_shard_holds = format!("/groups/{}", uuid::Uuid::new_v4());
+    for judged in involved_groups.chunks(api::MAX_INPUT_ITEMS) {
+        let body = Bytes::from(json!({ "remove_group_ids": judged }).to_string());
+        let verdicts = state
+            .fan_out(
+                map,
+                &later_shards,
+                Method::PATCH,
+                &group_no_shard_holds,
+                headers,
+                |_| Some(body.clone()),
+                deadline,
+            )
+            .await;
+        for (shard, verdict) in verdicts {
+            merge_fate(map, shard, verdict, started_at)?;
+        }
+    }
+    Ok(())
+}
+
 /// Projects the named member-list fields of a JSON body per shard.
 /// Members are context ids (#965), and the map speaks names, so the
 /// owner of each id in a `checked` field (the create/add lists) is asked
@@ -296,23 +379,7 @@ async fn project_body(
         .map(|field| (*field, true))
         .chain(unchecked.iter().map(|field| (*field, false)));
     for (field, check) in fields {
-        let members: Vec<String> = match base.get(field) {
-            None => Vec::new(),
-            Some(Value::Array(values)) => {
-                let mut members = Vec::with_capacity(values.len());
-                for value in values {
-                    match value.as_str() {
-                        Some(member) => members.push(member.to_string()),
-                        None => return Err(Unprojectable::Probe),
-                    }
-                }
-                members
-            }
-            Some(_) => return Err(Unprojectable::Probe),
-        };
-        if let Some(refusal) = api::overlong(field, members.len(), started_at) {
-            return Err(Unprojectable::Refusal(Box::new(refusal)));
-        }
+        let members = member_list(base, field, started_at)?;
         if let Some(refusal) = api::invalid_context_ids(field, &members, started_at) {
             return Err(Unprojectable::Refusal(Box::new(refusal)));
         }
@@ -441,19 +508,24 @@ pub(super) async fn create_group_broadcast(
         // Any other non-string id is the typed extractor's refusal.
         Some(_) => return probe(body).await,
     };
-    let body_for = match project_body(
-        &state,
-        &map,
-        &base,
-        &["context_ids"],
-        &[],
-        &headers,
-        deadline,
-        started_at,
-    )
-    .await
-    {
-        Ok(body_for) => body_for,
+    let projected = async {
+        let body_for = project_body(
+            &state,
+            &map,
+            &base,
+            &["context_ids"],
+            &[],
+            &headers,
+            deadline,
+            started_at,
+        )
+        .await?;
+        let involved = child_group_ids(&base, &["group_ids"], started_at)?;
+        Ok((body_for, involved))
+    }
+    .await;
+    let (body_for, involved) = match projected {
+        Ok(projected) => projected,
         Err(Unprojectable::Refusal(refusal)) => return *refusal,
         Err(Unprojectable::Probe) => return probe(body).await,
     };
@@ -462,6 +534,7 @@ pub(super) async fn create_group_broadcast(
         &map,
         Method::POST,
         "/groups",
+        &involved,
         &headers,
         body_for,
         deadline,
@@ -503,53 +576,46 @@ pub(super) async fn update_group_broadcast(
     let started_at = Instant::now();
     let map = state.map();
     let path = format!("/groups/{id}");
-    let base: Value = match serde_json::from_slice(&body) {
-        Ok(base) => base,
-        Err(_) => {
-            return forward_group_probe(
-                &state,
-                &map,
-                Method::PATCH,
-                &path,
-                headers,
-                body,
-                deadline,
-            )
-            .await;
+    let probe = |body: Bytes| {
+        let (state, map, headers, path) =
+            (state.clone(), map.clone(), headers.clone(), path.clone());
+        async move {
+            forward_group_probe(&state, &map, Method::PATCH, &path, headers, body, deadline).await
         }
     };
-    let body_for = match project_body(
-        &state,
-        &map,
-        &base,
-        &["add_context_ids"],
-        &["remove_context_ids"],
-        &headers,
-        deadline,
-        started_at,
-    )
-    .await
-    {
-        Ok(body_for) => body_for,
+    let base: Value = match serde_json::from_slice(&body) {
+        Ok(base) => base,
+        Err(_) => return probe(body).await,
+    };
+    let projected = async {
+        let body_for = project_body(
+            &state,
+            &map,
+            &base,
+            &["add_context_ids"],
+            &["remove_context_ids"],
+            &headers,
+            deadline,
+            started_at,
+        )
+        .await?;
+        let mut involved =
+            child_group_ids(&base, &["add_group_ids", "remove_group_ids"], started_at)?;
+        involved.push(id);
+        Ok((body_for, involved))
+    }
+    .await;
+    let (body_for, involved) = match projected {
+        Ok(projected) => projected,
         Err(Unprojectable::Refusal(refusal)) => return *refusal,
-        Err(Unprojectable::Probe) => {
-            return forward_group_probe(
-                &state,
-                &map,
-                Method::PATCH,
-                &path,
-                headers,
-                body,
-                deadline,
-            )
-            .await;
-        }
+        Err(Unprojectable::Probe) => return probe(body).await,
     };
     match broadcast_group_write(
         &state,
         &map,
         Method::PATCH,
         &path,
+        &involved,
         &headers,
         body_for,
         deadline,
@@ -600,15 +666,7 @@ pub(super) async fn delete_group_broadcast(
     headers: HeaderMap,
     axum::Extension(deadline): axum::Extension<Deadline>,
 ) -> Response {
-    group_broadcast_simple(
-        state,
-        Method::DELETE,
-        format!("/groups/{id}"),
-        None,
-        headers,
-        deadline,
-    )
-    .await
+    group_broadcast_simple(state, Method::DELETE, id, "", None, headers, deadline).await
 }
 
 pub(super) async fn rename_group_broadcast(
@@ -621,7 +679,8 @@ pub(super) async fn rename_group_broadcast(
     group_broadcast_simple(
         state,
         Method::POST,
-        format!("/groups/{id}/rename"),
+        id,
+        "/rename",
         Some(body),
         headers,
         deadline,
@@ -635,13 +694,21 @@ pub(super) async fn rename_group_broadcast(
 async fn group_broadcast_simple(
     state: RouterState,
     method: Method,
-    path: String,
+    id: String,
+    action: &str,
     body: Option<Bytes>,
     headers: HeaderMap,
     deadline: Deadline,
 ) -> Response {
     let started_at = Instant::now();
     let map = state.map();
+    let path = format!("/groups/{id}{action}");
+    if let Err(refusal) =
+        refuse_beyond_grant_on_later_shards(&state, &map, &[id], &headers, deadline, started_at)
+            .await
+    {
+        return *refusal;
+    }
     let mut not_found: Option<ShardAnswer> = None;
     let mut succeeded = false;
     for shard in map.all() {
