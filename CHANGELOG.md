@@ -58,6 +58,16 @@ Entries that change an on-disk format or a response shape say so.
   records fails. When the last record's file was in place but the fsync
   of its directory failed, the run printed the error and exited 0.
 
+### Changed
+
+- Dependencies: `fastembed` 8.1.0 (#1266), which moves to `tokenizers`
+  1.0. The three multilingual local models embed as before. The two
+  English ones, `all-minilm-l6-v2-q` and `bge-small-en-v1.5`, now split
+  142 rare punctuation marks and symbols off as punctuation (for example
+  U+061D, U+2E43 and Mongolian and Kawi marks), so a text holding one
+  embeds slightly differently. Only contexts that use one of these two
+  models and hold such text need their embeddings rebuilt.
+
 ## [0.13.1] - 2026-12-19
 
 A patch release of three fixes and the dependency updates the server
