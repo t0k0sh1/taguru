@@ -876,6 +876,60 @@ describe("syncObjectStorage", () => {
     expect([...checkpoints.state.keys()].some((key) => key.startsWith("s3-inventory:"))).toBe(false);
   });
 
+  test.each(
+    (["report", "retract", "mirror"] as const).flatMap((deletionPolicy) => [
+      { deletionPolicy, error: new TransientStoreError("503 SlowDown") },
+      { deletionPolicy, error: new PermanentStoreError("ExpiredToken") },
+    ]),
+  )("a listing failure after a good pass deletes nothing ($deletionPolicy, $error.message)", async ({
+    deletionPolicy,
+    error,
+  }) => {
+    const server = new FakeServer();
+    const store = new FakeObjectStore("reports");
+    store.put("a.md", enc("alpha"));
+    store.put("b.md", enc("beta"));
+    const checkpoints = new RecordingCheckpointStore();
+    const ing = ingester(server);
+    await syncObjectStorage(store, "", { ingester: ing, checkpoints });
+    server.sources = ["s3://reports/a.md", "s3://reports/b.md"];
+    const before = new Map(checkpoints.state);
+
+    store.failListWith = error;
+    const report = await syncObjectStorage(store, "", { ingester: ing, checkpoints, deletionPolicy });
+
+    expect(report.failed).toBe(1);
+    expect(report.deletedDetected).toBe(0);
+    expect(report.retracted).toBe(0);
+    expect(server.retracted).toEqual([]);
+    expect(checkpoints.state).toEqual(before);
+  });
+
+  test("a deletion is still detected once the listing recovers", async () => {
+    const server = new FakeServer();
+    const store = new FakeObjectStore("reports");
+    store.put("a.md", enc("alpha"));
+    store.put("b.md", enc("beta"));
+    const checkpoints = new RecordingCheckpointStore();
+    const ing = ingester(server);
+    await syncObjectStorage(store, "", { ingester: ing, checkpoints });
+
+    store.delete("b.md");
+    store.failListWith = new TransientStoreError("503 SlowDown");
+    await syncObjectStorage(store, "", { ingester: ing, checkpoints, deletionPolicy: "retract" });
+    store.failListWith = null;
+    const report = await syncObjectStorage(store, "", {
+      ingester: ing,
+      checkpoints,
+      deletionPolicy: "retract",
+    });
+
+    expect(report.unchanged).toBe(1);
+    expect(report.deletedDetected).toBe(1);
+    expect(report.retracted).toBe(1);
+    expect(server.retracted).toEqual(["s3://reports/b.md"]);
+  });
+
   test("should_stop before any fetch still discovers everything and writes the inventory", async () => {
     const server = new FakeServer();
     const store = new FakeObjectStore("reports");

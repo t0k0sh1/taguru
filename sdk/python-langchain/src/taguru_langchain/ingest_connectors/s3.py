@@ -560,6 +560,9 @@ def _handle_deletions(
         # whatever the last real pass left behind.
         return 0, 0
 
+    if not listing_completed:
+        return 0, 0
+
     prior = _load_inventory(checkpoints, store, prefix)
     deleted: frozenset[str] = (prior - seen_sources) if prior is not None else frozenset()
 
@@ -574,8 +577,7 @@ def _handle_deletions(
         connector_checkpoint.delete(source)
 
     retracted = 0
-    needs_context = deleted and deletion_policy in ("retract", "mirror")
-    if needs_context or (deletion_policy == "mirror" and listing_completed):
+    if deletion_policy == "mirror" or (deletion_policy == "retract" and deleted):
         if ingester.client is None:
             raise ValueError(
                 f"deletion_policy={deletion_policy!r} requires ingester.client "
@@ -594,7 +596,7 @@ def _handle_deletions(
         for source in deleted:
             retract(source)
             retracted += 1
-        if deletion_policy == "mirror" and listing_completed:
+        if deletion_policy == "mirror":
             # Beyond the inventory diff (which only sees what THIS
             # connector itself previously listed), reconcile against the
             # server's own source list under this prefix — so `mirror`
@@ -607,8 +609,7 @@ def _handle_deletions(
                 retract(source)
                 retracted += 1
 
-    if listing_completed:
-        _save_inventory(checkpoints, store, prefix, seen_sources)
+    _save_inventory(checkpoints, store, prefix, seen_sources)
 
     return len(deleted), retracted
 
@@ -698,10 +699,6 @@ def sync_object_storage(
             for meta in store.list(prefix):
                 metas.append(meta)
         except (TransientStoreError, PermanentStoreError) as error:
-            # The LISTING itself failed — nothing was safely enumerated this
-            # pass, so the inventory must not be overwritten (ADR 0007 §9: an
-            # incomplete pass degrades to "no prior run to compare against"
-            # next time, never a false deletion).
             listing_completed = False
             listing_source = f"{store.base_uri}/{prefix}"
             recorder.discovered(listing_source)
