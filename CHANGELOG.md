@@ -19,7 +19,10 @@ Entries that change an on-disk format or a response shape say so.
 - `taguru import --refuse-sensitive` also checks a source file's header:
   its `id`, `create.name` and `create.description`. A context whose
   description carried a secret was created with it. The refusal prints
-  an `id` or a name that is itself the hit masked, in `--json` too.
+  an `id` or a name that is itself the hit masked, in `--json` too. A
+  `--dry-run` of a v0.9.7 file refuses the same sources the import would
+  when the context does not exist yet, not only the one carrying the
+  `create` block.
 - `taguru import --refuse-sensitive` also checks a `group` record's
   `name` and `description`, offline and with `--url`. A hit
   (`groups[g].description`) refuses that record, and `--json` lists it
@@ -51,7 +54,9 @@ Entries that change an on-disk format or a response shape say so.
 - A writer that boots from its replication bucket onto an empty disk
   enforces `storage_bytes` from the first write. A context fetched on
   first use counted as 0 bytes until the next flush, so one already over
-  its ceiling accepted writes.
+  its ceiling accepted writes. A failed fetch that another request's retry
+  had already made good is dropped, so it neither leaves the check open
+  nor refuses the context's passages for 30 seconds.
 - A passage log whose truncation reached the disk but failed its fsync
   no longer counts its old size against the quota and the disk gauges.
 - An offline `taguru import` exits 1 whenever restoring its `group`

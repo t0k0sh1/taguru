@@ -437,7 +437,7 @@ pub(super) fn run_remote(
                             eprintln!(
                                 "taguru: import: {}: {}",
                                 path.display(),
-                                refused_batch_message(index, batch, rules)
+                                refused_batch_message(index, batch.label(), batch, rules)
                             );
                             refused.push(serde_json::json!({
                                 "context_id": batch.context_id,

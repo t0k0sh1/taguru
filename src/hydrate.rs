@@ -960,6 +960,15 @@ impl Hydrator {
         outcome.map(|_| ())
     }
 
+    /// Whether `stem`'s files need no fetch any more: they landed, or no
+    /// manifest this boot knows holds them.
+    pub(crate) fn is_settled(&self, stem: &str) -> bool {
+        !matches!(
+            self.inner.lock().states.get(stem),
+            Some(StemState::Pending | StemState::InFlight)
+        )
+    }
+
     /// Runs on its own thread until every family settles: whatever
     /// first touch and the preload have not reached yet, this does —
     /// so the window in which the bucket's only complete generation is
@@ -3027,16 +3036,20 @@ mod tests {
         target: &FsPath,
         ceiling: Option<u64>,
     ) -> AppState {
-        let hydrator = prepare(
-            &local_store(bucket),
-            &StorePath::default(),
-            &url_of(tag),
-            target,
-            false,
-        )
-        .await
-        .unwrap()
-        .expect("an empty directory boots lazily");
+        lazy_boot_from(tag, &local_store(bucket), target, ceiling).await
+    }
+
+    /// [`lazy_boot`] over a store the test supplies.
+    async fn lazy_boot_from(
+        tag: &str,
+        store: &Arc<dyn ObjectStore>,
+        target: &FsPath,
+        ceiling: Option<u64>,
+    ) -> AppState {
+        let hydrator = prepare(store, &StorePath::default(), &url_of(tag), target, false)
+            .await
+            .unwrap()
+            .expect("an empty directory boots lazily");
         let state = AppState::boot_with(
             target.to_path_buf(),
             64 * 1024 * 1024,
@@ -3161,6 +3174,139 @@ mod tests {
         let state = lazy_boot(tag, &bucket, &target, Some(ceiling)).await;
         outage(&|| assert!(state.read_context(CTX_A, |_| ()).is_err()));
         assert!(passage_refused_by_quota(&state));
+        drop(state);
+        let _ = std::fs::remove_dir_all(&target);
+        let _ = std::fs::remove_dir_all(&bucket);
+    }
+
+    /// Fails the first read after `outage` is set, and only once the test
+    /// has met `failing` twice: when the read starts, and to let it fail.
+    #[derive(Debug)]
+    struct OutageStore {
+        inner: Arc<dyn ObjectStore>,
+        outage: Arc<std::sync::atomic::AtomicBool>,
+        failing: Arc<std::sync::Barrier>,
+    }
+
+    impl std::fmt::Display for OutageStore {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            write!(f, "OutageStore({})", self.inner)
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl ObjectStore for OutageStore {
+        async fn put_opts(
+            &self,
+            location: &StorePath,
+            payload: object_store::PutPayload,
+            opts: object_store::PutOptions,
+        ) -> object_store::Result<object_store::PutResult> {
+            self.inner.put_opts(location, payload, opts).await
+        }
+
+        async fn put_multipart_opts(
+            &self,
+            location: &StorePath,
+            opts: object_store::PutMultipartOptions,
+        ) -> object_store::Result<Box<dyn object_store::MultipartUpload>> {
+            self.inner.put_multipart_opts(location, opts).await
+        }
+
+        async fn get_opts(
+            &self,
+            location: &StorePath,
+            options: object_store::GetOptions,
+        ) -> object_store::Result<object_store::GetResult> {
+            if self.outage.swap(false, std::sync::atomic::Ordering::SeqCst) {
+                self.failing.wait();
+                self.failing.wait();
+                return Err(object_store::Error::Generic {
+                    store: "outage",
+                    source: "injected outage".into(),
+                });
+            }
+            self.inner.get_opts(location, options).await
+        }
+
+        fn delete_stream(
+            &self,
+            locations: futures_util::stream::BoxStream<'static, object_store::Result<StorePath>>,
+        ) -> futures_util::stream::BoxStream<'static, object_store::Result<StorePath>> {
+            self.inner.delete_stream(locations)
+        }
+
+        fn list(
+            &self,
+            prefix: Option<&StorePath>,
+        ) -> futures_util::stream::BoxStream<'static, object_store::Result<object_store::ObjectMeta>>
+        {
+            self.inner.list(prefix)
+        }
+
+        async fn list_with_delimiter(
+            &self,
+            prefix: Option<&StorePath>,
+        ) -> object_store::Result<object_store::ListResult> {
+            self.inner.list_with_delimiter(prefix).await
+        }
+
+        async fn copy_opts(
+            &self,
+            from: &StorePath,
+            to: &StorePath,
+            options: object_store::CopyOptions,
+        ) -> object_store::Result<()> {
+            self.inner.copy_opts(from, to, options).await
+        }
+    }
+
+    /// A write's fetch fails while a reader waits for the same family, and
+    /// the reader's own retry lands it first. The write's failure is stale:
+    /// it must neither open the quota gate over the now hot graph nor
+    /// refuse the passages that are on disk.
+    #[tokio::test]
+    async fn a_fetch_failure_overtaken_by_a_readers_retry_is_dropped() {
+        let tag = "lazy-quota-overtaken";
+        let (bucket, ceiling) = real_family_bucket(tag).await;
+        let target = scratch(&format!("{tag}-target"));
+        let outage = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let failing = Arc::new(std::sync::Barrier::new(2));
+        let store: Arc<dyn ObjectStore> = Arc::new(OutageStore {
+            inner: local_store(&bucket),
+            outage: Arc::clone(&outage),
+            failing: Arc::clone(&failing),
+        });
+        let state = lazy_boot_from(tag, &store, &target, Some(ceiling)).await;
+        outage.store(true, std::sync::atomic::Ordering::SeqCst);
+
+        std::thread::scope(|scope| {
+            let write = scope.spawn(|| associate_one(&state, "花"));
+            failing.wait();
+            let read = scope.spawn(|| state.read_context(CTX_A, |_| ()).is_ok());
+            // The reader takes the entry lock, then waits for the fetch:
+            // the write cannot record its failure before the reader is done.
+            let deadline = Instant::now() + std::time::Duration::from_secs(60);
+            while !state.entry_write_locked(CTX_A) {
+                assert!(Instant::now() < deadline, "the reader never locked");
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            }
+            failing.wait();
+            assert!(read.join().unwrap(), "the reader's retry lands");
+            assert!(matches!(
+                write.join().unwrap(),
+                Err(crate::registry::AccessError::QuotaExceeded(_))
+            ));
+        });
+
+        assert_eq!(
+            state.storage_quota_refusal(CTX_A),
+            Some((family_bytes(&target), ceiling))
+        );
+        assert!(matches!(
+            state.lookup_passages(CTX_A, &["a.md".to_string()]),
+            Some(Ok(_))
+        ));
         drop(state);
         let _ = std::fs::remove_dir_all(&target);
         let _ = std::fs::remove_dir_all(&bucket);
