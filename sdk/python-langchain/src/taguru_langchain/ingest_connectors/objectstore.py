@@ -33,7 +33,7 @@ from __future__ import annotations
 import errno
 import mimetypes
 import os
-from collections.abc import Iterator, Mapping
+from collections.abc import Iterable, Iterator, Mapping, MutableSequence
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
@@ -82,6 +82,17 @@ class PermanentStoreError(Exception):
     §9)."""
 
 
+class IncompleteListingError(PermanentStoreError):
+    """Raised by :meth:`ObjectStore.list` after it has yielded every object
+    it could read, when part of the store could not be listed. The yielded
+    objects are valid; an object missing from them may still exist.
+    ``unlisted`` holds the key prefixes that could not be listed."""
+
+    def __init__(self, unlisted: Iterable[str]) -> None:
+        self.unlisted = tuple(unlisted)
+        super().__init__(f"could not list: {', '.join(self.unlisted)}")
+
+
 # The same "not really a filesystem error, treat this path as not-a-file"
 # errno set `pathlib.Path.is_file()` itself already ignores (a path that
 # vanished between listing and stat, a path component that turned out not
@@ -90,16 +101,8 @@ class PermanentStoreError(Exception):
 # stats an individual entry.
 _IGNORED_STAT_ERRNOS: Final = frozenset({errno.ENOENT, errno.ENOTDIR, errno.EBADF, errno.ELOOP})
 
-# When it comes to OPENING a nested directory to recurse into, the scan is
-# additionally tolerant of permission denials: an unreadable subtree
-# (`EACCES`/`EPERM`) is skipped, never fatal, so one locked subdirectory
-# does not abort enumeration of everything else. This matches
-# `Path.rglob("*")`'s own tolerance — the enumeration `list()` used before
-# this scan replaced it (issue #362) — for which partial coverage of a
-# bulk ingest tree is the right posture. A permission denial opening the
-# store's ROOT still surfaces (see `list`): that is a misconfigured store,
-# not one unreadable corner of an otherwise-fine tree.
-_IGNORED_DESCEND_ERRNOS: Final = _IGNORED_STAT_ERRNOS | {errno.EACCES, errno.EPERM}
+_UNREADABLE_ERRNOS: Final = frozenset({errno.EACCES, errno.EPERM, errno.EBADF, errno.ELOOP})
+_VANISHED_ERRNOS: Final = frozenset({errno.ENOENT, errno.ENOTDIR})
 
 
 class ObjectNotFoundError(Exception):
@@ -178,7 +181,9 @@ class ObjectStore(Protocol):
         pagination handled internally. Raises :class:`TransientStoreError`/
         :class:`PermanentStoreError` on failure; never raises
         :class:`ObjectNotFoundError` (a prefix that matches nothing is an
-        empty iterator, not a missing-object error)."""
+        empty iterator, not a missing-object error). A store that can list
+        only part of ``prefix`` yields that part, then raises
+        :class:`IncompleteListingError`."""
         ...
 
     def get(self, key: str, *, version_id: str | None = None) -> FetchedObject:
@@ -211,7 +216,9 @@ class FileObjectStore:
     ``stat`` gives for free. ``etag``/``version_id``/``checksum`` are always
     ``None`` — a local directory has none of those — so
     :func:`object_fingerprint` degrades to the ``(size, last_modified)``
-    tier here, exactly the tier real (non-versioned) S3 buckets use too."""
+    tier here, exactly the tier real (non-versioned) S3 buckets use too.
+    A subdirectory under the prefix that cannot be read does not stop the
+    listing; it ends with :class:`IncompleteListingError` instead."""
 
     def __init__(self, directory: str | os.PathLike[str]) -> None:
         # The bucket must exist before anything reads from it — hold
@@ -228,7 +235,8 @@ class FileObjectStore:
         return f"file://{self._directory.as_posix()}"
 
     def list(self, prefix: str) -> Iterator[ObjectMeta]:
-        entries = sorted(self._scan(self._directory), key=lambda item: item[0])
+        unreadable: list[Path] = []
+        entries = sorted(self._scan(self._directory, unreadable), key=lambda item: item[0])
         for path, info in entries:
             key = path.relative_to(self._directory).as_posix()
             if not key.startswith(prefix):
@@ -238,8 +246,17 @@ class FileObjectStore:
                 size=info.st_size,
                 last_modified=datetime.fromtimestamp(info.st_mtime, tz=UTC),
             )
+        missed = sorted(
+            key
+            for key in (f"{path.relative_to(self._directory).as_posix()}/" for path in unreadable)
+            if key.startswith(prefix) or prefix.startswith(key)
+        )
+        if missed:
+            raise IncompleteListingError(missed)
 
-    def _scan(self, directory: Path) -> Iterator[tuple[Path, os.stat_result]]:
+    def _scan(
+        self, directory: Path, unreadable: MutableSequence[Path]
+    ) -> Iterator[tuple[Path, os.stat_result]]:
         """Recurses ``directory`` via ``os.scandir``, yielding each regular
         file's path together with its own ``os.stat_result`` — one stat
         syscall per entry (``DirEntry.stat()`` is cached on the entry
@@ -256,8 +273,9 @@ class FileObjectStore:
         ``Path.is_file()``/``Path.stat()``'s own default of following
         symlinks — so it is still yielded, under its own symlink path,
         exactly as the previous implementation yielded it. An unreadable
-        subdirectory is skipped rather than aborting the whole scan (see
-        ``_IGNORED_DESCEND_ERRNOS``)."""
+        subdirectory is added to ``unreadable`` rather than aborting the
+        whole scan (see ``_UNREADABLE_ERRNOS``); one that vanished
+        mid-scan is not."""
         with os.scandir(directory) as scanned:
             for entry in scanned:
                 path = Path(entry.path)
@@ -275,11 +293,12 @@ class FileObjectStore:
                     # `yield from` first drives the sub-generator — hence the
                     # guard is here, around the descent, not the stat above.
                     try:
-                        yield from self._scan(path)
+                        yield from self._scan(path, unreadable)
                     except OSError as error:
-                        if error.errno in _IGNORED_DESCEND_ERRNOS:
-                            continue
-                        raise
+                        if error.errno in _UNREADABLE_ERRNOS:
+                            unreadable.append(path)
+                        elif error.errno not in _VANISHED_ERRNOS:
+                            raise
                     continue
                 if S_ISREG(info.st_mode):
                     yield path, info

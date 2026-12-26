@@ -503,6 +503,9 @@ cached = checkpoint.load(source, fresh_fingerprint)  <span class="c"># None on a
       <code>deletion_policy="retract"</code> withdraws exactly what this connector's own prior
       listing no longer sees; <code>"mirror"</code> also reconciles against the <code>context</code>'s actual
       source list, so it self-heals even on a first run with no prior listing to diff against.
+      A run whose object-store listing fails counts one <code>failed</code> event, and detects and
+      retracts no deletions. Each unreadable subdirectory of a <code>file://</code> store also counts
+      one <code>failed</code> event, and only the sources below it are left alone.
     </p>
   </section>
 

@@ -63,6 +63,7 @@ from .document import (
 from .objectstore import (
     FetchedObject,
     FingerprintTier,
+    IncompleteListingError,
     ObjectMeta,
     ObjectNotFoundError,
     ObjectStore,
@@ -550,7 +551,8 @@ def _handle_deletions(
     connector_checkpoint: ConnectorCheckpoint,
     ingester: TaguruIngester,
     seen_sources: frozenset[str],
-    listing_completed: bool,
+    listing_failed: bool,
+    unlisted: tuple[str, ...],
     deletion_policy: DeletionPolicy,
     dry_run: bool,
 ) -> tuple[int, int]:
@@ -560,11 +562,13 @@ def _handle_deletions(
         # whatever the last real pass left behind.
         return 0, 0
 
-    if not listing_completed:
+    if listing_failed:
         return 0, 0
 
-    prior = _load_inventory(checkpoints, store, prefix)
-    deleted: frozenset[str] = (prior - seen_sources) if prior is not None else frozenset()
+    unlisted_sources = tuple(f"{store.base_uri}/{key_prefix}" for key_prefix in unlisted)
+    prior = _load_inventory(checkpoints, store, prefix) or frozenset()
+    unverified = frozenset(source for source in prior if source.startswith(unlisted_sources))
+    deleted = prior - seen_sources - unverified
 
     def retract(source: str) -> None:
         context.retract_source(source)
@@ -606,10 +610,12 @@ def _handle_deletions(
             for source in context.iter_sources(prefix=mirror_prefix):
                 if source in seen_sources or source in deleted:
                     continue
+                if source.startswith(unlisted_sources):
+                    continue
                 retract(source)
                 retracted += 1
 
-    _save_inventory(checkpoints, store, prefix, seen_sources)
+    _save_inventory(checkpoints, store, prefix, seen_sources | unverified)
 
     return len(deleted), retracted
 
@@ -638,8 +644,8 @@ def sync_object_storage(
     could stop mid-listing on ``should_stop``. A useful side effect: since
     the listing itself now always finishes before ``should_stop`` is ever
     consulted, an interruption during fetch/import no longer needs to
-    forfeit the run's own prefix inventory — ``listing_completed`` here
-    tracks only whether ``store.list()`` itself raised, not whether
+    forfeit the run's own prefix inventory — ``listing_failed`` here
+    tracks only whether ``store.list()`` itself failed, not whether
     processing finished, so the inventory (and therefore next run's
     deletion detection) stays accurate even after an interrupted run.
 
@@ -654,6 +660,13 @@ def sync_object_storage(
     ``"mirror"`` additionally reconciles against the server's actual
     source list under this prefix, self-healing even without a prior
     inventory.
+
+    A listing that fails is reported as one ``failed`` event, and that run
+    detects and retracts nothing under any policy. A listing that ends with
+    :class:`~.objectstore.IncompleteListingError` is reported as one
+    ``failed`` event for each prefix it could not list; sources below those
+    prefixes are neither detected as deleted nor retracted, and everything
+    else is synced as usual.
 
     ``dry_run`` tallies every listed object as would-be-``parsed`` or
     ``unchanged`` — never ``discovered``, since the report's counts
@@ -693,13 +706,26 @@ def sync_object_storage(
     # `ingest_connector_document` failure) — `recorder.close()` at the end
     # of a straight-line function body never runs in that case.
     with RunRecorder(connector=PARSER_NAME, events_out=events_out) as recorder:
-        listing_completed = True
+        listing_failed = False
+        unlisted: tuple[str, ...] = ()
         metas: list[ObjectMeta] = []
         try:
             for meta in store.list(prefix):
                 metas.append(meta)
+        except IncompleteListingError as error:
+            unlisted = error.unlisted
+            for key_prefix in unlisted:
+                unlisted_source = f"{store.base_uri}/{key_prefix}"
+                recorder.discovered(unlisted_source)
+                recorder.record(
+                    unlisted_source,
+                    "failed",
+                    diagnostic=Diagnostic(
+                        code="unreadable", message=str(error), source=unlisted_source
+                    ),
+                )
         except (TransientStoreError, PermanentStoreError) as error:
-            listing_completed = False
+            listing_failed = True
             listing_source = f"{store.base_uri}/{prefix}"
             recorder.discovered(listing_source)
             recorder.record(
@@ -820,7 +846,8 @@ def sync_object_storage(
             connector_checkpoint=connector_checkpoint,
             ingester=ingester,
             seen_sources=frozenset(seen_sources),
-            listing_completed=listing_completed,
+            listing_failed=listing_failed,
+            unlisted=unlisted,
             deletion_policy=deletion_policy,
             dry_run=dry_run,
         )

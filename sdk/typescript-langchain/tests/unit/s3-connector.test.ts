@@ -35,7 +35,7 @@
  */
 
 import { createHash } from "node:crypto";
-import { mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { chmodSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -47,12 +47,13 @@ import { PermissionDeniedError, Taguru } from "taguru";
 import { describe, expect, test, vi } from "vitest";
 
 import { docxBytes, para } from "../docx.js";
-import { FakeObjectStore } from "../s3.js";
+import { FakeObjectStore, writeBucket } from "../s3.js";
 import { TaguruIngester, type TaguruIngesterFields } from "../../src/ingest.js";
 import { MAX_NAME_BYTES, MAX_TAG_BYTES } from "../../src/ingest-connectors/document.js";
 import { ImageConnector } from "../../src/ingest-connectors/image.js";
 import { type OcrAdapter, OcrRecoveredText, OcrResult } from "../../src/ingest-connectors/ocr.js";
 import {
+  FileObjectStore,
   ObjectMeta,
   ObjectNotFoundError,
   type ObjectStore,
@@ -929,6 +930,101 @@ describe("syncObjectStorage", () => {
     expect(report.retracted).toBe(1);
     expect(server.retracted).toEqual(["s3://reports/b.md"]);
   });
+
+  test.skipIf(process.getuid?.() === 0).each(["retract", "mirror"] as const)(
+    "an unreadable subdirectory pauses deletions only below it (%s)",
+    async (deletionPolicy) => {
+      const dir = mkdtempSync(join(tmpdir(), "taguru-s3-locked-"));
+      const locked = join(dir, "locked");
+      try {
+        await writeBucket(dir, { "gone.md": "gone", "locked/kept.md": "kept" });
+        const server = new FakeServer();
+        const store = await FileObjectStore.open(dir);
+        const checkpoints = new RecordingCheckpointStore();
+        const ing = ingester(server);
+        await syncObjectStorage(store, "", { ingester: ing, checkpoints });
+        server.sources = ["gone.md", "locked/kept.md", "locked/never-listed.md"].map(
+          (key) => `${store.baseUri}/${key}`,
+        );
+
+        rmSync(join(dir, "gone.md"));
+        await writeBucket(dir, { "new.md": "new" });
+        chmodSync(locked, 0o000);
+        const partial = await syncObjectStorage(store, "", { ingester: ing, checkpoints, deletionPolicy });
+
+        expect(server.retracted).toEqual([`${store.baseUri}/gone.md`]);
+        expect(partial.deletedDetected).toBe(1);
+        expect(partial.imported).toBe(1);
+        expect(partial.failed).toBe(1);
+
+        chmodSync(locked, 0o755);
+        server.retracted = [];
+        server.sources = [`${store.baseUri}/new.md`, `${store.baseUri}/locked/kept.md`];
+        rmSync(join(locked, "kept.md"));
+        const complete = await syncObjectStorage(store, "", { ingester: ing, checkpoints, deletionPolicy });
+
+        expect(server.retracted).toEqual([`${store.baseUri}/locked/kept.md`]);
+        expect(complete.deletedDetected).toBe(1);
+        expect(complete.unchanged).toBe(1);
+        expect(complete.failed).toBe(0);
+      } finally {
+        chmodSync(locked, 0o755);
+        rmSync(dir, { recursive: true, force: true });
+      }
+    },
+  );
+
+  test.skipIf(process.getuid?.() === 0).each(["report", "retract", "mirror"] as const)(
+    "an object imported by an incomplete pass is detected when it disappears (%s)",
+    async (deletionPolicy) => {
+      const dir = mkdtempSync(join(tmpdir(), "taguru-s3-locked-"));
+      const locked = join(dir, "locked");
+      try {
+        await writeBucket(dir, { "locked/kept.md": "kept" });
+        const server = new FakeServer();
+        const store = await FileObjectStore.open(dir);
+        const checkpoints = new RecordingCheckpointStore();
+        const ing = ingester(server);
+        await syncObjectStorage(store, "", { ingester: ing, checkpoints });
+
+        await writeBucket(dir, { "brief.md": "brief" });
+        chmodSync(locked, 0o000);
+        await syncObjectStorage(store, "", { ingester: ing, checkpoints });
+        chmodSync(locked, 0o755);
+        server.sources = [`${store.baseUri}/brief.md`, `${store.baseUri}/locked/kept.md`];
+        rmSync(join(dir, "brief.md"));
+        const report = await syncObjectStorage(store, "", { ingester: ing, checkpoints, deletionPolicy });
+
+        expect(report.deletedDetected).toBe(1);
+        expect(server.retracted).toEqual(deletionPolicy === "report" ? [] : [`${store.baseUri}/brief.md`]);
+      } finally {
+        chmodSync(locked, 0o755);
+        rmSync(dir, { recursive: true, force: true });
+      }
+    },
+  );
+
+  test.skipIf(process.getuid?.() === 0)(
+    "an incomplete listing stays failed when an object key equals the prefix",
+    async () => {
+      const dir = mkdtempSync(join(tmpdir(), "taguru-s3-locked-"));
+      const locked = join(dir, "notes.md.d");
+      try {
+        await writeBucket(dir, { "notes.md": "notes", "notes.md.d/secret.md": "secret" });
+        chmodSync(locked, 0o000);
+        const report = await syncObjectStorage(await FileObjectStore.open(dir), "notes.md", {
+          ingester: ingester(new FakeServer()),
+          checkpoints: new RecordingCheckpointStore(),
+        });
+
+        expect(report.imported).toBe(1);
+        expect(report.failed).toBe(1);
+      } finally {
+        chmodSync(locked, 0o755);
+        rmSync(dir, { recursive: true, force: true });
+      }
+    },
+  );
 
   test("should_stop before any fetch still discovers everything and writes the inventory", async () => {
     const server = new FakeServer();

@@ -9,6 +9,8 @@ minio/localstack" testing posture one layer up)."""
 from __future__ import annotations
 
 import io
+import os
+import shutil
 from datetime import UTC, datetime
 from pathlib import Path
 
@@ -17,6 +19,7 @@ import pytest
 import taguru_langchain.ingest_connectors.objectstore as objectstore_module
 from taguru_langchain.ingest_connectors.objectstore import (
     FileObjectStore,
+    IncompleteListingError,
     ObjectMeta,
     ObjectNotFoundError,
     PermanentStoreError,
@@ -137,21 +140,64 @@ def test_file_object_store_base_uri(tmp_path: Path) -> None:
     assert store.base_uri == f"file://{tmp_path.resolve().as_posix()}"
 
 
-def test_file_object_store_skips_an_unreadable_subdirectory(tmp_path: Path) -> None:
-    """An unreadable subtree is skipped, never fatal — one locked
-    subdirectory must not abort enumeration of everything else (the
-    tolerance `Path.rglob` had before the `os.scandir` scan replaced it)."""
+@pytest.mark.parametrize(
+    ("prefix", "expected"),
+    [
+        ("", ["readable/inner.txt", "top.txt"]),
+        ("lock", []),
+        ("locked/sec", []),
+    ],
+)
+def test_file_object_store_lists_what_it_can_then_reports_an_unreadable_subdirectory(
+    tmp_path: Path, prefix: str, expected: list[str]
+) -> None:
     write_bucket(
         tmp_path,
         {"top.txt": b"a", "readable/inner.txt": b"b", "locked/secret.txt": b"c"},
     )
     locked = tmp_path / "locked"
     locked.chmod(0o000)
+    keys = []
     try:
-        keys = sorted(meta.key for meta in FileObjectStore(tmp_path).list(""))
+        with pytest.raises(IncompleteListingError, match="locked/"):
+            for meta in FileObjectStore(tmp_path).list(prefix):
+                keys.append(meta.key)
     finally:
-        locked.chmod(0o755)  # so tmp_path teardown can remove it
-    assert keys == ["readable/inner.txt", "top.txt"]
+        locked.chmod(0o755)
+    assert keys == expected
+
+
+def test_file_object_store_ignores_an_unreadable_subdirectory_outside_the_prefix(
+    tmp_path: Path,
+) -> None:
+    write_bucket(tmp_path, {"readable/inner.txt": b"b", "locked/secret.txt": b"c"})
+    locked = tmp_path / "locked"
+    locked.chmod(0o000)
+    try:
+        keys = [meta.key for meta in FileObjectStore(tmp_path).list("readable/")]
+    finally:
+        locked.chmod(0o755)
+    assert keys == ["readable/inner.txt"]
+
+
+def test_file_object_store_treats_a_subdirectory_deleted_mid_scan_as_gone(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    write_bucket(tmp_path, {"top.txt": b"a", "doomed/inner.txt": b"b"})
+    store = FileObjectStore(tmp_path)
+    doomed = tmp_path.resolve() / "doomed"
+    real_scandir = os.scandir
+
+    def scandir(path: Path) -> object:
+        if path == doomed:
+            monkeypatch.undo()
+            shutil.rmtree(doomed)
+        return real_scandir(path)
+
+    monkeypatch.setattr(objectstore_module.os, "scandir", scandir)
+
+    assert [meta.key for meta in store.list("")] == ["top.txt"]
+    assert not doomed.exists()
 
 
 def test_file_object_store_surfaces_an_unreadable_root(tmp_path: Path) -> None:

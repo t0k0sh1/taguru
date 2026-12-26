@@ -77,6 +77,7 @@ import {
 import {
   FetchedObject,
   type FingerprintTier,
+  IncompleteListingError,
   ObjectMeta,
   ObjectNotFoundError,
   type ObjectStore,
@@ -732,7 +733,8 @@ async function handleDeletions(options: {
   connectorCheckpoint: ConnectorCheckpoint;
   ingester: TaguruIngester;
   seenSources: ReadonlySet<string>;
-  listingCompleted: boolean;
+  listingFailed: boolean;
+  unlisted: readonly string[];
   deletionPolicy: DeletionPolicy;
   dryRun: boolean;
 }): Promise<[number, number]> {
@@ -744,7 +746,8 @@ async function handleDeletions(options: {
     connectorCheckpoint,
     ingester,
     seenSources,
-    listingCompleted,
+    listingFailed,
+    unlisted,
     deletionPolicy,
     dryRun,
   } = options;
@@ -756,13 +759,17 @@ async function handleDeletions(options: {
     return [0, 0];
   }
 
-  if (!listingCompleted) {
+  if (listingFailed) {
     return [0, 0];
   }
 
-  const prior = await loadInventory(checkpoints, store, prefix);
-  const deleted: ReadonlySet<string> =
-    prior !== null ? new Set([...prior].filter((source) => !seenSources.has(source))) : new Set();
+  const isUnlisted = (source: string): boolean =>
+    unlisted.some((keyPrefix) => source.startsWith(`${store.baseUri}/${keyPrefix}`));
+  const prior = [...((await loadInventory(checkpoints, store, prefix)) ?? [])];
+  const unverified = prior.filter(isUnlisted);
+  const deleted: ReadonlySet<string> = new Set(
+    prior.filter((source) => !seenSources.has(source) && !isUnlisted(source)),
+  );
 
   let retracted = 0;
   if (deletionPolicy === "mirror" || (deletionPolicy === "retract" && deleted.size > 0)) {
@@ -798,7 +805,7 @@ async function handleDeletions(options: {
       // first run with no prior inventory at all (ADR 0007 §9).
       const mirrorPrefix = `${store.baseUri}/${prefix}`;
       for await (const source of context.iterSources({ prefix: mirrorPrefix })) {
-        if (seenSources.has(source) || deleted.has(source)) {
+        if (seenSources.has(source) || deleted.has(source) || isUnlisted(source)) {
           continue;
         }
         await retract(source);
@@ -807,7 +814,7 @@ async function handleDeletions(options: {
     }
   }
 
-  await saveInventory(checkpoints, store, prefix, seenSources);
+  await saveInventory(checkpoints, store, prefix, new Set([...seenSources, ...unverified]));
 
   return [deleted.size, retracted];
 }
@@ -821,8 +828,8 @@ async function handleDeletions(options: {
  * `discovered` BEFORE any object is fetched (ADR 0007 §11's "enumerate all
  * discovered work before the first fetch," issue #353) — a useful side
  * effect: an interruption during fetch/import never forfeits the run's own
- * prefix inventory, since `listingCompleted` here tracks only whether
- * `store.list()` itself raised, not whether processing finished.
+ * prefix inventory, since `listingFailed` here tracks only whether
+ * `store.list()` itself failed, not whether processing finished.
  *
  * `deletionPolicy` (default `"report"`, #217's explicit
  * default-no-destructive-sync requirement): `"report"` never retracts — a
@@ -832,6 +839,13 @@ async function handleDeletions(options: {
  * explicit opt-in. `"mirror"` additionally reconciles against the
  * server's actual source list under this prefix, self-healing even
  * without a prior inventory.
+ *
+ * A listing that fails is reported as one `failed` event, and that run
+ * detects and retracts nothing under any policy. A listing that ends with
+ * `IncompleteListingError` is reported as one `failed` event for each
+ * prefix it could not list; sources below those prefixes are neither
+ * detected as deleted nor retracted, and everything else is synced as
+ * usual.
  *
  * `dryRun` tallies every listed object as would-be-`parsed` or
  * `unchanged` — never `discovered`, since the report's counts reflect
@@ -872,15 +886,25 @@ export async function syncObjectStorage(
   // Mirrors the Python original's `with RunRecorder(...) as recorder:`.
   const recorder = new RunRecorder({ connector: PARSER_NAME, eventsOut: options.eventsOut });
   try {
-    let listingCompleted = true;
+    let listingFailed = false;
+    let unlisted: readonly string[] = [];
     const metas: ObjectMeta[] = [];
     try {
       for await (const meta of store.list(prefix)) {
         metas.push(meta);
       }
     } catch (error) {
-      if (error instanceof TransientStoreError || error instanceof PermanentStoreError) {
-        listingCompleted = false;
+      if (error instanceof IncompleteListingError) {
+        unlisted = error.unlisted;
+        for (const keyPrefix of unlisted) {
+          const unlistedSource = `${store.baseUri}/${keyPrefix}`;
+          recorder.discovered(unlistedSource);
+          recorder.record(unlistedSource, "failed", {
+            diagnostic: new Diagnostic({ code: "unreadable", message: errorMessage(error), source: unlistedSource }),
+          });
+        }
+      } else if (error instanceof TransientStoreError || error instanceof PermanentStoreError) {
+        listingFailed = true;
         const listingSource = `${store.baseUri}/${prefix}`;
         recorder.discovered(listingSource);
         recorder.record(listingSource, "failed", {
@@ -1012,7 +1036,8 @@ export async function syncObjectStorage(
       connectorCheckpoint,
       ingester: options.ingester,
       seenSources: new Set(seenSources),
-      listingCompleted,
+      listingFailed,
+      unlisted,
       deletionPolicy,
       dryRun: options.dryRun ?? false,
     });

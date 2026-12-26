@@ -22,6 +22,7 @@ from taguru import AsyncTaguru, PermissionDeniedError, Taguru
 from taguru_langchain import TaguruIngester
 from taguru_langchain.ingest_connectors import (
     DeletionPolicy,
+    FileObjectStore,
     ImageConnector,
     ObjectNotFoundError,
     PermanentStoreError,
@@ -34,7 +35,7 @@ from taguru_langchain.ingest_connectors import (
 from taguru_langchain.ingest_connectors.document import MAX_NAME_BYTES, MAX_TAG_BYTES
 from taguru_langchain.ingest_connectors.ocr import OcrRecoveredText, OcrRequest, OcrResult
 
-from .._s3 import FakeObjectStore
+from .._s3 import FakeObjectStore, write_bucket
 from .conftest import FakeServer
 from .test_checkpoints import RecordingCheckpointStore
 
@@ -837,6 +838,106 @@ def test_a_deletion_is_still_detected_once_the_listing_recovers(
     assert report.deleted_detected == 1
     assert report.retracted == 1
     assert fake_server.retracted == ["s3://reports/b.md"]
+
+
+@pytest.mark.parametrize("policy", ["retract", "mirror"])
+def test_an_unreadable_subdirectory_pauses_deletions_only_below_it(
+    tmp_path: Path,
+    sync_client: Taguru,
+    async_client: AsyncTaguru,
+    fake_server: FakeServer,
+    policy: DeletionPolicy,
+) -> None:
+    write_bucket(tmp_path, {"gone.md": b"gone", "locked/kept.md": b"kept"})
+    store = FileObjectStore(tmp_path)
+    checkpoints = RecordingCheckpointStore()
+    ingester = _ingester(sync_client, async_client)
+    sync_object_storage(store, "", ingester=ingester, checkpoints=checkpoints)
+    fake_server.sources = [
+        f"{store.base_uri}/gone.md",
+        f"{store.base_uri}/locked/kept.md",
+        f"{store.base_uri}/locked/never-listed.md",
+    ]
+
+    (tmp_path / "gone.md").unlink()
+    write_bucket(tmp_path, {"new.md": b"new"})
+    locked = tmp_path / "locked"
+    locked.chmod(0o000)
+    try:
+        report = sync_object_storage(
+            store, "", ingester=ingester, checkpoints=checkpoints, deletion_policy=policy
+        )
+    finally:
+        locked.chmod(0o755)
+
+    assert fake_server.retracted == [f"{store.base_uri}/gone.md"]
+    assert report.deleted_detected == 1
+    assert report.imported == 1
+    assert report.failed == 1
+
+    fake_server.retracted.clear()
+    fake_server.sources = [f"{store.base_uri}/new.md", f"{store.base_uri}/locked/kept.md"]
+    (locked / "kept.md").unlink()
+    report = sync_object_storage(
+        store, "", ingester=ingester, checkpoints=checkpoints, deletion_policy=policy
+    )
+
+    assert fake_server.retracted == [f"{store.base_uri}/locked/kept.md"]
+    assert report.deleted_detected == 1
+    assert report.unchanged == 1
+    assert report.failed == 0
+
+
+@pytest.mark.parametrize("policy", ["report", "retract", "mirror"])
+def test_an_object_imported_by_an_incomplete_pass_is_detected_when_it_disappears(
+    tmp_path: Path,
+    sync_client: Taguru,
+    async_client: AsyncTaguru,
+    fake_server: FakeServer,
+    policy: DeletionPolicy,
+) -> None:
+    write_bucket(tmp_path, {"locked/kept.md": b"kept"})
+    store = FileObjectStore(tmp_path)
+    checkpoints = RecordingCheckpointStore()
+    ingester = _ingester(sync_client, async_client)
+    sync_object_storage(store, "", ingester=ingester, checkpoints=checkpoints)
+
+    write_bucket(tmp_path, {"brief.md": b"brief"})
+    locked = tmp_path / "locked"
+    locked.chmod(0o000)
+    try:
+        sync_object_storage(store, "", ingester=ingester, checkpoints=checkpoints)
+    finally:
+        locked.chmod(0o755)
+    fake_server.sources = [f"{store.base_uri}/brief.md", f"{store.base_uri}/locked/kept.md"]
+    (tmp_path / "brief.md").unlink()
+    report = sync_object_storage(
+        store, "", ingester=ingester, checkpoints=checkpoints, deletion_policy=policy
+    )
+
+    assert report.deleted_detected == 1
+    expected = [] if policy == "report" else [f"{store.base_uri}/brief.md"]
+    assert fake_server.retracted == expected
+
+
+def test_an_incomplete_listing_stays_failed_when_an_object_key_equals_the_prefix(
+    tmp_path: Path, sync_client: Taguru, async_client: AsyncTaguru
+) -> None:
+    write_bucket(tmp_path, {"notes.md": b"notes", "notes.md.d/secret.md": b"secret"})
+    locked = tmp_path / "notes.md.d"
+    locked.chmod(0o000)
+    try:
+        report = sync_object_storage(
+            FileObjectStore(tmp_path),
+            "notes.md",
+            ingester=_ingester(sync_client, async_client),
+            checkpoints=RecordingCheckpointStore(),
+        )
+    finally:
+        locked.chmod(0o755)
+
+    assert report.imported == 1
+    assert report.failed == 1
 
 
 def test_should_stop_before_any_fetch_still_discovers_everything_and_writes_the_inventory(
