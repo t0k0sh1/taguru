@@ -87,6 +87,7 @@ pub use contexts::{
 pub use coverage::{embeddings_status, labels, refresh_embeddings, unreachable_from};
 pub use evidence::assemble::assemble_evidence;
 pub use explore::{activate, describe, explore, paths};
+pub(crate) use groups::{CreateGroupRequest, UpdateGroupRequest};
 pub use groups::{create_group, delete_group, get_group, list_groups, rename_group, update_group};
 pub use import::{
     GroupImportOutcome, ImportOutcome, ImportStreamOutcome, SchemaImportOutcome, compact_context,
@@ -1101,14 +1102,27 @@ where
     async fn from_request(request: Request, state: &S) -> Result<Self, Self::Rejection> {
         match Json::<T>::from_request(request, state).await {
             Ok(Json(value)) => Ok(Self(value)),
-            Err(rejection) => Err(coded(
-                rejection.status(),
-                ErrorCode::for_rejection(rejection.status()),
-                rejection.body_text(),
-                Instant::now(),
-            )),
+            Err(rejection) => Err(json_refusal(rejection)),
         }
     }
+}
+
+impl<T: serde::de::DeserializeOwned> AppJson<T> {
+    pub(crate) fn from_bytes(body: &[u8]) -> Result<Self, Box<Response>> {
+        match Json::<T>::from_bytes(body) {
+            Ok(Json(value)) => Ok(Self(value)),
+            Err(rejection) => Err(Box::new(json_refusal(rejection))),
+        }
+    }
+}
+
+fn json_refusal(rejection: JsonRejection) -> Response {
+    coded(
+        rejection.status(),
+        ErrorCode::for_rejection(rejection.status()),
+        rejection.body_text(),
+        Instant::now(),
+    )
 }
 
 /// axum's Bytes extractor with its rejection reshaped into the
@@ -1682,7 +1696,7 @@ pub(crate) const MAX_PASSAGES_PER_REQUEST: usize = MAX_ASSOCIATIONS_PER_REQUEST 
 /// present, so a client that forgot the header (Python's
 /// `requests.put(url, data=...)` territory) had its whole payload
 /// silently replaced by defaults, under a 200.
-fn optional_body<T: Default + serde::de::DeserializeOwned>(
+pub(crate) fn optional_body<T: Default + serde::de::DeserializeOwned>(
     body: &axum::body::Bytes,
     started_at: Instant,
 ) -> Result<T, Box<Response>> {

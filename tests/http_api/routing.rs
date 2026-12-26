@@ -1715,9 +1715,8 @@ fn operator_verbs_broadcast_and_shard_metrics_key_on_the_url() {
 }
 
 /// Group delete broadcasts through the router and answers the
-/// single-instance `result: true`; a body no JSON parser accepts goes
-/// to one shard verbatim so the refusal is the shard's own extractor
-/// shape, not a router-invented one.
+/// single-instance `result: true`; a body no JSON parser accepts is
+/// refused in the shard's own extractor shape.
 #[test]
 fn group_delete_broadcasts_and_a_malformed_body_gets_the_shards_refusal() {
     let shard_a = Server::start("gdel-a");
@@ -2164,6 +2163,87 @@ fn a_group_write_a_later_shard_refuses_for_its_grant_lands_on_no_shard() {
 }
 
 #[test]
+fn a_group_body_only_the_shard_can_read_lands_on_no_shard() {
+    let shard_a = Server::start("gread-a");
+    let shard_b = Server::start("gread-b");
+    let router = Server::start_router(
+        "gread",
+        &format!("a = {}\nb = {}\n", shard_a.base, shard_b.base),
+        &[],
+    );
+    let standing = router.create_group("standing", None);
+    let listed = || {
+        (
+            shard_a.ok("GET", "/groups", None),
+            shard_b.ok("GET", "/groups", None),
+        )
+    };
+    let before = listed();
+    let deep = format!("{}{}", "[".repeat(130), "]".repeat(130));
+    for unknown in [deep.as_str(), r#""\ud800""#, "1e999"] {
+        for (method, path, body) in [
+            (
+                "PATCH",
+                format!("/groups/{standing}"),
+                format!(r#"{{"description": "defaced", "unknown": {unknown}}}"#),
+            ),
+            (
+                "POST",
+                "/groups".to_string(),
+                format!(r#"{{"name": "new", "unknown": {unknown}}}"#),
+            ),
+        ] {
+            let (status, refusal) =
+                router.call_raw(method, &path, Some(&body), Some("application/json"));
+            assert_eq!(status, 400, "{method} {body}: {refusal}");
+            assert_eq!(refusal["code"], "malformed_request", "{refusal}");
+            assert_eq!(listed(), before, "{method} {body}");
+        }
+    }
+    let (status, refusal) = router.call_raw("POST", "/groups", None, None);
+    assert_eq!(status, 400, "{refusal}");
+    assert_eq!(refusal["code"], "invalid_argument", "{refusal}");
+    assert_eq!(listed(), before);
+}
+
+#[test]
+fn a_group_write_past_the_rate_limit_lands_on_no_shard() {
+    let limited = &[
+        ("TAGURU_API_TOKENS", "writer:sesame,reader:look"),
+        ("TAGURU_RATE_LIMIT_PER_MIN", "4"),
+    ][..];
+    let shard_a = Server::start_with_env("glimit-a", limited);
+    let shard_b = Server::start_with_env("glimit-b", limited);
+    let router = Server::start_router(
+        "glimit",
+        &format!("a = {}\nb = {}\n", shard_a.base, shard_b.base),
+        &[],
+    );
+    let (status, created) = router.call_with_token(
+        "POST",
+        "/groups",
+        Some(json!({"name": "g"})),
+        Some("sesame"),
+    );
+    assert_eq!(status, 200, "{created}");
+    let path = format!("/groups/{}", created["result"]["id"].as_str().unwrap());
+    for (description, expected) in [("first", 200), ("second", 429)] {
+        let (status, answer) = router.call_with_token(
+            "PATCH",
+            &path,
+            Some(json!({"description": description})),
+            Some("sesame"),
+        );
+        assert_eq!(status, expected, "{answer}");
+    }
+    for shard in [&shard_a, &shard_b] {
+        let (status, body) = shard.call_with_token("GET", &path, None, Some("look"));
+        assert_eq!(status, 200, "{body}");
+        assert_eq!(body["result"]["description"], "first");
+    }
+}
+
+#[test]
 fn a_group_write_lands_nowhere_when_a_later_shard_cannot_judge_it() {
     let shard_a = Server::start("gjudge-a");
     let standing = shard_a.create_group("standing", None);
@@ -2399,8 +2479,7 @@ fn group_writes_refuse_unshaped_bodies_and_overlong_lists_as_one_instance_would(
     assert_eq!(router.ok("GET", "/groups", None)["total"], json!(0));
 
     // A non-string member is refused whole, not dropped — in the
-    // shard's own extractor shape (its 422), since the body went to
-    // one shard verbatim.
+    // shard's own extractor shape (its 422).
     let g = router.create_group("g", Some(json!({"description": "対象"})));
     let (status, refusal) = router.call(
         "PATCH",

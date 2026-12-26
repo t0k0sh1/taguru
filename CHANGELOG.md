@@ -13,11 +13,17 @@ Entries that change an on-disk format or a response shape say so.
   missing grant is applied on no shard. A context-scoped key could
   delete, rename or change a `group` on the first shards although a
   later one, holding a member outside the grant, answered 403. Creating,
-  patching, renaming and deleting now ask the later shards for their
-  verdict first, and a shard that is unreachable or answers an error
-  then stops the write before it lands anywhere. A write that involves
-  a standing `group` costs every shard but the first at least one more
+  patching, renaming and deleting now ask every shard for its verdict
+  first, and a shard that is unreachable or answers an error then stops
+  the write before it lands anywhere. With two or more shards, a write
+  that involves a standing `group` costs each shard at least one more
   request (#1282).
+- The router no longer forwards a `group` create or patch whose body it
+  cannot read itself. A body with an unknown field nested past the JSON
+  depth limit, or holding a lone surrogate or an out-of-range number,
+  was applied on the first shard alone, past every other shard's grant
+  check. It is refused with 400 `malformed_request` and applied nowhere
+  (#1282).
 - `taguru import --refuse-sensitive` also checks section labels,
   locators, tags and annotation bodies, offline and with `--url`. They
   went past the gate, so a source whose only secret or personal data sat

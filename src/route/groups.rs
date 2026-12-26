@@ -150,15 +150,9 @@ async fn broadcast_group_write<F>(
 where
     F: Fn(usize) -> Option<Bytes>,
 {
-    if let Err(refusal) = refuse_beyond_grant_on_later_shards(
-        state,
-        map,
-        involved_groups,
-        headers,
-        deadline,
-        started_at,
-    )
-    .await
+    if let Err(refusal) =
+        refuse_beyond_grant_on_any_shard(state, map, involved_groups, headers, deadline, started_at)
+            .await
     {
         return Err(StoppedBroadcast {
             refusal,
@@ -252,11 +246,11 @@ async fn stopped_create_refusal(
 
 /// Why a body could not be projected: a refusal the router answers
 /// itself, or a shape the single-instance extractor would refuse —
-/// sent to one shard verbatim (`forward_group_probe`) so the refusal
-/// is the shard's own, never a router-invented one.
+/// answered by running that extractor here ([`unreadable_body`]), never
+/// by sending the body to a shard, which might apply it.
 enum Unprojectable {
     Refusal(Box<Response>),
-    Probe,
+    Mistyped,
 }
 
 fn member_list(
@@ -270,8 +264,8 @@ fn member_list(
             .iter()
             .map(|value| value.as_str().map(str::to_string))
             .collect::<Option<_>>()
-            .ok_or(Unprojectable::Probe)?,
-        Some(_) => return Err(Unprojectable::Probe),
+            .ok_or(Unprojectable::Mistyped)?,
+        Some(_) => return Err(Unprojectable::Mistyped),
     };
     match api::overlong(field, members.len(), started_at) {
         Some(refusal) => Err(Unprojectable::Refusal(Box::new(refusal))),
@@ -296,7 +290,7 @@ fn child_group_ids(
 }
 
 /// <https://github.com/t0k0sh1/taguru/issues/1282>
-async fn refuse_beyond_grant_on_later_shards(
+async fn refuse_beyond_grant_on_any_shard(
     state: &RouterState,
     map: &RouteMap,
     involved_groups: &[String],
@@ -304,14 +298,17 @@ async fn refuse_beyond_grant_on_later_shards(
     deadline: Deadline,
     started_at: Instant,
 ) -> Result<(), Box<Response>> {
-    let later_shards: Vec<usize> = map.all().skip(1).collect();
+    let shards: Vec<usize> = map.all().collect();
+    if shards.len() == 1 {
+        return Ok(());
+    }
     let group_no_shard_holds = format!("/groups/{}", uuid::Uuid::new_v4());
     for judged in involved_groups.chunks(api::MAX_INPUT_ITEMS) {
         let body = Bytes::from(json!({ "remove_group_ids": judged }).to_string());
         let verdicts = state
             .fan_out(
                 map,
-                &later_shards,
+                &shards,
                 Method::PATCH,
                 &group_no_shard_holds,
                 headers,
@@ -343,12 +340,12 @@ async fn refuse_beyond_grant_on_later_shards(
 /// `Value` by key would panic into a 500, and forwarding it to one
 /// shard is no answer either — serde reads a JSON array as a
 /// positional struct, so a single instance accepts `[]` as an empty
-/// request, and a probe would create the group on that one shard
-/// alone. Refusing is the one outcome that lands nothing anywhere
+/// request, and that one shard would create the group alone.
+/// Refusing is the one outcome that lands nothing anywhere
 /// (the single instance's positional reading is a serde artefact no
 /// client relies on, and this is the documented divergence). A member
-/// list that is not an array of strings is [`Unprojectable::Probe`]:
-/// the shard's typed extractor refuses it in its own shape, where the
+/// list that is not an array of strings is [`Unprojectable::Mistyped`]:
+/// the typed extractor refuses it in its own shape, where the
 /// router used to drop a stray non-string member in silence. A list
 /// past `MAX_INPUT_ITEMS` is refused with `api::overlong`'s shape on
 /// the WHOLE list — split per shard, each shard's slice would pass its
@@ -461,26 +458,20 @@ pub(super) async fn create_group_broadcast(
 ) -> Response {
     let started_at = Instant::now();
     let map = state.map();
-    let probe = |body: Bytes| {
-        // Malformed bodies go to one shard untouched so the refusal is
-        // the shard's own extractor shape; nothing lands.
-        let (state, map, headers) = (state.clone(), map.clone(), headers.clone());
-        async move {
-            forward_group_probe(
-                &state,
-                &map,
-                Method::POST,
-                "/groups",
-                headers,
-                body,
-                deadline,
-            )
-            .await
-        }
+    let unreadable = |body: &Bytes| {
+        unreadable_body(
+            api::optional_body::<api::CreateGroupRequest>(body, started_at).err(),
+            started_at,
+        )
     };
-    let mut base: Value = match serde_json::from_slice(&body) {
+    let parsed = if body.is_empty() {
+        Ok(json!({}))
+    } else {
+        serde_json::from_slice(&body)
+    };
+    let mut base: Value = match parsed {
         Ok(base) => base,
-        Err(_) => return probe(body).await,
+        Err(_) => return unreadable(&body),
     };
     // Whether the router minted the id: only then is every shard's copy
     // certainly this create's own (a caller's id may name a `group`
@@ -506,7 +497,7 @@ pub(super) async fn create_group_broadcast(
             (id.clone(), false)
         }
         // Any other non-string id is the typed extractor's refusal.
-        Some(_) => return probe(body).await,
+        Some(_) => return unreadable(&body),
     };
     let projected = async {
         let body_for = project_body(
@@ -527,7 +518,7 @@ pub(super) async fn create_group_broadcast(
     let (body_for, involved) = match projected {
         Ok(projected) => projected,
         Err(Unprojectable::Refusal(refusal)) => return *refusal,
-        Err(Unprojectable::Probe) => return probe(body).await,
+        Err(Unprojectable::Mistyped) => return unreadable(&body),
     };
     match broadcast_group_write(
         &state,
@@ -576,16 +567,15 @@ pub(super) async fn update_group_broadcast(
     let started_at = Instant::now();
     let map = state.map();
     let path = format!("/groups/{id}");
-    let probe = |body: Bytes| {
-        let (state, map, headers, path) =
-            (state.clone(), map.clone(), headers.clone(), path.clone());
-        async move {
-            forward_group_probe(&state, &map, Method::PATCH, &path, headers, body, deadline).await
-        }
+    let unreadable = |body: &Bytes| {
+        unreadable_body(
+            api::AppJson::<api::UpdateGroupRequest>::from_bytes(body).err(),
+            started_at,
+        )
     };
     let base: Value = match serde_json::from_slice(&body) {
         Ok(base) => base,
-        Err(_) => return probe(body).await,
+        Err(_) => return unreadable(&body),
     };
     let projected = async {
         let body_for = project_body(
@@ -608,7 +598,7 @@ pub(super) async fn update_group_broadcast(
     let (body_for, involved) = match projected {
         Ok(projected) => projected,
         Err(Unprojectable::Refusal(refusal)) => return *refusal,
-        Err(Unprojectable::Probe) => return probe(body).await,
+        Err(Unprojectable::Mistyped) => return unreadable(&body),
     };
     match broadcast_group_write(
         &state,
@@ -628,33 +618,12 @@ pub(super) async fn update_group_broadcast(
     }
 }
 
-/// Sends a body the single-instance extractor refuses — unparseable,
-/// not an object, a member list that is not an array of strings — to
-/// the `group`'s first shard verbatim, so the refusal (shape, status,
-/// message) is that extractor's own. Nothing lands: the shard refuses
-/// before it touches state, exactly as it would have alone.
-#[allow(clippy::too_many_arguments)]
-async fn forward_group_probe(
-    state: &RouterState,
-    map: &RouteMap,
-    method: Method,
-    path: &str,
-    headers: HeaderMap,
-    body: Bytes,
-    deadline: Deadline,
-) -> Response {
-    let started_at = Instant::now();
-    match state
-        .call_shard(map, 0, method, path, &headers, Some(body), deadline)
-        .await
-    {
-        Ok(answer) => passthrough(answer),
-        Err(error) => unreachable_refusal(
-            &[Unreached {
-                shard: map.url(0).to_string(),
-                context_ids: Vec::new(),
-                error,
-            }],
+fn unreadable_body(extractor_refusal: Option<Box<Response>>, started_at: Instant) -> Response {
+    match extractor_refusal {
+        Some(refusal) => *refusal,
+        None => api::error(
+            ErrorCode::MalformedRequest,
+            "the request body holds a value the router cannot read; nothing was applied",
             started_at,
         ),
     }
@@ -704,8 +673,7 @@ async fn group_broadcast_simple(
     let map = state.map();
     let path = format!("/groups/{id}{action}");
     if let Err(refusal) =
-        refuse_beyond_grant_on_later_shards(&state, &map, &[id], &headers, deadline, started_at)
-            .await
+        refuse_beyond_grant_on_any_shard(&state, &map, &[id], &headers, deadline, started_at).await
     {
         return *refusal;
     }
@@ -959,7 +927,7 @@ mod tests {
         ] {
             let outcome = project(TWO_SHARDS, &base, &["context_ids"], &[]).await;
             let Err(Unprojectable::Refusal(refusal)) = outcome else {
-                panic!("{base} must be refused, never probed or projected");
+                panic!("{base} must be refused, never projected");
             };
             assert_eq!(refusal.status(), StatusCode::BAD_REQUEST, "{base}");
             let body = refusal_body(*refusal).await;
@@ -967,11 +935,11 @@ mod tests {
         }
     }
 
-    /// A member list the single-instance extractor would refuse is a
-    /// probe, never projected: a list that is not an array, a member
+    /// A member list the single-instance extractor would refuse is
+    /// never projected: a list that is not an array, a member
     /// that is not a string (it used to be dropped in silence).
     #[tokio::test]
-    async fn a_body_the_typed_extractor_refuses_is_a_probe_not_a_projection() {
+    async fn a_body_the_typed_extractor_refuses_is_never_projected() {
         for base in [
             json!({"context_ids": "a"}),
             json!({"context_ids": {"a": 1}}),
@@ -980,14 +948,14 @@ mod tests {
         ] {
             let outcome = project(TWO_SHARDS, &base, &["context_ids"], &[]).await;
             assert!(
-                matches!(outcome, Err(Unprojectable::Probe)),
-                "{base} must probe a shard"
+                matches!(outcome, Err(Unprojectable::Mistyped)),
+                "{base} must not project"
             );
         }
         // The unchecked (remove) lists are typed the same way.
         let base = json!({"remove_context_ids": [1]});
         let outcome = project(TWO_SHARDS, &base, &[], &["remove_context_ids"]).await;
-        assert!(matches!(outcome, Err(Unprojectable::Probe)));
+        assert!(matches!(outcome, Err(Unprojectable::Mistyped)));
         // An absent list is empty, a null body field is not an array.
         assert!(
             project(TWO_SHARDS, &json!({}), &["context_ids"], &[])
@@ -1001,7 +969,7 @@ mod tests {
             &[],
         )
         .await;
-        assert!(matches!(outcome, Err(Unprojectable::Probe)));
+        assert!(matches!(outcome, Err(Unprojectable::Mistyped)));
     }
 
     /// The per-request cap is judged on the whole list, before the
