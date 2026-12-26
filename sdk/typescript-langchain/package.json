@@ -71,7 +71,7 @@
     "@tesseract.js-data/jpn_vert": "^1.0.0",
     "@tesseract.js-data/eng": "^1.0.0",
     "@napi-rs/canvas": "^1.2.1",
-    "@types/node": "^26.6.11",
+    "@types/node": "^26.6.12",
     "ajv": "^8.20.0",
     "oxlint": "^1.98.0",
     "tsup": "^9.0.0",
