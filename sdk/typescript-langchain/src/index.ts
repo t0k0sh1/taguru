@@ -85,6 +85,7 @@ export {
   FetchedObject,
   FileObjectStore,
   type FingerprintTier,
+  IncompleteListingError,
   ObjectMeta,
   ObjectNotFoundError,
   type ObjectStore,

@@ -24,6 +24,7 @@ import { expect, test } from "vitest";
 
 import {
   FileObjectStore,
+  IncompleteListingError,
   ObjectMeta,
   ObjectNotFoundError,
   objectFingerprint,
@@ -115,19 +116,39 @@ test("FileObjectStore lists by string prefix, not directory boundary", async () 
   }
 });
 
-test("FileObjectStore list skips an unreadable subdirectory instead of aborting", async () => {
+test.skipIf(process.getuid?.() === 0).each([
+  ["", ["readable/a.txt"]],
+  ["lock", []],
+  ["locked/sec", []],
+])("FileObjectStore list %j yields what it can, then reports an unreadable subdirectory", async (prefix, expected) => {
   const dir = mkdtempSync(join(tmpdir(), "objectstore-"));
   const locked = join(dir, "locked");
   try {
     writeBucket(dir, { "readable/a.txt": "fine", "locked/secret.txt": "hidden" });
     chmodSync(locked, 0o000);
-    if (process.getuid?.() === 0) {
-      // Root ignores permission bits — the EACCES this test provokes
-      // cannot happen, so there is nothing to assert.
-      return;
-    }
     const store = await FileObjectStore.open(dir);
-    const keys = (await collect(store.list(""))).map((m) => m.key);
+    const keys: string[] = [];
+    const listing = (async () => {
+      for await (const { key } of store.list(prefix)) {
+        keys.push(key);
+      }
+    })();
+    await expect(listing).rejects.toBeInstanceOf(IncompleteListingError);
+    expect(keys).toEqual(expected);
+  } finally {
+    chmodSync(locked, 0o755);
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("FileObjectStore list ignores an unreadable subdirectory outside the prefix", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "objectstore-"));
+  const locked = join(dir, "locked");
+  try {
+    writeBucket(dir, { "readable/a.txt": "fine", "locked/secret.txt": "hidden" });
+    chmodSync(locked, 0o000);
+    const store = await FileObjectStore.open(dir);
+    const keys = (await collect(store.list("readable/"))).map((m) => m.key);
     expect(keys).toEqual(["readable/a.txt"]);
   } finally {
     chmodSync(locked, 0o755);

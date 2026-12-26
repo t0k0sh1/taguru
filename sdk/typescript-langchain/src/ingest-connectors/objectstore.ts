@@ -51,6 +51,22 @@ export class PermanentStoreError extends Error {
 }
 
 /**
+ * Thrown by `ObjectStore.list` after it has yielded every object it could
+ * read, when part of the store could not be listed. The yielded objects
+ * are valid; an object missing from them may still exist. `unlisted`
+ * holds the key prefixes that could not be listed.
+ */
+export class IncompleteListingError extends PermanentStoreError {
+  readonly unlisted: readonly string[];
+
+  constructor(unlisted: readonly string[]) {
+    super(`could not list: ${unlisted.join(", ")}`);
+    this.name = "IncompleteListingError";
+    this.unlisted = unlisted;
+  }
+}
+
+/**
  * The object named no longer exists — it vanished between this run's
  * listing and its fetch. Neither transient nor permanent: the caller
  * treats this as "skip this object this pass," not a failure.
@@ -174,7 +190,9 @@ export interface ObjectStore {
    * pagination handled internally. Rejects with `TransientStoreError`/
    * `PermanentStoreError` on failure; never rejects with
    * `ObjectNotFoundError` (a prefix that matches nothing is an empty
-   * iterable, not a missing-object error).
+   * iterable, not a missing-object error). A store that can list only
+   * part of `prefix` yields that part, then rejects with
+   * `IncompleteListingError`.
    */
   list(prefix: string): AsyncIterable<ObjectMeta>;
 
@@ -258,33 +276,20 @@ function guessContentType(fileName: string): string | null {
   return EXTENSION_CONTENT_TYPES.get(fileName.slice(dot).toLowerCase()) ?? null;
 }
 
-/**
- * Errno codes that skip a subdirectory instead of aborting the scan: the
- * vanished/not-a-directory/stale-symlink set plus permission denials
- * (EACCES/EPERM), so one locked subtree does not abort enumeration of
- * everything else — the posture the Python twin's `_IGNORED_DESCEND_ERRNOS`
- * takes. A permission denial opening the store's ROOT still surfaces (see
- * `list`, which calls `collectFiles` on it directly): that is a
- * misconfigured store, not one unreadable corner of an otherwise-fine tree.
- */
-const IGNORED_DESCEND_CODES: ReadonlySet<string> = new Set([
-  "ENOENT",
-  "ENOTDIR",
-  "EBADF",
-  "ELOOP",
-  "EACCES",
-  "EPERM",
-]);
+const UNREADABLE_CODES: ReadonlySet<string> = new Set(["EACCES", "EPERM", "EBADF", "ELOOP"]);
 
-function isIgnoredDescendError(error: unknown): boolean {
+const VANISHED_CODES: ReadonlySet<string> = new Set(["ENOENT", "ENOTDIR"]);
+
+function hasCode(error: unknown, codes: ReadonlySet<string>): boolean {
   const code = (error as { code?: unknown } | null)?.code;
-  return typeof code === "string" && IGNORED_DESCEND_CODES.has(code);
+  return typeof code === "string" && codes.has(code);
 }
 
 async function collectFiles(
   fsp: typeof import("node:fs/promises"),
   pathMod: typeof import("node:path"),
   dir: string,
+  unreadable: string[],
 ): Promise<string[]> {
   const entries = await fsp.readdir(dir, { withFileTypes: true });
   const files: string[] = [];
@@ -292,9 +297,11 @@ async function collectFiles(
     const full = pathMod.join(dir, entry.name);
     if (entry.isDirectory()) {
       try {
-        files.push(...(await collectFiles(fsp, pathMod, full)));
+        files.push(...(await collectFiles(fsp, pathMod, full, unreadable)));
       } catch (error) {
-        if (!isIgnoredDescendError(error)) {
+        if (hasCode(error, UNREADABLE_CODES)) {
+          unreadable.push(full);
+        } else if (!hasCode(error, VANISHED_CODES)) {
           throw error;
         }
       }
@@ -313,7 +320,9 @@ async function collectFiles(
  * `stat` gives for free. `etag`/`versionId`/`checksum` are always `null`
  * — a local directory has none of those — so `objectFingerprint` degrades
  * to the `(size, lastModified)` tier here, exactly the tier real
- * (non-versioned) S3 buckets use too.
+ * (non-versioned) S3 buckets use too. A subdirectory under the prefix
+ * that cannot be read does not stop the listing; it ends with
+ * `IncompleteListingError` instead.
  *
  * Construction is a static async factory (`FileObjectStore.open`) rather
  * than the constructor itself — the Python twin's `__init__` validates the
@@ -356,17 +365,24 @@ export class FileObjectStore implements ObjectStore {
   async *list(prefix: string): AsyncGenerator<ObjectMeta> {
     const fsp = await import("node:fs/promises");
     const pathMod = await import("node:path");
-    const files = await collectFiles(fsp, pathMod, this.directory);
+    const keyOf = (full: string): string =>
+      pathMod.relative(this.directory, full).split(pathMod.sep).join("/");
+    const unreadable: string[] = [];
+    const files = await collectFiles(fsp, pathMod, this.directory, unreadable);
     const keyed = files
-      .map((full) => ({
-        full,
-        key: pathMod.relative(this.directory, full).split(pathMod.sep).join("/"),
-      }))
+      .map((full) => ({ full, key: keyOf(full) }))
       .filter(({ key }) => key.startsWith(prefix))
       .sort((a, b) => (a.key < b.key ? -1 : a.key > b.key ? 1 : 0));
     for (const { full, key } of keyed) {
       const stat = await fsp.stat(full);
       yield new ObjectMeta({ key, size: stat.size, lastModified: new Date(stat.mtimeMs) });
+    }
+    const missed = unreadable
+      .map((full) => `${keyOf(full)}/`)
+      .filter((key) => key.startsWith(prefix) || prefix.startsWith(key))
+      .sort();
+    if (missed.length > 0) {
+      throw new IncompleteListingError(missed);
     }
   }
 

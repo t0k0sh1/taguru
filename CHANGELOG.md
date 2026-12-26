@@ -16,6 +16,13 @@ Entries that change an on-disk format or a response shape say so.
   `deleted_detected` under `"report"`. A failed listing now detects and
   retracts nothing, and the next complete listing is compared with the
   last good one (#1273).
+- `langchain-taguru` (Python and TypeScript): an unreadable subdirectory
+  of a `file://` store no longer makes a sync retract every source below
+  it. `FileObjectStore.list` still yields everything it can read, then
+  raises the new `IncompleteListingError` where it used to end normally;
+  code that calls `list` itself has to handle that. The sync reports one
+  `failed` event for each unreadable subdirectory and leaves the sources
+  below it alone; everything else is imported and retracted as usual.
 - A `group` write through the router that any shard would refuse for a
   missing grant is applied on no shard. A context-scoped key could
   delete, rename or change a `group` on the first shards although a
