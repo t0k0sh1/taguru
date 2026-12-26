@@ -118,7 +118,7 @@ tree-sitter-rust = "0.24.2"
 # `onig` must stay listed: since 7.8 fastembed builds tokenizers with
 # default features off and exposes its regex backend as its own
 # feature, and tokenizers refuses to compile without one.
-fastembed = { version = "7.8.1", optional = true, default-features = false, features = [
+fastembed = { version = "8.1.0", optional = true, default-features = false, features = [
     "hf-hub-rustls-tls",
     "ort-download-binaries-rustls-tls",
     "onig",
