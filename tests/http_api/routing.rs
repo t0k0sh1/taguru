@@ -2065,12 +2065,20 @@ fn a_group_write_a_later_shard_refuses_for_its_grant_lands_on_no_shard() {
     let within = create("hush", json!({"name": "within", "context_ids": [sake]}));
     let parent = create("sesame", json!({"name": "parent", "group_ids": [beyond]}));
     let before = (listed(&shard_a), listed(&shard_b));
+    let a_full_list: Vec<String> = (0..1000)
+        .map(|n| fixed_id(&format!("absent-{n}")))
+        .collect();
 
     for (method, path, body) in [
         (
             "PATCH",
             format!("/groups/{beyond}"),
             Some(json!({"description": "defaced"})),
+        ),
+        (
+            "PATCH",
+            format!("/groups/{beyond}"),
+            Some(json!({"description": "defaced", "remove_group_ids": a_full_list})),
         ),
         (
             "PATCH",
@@ -2114,7 +2122,7 @@ fn a_group_write_a_later_shard_refuses_for_its_grant_lands_on_no_shard() {
         (
             "PATCH",
             format!("/groups/{within}"),
-            Some(json!({"description": "kept"})),
+            Some(json!({"description": "kept", "remove_group_ids": a_full_list})),
         ),
         (
             "PATCH",
