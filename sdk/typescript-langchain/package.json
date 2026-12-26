@@ -62,7 +62,7 @@
   },
   "devDependencies": {
     "taguru": "^0.13.1",
-    "@langchain/core": "^1.5.1",
+    "@langchain/core": "^1.5.7",
     "pdfjs-dist": "^6.4.299",
     "fflate": "^0.8.4",
     "fast-xml-parser": "^5.12.1",
