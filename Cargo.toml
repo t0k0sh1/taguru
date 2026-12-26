@@ -112,13 +112,14 @@ tree-sitter-rust = "0.24.2"
 # [features]): it pulls ONNX Runtime (a native library), so
 # `--no-default-features` builds the slim binary without it.
 # Default features off: image-models would drag the image codec tree
-# (exr/rav1e, one of the two RUSTSEC-2024-0436 `paste` paths) for
-# CLIP-style models this crate never runs, and the TLS pair goes
-# rustls like every other client in this tree (reqwest, ureq).
-# `onig` must stay listed: since 7.8 fastembed builds tokenizers with
-# default features off and exposes its regex backend as its own
-# feature, and tokenizers refuses to compile without one.
-fastembed = { version = "7.8.1", optional = true, default-features = false, features = [
+# (exr/rav1e, which brings in the unmaintained `paste`,
+# RUSTSEC-2024-0436) for CLIP-style models this crate never runs, and
+# the TLS pair goes rustls like every other client in this tree
+# (reqwest, ureq).
+# `onig` keeps its old name but has built no Oniguruma since 8.0: it
+# turns on tokenizers' fancy-regex backend, which a tokenizer.json with
+# a regex pattern needs.
+fastembed = { version = "8.1.0", optional = true, default-features = false, features = [
     "hf-hub-rustls-tls",
     "ort-download-binaries-rustls-tls",
     "onig",

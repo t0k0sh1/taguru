@@ -11,14 +11,13 @@ targets = [
 # stay deliberate decisions rather than silently unchecked crates.
 unmaintained = "all"
 ignore = [
-    # paste@1.0.15: unmaintained notice, not a vulnerability — a
-    # compile-time proc-macro with no runtime surface, reached only
-    # through fastembed's hard dependency on tokenizers (the image
-    # codec path was cut by disabling fastembed's image-models
-    # feature). local-embed is now a default feature, so the path is in
-    # every default build. Revisit when tokenizers moves off paste or
-    # fastembed stops depending on tokenizers.
-    "RUSTSEC-2024-0436",
+    # fxhash@0.2.1: unmaintained notice, not a vulnerability — a small
+    # hasher with no unsafe code and no fixed release, reached only
+    # through fastembed → tokenizers 1.0 → tk-encode → ptr_hash.
+    # local-embed is a default feature, so the path is in every default
+    # build. Revisit when ptr_hash moves off fxhash, or at once if it
+    # gains a vulnerability advisory.
+    "RUSTSEC-2025-0057",
     # chrono@0.4.45: unmaintained notice, not a vulnerability. Not used
     # by taguru directly: it is a hard dependency of object_store
     # 0.14.3, the latest release, so no upgrade clears it. Revisit when
