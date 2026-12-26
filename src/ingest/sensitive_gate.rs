@@ -139,9 +139,11 @@ pub(super) fn masked_if(text: &str, rules: Option<&crate::sensitive::RuleSet>) -
 /// The batch-level stderr line after the hits: what was refused and
 /// what to do about it — content never rewritten on the way in. A
 /// refused create block is named: an export carries one per context, on
-/// its first source, and the sources after it lean on it.
+/// its first source, and the sources after it lean on it. `context` is
+/// what the line calls the batch's `context`, masked here.
 pub(super) fn refused_batch_message(
     batch_index: usize,
+    context: &str,
     batch: &Batch,
     rules: &crate::sensitive::RuleSet,
 ) -> String {
@@ -155,7 +157,7 @@ pub(super) fn refused_batch_message(
         "batches[{batch_index}] (context '{}', source '{}') refused: sensitive content — \
          re-extract with `taguru extract --redact`, or edit the source file; nothing of it was \
          applied{create}",
-        masked(batch.label(), rules),
+        masked(context, rules),
         masked(&batch.source, rules)
     )
 }

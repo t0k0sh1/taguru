@@ -2335,7 +2335,7 @@ fn sensitive_hits_name_path_rule_and_paragraph_never_content() {
     );
     for line in hits.iter().map(SensitiveHit::text).chain([
         refused_error(&hits),
-        refused_batch_message(3, &batch, &rules),
+        refused_batch_message(3, batch.label(), &batch, &rules),
     ]) {
         assert!(
             !line.contains(key) && !line.contains(mail) && !line.contains("1234"),
@@ -2354,7 +2354,7 @@ fn sensitive_hits_name_path_rule_and_paragraph_never_content() {
         refused_error(&hits)
             .starts_with("sensitive: batches[3].passage: sensitive: email (paragraph 1); ")
     );
-    assert!(refused_batch_message(3, &batch, &rules).contains("--redact"));
+    assert!(refused_batch_message(3, batch.label(), &batch, &rules).contains("--redact"));
     // Clean, and placeholder-only: nothing.
     let clean = parse(&format!(
         "{HEADER}\n{{\"passage\": \"鍵は «redacted aws_access_key 9f3a»。\"}}\n"
@@ -2385,7 +2385,7 @@ fn sensitive_hits_read_the_header_and_the_refusal_masks_it() {
             "batches[0].create.description: sensitive: aws_access_key",
         ]
     );
-    let message = refused_batch_message(0, &batch, &rules);
+    let message = refused_batch_message(0, batch.label(), &batch, &rules);
     assert!(!message.contains(mail), "{message}");
     assert!(
         message.contains("source 'mail/«redacted email "),
@@ -2397,7 +2397,7 @@ fn sensitive_hits_read_the_header_and_the_refusal_masks_it() {
     );
     assert_eq!(masked("notes/2026-12-23.md", &rules), "notes/2026-12-23.md");
     let createless = parse(&format!("{HEADER}\n{{\"passage\": \"鍵は {key}\"}}\n")).unwrap();
-    let message = refused_batch_message(0, &createless, &rules);
+    let message = refused_batch_message(0, createless.label(), &createless, &rules);
     assert!(message.ends_with("nothing of it was applied"), "{message}");
 }
 

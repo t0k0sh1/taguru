@@ -330,6 +330,79 @@ fn the_sensitive_gate_reads_v097_group_records_and_masks_their_names() {
     let _ = std::fs::remove_dir_all(&data_dir);
 }
 
+/// A v0.9.7 file states a context's create block on its first source
+/// only, and the import gives it to the others: a dry run refuses those
+/// for it too, and never prints the context's name.
+#[test]
+fn a_v097_dry_run_refuses_every_source_the_import_refuses() {
+    let mail = "takase@example.com";
+    let fact =
+        "{\"subject\": \"蔵\", \"label\": \"杜氏\", \"object\": \"高瀬\", \"weight\": 1.0}\n";
+    let first = format!(
+        "{{\"taguru_batch\": 1, \"context\": \"{mail}\", \"source\": \"a.md\", \"create\": {{}}}}\n{fact}"
+    );
+    let second =
+        format!("{{\"taguru_batch\": 1, \"context\": \"{mail}\", \"source\": \"b.md\"}}\n{fact}");
+    let secret = format!(
+        "{{\"taguru_batch\": 1, \"context\": \"{mail}\", \"source\": \"c.md\"}}\n\
+         {{\"subject\": \"{mail}\", \"label\": \"杜氏\", \"object\": \"高瀬\", \"weight\": 1.0}}\n"
+    );
+    let schema = format!(
+        "{{\"taguru_schema\": 1, \"context\": \"{mail}\", \"mode\": \"warn\", \"closed_labels\": false, \"types\": {{}}, \"relations\": {{}}}}\n"
+    );
+    let batches = batch_dir("import-sensitive-v097-create");
+    let write = |name: &str, text: &str| {
+        let path = batches.join(name);
+        std::fs::write(&path, text).unwrap();
+        path.to_str().unwrap().to_string()
+    };
+    // The create block's file comes last: order must not matter.
+    let (b, a) = (write("b.jsonl", &second), write("a.jsonl", &first));
+    let lone = write("lone.jsonl", &format!("{second}{secret}{schema}"));
+    let data_dir = common::scratch_dir("http-import-sensitive-v097-create");
+    let run = |args: &[&str]| {
+        let mut all = vec!["--refuse-sensitive"];
+        all.extend(args);
+        let (code, stdout, stderr) = run_import(&data_dir, &all);
+        assert_eq!(code, 1, "{all:?}: {stdout}\n{stderr}");
+        assert!(
+            !stdout.contains(mail) && !stderr.contains(mail),
+            "{all:?}: {stdout}\n{stderr}"
+        );
+        (stdout, stderr)
+    };
+
+    for args in [&["--dry-run", &b, &a][..], &[&b, &a]] {
+        let (stdout, stderr) = run(args);
+        assert!(
+            stdout.contains("import: 2 source(s) refused (sensitive)"),
+            "{args:?}: {stdout}"
+        );
+        assert_eq!(
+            stderr
+                .matches("batches[0].create.name: sensitive: email")
+                .count(),
+            2,
+            "{args:?}: {stderr}"
+        );
+    }
+
+    // Nothing in the run creates the context, so only the source with a
+    // secret of its own is refused; the name is masked all the same.
+    let (stdout, stderr) = run(&["--dry-run", &lone]);
+    assert!(
+        stdout.contains("context '«redacted email ") && stdout.contains("source 'b.md'"),
+        "{stdout}"
+    );
+    assert!(stdout.contains("' schema (mode: warn)"), "{stdout}");
+    assert!(
+        stderr.contains("batches[1] (context '«redacted email "),
+        "{stderr}"
+    );
+    let _ = std::fs::remove_dir_all(&batches);
+    let _ = std::fs::remove_dir_all(&data_dir);
+}
+
 /// ADR 0038 §3.4 (#883): `--refuse-sensitive` refuses the batch that
 /// carries a secret — by path and rule, never by content — and the
 /// rest of the file still applies; `--json` names it under

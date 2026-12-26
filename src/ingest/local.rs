@@ -3,7 +3,7 @@
 //! (Pass 1) before applying any of them (Pass 2) — see the hub's own
 //! module doc for the two-pass contract this mirrors from `run_remote`.
 
-use super::legacy::{LegacyGroup, LegacyStream};
+use super::legacy::{LegacyGroup, LegacyStream, share_creates};
 use super::model::Stream;
 use super::*;
 
@@ -69,7 +69,14 @@ impl<'a> Admission<'a> {
                 (batch.context_id.clone(), batch.source.clone()),
                 path.clone(),
             );
-            if gate_refuses(path, index, &batch, sensitive_rules, &mut self.refused) {
+            if gate_refuses(
+                path,
+                index,
+                batch.label(),
+                &batch,
+                sensitive_rules,
+                &mut self.refused,
+            ) {
                 continue;
             }
             self.batches.push((path, batch));
@@ -120,6 +127,7 @@ impl<'a> Admission<'a> {
 fn gate_refuses(
     path: &Path,
     index: usize,
+    context: &str,
     batch: &Batch,
     sensitive_rules: Option<&crate::sensitive::RuleSet>,
     refused: &mut Vec<FailedBatch>,
@@ -137,7 +145,7 @@ fn gate_refuses(
     eprintln!(
         "taguru: import: {}: {}",
         path.display(),
-        refused_batch_message(index, batch, rules)
+        refused_batch_message(index, context, batch, rules)
     );
     refused.push(FailedBatch {
         context_id: batch.context_id.clone(),
@@ -276,7 +284,7 @@ pub(super) fn run_local(
     }
 
     if dry_run {
-        return dry_run_report(admission, &legacy, as_json, sensitive_rules);
+        return dry_run_report(admission, legacy, as_json, sensitive_rules);
     }
 
     // Registry warnings (WAL replay notes, load errors) must reach the
@@ -656,7 +664,7 @@ fn restore_group_records(
 /// under --json their `context_id` is empty (ADR 0057).
 fn dry_run_report(
     admission: Admission<'_>,
-    legacy: &[(&PathBuf, LegacyStream)],
+    mut legacy: Vec<(&PathBuf, LegacyStream)>,
     as_json: bool,
     sensitive_rules: Option<&crate::sensitive::RuleSet>,
 ) -> i32 {
@@ -668,11 +676,14 @@ fn dry_run_report(
         mut refused_groups,
         ..
     } = admission;
+    // Before the gate, as the import itself does: a source after the
+    // first is refused for the create block it is given.
+    share_creates(legacy.iter_mut().map(|(_, stream)| stream));
     let mut legacy_batches: Vec<(&PathBuf, &str, &Batch)> = Vec::new();
     let mut legacy_groups: Vec<(&PathBuf, &LegacyGroup)> = Vec::new();
-    for (path, stream) in legacy {
+    for (path, stream) in &legacy {
         for (index, (name, batch)) in stream.batches.iter().enumerate() {
-            if !gate_refuses(path, index, batch, sensitive_rules, &mut refused) {
+            if !gate_refuses(path, index, name, batch, sensitive_rules, &mut refused) {
                 legacy_batches.push((*path, name.as_str(), batch));
             }
         }
@@ -717,7 +728,10 @@ fn dry_run_report(
         println!("{}: {}", path.display(), batch.describe());
     }
     for (path, name, batch) in &legacy_batches {
-        println!("{}: {}", path.display(), batch.describe_as(name));
+        // Not judged when no create block of the run names the context:
+        // it has to exist already, and nothing writes its name.
+        let name = masked_if(name, sensitive_rules);
+        println!("{}: {}", path.display(), batch.describe_as(&name));
     }
     // Schema records, like group records, have no read-only twin to
     // preview through (installing one can depend on a batch of this
@@ -734,7 +748,7 @@ fn dry_run_report(
         println!(
             "{}: {}",
             path.display(),
-            describe_schema(context, installed)
+            describe_schema(&masked_if(context, sensitive_rules), installed)
         );
     }
     for (path, record) in &groups {

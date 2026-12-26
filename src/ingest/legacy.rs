@@ -300,6 +300,25 @@ impl LegacyRefusal {
     }
 }
 
+/// Gives every batch without a create block the first one the import
+/// brings for its context name — what [`resolve_legacy`] does for a
+/// name no standing `context` carries, for a dry run that has no
+/// registry to look in.
+pub(super) fn share_creates<'a>(streams: impl Iterator<Item = &'a mut LegacyStream>) {
+    let mut streams: Vec<&mut LegacyStream> = streams.collect();
+    let mut creates: HashMap<String, CreateSpec> = HashMap::new();
+    for (name, batch) in streams.iter().flat_map(|stream| &stream.batches) {
+        if let Some(spec) = &batch.create {
+            creates.entry(name.clone()).or_insert_with(|| spec.clone());
+        }
+    }
+    for (name, batch) in streams.iter_mut().flat_map(|stream| &mut stream.batches) {
+        if batch.create.is_none() {
+            batch.create = creates.get(name).cloned();
+        }
+    }
+}
+
 /// The context-name half of [`resolve_legacy`]: each name settled once,
 /// in the order the import first mentions it.
 struct ContextNames<'a> {

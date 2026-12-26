@@ -3473,6 +3473,13 @@ impl AppState {
         Ok(result)
     }
 
+    /// Whether someone holds the entry's write lock right now.
+    #[cfg(test)]
+    pub(crate) fn entry_write_locked(&self, id: &str) -> bool {
+        self.lookup_id(id)
+            .is_some_and(|entry| entry.inner.try_read().is_none())
+    }
+
     /// The entry registered under `id` — the data paths' lookup now
     /// that every `/contexts/{id}/…` route addresses `contexts` by id
     /// (#964).
