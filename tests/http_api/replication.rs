@@ -676,6 +676,56 @@ fn a_second_writer_fences_the_first_which_fail_stops_but_keeps_serving() {
 }
 
 #[test]
+fn a_superseded_writer_booted_during_an_outage_never_deposes_its_successor_unasked() {
+    let bucket = scratch("outage-bucket");
+    let url = bucket_url(&bucket);
+    let env = [
+        ("TAGURU_REPLICATE_URL", url.as_str()),
+        ("TAGURU_REPLICATE_INTERVAL_MS", "100"),
+    ];
+    let complete = |generation: u64| {
+        bucket
+            .join(format!("gen-{generation:020}"))
+            .join("complete")
+            .exists()
+    };
+    let old = Server::start_with_env("repl-outage-old", &env);
+    old.ok("POST", "/contexts", Some(json!({"name": "sake"})));
+    wait_for("the old writer's baseline", || complete(1));
+    let old_dir = old.stop_gracefully();
+    let successor = Server::start_with_env("repl-outage-successor", &env);
+    wait_for("the successor's baseline", || complete(2));
+    let successor_dir = successor.stop_gracefully();
+
+    let fence = bucket.join("fence");
+    let away = bucket.join("fence-away");
+    std::fs::rename(&fence, &away).unwrap();
+    std::fs::write(&fence, b"not a directory").unwrap();
+    let old = Server::start_on_with_env("repl-outage-return", old_dir, &env);
+    std::fs::remove_file(&fence).unwrap();
+    std::fs::rename(&away, &fence).unwrap();
+
+    wait_for("the fenced metric to latch", || {
+        old.call("GET", "/metrics", None)
+            .1
+            .as_str()
+            .unwrap_or_default()
+            .contains("taguru_replication_fenced 1")
+    });
+    assert!(!fence.join(format!("{:020}", 3)).exists());
+    old.cx("sake");
+
+    let old_dir = old.stop_gracefully();
+    let contesting = [env[0], env[1], ("TAGURU_TAKEOVER", "1")];
+    let old = Server::start_on_with_env("repl-outage-contest", old_dir, &contesting);
+    wait_for("the stated takeover's baseline", || complete(3));
+    old.cx("sake");
+    for dir in [old.stop_gracefully(), successor_dir, bucket] {
+        let _ = std::fs::remove_dir_all(dir);
+    }
+}
+
+#[test]
 fn an_empty_disk_boots_from_the_bucket_and_serves_the_lineage() {
     let bucket = scratch("bootstrap-bucket");
     let first = Server::start_with_env(

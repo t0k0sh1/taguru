@@ -2,6 +2,7 @@
 //! boots it, [`ShipperHandle::shutdown`] stops it and waits for its
 //! final cycle.
 
+use super::shipper::refuse_superseded_writer;
 use super::*;
 
 /// The serve-side handle: signals the shipper to stop and waits for
@@ -21,6 +22,19 @@ impl ShipperHandle {
     }
 }
 
+fn report_fenced(state: &AppState, generation: Option<u64>, newer_generation: u64) {
+    state.metrics().record_replication_fenced();
+    tracing::error!(
+        target: "taguru::audit",
+        generation,
+        newer_generation,
+        "replication FENCED: a newer writer claimed the bucket — shipping stopped for good; \
+         this server keeps serving its local data. Restarting with --take-over contests the \
+         claim (make sure only one writer should exist), unless this directory was ever \
+         hydrated from the bucket: then it drops local changes the bucket lacks",
+    );
+}
+
 /// Boots the shipper as one background task: claim a generation, then
 /// poll until told to stop (one final cycle after the signal drains
 /// the shutdown flush) — or until fenced, which stops it for good.
@@ -31,6 +45,7 @@ impl ShipperHandle {
 /// rather than a refused boot. The ONE thing a boot refuses on is a
 /// URL that does not even parse (`open_store` in the caller) — a typo
 /// should fail loudly at start, an outage should not.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn spawn(
     store: Arc<dyn ObjectStore>,
     root: StorePath,
@@ -39,23 +54,33 @@ pub(crate) fn spawn(
     progress: Arc<ShipProgress>,
     state: AppState,
     hydration: Option<Arc<crate::hydrate::Hydrator>>,
+    take_over: bool,
 ) -> ShipperHandle {
     let ReplicateConfig { url, interval } = replicate;
     let (stop, mut stopped) = tokio::sync::watch::channel(false);
     let task = tokio::spawn(async move {
         let mut shipper = loop {
-            match Shipper::claim(
-                Arc::clone(&store),
-                root.clone(),
-                url.clone(),
-                data_dir.clone(),
-                Arc::clone(&progress),
-                state.clone(),
-                hydration.clone(),
-            )
-            .await
-            {
+            let claim = async {
+                if !take_over {
+                    refuse_superseded_writer(&store, &root, &url, &data_dir).await?;
+                }
+                Shipper::claim(
+                    Arc::clone(&store),
+                    root.clone(),
+                    url.clone(),
+                    data_dir.clone(),
+                    Arc::clone(&progress),
+                    state.clone(),
+                    hydration.clone(),
+                )
+                .await
+            };
+            match claim.await {
                 Ok(shipper) => break shipper,
+                Err(ShipError::Fenced { newer_generation }) => {
+                    report_fenced(&state, None, newer_generation);
+                    return;
+                }
                 Err(error) => {
                     state.metrics().record_replication_error();
                     tracing::warn!(%error, "replication fence claim failed; retrying");
@@ -76,16 +101,7 @@ pub(crate) fn spawn(
                     // answering from its local truth — but nothing
                     // more leaves this process, and both the metric
                     // and the audit line say so.
-                    state.metrics().record_replication_fenced();
-                    tracing::error!(
-                        target: "taguru::audit",
-                        generation = shipper.generation,
-                        newer_generation,
-                        "replication FENCED: a newer writer claimed the bucket — shipping \
-                         stopped for good; this server keeps serving its local data (restart \
-                         it to contest the claim, after making sure only one writer should \
-                         exist)",
-                    );
+                    report_fenced(&state, Some(shipper.generation), newer_generation);
                     return;
                 }
                 Err(ShipError::Io(error)) => {

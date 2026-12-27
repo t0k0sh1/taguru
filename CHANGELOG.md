@@ -24,6 +24,22 @@ Entries that change an on-disk format or a response shape say so.
 - A generation is no longer marked restorable while it lacks a `context`
   whose files arrived from the bucket just after the shipping cycle had
   listed the data directory (#1274).
+- A writer with `TAGURU_REPLICATE_URL` set that never booted from the
+  bucket is no longer treated as a cache of it. It refused to start
+  while the bucket was unreachable, although it held all of its data,
+  and when restarted after another writer had taken the bucket over it
+  deleted every local file the bucket did not carry, acknowledged writes
+  included. It now keeps its local data in both cases. Because that data
+  would replace the newer writer's, contesting such a takeover always
+  needs `--take-over` / `TAGURU_TAKEOVER=1`, even if the newer writer
+  stopped cleanly. Without it the server refuses to start; if the bucket
+  was unreachable at boot, it serves its local data but ships nothing
+  and reports `taguru_replication_fenced`. A directory
+  that was once hydrated from the bucket is still re-verified against
+  it, and the "replication FENCED" log line now says so. If a boot from
+  the bucket was cut off under an earlier version, let it finish before
+  upgrading, or empty the directory: its record can look like that of
+  such a writer (#1275).
 - Renaming or patching a `context` that a bucket boot has not fetched
   yet is no longer undone on disk when its files arrive (#1291).
 - `langchain-taguru` (Python and TypeScript): an object-storage sync whose

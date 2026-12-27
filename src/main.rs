@@ -527,6 +527,7 @@ async fn serve(
                     .expect("progress exists whenever a writer replicates"),
                 state.clone(),
                 hydrator.clone(),
+                take_over,
             ))
         }
         _ => None,

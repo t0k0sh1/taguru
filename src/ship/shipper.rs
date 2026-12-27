@@ -97,20 +97,19 @@ impl Shipper {
         // guard. Best-effort: without it the next boot just re-verifies
         // (cache mode) or asks for explicit intent (a recent foreign
         // generation).
-        let record = ReplicationRecord {
-            url: url.clone(),
-            claimed_generation: Some(generation),
-            // `.ok()`: boot already refused a corrupt record (see
-            // `hydrate::prepare`), so an error here means it rotted
-            // mid-run — carrying no `hydrated_from` forward is the
-            // same best-effort degradation as the write failing below.
-            hydrated_from: read_replication_record(&data_dir)
-                .ok()
-                .flatten()
-                .filter(|record| record.url == url)
-                .and_then(|record| record.hydrated_from),
-        };
-        if let Err(error) = write_replication_record(&data_dir, &record) {
+        let recorded = read_replication_record(&data_dir).and_then(|existing| {
+            write_replication_record(
+                &data_dir,
+                &ReplicationRecord {
+                    url: url.clone(),
+                    claimed_generation: Some(generation),
+                    hydrated_from: existing
+                        .filter(|record| record.url == url)
+                        .and_then(|record| record.hydrated_from),
+                },
+            )
+        });
+        if let Err(error) = recorded {
             tracing::warn!(%error, "could not persist {REPLICATION_RECORD}");
         }
         Ok(Self {
@@ -643,6 +642,23 @@ pub(super) struct Scan {
 pub(crate) struct FenceInfo {
     pub(crate) generation: u64,
     pub(crate) claimed: Option<SystemTime>,
+}
+
+pub(super) async fn refuse_superseded_writer(
+    store: &Arc<dyn ObjectStore>,
+    root: &StorePath,
+    url: &str,
+    data_dir: &FsPath,
+) -> Result<(), ShipError> {
+    let Some(record) = read_replication_record(data_dir)?.filter(|record| record.url == url) else {
+        return Ok(());
+    };
+    match newest_fence(store, root).await? {
+        Some(newest) if record.is_superseded_writer(newest.generation) => Err(ShipError::Fenced {
+            newer_generation: newest.generation,
+        }),
+        _ => Ok(()),
+    }
 }
 
 /// The highest generation with a fence object, scanned by listing the

@@ -1525,6 +1525,20 @@ async fn a_claim_carries_hydrated_from_forward_only_for_the_same_bucket_url() {
     let _ = std::fs::remove_dir_all(&other_dir);
 }
 
+#[tokio::test]
+async fn a_claim_leaves_a_record_it_cannot_read_untouched() {
+    let dir = scratch_dir("claim-unreadable-record");
+    let record = dir.join(REPLICATION_RECORD);
+    std::fs::write(&record, b"{ rotted").unwrap();
+    let state = state_for(&dir);
+    let progress = Arc::new(ShipProgress::new(crate::registry::DEFAULT_WAL_MAX_BYTES));
+
+    let shipper = claimed(&Arc::new(InMemory::new()), &dir, &state, &progress).await;
+    assert_eq!(shipper.generation, 1);
+    assert_eq!(std::fs::read(&record).unwrap(), b"{ rotted");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// #618: under a lazy (not-yet-drained) hydration, a cycle whose ONLY
 /// activity is a lane shipping something for the first time must still
 /// report `true` — the manifest-publish step that (when hydration IS
