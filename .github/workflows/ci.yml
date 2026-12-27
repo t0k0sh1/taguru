@@ -59,6 +59,10 @@ jobs:
   # drift apart, then builds and tests at exactly that version. `check`
   # above stays on unpinned stable for fmt/clippy (newer lints).
   msrv:
+    # TEMPORARY (bug-fix push, 2026-12-28): pushes to main only, so an
+    # MSRV break shows up after the merge instead of on the PR. Restore
+    # by dropping this `if` (see the temporary section in CLAUDE.md).
+    if: github.event_name == 'push'
     runs-on: ubuntu-latest
     timeout-minutes: 20
     steps:

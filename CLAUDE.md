@@ -30,6 +30,7 @@ These loosen the rules above until the bug backlog is cleared. Each names what t
 - The mutation gate runs only before `gh pr create`, not before pushing fix commits to an existing PR. CI's mutants-diff run on the push stands in for it: after the push, read its sticky comment or run summary and resolve every missed or timed-out mutant before merge. A push that takes the PR's whole diff over the budget is skipped by CI and gets no mutation check at all. Restore: run the gate before fix-commit pushes too.
 - Diffs skipped in this window stay uncovered after the restore. Only a sweep of the modules touched by PRs merged since 2026-12-28 re-measures them.
 - CodeRabbit findings: fix Critical and Major ones only. For a Minor or Trivial finding, reply on its thread with the reason and resolve the thread, without a fix commit — this overrides "fix every problem you find" for that source. Resolve a declined thread yourself instead of leaving it for the user. Do not ask for a re-review (`@coderabbitai review`) after fix commits. Restore: drop this bullet.
+- CI no longer runs two jobs on pull requests. `msrv` (ci.yml) runs on pushes to main only, so an MSRV break surfaces after the merge. `callgrind-regression` (perf.yml) runs on a PR only when it carries the `perf` label; add the label to a PR that touches a hot path, otherwise nothing measures it. Restore: drop the `if:` on both jobs.
 
 ## Disk Hygiene
 
