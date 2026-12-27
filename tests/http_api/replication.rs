@@ -37,6 +37,16 @@ fn wait_for(what: &str, mut check: impl FnMut() -> bool) {
     panic!("timed out waiting for {what}");
 }
 
+fn reports_fenced(server: &Server) -> bool {
+    let (status, metrics) = server.call("GET", "/metrics", None);
+    assert_eq!(status, 200);
+    metrics
+        .as_str()
+        .unwrap_or_default()
+        .lines()
+        .any(|line| line == "taguru_replication_fenced 1")
+}
+
 /// Every file under `dir` (one level, files only), name → bytes.
 fn dir_contents(dir: &Path) -> std::collections::BTreeMap<String, Vec<u8>> {
     std::fs::read_dir(dir)
@@ -641,14 +651,7 @@ fn a_second_writer_fences_the_first_which_fail_stops_but_keeps_serving() {
             {"subject": "a", "label": "b", "object": "c", "weight": 1.0},
         ])),
     );
-    wait_for("the fenced metric to latch", || {
-        let (status, metrics) = first.call("GET", "/metrics", None);
-        assert_eq!(status, 200);
-        metrics
-            .as_str()
-            .unwrap_or_default()
-            .contains("taguru_replication_fenced 1")
-    });
+    wait_for("the fenced metric to latch", || reports_fenced(&first));
 
     // Fail-stop means the SHIPPER stopped — the serve path keeps
     // answering from its local truth.
@@ -705,13 +708,7 @@ fn a_superseded_writer_booted_during_an_outage_never_deposes_its_successor_unask
     std::fs::remove_file(&fence).unwrap();
     std::fs::rename(&away, &fence).unwrap();
 
-    wait_for("the fenced metric to latch", || {
-        old.call("GET", "/metrics", None)
-            .1
-            .as_str()
-            .unwrap_or_default()
-            .contains("taguru_replication_fenced 1")
-    });
+    wait_for("the fenced metric to latch", || reports_fenced(&old));
     assert!(!fence.join(format!("{:020}", 3)).exists());
     old.cx("sake");
 

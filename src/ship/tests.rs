@@ -1525,6 +1525,23 @@ async fn a_claim_carries_hydrated_from_forward_only_for_the_same_bucket_url() {
     let _ = std::fs::remove_dir_all(&other_dir);
 }
 
+#[test]
+fn only_a_never_hydrated_writer_with_an_older_claim_is_superseded() {
+    for (claimed_generation, hydrated_from, superseded) in [
+        (Some(1), None, true),
+        (Some(2), None, false),
+        (Some(1), Some(1), false),
+        (None, None, false),
+    ] {
+        let record = ReplicationRecord {
+            url: "mem://test".to_string(),
+            claimed_generation,
+            hydrated_from,
+        };
+        assert_eq!(record.is_superseded_writer(2), superseded, "{record:?}");
+    }
+}
+
 #[tokio::test]
 async fn a_claim_leaves_a_record_it_cannot_read_untouched() {
     let dir = scratch_dir("claim-unreadable-record");
