@@ -1932,6 +1932,7 @@ mod tests {
             Arc::new(ShipProgress::new(crate::registry::DEFAULT_WAL_MAX_BYTES)),
             state,
             None,
+            true,
         )
         .await
         .unwrap();
@@ -1977,6 +1978,7 @@ mod tests {
             Arc::new(ShipProgress::new(crate::registry::DEFAULT_WAL_MAX_BYTES)),
             state,
             None,
+            true,
         )
         .await
         .unwrap();
@@ -2748,6 +2750,7 @@ mod tests {
             Arc::new(ShipProgress::new(crate::registry::DEFAULT_WAL_MAX_BYTES)),
             state,
             None,
+            true,
         )
         .await
         .unwrap();
@@ -3022,6 +3025,7 @@ mod tests {
             Arc::new(ShipProgress::new(crate::registry::DEFAULT_WAL_MAX_BYTES)),
             writer_state,
             None,
+            true,
         )
         .await
         .unwrap();
@@ -3207,6 +3211,7 @@ mod tests {
             Arc::new(ShipProgress::new(crate::registry::DEFAULT_WAL_MAX_BYTES)),
             state,
             None,
+            true,
         )
         .await
         .unwrap();
@@ -3965,6 +3970,7 @@ mod tests {
             Arc::new(ShipProgress::new(crate::registry::DEFAULT_WAL_MAX_BYTES)),
             AppState::boot(scratch(&format!("{tag}-state")), usize::MAX, None).unwrap(),
             None,
+            true,
         )
         .await
         .unwrap();

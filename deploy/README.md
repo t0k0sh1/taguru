@@ -93,8 +93,10 @@ RPO. Without replicas, availability is restore time — rehearse
 whichever is the plan. Starting a writer against a bucket IS the
 takeover act: while the previous writer looks alive (no clean stop, a
 heartbeat within the last 300s), the boot demands `--take-over` /
-`TAGURU_TAKEOVER=1` before it deposes them. An older writer restarted
-on its own data after another took over always needs it. A replica never trips
+`TAGURU_TAKEOVER=1` before it deposes them. A data
+directory that claimed the bucket before and never hydrated from it
+also needs it once another writer has claimed, even if that writer
+stopped cleanly. A replica never trips
 that guard — it deposes nobody.
 
 For a worked AWS mapping of this model — EC2/EKS compute, EBS-only

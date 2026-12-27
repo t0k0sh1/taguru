@@ -43,6 +43,7 @@ impl Shipper {
     /// cycle will run the baseline sync. Everything before the claim
     /// succeeds is refusal-shaped: a bucket that cannot even take the
     /// fence write is a bucket that cannot take data.
+    #[allow(clippy::too_many_arguments)]
     pub(crate) async fn claim(
         store: Arc<dyn ObjectStore>,
         root: StorePath,
@@ -51,11 +52,24 @@ impl Shipper {
         progress: Arc<ShipProgress>,
         state: AppState,
         hydration: Option<Arc<crate::hydrate::Hydrator>>,
+        take_over: bool,
     ) -> Result<Self, ShipError> {
-        let mut generation = newest_fence(&store, &root)
+        let contender = if take_over {
+            None
+        } else {
+            read_replication_record(&data_dir)?.filter(|record| record.url == url)
+        };
+        let refuse_if_superseded = |newer_generation| match &contender {
+            Some(record) if record.is_superseded_writer(newer_generation) => {
+                Err(ShipError::Fenced { newer_generation })
+            }
+            _ => Ok(()),
+        };
+        let newest = newest_fence(&store, &root)
             .await?
-            .map_or(0, |f| f.generation)
-            + 1;
+            .map_or(0, |f| f.generation);
+        refuse_if_superseded(newest)?;
+        let mut generation = newest + 1;
         loop {
             let body = FenceBody {
                 generation,
@@ -81,7 +95,10 @@ impl Shipper {
                 // create fails the condition and it bids one higher —
                 // the loop converges because every retry is caused by
                 // someone else's SUCCESSFUL claim.
-                Err(object_store::Error::AlreadyExists { .. }) => generation += 1,
+                Err(object_store::Error::AlreadyExists { .. }) => {
+                    refuse_if_superseded(generation)?;
+                    generation += 1;
+                }
                 Err(error) => return Err(store_error("claiming the replication fence", error)),
             }
         }
@@ -642,23 +659,6 @@ pub(super) struct Scan {
 pub(crate) struct FenceInfo {
     pub(crate) generation: u64,
     pub(crate) claimed: Option<SystemTime>,
-}
-
-pub(super) async fn refuse_superseded_writer(
-    store: &Arc<dyn ObjectStore>,
-    root: &StorePath,
-    url: &str,
-    data_dir: &FsPath,
-) -> Result<(), ShipError> {
-    let Some(record) = read_replication_record(data_dir)?.filter(|record| record.url == url) else {
-        return Ok(());
-    };
-    match newest_fence(store, root).await? {
-        Some(newest) if record.is_superseded_writer(newest.generation) => Err(ShipError::Fenced {
-            newer_generation: newest.generation,
-        }),
-        _ => Ok(()),
-    }
 }
 
 /// The highest generation with a fence object, scanned by listing the

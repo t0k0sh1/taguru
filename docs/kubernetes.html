@@ -198,7 +198,10 @@ kubectl -n taguru apply -f kubernetes.yaml</code></pre>
       newest generation, so nothing is re-verified), and starting a writer against a bucket
       whose owner still looks alive demands <code>serve --take-over</code> /
       <code>TAGURU_TAKEOVER=1</code> — starting a writer against a bucket IS the promotion
-      act. So does restarting an older volume after another writer has taken over.
+      act. A volume that claimed the bucket earlier and never hydrated from it needs the
+      same once another writer has claimed, even if that writer stopped cleanly. A volume
+      that did hydrate is re-verified against the bucket instead, and local files the
+      bucket does not carry are removed.
     </p>
   </section>
 

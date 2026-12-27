@@ -32,9 +32,11 @@ Entries that change an on-disk format or a response shape say so.
   included. It now keeps its local data in both cases. Because that data
   would replace the newer writer's, contesting such a takeover always
   needs `--take-over` / `TAGURU_TAKEOVER=1`, even if the newer writer
-  stopped cleanly. Without it the server refuses to start; if the bucket
-  was unreachable at boot, it serves its local data but ships nothing
-  and reports `taguru_replication_fenced`. A directory
+  stopped cleanly. Without it the server refuses to start. If the bucket
+  is unreachable at boot, the server serves its local data and retries
+  its claim, counting `taguru_replication_errors_total`; once it reaches
+  the bucket and finds the newer claim, it ships nothing and reports
+  `taguru_replication_fenced`. A directory
   that was once hydrated from the bucket is still re-verified against
   it, and the "replication FENCED" log line now says so. If a boot from
   the bucket was cut off under an earlier version, let it finish before

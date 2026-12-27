@@ -2,7 +2,6 @@
 //! boots it, [`ShipperHandle::shutdown`] stops it and waits for its
 //! final cycle.
 
-use super::shipper::refuse_superseded_writer;
 use super::*;
 
 /// The serve-side handle: signals the shipper to stop and waits for
@@ -60,22 +59,18 @@ pub(crate) fn spawn(
     let (stop, mut stopped) = tokio::sync::watch::channel(false);
     let task = tokio::spawn(async move {
         let mut shipper = loop {
-            let claim = async {
-                if !take_over {
-                    refuse_superseded_writer(&store, &root, &url, &data_dir).await?;
-                }
-                Shipper::claim(
-                    Arc::clone(&store),
-                    root.clone(),
-                    url.clone(),
-                    data_dir.clone(),
-                    Arc::clone(&progress),
-                    state.clone(),
-                    hydration.clone(),
-                )
-                .await
-            };
-            match claim.await {
+            match Shipper::claim(
+                Arc::clone(&store),
+                root.clone(),
+                url.clone(),
+                data_dir.clone(),
+                Arc::clone(&progress),
+                state.clone(),
+                hydration.clone(),
+                take_over,
+            )
+            .await
+            {
                 Ok(shipper) => break shipper,
                 Err(ShipError::Fenced { newer_generation }) => {
                     report_fenced(&state, None, newer_generation);

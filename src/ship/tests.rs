@@ -53,6 +53,7 @@ async fn claimed_dyn(
         Arc::clone(progress),
         state.clone(),
         None,
+        true,
     )
     .await
     .unwrap()
@@ -1525,6 +1526,71 @@ async fn a_claim_carries_hydrated_from_forward_only_for_the_same_bucket_url() {
     let _ = std::fs::remove_dir_all(&other_dir);
 }
 
+#[tokio::test]
+async fn a_writer_overtaken_while_claiming_is_fenced_unless_told_to_take_over() {
+    for take_over in [false, true] {
+        let dir = scratch_dir("claim-overtaken");
+        write_replication_record(
+            &dir,
+            &ReplicationRecord {
+                url: "mem://test".to_string(),
+                claimed_generation: Some(1),
+                hydrated_from: None,
+            },
+        )
+        .unwrap();
+        let inner: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+        let take = async |generation| {
+            inner
+                .put_opts(
+                    &fence_key(&StorePath::default(), generation),
+                    PutPayload::from(Vec::new()),
+                    PutOptions::from(PutMode::Create),
+                )
+                .await
+                .unwrap();
+        };
+        take(1).await;
+        let started = Arc::new(tokio::sync::Notify::new());
+        let release = Arc::new(tokio::sync::Notify::new());
+        let claim = tokio::spawn(Shipper::claim(
+            Arc::new(PausingStore {
+                inner: Arc::clone(&inner),
+                pause_on: fence_key(&StorePath::default(), 2),
+                started: Arc::clone(&started),
+                release: Arc::clone(&release),
+            }),
+            StorePath::default(),
+            "mem://test".to_string(),
+            dir.clone(),
+            Arc::new(ShipProgress::new(crate::registry::DEFAULT_WAL_MAX_BYTES)),
+            state_for(&dir),
+            None,
+            take_over,
+        ));
+        tokio::time::timeout(Duration::from_secs(5), started.notified())
+            .await
+            .unwrap();
+        take(2).await;
+        release.notify_one();
+
+        let outcome = tokio::time::timeout(Duration::from_secs(5), claim)
+            .await
+            .unwrap()
+            .unwrap();
+        match outcome {
+            Ok(shipper) => assert!(take_over && shipper.generation == 3),
+            Err(ShipError::Fenced { newer_generation }) => {
+                assert!(!take_over && newer_generation == 2);
+            }
+            Err(error) => panic!("{error}"),
+        }
+        let newest = newest_fence(&inner, &StorePath::default()).await.unwrap();
+        assert_eq!(newest.unwrap().generation, if take_over { 3 } else { 2 });
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
 #[test]
 fn only_a_never_hydrated_writer_with_an_older_claim_is_superseded() {
     for (claimed_generation, hydrated_from, superseded) in [
@@ -1599,6 +1665,7 @@ async fn a_cycle_with_undrained_hydration_still_reports_a_shipped_lane() {
         Arc::clone(&progress),
         target_state,
         Some(hydrator),
+        true,
     )
     .await
     .unwrap();
@@ -1658,6 +1725,7 @@ async fn a_family_landing_after_the_scan_waits_for_the_next_cycle_to_complete_th
         Arc::clone(&progress),
         state_for(&target_dir),
         Some(Arc::clone(&hydrator)),
+        true,
     )
     .await
     .unwrap();
