@@ -76,13 +76,8 @@ use crate::ship::{self, FileSig, Manifest, ManifestFile, ManifestLane};
 
 /// How many manifest re-reads a fetch spends arbitrating a
 /// verification mismatch before calling it rot, and the pause between
-/// them. A live lineage legitimately advances under a reader — the
-/// writer replaces an object, then refreshes the manifest — and the
-/// gap between those two uploads is the window a fetch can fall into;
-/// a few paced re-reads outlast it, while true rot (bytes disagreeing
-/// with a manifest that is NOT moving) still refuses. Sized against
-/// the shipping cadence, not the poll interval: one cycle's uploads
-/// finish well inside these rounds.
+/// them. Sized against the shipping cadence, not the poll interval: one
+/// cycle's uploads finish well inside these rounds.
 const FETCH_REFRESH_ROUNDS: usize = 4;
 const FETCH_REFRESH_PAUSE: Duration = Duration::from_millis(150);
 
@@ -1591,7 +1586,10 @@ impl Hydrator {
         match published {
             Some(extent) if !extent.identifies_content() => {
                 let bytes = self.published_bytes(root, name, extent).await?;
-                Ok(Some(ManifestFile::of(&bytes)))
+                Ok(Some(ManifestFile {
+                    upload: extent.upload,
+                    ..ManifestFile::of(&bytes)
+                }))
             }
             settled => Ok(settled),
         }
@@ -1603,7 +1601,7 @@ impl Hydrator {
         name: &str,
         expect: ManifestFile,
     ) -> io::Result<Vec<u8>> {
-        let key = root.clone().join("files").join(name);
+        let key = expect.key(root, name);
         let bytes = ship::fetch(self.store.as_ref(), &key).await?;
         ship::verify_file_bytes(name, &bytes, expect)?;
         Ok(bytes)
@@ -1677,7 +1675,6 @@ impl Hydrator {
         expect: ManifestFile,
     ) -> io::Result<bool> {
         let path = self.data_dir.join(name);
-        let key = root.clone().join("files").join(name);
         // Pre-read stat, same reasoning as fetch_lane_if_stale's: a
         // miss just falls through to the read-and-CRC check already
         // below, so it costs at most one redundant pass.
@@ -1687,7 +1684,8 @@ impl Hydrator {
             if let Some((settled, settled_sig, object)) = cached
                 && (settled, settled_sig) == (expect, sig)
                 && (expect.identifies_content()
-                    || object.is_some() && head_stamp(&self.store, &key).await? == object)
+                    || object.is_some()
+                        && head_stamp(&self.store, &expect.key(root, name)).await? == object)
             {
                 return Ok(false);
             }
@@ -1712,17 +1710,7 @@ impl Hydrator {
                 }
                 return Ok(false);
             }
-            // Fetch + verify as one attempt, exactly like
-            // fetch_lane_if_stale's: a live lineage can move the object
-            // out from under this download (the writer replaces it,
-            // ships a new manifest) between the pre-read check above and
-            // the download landing, and `ship::fetch` deliberately keeps
-            // that as `NotFound` (see its own doc) so the SAME arbiter
-            // that already handles a bytes/manifest mismatch also
-            // catches "the object moved" — a `?` straight out of this
-            // loop (as this used to do) skipped `refreshed_extent`
-            // entirely and turned a normal mid-cycle move into a boot
-            // refusal.
+            let key = expect.key(root, name);
             let attempt = async {
                 let object = match expect.identifies_content() {
                     true => None,
@@ -1774,15 +1762,6 @@ impl Hydrator {
         }
     }
 
-    /// The mismatch-is-not-always-rot arbiter behind both fetchers: a
-    /// LIVE lineage legitimately advances mid-hydration — the writer
-    /// replaces an object, then refreshes the manifest — so a
-    /// verification failure first re-reads the generation's manifest
-    /// and retries against whatever it now says, and only a mismatch
-    /// that survives [`FETCH_REFRESH_ROUNDS`] re-reads (a STABLE
-    /// manifest disagreeing with the bytes) keeps the rot refusal.
-    /// Bounded, briefly paced: the window is one shipping cycle — the
-    /// object landed, its manifest refresh has not.
     async fn refreshed_extent<T>(
         &self,
         root: &StorePath,
@@ -1975,6 +1954,9 @@ impl Hydrator {
 mod tests {
     use super::*;
     use crate::registry::AppState;
+    use crate::ship::test_support::{
+        published_key, published_path, rewrite_as_a_pre_1277_generation,
+    };
     use crate::ship::{ShipProgress, Shipper};
     use crate::wal::{self, WalOp};
 
@@ -2079,6 +2061,7 @@ mod tests {
                 len: 42,
                 crc: 7,
                 sha256: None,
+                upload: None,
             },
         );
         // A file this context's family does NOT own must not leak in —
@@ -2090,6 +2073,7 @@ mod tests {
                 len: 1,
                 crc: 1,
                 sha256: None,
+                upload: None,
             },
         );
 
@@ -2099,7 +2083,8 @@ mod tests {
             Some(&ManifestFile {
                 len: 42,
                 crc: 7,
-                sha256: None
+                sha256: None,
+                upload: None
             })
         );
         assert_eq!(
@@ -2128,6 +2113,7 @@ mod tests {
                 len: 1,
                 crc: 1,
                 sha256: None,
+                upload: None,
             },
         );
 
@@ -2186,6 +2172,7 @@ mod tests {
                 len: 1,
                 crc: 1,
                 sha256: None,
+                upload: None,
             },
         );
 
@@ -2240,6 +2227,7 @@ mod tests {
                 len: 1,
                 crc: 1,
                 sha256: None,
+                upload: None,
             },
         );
         manifest.files.insert(
@@ -2248,6 +2236,7 @@ mod tests {
                 len: 1,
                 crc: 1,
                 sha256: None,
+                upload: None,
             },
         );
         // The shared hydration pass normally lands every sidecar meta
@@ -2494,10 +2483,7 @@ mod tests {
         // indistinguishable, from here, from a lineage move that
         // dropped it (see `ship::fetch`'s own doc on why it keeps
         // `NotFound` as its own `io::ErrorKind`).
-        let object_path = bucket
-            .join(format!("gen-{:020}", 1))
-            .join("files")
-            .join(format!("{CTX_A}.meta.json"));
+        let object_path = published_path(&bucket, 1, &format!("{CTX_A}.meta.json"));
         assert!(object_path.is_file(), "the shipper published this object");
         let original = std::fs::read(&object_path).unwrap();
         std::fs::remove_file(&object_path).unwrap();
@@ -2550,10 +2536,7 @@ mod tests {
             .unwrap();
 
         // The object rots in place; the manifest never moves.
-        let meta = walk_files(&bucket)
-            .into_iter()
-            .find(|path| path.ends_with(format!("files/{CTX_A}.meta.json")))
-            .expect("the shipped meta object exists");
+        let meta = published_path(&bucket, 1, &format!("{CTX_A}.meta.json"));
         std::fs::write(&meta, b"rotten").unwrap();
 
         let target = scratch("rot-arbiter-target");
@@ -2957,10 +2940,7 @@ mod tests {
             .unwrap()
             .expect("generation 1 shipped a manifest");
 
-        let fails_on = root
-            .clone()
-            .join("files")
-            .join(format!("{CTX_A}.meta.json").as_str());
+        let fails_on = published_key(&bucket, 1, &format!("{CTX_A}.meta.json"));
         let attempts = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let store: Arc<dyn ObjectStore> = Arc::new(PermanentGetFailStore {
             inner,
@@ -3016,6 +2996,25 @@ mod tests {
 
     fn url_of(tag: &str) -> String {
         format!("file://taguru-test-{tag}")
+    }
+
+    #[tokio::test]
+    async fn a_generation_shipped_before_1277_still_hydrates() {
+        let (bucket, writer) = shipped_bucket("pre-1277", true).await;
+        rewrite_as_a_pre_1277_generation(&bucket, 1);
+        let target = scratch("pre-1277-target");
+        let hydrator = prepared(&bucket, &target, "pre-1277").await.unwrap();
+        hydrator.ensure_context(CTX_A).unwrap();
+        for name in ["ctx", "meta.json", "wal.jsonl"].map(|kind| format!("{CTX_A}.{kind}")) {
+            assert_eq!(
+                std::fs::read(target.join(&name)).unwrap(),
+                std::fs::read(writer.join(&name)).unwrap(),
+                "{name}"
+            );
+        }
+        for dir in [bucket, writer, target] {
+            let _ = std::fs::remove_dir_all(dir);
+        }
     }
 
     #[tokio::test]
@@ -3206,10 +3205,7 @@ mod tests {
             .unwrap()
             .expect("generation 1 shipped a manifest");
 
-        let fails_on = root
-            .clone()
-            .join("files")
-            .join(format!("{CTX_A}.ctx").as_str());
+        let fails_on = published_key(&bucket, 1, &format!("{CTX_A}.ctx"));
         let attempts = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let store: Arc<dyn ObjectStore> = Arc::new(PermanentGetFailStore {
             inner: inner_store,
@@ -3388,15 +3384,18 @@ mod tests {
     fn publish_image(bucket: &FsPath, image: &[u8], digested: bool) {
         let name = format!("{CTX_A}.ctx");
         let generation = bucket.join(format!("gen-{:020}", 1));
-        std::fs::write(generation.join("files").join(&name), image).unwrap();
+        std::fs::write(published_path(bucket, 1, &name), image).unwrap();
         let complete = generation.join("complete");
         let mut manifest: Manifest =
             serde_json::from_slice(&std::fs::read(&complete).unwrap()).unwrap();
-        let mut extent = ManifestFile::of(image);
+        let extent = manifest.files.get_mut(&name).unwrap();
+        *extent = ManifestFile {
+            upload: extent.upload,
+            ..ManifestFile::of(image)
+        };
         if !digested {
             extent.sha256 = None;
         }
-        manifest.files.insert(name, extent);
         std::fs::write(&complete, serde_json::to_vec(&manifest).unwrap()).unwrap();
     }
 
@@ -4219,9 +4218,7 @@ mod tests {
         claim_generation(1, &bucket, &target, tag, None);
         let cut_off: Arc<dyn ObjectStore> = Arc::new(PermanentGetFailStore {
             inner: local_store(&bucket),
-            fails_on: ship::gen_root(&StorePath::default(), 2)
-                .join("files")
-                .join(format!("{CTX_A}.meta.json")),
+            fails_on: published_key(&bucket, 2, &format!("{CTX_A}.meta.json")),
             attempts: Arc::default(),
         });
         prepare(
@@ -4630,15 +4627,18 @@ mod tests {
         let generation = bucket.join(format!("gen-{:020}", 1));
         for description in ["moved once", "moved twice"] {
             let moved = meta_json(CTX_A, "ctx_a", description);
-            std::fs::write(generation.join("files").join(&meta), &moved).unwrap();
             let complete = generation.join("complete");
             let mut manifest: Manifest =
                 serde_json::from_slice(&std::fs::read(&complete).unwrap()).unwrap();
-            manifest
-                .files
-                .insert(meta.clone(), ManifestFile::of(moved.as_bytes()));
+            let shipped = manifest.files.get_mut(&meta).unwrap();
+            *shipped = ManifestFile {
+                upload: shipped.upload,
+                ..ManifestFile::of(moved.as_bytes())
+            };
             manifest.lanes.remove(&lane);
             std::fs::write(&complete, serde_json::to_vec(&manifest).unwrap()).unwrap();
+            let object = published_path(&bucket, 1, &meta);
+            std::fs::write(object, &moved).unwrap();
 
             for (target, expected) in [(&untouched, &moved), (&edited, &renamed)] {
                 claim_generation(2, &bucket, target, "resume-moved", Some(1));
@@ -4986,7 +4986,6 @@ mod tests {
         snapshot: Option<Snapshot>,
     ) {
         let root = bucket.join(format!("gen-{generation:020}"));
-        std::fs::create_dir_all(root.join("files")).unwrap();
         std::fs::create_dir_all(bucket.join("fence")).unwrap();
         std::fs::write(
             bucket.join("fence").join(format!("{generation:020}")),
@@ -5006,18 +5005,23 @@ mod tests {
         if let Some((history, watermark)) = snapshot {
             files.insert(lane.snapshot(), lane.snapshot_bytes(history, watermark));
         }
-        for (name, bytes) in &files {
-            std::fs::write(root.join("files").join(name), bytes).unwrap();
-        }
+        let store_root = ship::gen_root(&StorePath::default(), generation);
+        let files = files
+            .into_iter()
+            .map(|(name, bytes)| {
+                let extent = ManifestFile {
+                    upload: Some(0),
+                    ..ManifestFile::of(&bytes)
+                };
+                let object = bucket.join(extent.key(&store_root, &name).as_ref());
+                std::fs::create_dir_all(object.parent().unwrap()).unwrap();
+                std::fs::write(object, bytes).unwrap();
+                (name, extent)
+            })
+            .collect();
         let manifest = Manifest {
             generation,
-            files: files
-                .keys()
-                .map(|name| {
-                    let extent = local_extent(&root.join("files").join(name)).unwrap();
-                    (name.clone(), extent.unwrap())
-                })
-                .collect(),
+            files,
             lanes: BTreeMap::from([(
                 lane.log(),
                 ManifestLane {
@@ -5149,11 +5153,37 @@ mod tests {
         std::fs::write(&complete, serde_json::to_vec(&manifest).unwrap()).unwrap();
     }
 
-    fn published(bucket: &FsPath, generation: u64, name: &str) -> PathBuf {
-        bucket
-            .join(format!("gen-{generation:020}"))
-            .join("files")
-            .join(name)
+    fn drop_digests(bucket: &FsPath, generation: u64) {
+        edit_manifest(bucket, generation, |manifest| {
+            for extent in manifest.files.values_mut() {
+                extent.sha256 = None;
+            }
+        });
+    }
+
+    #[tokio::test]
+    async fn a_tail_is_judged_against_snapshots_shipped_without_a_digest() {
+        for numbered in [true, false] {
+            let tag = format!("tail-undigested-{numbered}");
+            let bucket = scratch(&format!("{tag}-bucket"));
+            let target = scratch(&format!("{tag}-target"));
+            for generation in [1, 2] {
+                lay_flushed_generation(&bucket, generation, Lane::Graph, Some(("base", 3)));
+                if !numbered {
+                    rewrite_as_a_pre_1277_generation(&bucket, generation);
+                }
+                drop_digests(&bucket, generation);
+            }
+            let tail =
+                lay_former_writer(&bucket, &target, &tag, Lane::Graph, Some(("ahead", 5)), 4);
+
+            prepared(&bucket, &target, &tag).await.expect("hydrates");
+
+            assert_tail(&target, Lane::Graph, &tail, true, &tag);
+            for dir in [bucket, target] {
+                let _ = std::fs::remove_dir_all(dir);
+            }
+        }
     }
 
     #[tokio::test]
@@ -5311,7 +5341,7 @@ mod tests {
                 Some(("ahead", 5)),
                 first_tail_seq,
             );
-            let sidecar = published(&bucket, 2, &format!("{CTX_A}.meta.json"));
+            let sidecar = published_path(&bucket, 2, &format!("{CTX_A}.meta.json"));
             let intact = std::fs::read(&sidecar).unwrap();
             std::fs::write(&sidecar, b"rotten").unwrap();
             try_prepared(&bucket, &target, &tag)
@@ -5336,7 +5366,7 @@ mod tests {
         lay_flushed_generation(&bucket, 1, Lane::Graph, Some(("base", 3)));
         lay_flushed_generation(&bucket, 2, Lane::Graph, Some(("base", 3)));
         let tail = lay_former_writer(&bucket, &target, tag, Lane::Graph, Some(("ahead", 5)), 4);
-        let snapshot = published(&bucket, 2, &Lane::Graph.snapshot());
+        let snapshot = published_path(&bucket, 2, &Lane::Graph.snapshot());
         std::fs::write(snapshot, b"rotten").unwrap();
 
         let hydrator = prepared(&bucket, &target, tag).await.expect("hydrates");
@@ -5366,15 +5396,19 @@ mod tests {
             let tail =
                 lay_former_writer(&bucket, &target, &tag, Lane::Graph, Some(("ahead", 5)), 4);
             let snapshot = Lane::Graph.snapshot();
-            std::fs::write(published(&bucket, 2, &snapshot), b"mismatch").unwrap();
+            std::fs::write(published_path(&bucket, 2, &snapshot), b"mismatch").unwrap();
             let other_writer = {
                 let bucket = bucket.clone();
                 tokio::spawn(async move {
                     tokio::time::sleep(FETCH_REFRESH_PAUSE / 3).await;
                     let bytes = Lane::Graph.snapshot_bytes(settles_on.0, settles_on.1);
-                    std::fs::write(published(&bucket, 2, &snapshot), &bytes).unwrap();
+                    std::fs::write(published_path(&bucket, 2, &snapshot), &bytes).unwrap();
                     edit_manifest(&bucket, 2, |manifest| {
-                        manifest.files.insert(snapshot, ManifestFile::of(&bytes));
+                        let extent = manifest.files.get_mut(&snapshot).unwrap();
+                        *extent = ManifestFile {
+                            upload: extent.upload,
+                            ..ManifestFile::of(&bytes)
+                        };
                         if log_restarted {
                             let lane = manifest.lanes.get_mut(&Lane::Graph.log()).unwrap();
                             lane.len = 1;
@@ -5769,10 +5803,7 @@ mod tests {
         // Break the shared hydration: the manifest names a meta whose
         // object is gone (set aside, as a mid-upload crash or an
         // eventually-consistent read would present it).
-        let meta_key = bucket
-            .join("gen-00000000000000000001")
-            .join("files")
-            .join(format!("{CTX_A}.meta.json"));
+        let meta_key = published_path(&bucket, 1, &format!("{CTX_A}.meta.json"));
         let aside = bucket.join("meta-aside");
         std::fs::rename(&meta_key, &aside).unwrap();
 

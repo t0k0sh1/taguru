@@ -15,8 +15,7 @@
 //!   sources, passage snapshots, the derived sidecars, `group` records,
 //!   the OAuth grant store, and the crash markers. Immutable once
 //!   visible, so each is uploaded whole when its signature (inode,
-//!   length, mtime) changes, and deleted remotely when it disappears
-//!   locally.
+//!   length, mtime) changes.
 //! - **The two log lanes** — the graph WAL (`{stem}.wal.jsonl`) and
 //!   the passage log (`{stem}.passages.wal.jsonl`) mutate in place
 //!   (append, and occasionally truncate/reset), so they are tailed
@@ -90,9 +89,19 @@
 //! {prefix}/gen-{N:020}/complete                the manifest; restore requires it
 //! {prefix}/gen-{N:020}/heartbeat               refreshed every minute while the writer lives
 //! {prefix}/gen-{N:020}/retired                 written by a graceful stop
-//! {prefix}/gen-{N:020}/files/{filename}        published files, named as on disk
+//! {prefix}/gen-{N:020}/files/{filename}/{upload:010}   published files, one object per upload
 //! {prefix}/gen-{N:020}/wal/{filename}/{series:010}-{seg:010}.jsonl
 //! ```
+//!
+//! A generation written before issue #1277 keeps each published file at
+//! `files/{filename}` instead; its manifest entries carry no `upload`.
+//!
+//! No object the bucket's `complete` names is ever overwritten or
+//! deleted: a changed file or a restarted lane lands under a new key,
+//! and a replaced or vanished file, or a vanished lane, is deleted only
+//! once no manifest that may be in the bucket names it. A writer lost at
+//! any point of a cycle therefore leaves the last manifest restorable. A
+//! restarted lane's older series stay until the lane itself vanishes.
 //!
 //! `complete` carries the [`Manifest`] — every shipped file's and
 //! lane's exact extent (length + CRC-32C), refreshed after each batch
@@ -104,15 +113,13 @@
 //! shutdown as objects, read by the NEXT claimant's boot — pure
 //! ergonomics on top of the fence, never a substitute for it.
 //!
-//! A restore reads the newest generation carrying `complete`:
-//! download `files/*`, concatenate each lane's newest series in
-//! segment order — manifest-verified when the manifest is present —
+//! A restore reads the newest generation carrying `complete`,
 //! and the result is a data directory the ordinary boot path loads —
 //! crash-consistent by the same argument as a local crash, since every
 //! shipped object is either a whole published file or a gapless run
 //! of acknowledged log records.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::io;
 use std::path::{Path as FsPath, PathBuf};
 use std::sync::Arc;
@@ -146,7 +153,9 @@ mod shipper;
 pub(crate) use config::{ReplicateConfig, open_store};
 use error::{ShipError, store_error};
 pub(crate) use handle::spawn;
-use naming::{COMPLETE_MARKER, EntryKind, FENCE_PREFIX, FenceBody, HEARTBEAT_INTERVAL, classify};
+use naming::{
+    COMPLETE_MARKER, EntryKind, FENCE_PREFIX, FenceBody, HEARTBEAT_INTERVAL, classify, lane_prefix,
+};
 pub(crate) use naming::{
     HEARTBEAT_MARKER, Manifest, ManifestFile, ManifestLane, REPLICATION_RECORD, RETIRED_MARKER,
     ReplicationRecord, TAKEOVER_GRACE, complete_key, fence_key, gen_root, lane_metric_labels,
@@ -180,7 +189,39 @@ mod tests;
 /// even if the test panics mid-body.
 #[cfg(test)]
 pub(crate) mod test_support {
+    use super::{FsPath, Manifest, PathBuf, StorePath, complete_key, gen_root};
     use parking_lot::Mutex;
+
+    fn shipped_manifest(bucket: &FsPath, generation: u64) -> Manifest {
+        let complete = complete_key(&gen_root(&StorePath::default(), generation));
+        serde_json::from_slice(&std::fs::read(bucket.join(complete.as_ref())).unwrap()).unwrap()
+    }
+
+    pub(crate) fn published_key(bucket: &FsPath, generation: u64, name: &str) -> StorePath {
+        shipped_manifest(bucket, generation).files[name]
+            .key(&gen_root(&StorePath::default(), generation), name)
+    }
+
+    pub(crate) fn published_path(bucket: &FsPath, generation: u64, name: &str) -> PathBuf {
+        bucket.join(published_key(bucket, generation, name).as_ref())
+    }
+
+    pub(crate) fn rewrite_as_a_pre_1277_generation(bucket: &FsPath, generation: u64) {
+        let root = gen_root(&StorePath::default(), generation);
+        let mut manifest = shipped_manifest(bucket, generation);
+        for (name, file) in &mut manifest.files {
+            let shipped = bucket.join(file.key(&root, name).as_ref());
+            let bytes = std::fs::read(&shipped).unwrap();
+            std::fs::remove_dir_all(shipped.parent().unwrap()).unwrap();
+            file.upload.take().expect("a current entry is numbered");
+            std::fs::write(bucket.join(file.key(&root, name).as_ref()), bytes).unwrap();
+        }
+        std::fs::write(
+            bucket.join(complete_key(&root).as_ref()),
+            serde_json::to_vec(&manifest).unwrap(),
+        )
+        .unwrap();
+    }
 
     static AZURE_ENV_LOCK: Mutex<()> = Mutex::new(());
 

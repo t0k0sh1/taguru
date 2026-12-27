@@ -153,6 +153,8 @@ pub(crate) struct ManifestFile {
     pub(crate) crc: u32,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) sha256: Option<ContentDigest>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) upload: Option<u64>,
 }
 
 const CRC_OF_ANY_BYTES_ENDING_IN_THEIR_OWN_CRC: u32 = 0x4867_4BC7;
@@ -163,6 +165,15 @@ impl ManifestFile {
             len: bytes.len() as u64,
             crc: crate::crc32c::crc32c(bytes),
             sha256: Some(ContentDigest(crate::sha256::sha256(bytes))),
+            upload: None,
+        }
+    }
+
+    pub(crate) fn key(&self, generation_root: &StorePath, name: &str) -> StorePath {
+        let by_name = generation_root.clone().join("files").join(name);
+        match self.upload {
+            Some(upload) => by_name.join(format!("{upload:010}")),
+            None => by_name,
         }
     }
 
@@ -241,6 +252,10 @@ pub(crate) fn gen_root(root: &StorePath, generation: u64) -> StorePath {
 /// new?" probe).
 pub(crate) fn complete_key(generation_root: &StorePath) -> StorePath {
     generation_root.clone().join(COMPLETE_MARKER)
+}
+
+pub(super) fn lane_prefix(generation_root: &StorePath, name: &str) -> StorePath {
+    generation_root.clone().join("wal").join(name)
 }
 
 pub(crate) fn segment_name(series: u64, seg: u64) -> String {

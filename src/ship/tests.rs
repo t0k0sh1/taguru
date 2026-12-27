@@ -68,6 +68,14 @@ async fn read_object(store: &Arc<InMemory>, key: &str) -> Vec<u8> {
     .unwrap()
 }
 
+async fn shipped_key(store: &Arc<InMemory>, name: &str) -> String {
+    let manifest = read_object(store, "gen-00000000000000000001/complete").await;
+    let manifest: Manifest = serde_json::from_slice(&manifest).unwrap();
+    manifest.files[name]
+        .key(&gen_root(&StorePath::default(), 1), name)
+        .to_string()
+}
+
 async fn object_names(store: &Arc<InMemory>) -> Vec<String> {
     let mut names = Vec::new();
     let mut listing = (store.as_ref() as &dyn ObjectStore).list(None);
@@ -94,6 +102,29 @@ struct FlakyStore {
     fail_puts: Arc<Mutex<usize>>,
     fail_deletes: Arc<Mutex<usize>>,
     fail_puts_permanently: Arc<Mutex<bool>>,
+    writes_left: Arc<Mutex<usize>>,
+    puts_land_but_fail: Arc<Mutex<usize>>,
+    undeletable: Option<&'static str>,
+}
+
+impl FlakyStore {
+    fn over(inner: &Arc<InMemory>) -> Self {
+        Self {
+            inner: Arc::clone(inner) as Arc<dyn ObjectStore>,
+            fail_puts: Arc::default(),
+            fail_deletes: Arc::default(),
+            fail_puts_permanently: Arc::default(),
+            writes_left: Arc::new(Mutex::new(usize::MAX)),
+            puts_land_but_fail: Arc::default(),
+            undeletable: None,
+        }
+    }
+}
+
+fn spend(writes_left: &Mutex<usize>, operation: &'static str) -> object_store::Result<()> {
+    let mut left = writes_left.lock();
+    *left = left.checked_sub(1).ok_or_else(|| injected(operation))?;
+    Ok(())
 }
 
 impl std::fmt::Display for FlakyStore {
@@ -106,6 +137,20 @@ fn injected(operation: &'static str) -> object_store::Error {
     object_store::Error::Generic {
         store: "flaky",
         source: format!("injected transient {operation} failure").into(),
+    }
+}
+
+fn spend_failure(
+    failures_left: &Mutex<usize>,
+    operation: &'static str,
+) -> object_store::Result<()> {
+    let mut left = failures_left.lock();
+    match left.checked_sub(1) {
+        Some(rest) => {
+            *left = rest;
+            Err(injected(operation))
+        }
+        None => Ok(()),
     }
 }
 
@@ -123,14 +168,11 @@ impl ObjectStore for FlakyStore {
                 source: "injected revoked credential".into(),
             });
         }
-        {
-            let mut remaining = self.fail_puts.lock();
-            if *remaining > 0 {
-                *remaining -= 1;
-                return Err(injected("put"));
-            }
-        }
-        self.inner.put_opts(location, payload, opts).await
+        spend_failure(&self.fail_puts, "put")?;
+        spend(&self.writes_left, "put")?;
+        let landed = self.inner.put_opts(location, payload, opts).await?;
+        spend_failure(&self.puts_land_but_fail, "put")?;
+        Ok(landed)
     }
 
     async fn put_multipart_opts(
@@ -155,19 +197,20 @@ impl ObjectStore for FlakyStore {
     ) -> futures_util::stream::BoxStream<'static, object_store::Result<StorePath>> {
         let inner = Arc::clone(&self.inner);
         let fail_deletes = Arc::clone(&self.fail_deletes);
+        let writes_left = Arc::clone(&self.writes_left);
+        let undeletable = self.undeletable;
         locations
             .then(move |location| {
                 let inner = Arc::clone(&inner);
                 let fail_deletes = Arc::clone(&fail_deletes);
+                let writes_left = Arc::clone(&writes_left);
                 async move {
                     let location = location?;
-                    {
-                        let mut remaining = fail_deletes.lock();
-                        if *remaining > 0 {
-                            *remaining -= 1;
-                            return Err(injected("delete"));
-                        }
+                    spend_failure(&fail_deletes, "delete")?;
+                    if undeletable.is_some_and(|part| location.as_ref().contains(part)) {
+                        return Err(injected("delete"));
                     }
+                    spend(&writes_left, "delete")?;
                     inner.delete(&location).await?;
                     Ok(location)
                 }
@@ -197,6 +240,384 @@ impl ObjectStore for FlakyStore {
         options: object_store::CopyOptions,
     ) -> object_store::Result<()> {
         self.inner.copy_opts(from, to, options).await
+    }
+}
+
+type DirContents = BTreeMap<String, Vec<u8>>;
+
+fn contents(dir: &FsPath) -> DirContents {
+    std::fs::read_dir(dir)
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+        .filter(|name| classify(name) != EntryKind::Skip)
+        .map(|name| {
+            let bytes = std::fs::read(dir.join(&name)).unwrap();
+            (name, bytes)
+        })
+        .collect()
+}
+
+async fn restored_contents(store: &Arc<InMemory>, tag: &str) -> DirContents {
+    let out = scratch_dir(tag);
+    restore_into(store.as_ref(), &StorePath::default(), &out)
+        .await
+        .unwrap_or_else(|error| panic!("{tag}: the newest generation must restore: {error}"));
+    let restored = contents(&out);
+    let _ = std::fs::remove_dir_all(&out);
+    restored
+}
+
+struct RationedWriter {
+    dir: PathBuf,
+    bucket: Arc<InMemory>,
+    writes_left: Arc<Mutex<usize>>,
+    shipper: Shipper,
+}
+
+impl RationedWriter {
+    async fn with_two_shipped_contexts(tag: &str) -> Self {
+        let dir = scratch_dir(tag);
+        let state = state_for(&dir);
+        for stem in ["ctx_a", "ctx_b"] {
+            std::fs::write(dir.join(format!("{stem}.ctx")), b"image-v1").unwrap();
+            let log = dir.join(format!("{stem}.wal.jsonl"));
+            wal::append_batch(&log, 1, &[associate("first")]).unwrap();
+        }
+        let bucket = Arc::new(InMemory::new());
+        let writes_left = Arc::new(Mutex::new(usize::MAX));
+        let store = Arc::new(FlakyStore {
+            writes_left: Arc::clone(&writes_left),
+            ..FlakyStore::over(&bucket)
+        });
+        let progress = Arc::new(ShipProgress::new(crate::registry::DEFAULT_WAL_MAX_BYTES));
+        let mut shipper = claimed_dyn(store, &dir, &state, &progress).await;
+        shipper.cycle().await.unwrap();
+        Self {
+            dir,
+            bucket,
+            writes_left,
+            shipper,
+        }
+    }
+
+    async fn cycle_with(&mut self, writes: usize) -> Result<bool, ShipError> {
+        *self.writes_left.lock() = writes;
+        self.shipper.cycle().await
+    }
+
+    fn flush_a_and_delete_b(&self) {
+        std::fs::write(self.dir.join("ctx_a.ctx"), b"image-v2").unwrap();
+        let log = self.dir.join("ctx_a.wal.jsonl");
+        wal::reset(&log).unwrap();
+        wal::append_batch(&log, 2, &[associate("second")]).unwrap();
+        self.delete_b();
+    }
+
+    fn delete_b(&self) {
+        std::fs::remove_file(self.dir.join("ctx_b.ctx")).unwrap();
+        std::fs::remove_file(self.dir.join("ctx_b.wal.jsonl")).unwrap();
+    }
+}
+
+impl Drop for RationedWriter {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.dir);
+    }
+}
+
+#[tokio::test]
+async fn a_writer_lost_after_any_write_of_a_cycle_leaves_a_restorable_generation() {
+    let mut old_state_restored = 0;
+    let mut new_state_restored = 0;
+    for writes in 0.. {
+        let mut writer = RationedWriter::with_two_shipped_contexts("lost-writer").await;
+        let before = contents(&writer.dir);
+        writer.flush_a_and_delete_b();
+        let after = contents(&writer.dir);
+        let _ = writer.cycle_with(writes).await;
+        let finished = *writer.writes_left.lock() > 0;
+
+        let restored = restored_contents(&writer.bucket, "lost-writer-out").await;
+        if restored == before {
+            assert_eq!(new_state_restored, 0, "after {writes} writes");
+            old_state_restored += 1;
+        } else {
+            assert_eq!(restored, after, "after {writes} writes");
+            new_state_restored += 1;
+        }
+        if finished {
+            break;
+        }
+    }
+    assert!(old_state_restored > 1, "{old_state_restored}");
+    assert!(new_state_restored > 1, "{new_state_restored}");
+}
+
+#[tokio::test]
+async fn a_finished_cycle_leaves_only_the_objects_its_manifest_names() {
+    let mut writer = RationedWriter::with_two_shipped_contexts("no-leftovers").await;
+    writer.flush_a_and_delete_b();
+    writer.cycle_with(usize::MAX).await.unwrap();
+    let published: Vec<_> = object_names(&writer.bucket)
+        .await
+        .into_iter()
+        .filter(|name| name.contains("/files/") || name.contains("ctx_b"))
+        .collect();
+    assert_eq!(published, [shipped_key(&writer.bucket, "ctx_a.ctx").await]);
+}
+
+#[tokio::test]
+async fn a_context_recreated_before_its_deletion_reached_the_manifest_spares_the_old_log() {
+    let mut writer = RationedWriter::with_two_shipped_contexts("recreated").await;
+    let before = contents(&writer.dir);
+    writer.delete_b();
+    writer.cycle_with(0).await.unwrap_err();
+
+    let log = writer.dir.join("ctx_b.wal.jsonl");
+    wal::append_batch(&log, 1, &[associate("reborn")]).unwrap();
+    writer.cycle_with(1).await.unwrap_err();
+    assert_eq!(
+        restored_contents(&writer.bucket, "recreated-old-out").await,
+        before
+    );
+
+    writer.cycle_with(usize::MAX).await.unwrap();
+    assert_eq!(
+        restored_contents(&writer.bucket, "recreated-new-out").await,
+        contents(&writer.dir)
+    );
+    let segments = object_names(&writer.bucket)
+        .await
+        .into_iter()
+        .filter(|name| name.contains("ctx_b"))
+        .count();
+    assert_eq!(segments, 1, "the deleted context's segment must go");
+}
+
+#[tokio::test]
+async fn a_file_returning_to_its_shipped_content_keeps_its_object() {
+    let mut writer = RationedWriter::with_two_shipped_contexts("returning").await;
+    let image = writer.dir.join("ctx_a.ctx");
+    std::fs::write(&image, b"image-v2-longer").unwrap();
+    writer.cycle_with(1).await.unwrap_err();
+    std::fs::write(&image, b"image-v1").unwrap();
+    writer.cycle_with(usize::MAX).await.unwrap();
+    assert_eq!(
+        restored_contents(&writer.bucket, "returning-out").await,
+        contents(&writer.dir)
+    );
+    let objects: Vec<_> = object_names(&writer.bucket)
+        .await
+        .into_iter()
+        .filter(|name| name.contains("/files/ctx_a.ctx"))
+        .collect();
+    assert_eq!(objects, [shipped_key(&writer.bucket, "ctx_a.ctx").await]);
+}
+
+async fn shipper_of(dir: &FsPath, store: FlakyStore) -> Shipper {
+    let progress = Arc::new(ShipProgress::new(crate::registry::DEFAULT_WAL_MAX_BYTES));
+    claimed_dyn(Arc::new(store), dir, &state_for(dir), &progress).await
+}
+
+async fn count_objects(bucket: &Arc<InMemory>, part: &str) -> usize {
+    let names = object_names(bucket).await;
+    names.iter().filter(|name| name.contains(part)).count()
+}
+
+#[tokio::test]
+async fn a_bucket_that_refuses_deletes_receives_every_change_and_is_asked_once_a_minute() {
+    let dir = scratch_dir("no-deletes");
+    let bucket = Arc::new(InMemory::new());
+    let fail_deletes = Arc::new(Mutex::new(usize::MAX));
+    let store = FlakyStore {
+        fail_deletes: Arc::clone(&fail_deletes),
+        ..FlakyStore::over(&bucket)
+    };
+    let mut shipper = shipper_of(&dir, store).await;
+    for image in [b"image-v1", b"image-v2", b"image-v3"] {
+        std::fs::write(dir.join("ctx_a.ctx"), image).unwrap();
+        shipper.cycle().await.unwrap();
+        assert!(!shipper.cycle().await.unwrap());
+        assert_eq!(
+            restored_contents(&bucket, "no-deletes-out").await,
+            contents(&dir)
+        );
+    }
+    assert_eq!(usize::MAX - *fail_deletes.lock(), 1);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn a_rejected_upload_leaves_nothing_to_delete() {
+    let dir = scratch_dir("rejected");
+    let bucket = Arc::new(InMemory::new());
+    let revoked = Arc::new(Mutex::new(false));
+    let fail_deletes = Arc::new(Mutex::new(usize::MAX));
+    let store = FlakyStore {
+        fail_puts_permanently: Arc::clone(&revoked),
+        fail_deletes: Arc::clone(&fail_deletes),
+        ..FlakyStore::over(&bucket)
+    };
+    let mut shipper = shipper_of(&dir, store).await;
+    std::fs::write(dir.join("ctx_a.ctx"), b"image-v1").unwrap();
+    *revoked.lock() = true;
+    shipper.cycle().await.unwrap_err();
+    assert_eq!(*fail_deletes.lock(), usize::MAX);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn a_deleted_context_takes_every_series_of_its_log_along() {
+    let mut writer = RationedWriter::with_two_shipped_contexts("every-series").await;
+    let log = writer.dir.join("ctx_b.wal.jsonl");
+    for seq in 2..4 {
+        wal::reset(&log).unwrap();
+        wal::append_batch(&log, seq, &[associate("next")]).unwrap();
+        writer.cycle_with(usize::MAX).await.unwrap();
+    }
+    assert_eq!(count_objects(&writer.bucket, "/wal/ctx_b").await, 3);
+    writer.delete_b();
+    writer.cycle_with(usize::MAX).await.unwrap();
+    assert_eq!(count_objects(&writer.bucket, "ctx_b").await, 0);
+}
+
+#[tokio::test]
+async fn an_undeletable_object_does_not_keep_the_others() {
+    let dir = scratch_dir("undeletable");
+    let bucket = Arc::new(InMemory::new());
+    let store = FlakyStore {
+        undeletable: Some("ctx_a"),
+        ..FlakyStore::over(&bucket)
+    };
+    let mut shipper = shipper_of(&dir, store).await;
+    let names = ["ctx_a.ctx", "ctx_b.ctx", "ctx_c.ctx"];
+    for name in names {
+        std::fs::write(dir.join(name), b"image-v1").unwrap();
+    }
+    shipper.cycle().await.unwrap();
+    for name in names {
+        std::fs::remove_file(dir.join(name)).unwrap();
+    }
+    for _ in 0..2 {
+        shipper.last_failed_delete = None;
+        shipper.cycle().await.unwrap();
+    }
+    assert_eq!(count_objects(&bucket, "ctx_a").await, 1);
+    assert_eq!(count_objects(&bucket, "ctx_b").await, 0);
+    assert_eq!(count_objects(&bucket, "ctx_c").await, 0);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn a_log_that_cannot_ship_does_not_pile_up_the_other_files() {
+    let mut writer = RationedWriter::with_two_shipped_contexts("blocked-log").await;
+    let before = contents(&writer.dir);
+    let mut log = std::fs::read(writer.dir.join("ctx_b.wal.jsonl")).unwrap();
+    log.extend_from_slice(b"corrupt\n{}\n");
+    std::fs::write(writer.dir.join("ctx_b.wal.jsonl"), log).unwrap();
+    for version in 0..4 {
+        std::fs::write(writer.dir.join("ctx_a.ctx"), format!("blocked-{version}")).unwrap();
+        writer.cycle_with(usize::MAX).await.unwrap_err();
+    }
+    assert_eq!(count_objects(&writer.bucket, "/files/ctx_a.ctx/").await, 2);
+    assert_eq!(
+        restored_contents(&writer.bucket, "blocked-log-out").await,
+        before
+    );
+}
+
+#[tokio::test]
+async fn an_upload_that_landed_but_reported_failure_is_cleaned_up() {
+    let dir = scratch_dir("landed");
+    let bucket = Arc::new(InMemory::new());
+    let puts_land_but_fail = Arc::new(Mutex::new(0));
+    let store = FlakyStore {
+        puts_land_but_fail: Arc::clone(&puts_land_but_fail),
+        ..FlakyStore::over(&bucket)
+    };
+    let mut shipper = shipper_of(&dir, store).await;
+    shipper.cycle().await.unwrap();
+
+    for name in ["ctx_a.ctx", "ctx_a.wal.jsonl"] {
+        let path = dir.join(name);
+        wal::append_batch(&path, 1, &[associate("a")]).unwrap();
+        *puts_land_but_fail.lock() = 1;
+        shipper.cycle().await.unwrap_err();
+        std::fs::remove_file(&path).unwrap();
+        shipper.cycle().await.unwrap();
+        assert_eq!(count_objects(&bucket, "ctx_a").await, 0, "{name}");
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn a_manifest_that_landed_but_reported_failure_keeps_its_objects() {
+    let dir = scratch_dir("landed-manifest");
+    let bucket = Arc::new(InMemory::new());
+    let writes_left = Arc::new(Mutex::new(usize::MAX));
+    let puts_land_but_fail = Arc::new(Mutex::new(0));
+    let store = FlakyStore {
+        writes_left: Arc::clone(&writes_left),
+        puts_land_but_fail: Arc::clone(&puts_land_but_fail),
+        ..FlakyStore::over(&bucket)
+    };
+    let mut shipper = shipper_of(&dir, store).await;
+    let image = dir.join("ctx_a.ctx");
+    std::fs::write(&image, b"image-v1").unwrap();
+    shipper.cycle().await.unwrap();
+
+    std::fs::write(&image, b"image-v2").unwrap();
+    *writes_left.lock() = 1;
+    shipper.cycle().await.unwrap_err();
+    let named_by_the_landed_manifest = contents(&dir);
+    *writes_left.lock() = usize::MAX;
+    *puts_land_but_fail.lock() = 1;
+    shipper.cycle().await.unwrap_err();
+
+    std::fs::write(&image, b"image-v3").unwrap();
+    *writes_left.lock() = 1;
+    shipper.cycle().await.unwrap_err();
+    *writes_left.lock() = usize::MAX;
+    shipper.last_failed_delete = None;
+    shipper.delete_unreferenced().await;
+    assert_eq!(
+        restored_contents(&bucket, "landed-manifest-out").await,
+        named_by_the_landed_manifest
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn reshipped_content_never_reuses_a_deleted_key() {
+    let mut writer = RationedWriter::with_two_shipped_contexts("fresh-keys").await;
+    let first = shipped_key(&writer.bucket, "ctx_a.ctx").await;
+    for image in [b"image-v2", b"image-v1"] {
+        std::fs::write(writer.dir.join("ctx_a.ctx"), image).unwrap();
+        writer.cycle_with(usize::MAX).await.unwrap();
+    }
+    assert_ne!(shipped_key(&writer.bucket, "ctx_a.ctx").await, first);
+}
+
+#[tokio::test]
+async fn a_generation_shipped_before_1277_still_restores() {
+    let dir = scratch_dir("pre-1277");
+    let bucket = scratch_dir("pre-1277-bucket");
+    let state = state_for(&dir);
+    std::fs::write(dir.join("ctx_a.ctx"), b"image-v1").unwrap();
+    let store: Arc<dyn ObjectStore> =
+        Arc::new(object_store::local::LocalFileSystem::new_with_prefix(&bucket).unwrap());
+    let progress = Arc::new(ShipProgress::new(crate::registry::DEFAULT_WAL_MAX_BYTES));
+    let mut shipper = claimed_dyn(Arc::clone(&store), &dir, &state, &progress).await;
+    shipper.cycle().await.unwrap();
+    test_support::rewrite_as_a_pre_1277_generation(&bucket, 1);
+
+    let out = scratch_dir("pre-1277-out");
+    restore_into(store.as_ref(), &StorePath::default(), &out)
+        .await
+        .unwrap();
+    assert_eq!(contents(&out), contents(&dir));
+    for dir in [dir, bucket, out] {
+        let _ = std::fs::remove_dir_all(dir);
     }
 }
 
@@ -419,7 +840,10 @@ async fn ships_files_and_lane_segments_and_restore_round_trips() {
         "{names:?}"
     );
     assert!(names.contains(&"gen-00000000000000000001/complete".to_string()));
-    assert!(names.contains(&"gen-00000000000000000001/files/ctx_a.ctx".to_string()));
+    assert!(
+        names.contains(&shipped_key(&store, "ctx_a.ctx").await),
+        "{names:?}"
+    );
     assert!(
         names.contains(
             &"gen-00000000000000000001/wal/ctx_a.wal.jsonl/0000000000-0000000000.jsonl".to_string()
@@ -588,9 +1012,11 @@ async fn a_newer_claim_fences_the_shipper_on_its_next_dirty_cycle() {
     // Nothing of v2 leaked into the bucket.
     let names = object_names(&store).await;
     assert_eq!(
-        read_object(&store, "gen-00000000000000000001/files/ctx_a.ctx").await,
-        b"image-v1",
-        "{names:?}"
+        names
+            .into_iter()
+            .filter(|name| name.contains("/files/"))
+            .collect::<Vec<_>>(),
+        ["gen-00000000000000000001/files/ctx_a.ctx/0000000000"]
     );
     let _ = std::fs::remove_dir_all(&dir);
 }
@@ -603,7 +1029,6 @@ async fn a_lane_deleted_between_the_scan_and_its_own_turn_ships_nothing_not_an_e
     let inner: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
 
     std::fs::write(dir.join("ctx_a.ctx"), b"image-v1").unwrap();
-    std::fs::write(dir.join("ctx_b.ctx"), b"image-v1").unwrap();
     let ctx_b_wal = dir.join("ctx_b.wal.jsonl");
     wal::append_batch(&ctx_b_wal, 1, &[associate("b")]).unwrap();
 
@@ -615,9 +1040,7 @@ async fn a_lane_deleted_between_the_scan_and_its_own_turn_ships_nothing_not_an_e
     // boundary a test can pause on, deterministically, unlike a race
     // WITHIN one `ship_lane` call (no `.await` between its own
     // `fs::metadata`/`fs::read` pair for a test to land in).
-    let files_key = gen_root(&StorePath::default(), 1)
-        .join("files")
-        .join("ctx_a.ctx");
+    let files_key = StorePath::from("gen-00000000000000000001/files/ctx_a.ctx/0000000000");
     let store: Arc<dyn ObjectStore> = Arc::new(PausingStore {
         inner: Arc::clone(&inner),
         pause_on: files_key,
@@ -678,10 +1101,6 @@ async fn a_vanished_family_is_retired_remotely_including_its_segments() {
 
 /// A retire whose remote delete fails transiently must leave the
 /// name retryable — not silently orphan the object in the bucket.
-/// Before the fix, `retire_file` dropped `self.lanes`/`self.files`
-/// before the delete's result was known, so a failed delete still
-/// erased the only record (`scan.vanished`) that would have asked
-/// for a retry.
 #[tokio::test]
 async fn a_failed_retire_delete_is_retried_not_orphaned() {
     let dir = scratch_dir("retire-flaky");
@@ -690,10 +1109,8 @@ async fn a_failed_retire_delete_is_retried_not_orphaned() {
     let inner = Arc::new(InMemory::new());
     let fail_deletes = Arc::new(Mutex::new(0usize));
     let store: Arc<dyn ObjectStore> = Arc::new(FlakyStore {
-        inner: Arc::clone(&inner) as Arc<dyn ObjectStore>,
-        fail_puts: Arc::new(Mutex::new(0)),
         fail_deletes: Arc::clone(&fail_deletes),
-        fail_puts_permanently: Arc::new(Mutex::new(false)),
+        ..FlakyStore::over(&inner)
     });
 
     std::fs::write(dir.join("ctx_a.ctx"), b"image-v1").unwrap();
@@ -709,8 +1126,7 @@ async fn a_failed_retire_delete_is_retried_not_orphaned() {
 
     std::fs::remove_file(dir.join("ctx_a.ctx")).unwrap();
     *fail_deletes.lock() = 1;
-    let error = shipper.cycle().await.unwrap_err();
-    assert!(matches!(error, ShipError::Io(_)), "{error}");
+    shipper.cycle().await.unwrap();
     assert!(
         object_names(&inner)
             .await
@@ -719,8 +1135,7 @@ async fn a_failed_retire_delete_is_retried_not_orphaned() {
         "the object must still be in the bucket after the failed delete"
     );
 
-    // The next cycle retries — nothing local changed, but the
-    // vanished name must still be there to retire.
+    shipper.last_failed_delete = None;
     shipper.cycle().await.unwrap();
     let names = object_names(&inner).await;
     assert!(
@@ -730,12 +1145,6 @@ async fn a_failed_retire_delete_is_retried_not_orphaned() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// The same guarantee as the published-file case above, but for a
-/// log lane: `retire_file`'s two branches (published file, lane)
-/// must behave identically on a failed remote delete — retryable,
-/// not orphaned. A lane's delete goes through `delete_prefix`
-/// (segment-by-segment), a different code path from the file
-/// branch's single `store.delete`, so this needs its own case.
 #[tokio::test]
 async fn a_failed_lane_retire_delete_is_retried_not_orphaned() {
     let dir = scratch_dir("retire-lane-flaky");
@@ -744,10 +1153,8 @@ async fn a_failed_lane_retire_delete_is_retried_not_orphaned() {
     let inner = Arc::new(InMemory::new());
     let fail_deletes = Arc::new(Mutex::new(0usize));
     let store: Arc<dyn ObjectStore> = Arc::new(FlakyStore {
-        inner: Arc::clone(&inner) as Arc<dyn ObjectStore>,
-        fail_puts: Arc::new(Mutex::new(0)),
         fail_deletes: Arc::clone(&fail_deletes),
-        fail_puts_permanently: Arc::new(Mutex::new(false)),
+        ..FlakyStore::over(&inner)
     });
 
     let wal_path = dir.join("ctx_a.wal.jsonl");
@@ -764,8 +1171,7 @@ async fn a_failed_lane_retire_delete_is_retried_not_orphaned() {
 
     std::fs::remove_file(&wal_path).unwrap();
     *fail_deletes.lock() = 1;
-    let error = shipper.cycle().await.unwrap_err();
-    assert!(matches!(error, ShipError::Io(_)), "{error}");
+    shipper.cycle().await.unwrap();
     assert!(
         object_names(&inner)
             .await
@@ -774,8 +1180,7 @@ async fn a_failed_lane_retire_delete_is_retried_not_orphaned() {
         "the lane's segments must still be in the bucket after the failed delete"
     );
 
-    // The next cycle retries — nothing local changed, but the
-    // vanished lane must still be there to retire.
+    shipper.last_failed_delete = None;
     shipper.cycle().await.unwrap();
     let names = object_names(&inner).await;
     assert!(
@@ -800,10 +1205,8 @@ async fn a_failed_manifest_put_is_retried_on_the_next_idle_cycle() {
     let inner = Arc::new(InMemory::new());
     let fail_puts = Arc::new(Mutex::new(0usize));
     let store: Arc<dyn ObjectStore> = Arc::new(FlakyStore {
-        inner: Arc::clone(&inner) as Arc<dyn ObjectStore>,
         fail_puts: Arc::clone(&fail_puts),
-        fail_deletes: Arc::new(Mutex::new(0)),
-        fail_puts_permanently: Arc::new(Mutex::new(false)),
+        ..FlakyStore::over(&inner)
     });
 
     std::fs::write(dir.join("ctx_a.ctx"), b"image-v1").unwrap();
@@ -816,19 +1219,15 @@ async fn a_failed_manifest_put_is_retried_on_the_next_idle_cycle() {
         "the baseline manifest must land on the first cycle"
     );
 
-    // Delete the context locally — the shipper retires the object
-    // and, in the same cycle, tries to republish the manifest
-    // without it. Fail only that manifest PUT.
     std::fs::remove_file(dir.join("ctx_a.ctx")).unwrap();
     *fail_puts.lock() = 1;
     let error = shipper.cycle().await.unwrap_err();
     assert!(matches!(error, ShipError::Io(_)), "{error}");
     assert!(
-        !object_names(&inner)
+        object_names(&inner)
             .await
-            .iter()
-            .any(|name| name.contains("ctx_a") && name.contains("files/")),
-        "the retire itself must still have landed"
+            .contains(&shipped_key(&inner, "ctx_a.ctx").await),
+        "an object the bucket's manifest still names must stay"
     );
     let stale = read_object(&inner, "gen-00000000000000000001/complete").await;
     let stale: Manifest = serde_json::from_slice(&stale).unwrap();
@@ -847,6 +1246,13 @@ async fn a_failed_manifest_put_is_retried_on_the_next_idle_cycle() {
         !fresh.files.contains_key("ctx_a.ctx"),
         "the manifest must catch up to the retire on the very next cycle: {fresh:?}"
     );
+    assert!(
+        !object_names(&inner)
+            .await
+            .iter()
+            .any(|name| name.contains("ctx_a")),
+        "once no manifest names the object, it must go"
+    );
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -864,10 +1270,8 @@ async fn a_permission_denied_upload_classifies_as_a_permanent_ship_error() {
     let inner = Arc::new(InMemory::new());
     let fail_puts_permanently = Arc::new(Mutex::new(false));
     let store: Arc<dyn ObjectStore> = Arc::new(FlakyStore {
-        inner: Arc::clone(&inner) as Arc<dyn ObjectStore>,
-        fail_puts: Arc::new(Mutex::new(0)),
-        fail_deletes: Arc::new(Mutex::new(0)),
         fail_puts_permanently: Arc::clone(&fail_puts_permanently),
+        ..FlakyStore::over(&inner)
     });
 
     std::fs::write(dir.join("ctx_a.ctx"), b"image-v1").unwrap();
@@ -1123,7 +1527,7 @@ async fn the_manifest_records_every_shipped_extent_and_restore_verifies_it() {
     // refuses them by name.
     (store.as_ref() as &dyn ObjectStore)
         .put(
-            &StorePath::parse("gen-00000000000000000001/files/ctx_a.ctx").unwrap(),
+            &StorePath::from(shipped_key(&store, "ctx_a.ctx").await),
             PutPayload::from(b"tampered".to_vec()),
         )
         .await
@@ -1664,13 +2068,12 @@ async fn a_claim_leaves_a_record_it_cannot_read_untouched() {
 /// drained) would independently re-assert `shipped = true` is exactly
 /// the step this scenario skips, so the lane loop's own return value
 /// is what the caller actually sees.
-#[tokio::test]
-async fn a_cycle_with_undrained_hydration_still_reports_a_shipped_lane() {
+async fn shipper_with_undrained_hydration(tag: &str) -> (Arc<InMemory>, PathBuf, Shipper) {
     // A separate, already-shipped bucket to hydrate FROM: a real
     // claimed generation with one context family, so `prepare_replica`
     // returns a hydrator whose stems start `Pending` (undrained) and
     // stay that way — nothing here ever calls `ensure_context`.
-    let source_dir = scratch_dir("undrained-source");
+    let source_dir = scratch_dir(&format!("{tag}-source"));
     let source_state = state_for(&source_dir);
     let progress = Arc::new(ShipProgress::new(crate::registry::DEFAULT_WAL_MAX_BYTES));
     let store = Arc::new(InMemory::new());
@@ -1678,7 +2081,7 @@ async fn a_cycle_with_undrained_hydration_still_reports_a_shipped_lane() {
     let mut source_shipper = claimed(&store, &source_dir, &source_state, &progress).await;
     source_shipper.cycle().await.unwrap();
 
-    let target_dir = scratch_dir("undrained-target");
+    let target_dir = scratch_dir(&format!("{tag}-target"));
     let hydrator = crate::hydrate::prepare_replica(
         &(store.clone() as Arc<dyn ObjectStore>),
         &StorePath::default(),
@@ -1693,7 +2096,7 @@ async fn a_cycle_with_undrained_hydration_still_reports_a_shipped_lane() {
     );
 
     let target_state = state_for(&target_dir);
-    let mut shipper = Shipper::claim(
+    let shipper = Shipper::claim(
         store.clone() as Arc<dyn ObjectStore>,
         StorePath::default(),
         "mem://test".to_string(),
@@ -1706,6 +2109,29 @@ async fn a_cycle_with_undrained_hydration_still_reports_a_shipped_lane() {
     .await
     .unwrap();
 
+    let _ = std::fs::remove_dir_all(&source_dir);
+    (store, target_dir, shipper)
+}
+
+#[tokio::test]
+async fn a_file_replaced_while_hydration_is_undrained_leaves_one_object() {
+    let (store, dir, mut shipper) = shipper_with_undrained_hydration("undrained-replace").await;
+    for group in [b"{\"v\":1}", b"{\"v\":2}"] {
+        std::fs::write(dir.join("0.group"), group).unwrap();
+        shipper.cycle().await.unwrap();
+    }
+    let objects = object_names(&store)
+        .await
+        .into_iter()
+        .filter(|name| name.contains("/files/0.group/"))
+        .count();
+    assert_eq!(objects, 1);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn a_cycle_with_undrained_hydration_still_reports_a_shipped_lane() {
+    let (_store, target_dir, mut shipper) = shipper_with_undrained_hydration("undrained").await;
     // A genuinely new local write, unrelated to the hydration above —
     // the server keeps accepting writes while background-hydrating.
     wal::append_batch(&target_dir.join("ctx_a.wal.jsonl"), 1, &[associate("a")]).unwrap();
@@ -1715,7 +2141,6 @@ async fn a_cycle_with_undrained_hydration_still_reports_a_shipped_lane() {
         "a lane that genuinely shipped something must report true even when hydration \
          has not drained and the manifest-publish step is skipped entirely"
     );
-    let _ = std::fs::remove_dir_all(&source_dir);
     let _ = std::fs::remove_dir_all(&target_dir);
 }
 

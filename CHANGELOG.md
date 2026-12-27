@@ -29,8 +29,7 @@ Entries that change an on-disk format or a response shape say so.
   serving an old weight, and a former writer coming back after a takeover
   kept its own image in place of the newer one. The manifest now also
   carries a SHA-256 for each published file. **On-disk format:** the new
-  field is optional; earlier versions ignore it, and generations written
-  without it still restore. A local copy of these files is not reused for
+  field is optional, and generations written without it still restore. A local copy of these files is not reused for
   such a generation: each is downloaded once after a start, and again
   when its object in the bucket changes.
 - A writer restarted while it is still hydrating from the bucket no
@@ -66,6 +65,26 @@ Entries that change an on-disk format or a response shape say so.
   the bucket was cut off under an earlier version, let it finish before
   upgrading, or empty the directory: its record can look like that of
   such a writer (#1275).
+- A writer that dies, is fenced or loses the bucket in the middle of a
+  shipping cycle no longer leaves its newest generation unrestorable.
+  Every flush replaced objects the bucket's manifest still described, and
+  deleting a `context` removed them, before the manifest was refreshed.
+  Until then `taguru restore` exited 1 and a boot from the bucket was
+  refused or waited forever. A changed file is now uploaded beside the
+  old one, and nothing is deleted while a manifest in the bucket may
+  still name it. **The bucket format changes**: a published file moves
+  from `gen-N/files/{name}` to `gen-N/files/{name}/{upload}`, a
+  number that never repeats within a generation, and its manifest entry
+  gains `upload`. Generations shipped by earlier versions
+  still restore and hydrate, but earlier versions cannot read a
+  generation shipped by this one, so upgrade read replicas, and any host
+  that runs `taguru restore`, before the writer. A generation already
+  caught in this state is not repaired; the next writer to boot from
+  intact local data ships a new one. The shipper's credentials now need
+  delete permission after every flush, not only after a deletion; without
+  it every change still ships, but replaced objects pile up, and once a
+  minute the server warns and counts a `taguru_replication_errors_total`.
+  A `file://` bucket is now written with fsync (#1277).
 - Renaming or patching a `context` that a bucket boot has not fetched
   yet is no longer undone on disk when its files arrive (#1291).
 - `langchain-taguru` (Python and TypeScript): an object-storage sync whose

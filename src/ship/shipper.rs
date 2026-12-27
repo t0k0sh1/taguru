@@ -5,6 +5,39 @@
 
 use super::*;
 
+enum OwedDelete {
+    File(StorePath),
+    Lane { name: String, series: u64 },
+}
+
+#[derive(Default, Clone)]
+struct NamedObjects {
+    files: BTreeSet<StorePath>,
+    lanes: BTreeSet<(String, u64)>,
+}
+
+impl NamedObjects {
+    fn of(manifest: &Manifest, generation_root: &StorePath) -> Self {
+        Self {
+            files: manifest
+                .files
+                .iter()
+                .map(|(name, file)| file.key(generation_root, name))
+                .collect(),
+            lanes: manifest
+                .lanes
+                .iter()
+                .map(|(name, lane)| (name.clone(), lane.series))
+                .collect(),
+        }
+    }
+
+    fn extend(&mut self, other: Self) {
+        self.files.extend(other.files);
+        self.lanes.extend(other.lanes);
+    }
+}
+
 pub(crate) struct Shipper {
     store: Arc<dyn ObjectStore>,
     root: StorePath,
@@ -12,6 +45,10 @@ pub(crate) struct Shipper {
     data_dir: PathBuf,
     files: BTreeMap<String, ShippedFile>,
     lanes: BTreeMap<String, LaneState>,
+    uploads: u64,
+    maybe_named: NamedObjects,
+    owed_deletes: VecDeque<OwedDelete>,
+    pub(super) last_failed_delete: Option<Instant>,
     progress: Arc<ShipProgress>,
     state: AppState,
     /// Present when this boot hydrated lazily from the bucket: the
@@ -31,9 +68,8 @@ pub(crate) struct Shipper {
     /// enough: a manifest PUT can fail after everything else in the
     /// cycle succeeded, and with no other signal that it is stale, a
     /// server that goes idle right after would never retry it — the
-    /// bucket's manifest would describe a state that no longer exists
-    /// (an object it still lists as retired, or a segment it never
-    /// learned about) until an unrelated write came along to re-trip
+    /// bucket's manifest would keep describing an older state (a file
+    /// since retired, or a segment it never learned about) until an unrelated write came along to re-trip
     /// `shipped`.
     manifest_dirty: bool,
 }
@@ -142,6 +178,10 @@ impl Shipper {
             data_dir,
             files: BTreeMap::new(),
             lanes: BTreeMap::new(),
+            uploads: 0,
+            maybe_named: NamedObjects::default(),
+            owed_deletes: VecDeque::new(),
+            last_failed_delete: None,
             progress,
             state,
             hydration,
@@ -183,7 +223,8 @@ impl Shipper {
             // own retry even when THIS scan finds nothing changed —
             // otherwise an idle server (no lanes, no vanished/changed
             // names) never re-enters the block below that retries it.
-            || self.manifest_dirty;
+            || self.manifest_dirty
+            || self.deletes_due();
         let heartbeat_due = self
             .last_heartbeat
             .is_none_or(|at| at.elapsed() >= HEARTBEAT_INTERVAL);
@@ -200,18 +241,29 @@ impl Shipper {
         if let Some(newer_generation) = self.fenced_by().await? {
             return Err(ShipError::Fenced { newer_generation });
         }
+        let outcome = self.upload(&scan, dirty, heartbeat_due).await;
+        if self.deletes_due() {
+            self.delete_unreferenced().await;
+        }
+        outcome
+    }
+
+    async fn upload(
+        &mut self,
+        scan: &Scan,
+        dirty: bool,
+        heartbeat_due: bool,
+    ) -> Result<bool, ShipError> {
         let mut shipped = false;
         if dirty {
             for name in &scan.vanished {
-                self.retire_file(name).await?;
+                self.retire(name);
                 shipped = true;
             }
             for name in &scan.changed {
                 // The lane loop below owns log files; `scan` never lists
                 // them here.
-                let file = self.ship_published(name).await?;
-                self.files.insert(name.clone(), file);
-                self.manifest_dirty = true;
+                self.ship_published(name).await?;
                 shipped = true;
             }
             for name in &scan.lanes {
@@ -256,7 +308,7 @@ impl Shipper {
     /// Uploads the manifest under the `complete` key: the generation's
     /// exact shipped state, and (on its first write) the marker that
     /// makes the generation restorable at all.
-    async fn put_manifest(&self) -> Result<(), ShipError> {
+    async fn put_manifest(&mut self) -> Result<(), ShipError> {
         let manifest = Manifest {
             generation: self.generation,
             files: self
@@ -281,11 +333,16 @@ impl Shipper {
                 })
                 .collect(),
         };
+        let generation_root = gen_root(&self.root, self.generation);
+        let named = NamedObjects::of(&manifest, &generation_root);
+        self.maybe_named.extend(named.clone());
         self.put(
-            &gen_root(&self.root, self.generation).join(COMPLETE_MARKER),
+            &generation_root.join(COMPLETE_MARKER),
             serde_json::to_vec(&manifest).expect("no unserializable field"),
         )
-        .await
+        .await?;
+        self.maybe_named = named;
+        Ok(())
     }
 
     /// Reads the directory once and buckets every entry. Log lanes are
@@ -297,7 +354,7 @@ impl Shipper {
             hydration_drained: self.hydration.as_ref().is_none_or(|h| h.drained()),
             ..Scan::default()
         };
-        let mut seen = std::collections::BTreeSet::new();
+        let mut seen = BTreeSet::new();
         for entry in std::fs::read_dir(&self.data_dir)? {
             let entry = entry?;
             let Ok(name) = entry.file_name().into_string() else {
@@ -345,39 +402,46 @@ impl Shipper {
     /// too. The signature is taken BEFORE the read: taking it after
     /// could stamp version N+1's signature on version N's bytes and
     /// never re-ship N+1.
-    async fn ship_published(&mut self, name: &str) -> Result<ShippedFile, ShipError> {
+    async fn ship_published(&mut self, name: &str) -> Result<(), ShipError> {
         let path = self.data_dir.join(name);
         let metadata = std::fs::metadata(&path).map_err(ShipError::Io)?;
         let sig = FileSig::of(&metadata);
         let bytes = std::fs::read(&path).map_err(ShipError::Io)?;
-        let content = ManifestFile::of(&bytes);
-        let key = gen_root(&self.root, self.generation)
-            .join("files")
-            .join(name);
-        self.put(&key, bytes).await?;
-        Ok(ShippedFile { sig, content })
+        let content = ManifestFile {
+            upload: Some(self.uploads),
+            ..ManifestFile::of(&bytes)
+        };
+        self.uploads += 1;
+        let key = self.published_key(name, content);
+        if let Err(error) = self.put(&key, bytes).await {
+            if error.may_have_landed() {
+                self.owed_deletes.push_back(OwedDelete::File(key));
+            }
+            return Err(error);
+        }
+        let shipped = ShippedFile { sig, content };
+        if let Some(previous) = self.files.insert(name.to_string(), shipped) {
+            self.owe_file_delete(name, previous);
+        }
+        self.manifest_dirty = true;
+        Ok(())
     }
 
-    /// Removes a vanished file's remote counterpart — and, for a log
-    /// lane, its whole segment prefix, so a re-created `context` of the
-    /// same name can never interleave with the old incarnation's
-    /// records on restore.
-    async fn retire_file(&mut self, name: &str) -> Result<(), ShipError> {
-        let generation_root = gen_root(&self.root, self.generation);
-        // Bookkeeping is dropped only AFTER the remote delete succeeds:
-        // `scan.vanished` (the next cycle's retry list) is computed
-        // from `self.lanes`/`self.files`, so removing the entry first
-        // and then failing the delete would make the object an orphan
-        // — gone from every future scan, never retried, and left in
-        // the bucket forever.
-        if self.lanes.contains_key(name) {
-            let prefix = generation_root.join("wal").join(name);
-            if let Err(error) = delete_prefix(self.store.as_ref(), &prefix).await {
-                self.state.metrics().record_replication_error();
-                return Err(error);
-            }
-            self.lanes.remove(name);
-            self.manifest_dirty = true;
+    fn published_key(&self, name: &str, content: ManifestFile) -> StorePath {
+        content.key(&gen_root(&self.root, self.generation), name)
+    }
+
+    fn owe_file_delete(&mut self, name: &str, file: ShippedFile) {
+        let key = self.published_key(name, file.content);
+        self.owed_deletes.push_back(OwedDelete::File(key));
+    }
+
+    fn retire(&mut self, name: &str) {
+        if let Some(lane) = self.lanes.remove(name) {
+            self.owed_deletes.push_back(OwedDelete::Lane {
+                name: name.to_string(),
+                series: lane.series,
+            });
             self.progress.forget(&self.data_dir.join(name));
             // By stem, not display name: the registry entry (and its
             // name) is usually already gone by the time the lane
@@ -386,23 +450,90 @@ impl Shipper {
             self.state
                 .metrics()
                 .forget_replication_lane(lane_stem(name), lane_kind);
-        } else {
-            let key = generation_root.join("files").join(name);
-            match self.store.delete(&key).await {
-                Ok(()) => {}
-                // Deleting a file the baseline never shipped (created
-                // and deleted between two cycles) is a no-op, not an
-                // error.
-                Err(object_store::Error::NotFound { .. }) => {}
-                Err(error) => {
-                    self.state.metrics().record_replication_error();
-                    return Err(store_error("retiring a replicated file", error));
-                }
-            }
-            self.files.remove(name);
-            self.manifest_dirty = true;
+        } else if let Some(file) = self.files.remove(name) {
+            self.owe_file_delete(name, file);
         }
-        Ok(())
+        self.manifest_dirty = true;
+    }
+
+    fn owe_unrecorded_lane_delete(&mut self, name: &str, series: u64) {
+        let retiring_covers_it = self.lanes.contains_key(name);
+        if !retiring_covers_it {
+            self.owed_deletes.push_back(OwedDelete::Lane {
+                name: name.to_string(),
+                series,
+            });
+        }
+    }
+
+    fn series_after_every_owed_one(&self) -> u64 {
+        let owed = self.owed_deletes.iter().filter_map(|owed| match owed {
+            OwedDelete::Lane { series, .. } => Some(series + 1),
+            OwedDelete::File(_) => None,
+        });
+        owed.max().unwrap_or(0)
+    }
+
+    fn live_series(&self, lane_name: &str) -> Option<u64> {
+        self.lanes.get(lane_name).map(|lane| lane.series)
+    }
+
+    fn is_deletable(&self, owed: &OwedDelete) -> bool {
+        match owed {
+            OwedDelete::File(key) => !self.maybe_named.files.contains(key),
+            OwedDelete::Lane { name, .. } => {
+                let live = self.live_series(name);
+                !self
+                    .maybe_named
+                    .lanes
+                    .iter()
+                    .any(|(named, series)| named == name && is_before(*series, live))
+            }
+        }
+    }
+
+    fn deletes_due(&self) -> bool {
+        let may_retry = self
+            .last_failed_delete
+            .is_none_or(|at| at.elapsed() >= HEARTBEAT_INTERVAL);
+        may_retry && self.owed_deletes.iter().any(|owed| self.is_deletable(owed))
+    }
+
+    pub(super) async fn delete_unreferenced(&mut self) {
+        self.last_failed_delete = None;
+        for _ in 0..self.owed_deletes.len() {
+            let Some(owed) = self.owed_deletes.pop_front() else {
+                return;
+            };
+            if !self.is_deletable(&owed) {
+                self.owed_deletes.push_back(owed);
+                continue;
+            }
+            if let Err(error) = self.delete(&owed).await {
+                self.owed_deletes.push_back(owed);
+                self.last_failed_delete = Some(Instant::now());
+                self.state.metrics().record_replication_error();
+                tracing::warn!(
+                    %error,
+                    owed = self.owed_deletes.len(),
+                    "could not delete replaced objects from the replication bucket; every \
+                     change still ships, but the bucket grows until deletes succeed (does \
+                     the writer have delete permission?)"
+                );
+                return;
+            }
+        }
+    }
+
+    async fn delete(&self, owed: &OwedDelete) -> Result<(), ShipError> {
+        match owed {
+            OwedDelete::File(key) => delete_if_present(self.store.as_ref(), key).await,
+            OwedDelete::Lane { name, .. } => {
+                let segments = lane_prefix(&gen_root(&self.root, self.generation), name);
+                let live = self.live_series(name);
+                delete_series_before(self.store.as_ref(), &segments, live).await
+            }
+        }
     }
 
     /// Tails one log lane (see the module doc's correctness argument).
@@ -424,7 +555,7 @@ impl Shipper {
             .lanes
             .get(name)
             .cloned()
-            .unwrap_or_else(|| LaneState::fresh(0));
+            .unwrap_or_else(|| LaneState::fresh(self.series_after_every_owed_one()));
 
         // An unchanged signature means the last full read already saw
         // everything this file currently has — no bytes to append, no
@@ -480,9 +611,7 @@ impl Shipper {
                         if self.files.get(&parent).map(|file| file.sig)
                             != Some(FileSig::of(&metadata))
                         {
-                            let file = self.ship_published(&parent).await?;
-                            self.files.insert(parent, file);
-                            self.manifest_dirty = true;
+                            self.ship_published(&parent).await?;
                         }
                     }
                     Err(error) if vanished_mid_cycle(&error) => {
@@ -490,8 +619,7 @@ impl Shipper {
                         // not flushed yet): the REMOTE snapshot, if any, is
                         // the old incarnation's and its watermark would
                         // swallow the new lane's low seqs on restore.
-                        // Retire it first.
-                        self.retire_file(&parent).await?;
+                        self.retire(&parent);
                     }
                     Err(error) => return Err(ShipError::Io(error)),
                 }
@@ -524,12 +652,15 @@ impl Shipper {
                     if records.is_empty() {
                         false
                     } else {
-                        let key = gen_root(&self.root, self.generation)
-                            .join("wal")
-                            .join(name)
+                        let key = lane_prefix(&gen_root(&self.root, self.generation), name)
                             .join(segment_name(lane.series, lane.next_seg));
                         let last_seq = records.last().expect("checked non-empty").seq;
-                        self.put(&key, complete.to_vec()).await?;
+                        if let Err(error) = self.put(&key, complete.to_vec()).await {
+                            if error.may_have_landed() {
+                                self.owe_unrecorded_lane_delete(name, lane.series);
+                            }
+                            return Err(error);
+                        }
                         lane.shipped_offset += complete_end as u64;
                         lane.shipped_crc =
                             crate::crc32c::crc32c(&bytes[..lane.shipped_offset as usize]);
@@ -712,23 +843,37 @@ pub(crate) async fn fence_holder(
         .map(|body| body.holder)
 }
 
-/// Deletes every object under `prefix`, for retiring a vanished
-/// lane's segments.
-async fn delete_prefix(store: &dyn ObjectStore, prefix: &StorePath) -> Result<(), ShipError> {
-    let keys: Vec<StorePath> = {
-        let mut listing = store.list(Some(prefix));
-        let mut keys = Vec::new();
-        while let Some(meta) = listing.next().await {
-            let meta = meta.map_err(|error| store_error("listing replicated segments", error))?;
-            keys.push(meta.location);
-        }
-        keys
-    };
-    for key in keys {
-        match store.delete(&key).await {
-            Ok(()) | Err(object_store::Error::NotFound { .. }) => {}
-            Err(error) => return Err(store_error("retiring replicated segments", error)),
+async fn delete_series_before(
+    store: &dyn ObjectStore,
+    segments: &StorePath,
+    live_series: Option<u64>,
+) -> Result<(), ShipError> {
+    let first_kept = live_series.map(|series| segment_name(series, 0));
+    let listed: Vec<_> = store.list(Some(segments)).collect().await;
+    for meta in listed {
+        let key = meta
+            .map_err(|error| store_error("listing replicated segments", error))?
+            .location;
+        if key
+            .filename()
+            .is_some_and(|name| is_before(name, first_kept.as_deref()))
+        {
+            delete_if_present(store, &key).await?;
         }
     }
     Ok(())
+}
+
+fn is_before<T: PartialOrd>(value: T, limit: Option<T>) -> bool {
+    limit.is_none_or(|limit| value < limit)
+}
+
+async fn delete_if_present(store: &dyn ObjectStore, key: &StorePath) -> Result<(), ShipError> {
+    match store.delete(key).await {
+        Ok(()) | Err(object_store::Error::NotFound { .. }) => Ok(()),
+        Err(error) => Err(store_error(
+            "deleting an unreferenced replica object",
+            error,
+        )),
+    }
 }
