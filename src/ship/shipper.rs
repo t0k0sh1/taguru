@@ -116,11 +116,17 @@ impl Shipper {
         // generation).
         let recorded = read_replication_record(&data_dir).and_then(|existing| {
             let existing = existing.filter(|record| record.url == url);
+            let claims_since = existing
+                .as_ref()
+                .filter(|record| record.claimed_generation == Some(generation - 1))
+                .and_then(|record| record.claims_since.or(record.claimed_generation))
+                .unwrap_or(generation);
             write_replication_record(
                 &data_dir,
                 &ReplicationRecord {
                     url: url.clone(),
                     claimed_generation: Some(generation),
+                    claims_since: Some(claims_since),
                     hydrated_from: existing.as_ref().and_then(|record| record.hydrated_from),
                     hydrated_manifest: existing.and_then(|record| record.hydrated_manifest),
                 },

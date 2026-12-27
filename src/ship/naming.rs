@@ -50,6 +50,8 @@ pub(crate) struct ReplicationRecord {
     /// The generation this directory's writer last claimed; `None`
     /// between a hydration creating the directory and its first claim.
     pub(crate) claimed_generation: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) claims_since: Option<u64>,
     /// Present iff the directory began life as a materialization of
     /// the bucket — from this generation. A directory carrying this is
     /// a CACHE of the bucket lineage: any boot that cannot prove it is
