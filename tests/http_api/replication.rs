@@ -838,6 +838,119 @@ fn an_empty_disk_boots_from_the_bucket_and_serves_the_lineage() {
 }
 
 #[test]
+fn a_restart_during_lazy_hydration_keeps_every_context_and_every_accepted_write() {
+    let bucket = scratch("resume-bucket");
+    let url = bucket_url(&bucket);
+    let env = [
+        ("TAGURU_REPLICATE_URL", url.as_str()),
+        ("TAGURU_REPLICATE_INTERVAL_MS", "100"),
+    ];
+    let complete = |generation: u64| {
+        bucket
+            .join(format!("gen-{generation:020}"))
+            .join("complete")
+            .exists()
+    };
+    let claim_recorded = |server: &Server, generation: u64| {
+        std::fs::read(server.data_dir.join(".taguru.replication"))
+            .ok()
+            .and_then(|bytes| serde_json::from_slice::<serde_json::Value>(&bytes).ok())
+            .is_some_and(|record| record["claimed_generation"] == json!(generation))
+    };
+    let associate = |server: &Server, id: &str, object: &str| {
+        server.ok(
+            "POST",
+            &format!("/contexts/{id}/associations"),
+            Some(json!([{"subject": "s", "label": "l", "object": object, "weight": 1.0}])),
+        );
+    };
+
+    let source = Server::start_with_env("repl-resume-source", &env);
+    let ids: std::collections::BTreeMap<&str, String> = ["landed", "owed", "doomed"]
+        .into_iter()
+        .map(|name| {
+            source.ok("POST", "/contexts", Some(json!({"name": name})));
+            let id = source.cx(name);
+            associate(&source, &id, "first");
+            (name, id)
+        })
+        .collect();
+    wait_for("the source baseline", || complete(1));
+    let source_dir = source.stop_gracefully();
+
+    let assert_edges = |server: &Server| {
+        for (name, total) in [("landed", 2), ("owed", 1)] {
+            let found = server.ok(
+                "POST",
+                &format!("/contexts/{}/query", ids[name]),
+                Some(json!({"subject": "s"})),
+            );
+            assert_eq!(found["total"], json!(total), "{name}: {found}");
+        }
+    };
+
+    let held_back: Vec<(PathBuf, PathBuf)> = ["owed", "doomed"]
+        .iter()
+        .map(|name| {
+            let object = bucket
+                .join(format!("gen-{:020}", 1))
+                .join("files")
+                .join(format!("{}.ctx", ids[name]));
+            let aside = object.with_extension("aside");
+            std::fs::rename(&object, &aside).unwrap();
+            (object, aside)
+        })
+        .collect();
+
+    let first = Server::start_with_env("repl-resume-target", &env);
+    wait_for("the first claim", || claim_recorded(&first, 2));
+    associate(&first, &ids["landed"], "second");
+    first.ok("POST", "/contexts", Some(json!({"name": "created"})));
+    first.ok("DELETE", &format!("/contexts/{}", ids["doomed"]), None);
+    first.ok(
+        "POST",
+        &format!("/contexts/{}/rename", ids["owed"]),
+        Some(json!({"to": "owed-renamed"})),
+    );
+    let expected = ["created", "landed", "owed-renamed"];
+    let target_dir = first.stop_hard();
+
+    let second = Server::start_on_with_env("repl-resume-again", target_dir, &env);
+    assert_eq!(context_names(&second), expected);
+    wait_for("the second claim", || claim_recorded(&second, 3));
+    assert!(!complete(2) && !complete(3));
+    let target_dir = second.stop_hard();
+
+    for (object, aside) in &held_back {
+        std::fs::rename(aside, object).unwrap();
+    }
+    let third = Server::start_on_with_env("repl-resume-drained", target_dir, &env);
+    wait_for("the resumed generation to complete", || complete(4));
+    assert_eq!(context_names(&third), expected);
+    assert_edges(&third);
+    let target_dir = third.stop_gracefully();
+
+    let restored = scratch("resume-restored");
+    let out = run_cli(
+        &["restore", &url, "--out", &restored.display().to_string()],
+        &[],
+    );
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let recovered = Server::start_on_with_env("repl-resume-restored", restored, &[]);
+    assert_eq!(context_names(&recovered), expected);
+    assert_edges(&recovered);
+    let restored = recovered.stop_gracefully();
+
+    for dir in [bucket, source_dir, target_dir, restored] {
+        let _ = std::fs::remove_dir_all(dir);
+    }
+}
+
+#[test]
 fn deposing_a_live_writer_needs_stated_intent_but_a_retired_one_does_not() {
     let bucket = scratch("intent-bucket");
     let first = Server::start_with_env(

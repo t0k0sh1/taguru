@@ -145,10 +145,11 @@ pub(crate) use paths::derived_context_id;
 #[cfg(test)]
 pub(crate) use paths::name_from_stem;
 pub(crate) use paths::{
-    IMPORT_MARKER_EXTENSION, ImportMarker, bm25_path, deleted_marker_path, file_stem, image_path,
-    import_marker_path, import_marker_paths, is_context_id, meta_path, mint_context_id,
-    passages_path, passages_wal_path, pvectors_path, schema_corrupt_path, schema_path,
-    sources_path, vectors_path, wal_path,
+    HYDRATING_MARKER_EXTENSION, IMPORT_MARKER_EXTENSION, ImportMarker, bm25_path,
+    deleted_marker_path, file_stem, hydrating_marker_path, image_path, import_marker_path,
+    import_marker_paths, is_context_id, meta_path, mint_context_id, passages_path,
+    passages_wal_path, pvectors_path, schema_corrupt_path, schema_path, sources_path, vectors_path,
+    wal_path,
 };
 pub(crate) use retrieval_cache::{CachedRetrieval, RetrievalKey};
 pub(crate) use semantic_cache::{SemanticFill, SemanticServe};

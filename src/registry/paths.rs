@@ -197,6 +197,12 @@ pub(crate) fn deleted_marker_path(dir: &Path, stem: &str) -> PathBuf {
     dir.join(format!("{stem}.deleted"))
 }
 
+pub(crate) const HYDRATING_MARKER_EXTENSION: &str = "hydrating";
+
+pub(crate) fn hydrating_marker_path(dir: &Path, stem: &str) -> PathBuf {
+    dir.join(format!("{stem}.{HYDRATING_MARKER_EXTENSION}"))
+}
+
 /// The batch-open marker's file extension — `.deleted`'s sibling for
 /// imports. Shared by the path builder, the boot sweep, and inspect,
 /// so the three can never disagree about what counts as a marker.

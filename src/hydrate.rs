@@ -19,7 +19,7 @@
 //!
 //! - The directory's [`ship::ReplicationRecord`] says whether ITS
 //!   writer holds the bucket's newest generation (then local disk IS
-//!   the lineage's tip — boot exactly as before, no verification), and
+//!   the lineage's tip), and
 //!   whether the directory began life as a bucket materialization
 //!   (`hydrated_from`, "cache mode" — then any OTHER newest generation
 //!   means the lineage moved on without us, and local files are
@@ -67,6 +67,7 @@ use object_store::ObjectStore;
 use object_store::path::Path as StorePath;
 use parking_lot::{Condvar, Mutex};
 
+use crate::registry::{HYDRATING_MARKER_EXTENSION, hydrating_marker_path, meta_path};
 use crate::ship::{self, FileSig, Manifest, ManifestFile, ManifestLane};
 
 /// How many manifest re-reads a fetch spends arbitrating a
@@ -133,7 +134,7 @@ pub(crate) async fn prepare(
                     error = %error,
                     "replication bucket unreachable at boot; continuing on local truth"
                 );
-                return Ok(None);
+                return boot_from_local_disk(data_dir);
             }
             return Err(io::Error::other(format!(
                 "cannot reach the replication bucket, and this data directory has no \
@@ -149,15 +150,20 @@ pub(crate) async fn prepare(
 
     let Some(fence) = fence else {
         // A virgin bucket: nothing to hydrate from, nothing to depose.
-        return Ok(None);
+        return boot_from_local_disk(data_dir);
     };
 
     if record.as_ref().and_then(|record| record.claimed_generation) == Some(fence.generation) {
         // The bucket's newest writer was this very directory: local
         // disk is the lineage's tip (plus any un-shipped tail, which
-        // WAL replay recovers) — the warm restart. No guard, no
-        // verification, no downloads.
-        return Ok(None);
+        // WAL replay recovers) — the warm restart.
+        return resume_hydration(
+            store,
+            root,
+            data_dir,
+            record.and_then(|record| record.hydrated_from),
+        )
+        .await;
     }
 
     if !take_over
@@ -180,7 +186,7 @@ pub(crate) async fn prepare(
         // Real data, no cache marker: the pre-#128 posture, preserved —
         // local disk is the truth and the claim will contest the
         // bucket, not submit to it.
-        return Ok(None);
+        return boot_from_local_disk(data_dir);
     }
 
     let generation = match ship::newest_complete_generation(store.as_ref(), root).await {
@@ -193,7 +199,7 @@ pub(crate) async fn prepare(
                 error = %error,
                 "the bucket has no complete generation; starting fresh from local disk"
             );
-            return Ok(None);
+            return boot_from_local_disk(data_dir);
         }
         Err(error) => return Err(error),
     };
@@ -246,6 +252,7 @@ pub(crate) async fn prepare(
         LanePolicy::KeepAckedTail,
     ));
     let report = hydrator.hydrate_shared().await?;
+    mark_hydrating_durably(data_dir, &hydrator.context_stems())?;
     ship::write_replication_record(
         data_dir,
         &ship::ReplicationRecord {
@@ -271,6 +278,139 @@ pub(crate) async fn prepare(
          hydrate on preload, first touch, or the background fill",
     );
     Ok(Some(hydrator))
+}
+
+fn boot_from_local_disk(data_dir: &FsPath) -> io::Result<Option<Arc<Hydrator>>> {
+    match hydrating_stems(data_dir)?.len() {
+        0 => Ok(None),
+        owed => Err(unfinished_hydration(
+            owed,
+            "the configured bucket cannot supply them; configure the one this \
+             directory was hydrating from",
+        )),
+    }
+}
+
+fn unfinished_hydration(owed: usize, reason: &str) -> io::Error {
+    io::Error::other(format!(
+        "this data directory still waits for {owed} context(s) from the bucket, and \
+         starting without them would drop them from the lineage: {reason}"
+    ))
+}
+
+async fn resume_hydration(
+    store: &Arc<dyn ObjectStore>,
+    root: &StorePath,
+    data_dir: &FsPath,
+    hydrated_from: Option<u64>,
+) -> io::Result<Option<Arc<Hydrator>>> {
+    let owed = hydrating_stems(data_dir)?;
+    if owed.is_empty() {
+        return Ok(None);
+    }
+    let unfinished = |reason: String| unfinished_hydration(owed.len(), &reason);
+    let generation = hydrated_from.ok_or_else(|| {
+        unfinished(format!(
+            "{} does not name the generation that holds them",
+            ship::REPLICATION_RECORD
+        ))
+    })?;
+    let generation_root = ship::gen_root(root, generation);
+    let manifest = ship::read_manifest(store.as_ref(), &generation_root)
+        .await
+        .map_err(|error| unfinished(format!("reading generation {generation}: {error}")))?
+        .ok_or_else(|| unfinished(format!("generation {generation} has no shipping manifest")))?;
+    let hydrator = Hydrator::new(
+        Arc::clone(store),
+        generation,
+        generation_root,
+        data_dir.to_path_buf(),
+        manifest,
+        LanePolicy::KeepAckedTail,
+    );
+    hydrator
+        .inner
+        .lock()
+        .states
+        .retain(|stem, _| owed.contains(stem));
+    let pending = hydrator.context_stems();
+    for stem in owed.iter().filter(|stem| !pending.contains(stem)) {
+        tracing::warn!(
+            stem,
+            generation,
+            "the generation being hydrated no longer carries this context; not waiting for it"
+        );
+        clear_hydrating_durably(data_dir, stem)?;
+    }
+    for stem in &pending {
+        hydrator.catch_up_owed_family(stem).await?;
+    }
+    tracing::info!(
+        generation,
+        contexts = pending.len(),
+        "resuming an unfinished hydration from the bucket",
+    );
+    Ok(Some(Arc::new(hydrator)))
+}
+
+fn mark_hydrating_durably(data_dir: &FsPath, stems: &[String]) -> io::Result<()> {
+    for stem in stems {
+        let landed = serde_json::to_vec(&sidecar_extent(data_dir, stem))?;
+        crate::storage::write_atomic(&hydrating_marker_path(data_dir, stem), &landed)?;
+    }
+    Ok(())
+}
+
+fn sidecar_extent(data_dir: &FsPath, stem: &str) -> Option<ManifestFile> {
+    let bytes = std::fs::read(meta_path(data_dir, stem)).ok()?;
+    Some(ManifestFile {
+        len: bytes.len() as u64,
+        crc: crate::crc32c::crc32c(&bytes),
+    })
+}
+
+fn sidecar_is_as_landed(data_dir: &FsPath, stem: &str) -> bool {
+    let landed = std::fs::read(hydrating_marker_path(data_dir, stem))
+        .ok()
+        .and_then(|bytes| serde_json::from_slice::<Option<ManifestFile>>(&bytes).ok());
+    landed == Some(sidecar_extent(data_dir, stem))
+}
+
+fn hydrating_stems(data_dir: &FsPath) -> io::Result<BTreeSet<String>> {
+    let mut stems = BTreeSet::new();
+    let entries = match std::fs::read_dir(data_dir) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(stems),
+        Err(error) => return Err(error),
+    };
+    for entry in entries {
+        let path = entry?.path();
+        if path.extension().and_then(|e| e.to_str()) == Some(HYDRATING_MARKER_EXTENSION)
+            && let Some(stem) = path.file_stem().and_then(|s| s.to_str())
+        {
+            stems.insert(stem.to_string());
+        }
+    }
+    Ok(stems)
+}
+
+pub(crate) fn abandon_family(
+    hydrator: Option<&Hydrator>,
+    data_dir: &FsPath,
+    stem: &str,
+) -> io::Result<()> {
+    match hydrator {
+        Some(hydrator) => hydrator.veto(stem),
+        None => clear_hydrating_durably(data_dir, stem),
+    }
+}
+
+fn clear_hydrating_durably(data_dir: &FsPath, stem: &str) -> io::Result<()> {
+    let marker = hydrating_marker_path(data_dir, stem);
+    if marker.try_exists()? {
+        crate::storage::remove_persisted_file(&marker)?;
+    }
+    crate::storage::fsync_parent_dir(&marker)
 }
 
 /// The replica's boot decision — [`prepare`]'s sibling with the writer
@@ -809,14 +949,16 @@ impl Hydrator {
     /// id) needs none either: it writes its own local family, and a
     /// vetoed stem never fetches again, so no bucket copy of the
     /// deleted generation can land over the new one.
-    pub(crate) fn veto(&self, stem: &str) {
+    fn veto(&self, stem: &str) -> io::Result<()> {
         let mut inner = self.inner.lock();
         while matches!(inner.states.get(stem), Some(StemState::InFlight)) {
             self.settled.wait(&mut inner);
         }
         if inner.states.contains_key(stem) {
             inner.states.insert(stem.to_string(), StemState::Vetoed);
+            return clear_hydrating_durably(&self.data_dir, stem);
         }
+        Ok(())
     }
 
     /// Re-aims the hydrator at a newer manifest — the replica tailer's
@@ -927,7 +1069,8 @@ impl Hydrator {
                         "the hydration worker panicked; the family will be retried",
                     ))
                 })
-        });
+        })
+        .and_then(|counts| clear_hydrating_durably(&self.data_dir, stem).map(|()| counts));
 
         let mut inner = self.inner.lock();
         match &outcome {
@@ -1100,6 +1243,33 @@ impl Hydrator {
             }
         }
         Ok(report)
+    }
+
+    async fn catch_up_owed_family(&self, stem: &str) -> io::Result<()> {
+        let (root, sig) = {
+            let inner = self.inner.lock();
+            let target = inner
+                .target
+                .as_ref()
+                .expect("a pending stem implies a provisioned target");
+            (target.root.clone(), FamilySig::of(&target.manifest, stem))
+        };
+        for name in crate::registry::context_files(stem) {
+            if let Some(expect) = sig.files.get(&name) {
+                if landed_by_hydrate_shared(&name)
+                    && sidecar_is_as_landed(&self.data_dir, stem)
+                    && self.fetch_published_if_stale(&root, &name, *expect).await?
+                {
+                    mark_hydrating_durably(&self.data_dir, &[stem.to_string()])?;
+                }
+            } else if !sig.lanes.contains_key(&name) && !landed_by_hydrate_shared(&name) {
+                let relic = self.data_dir.join(&name);
+                if relic.try_exists()? {
+                    crate::storage::remove_persisted_file(&relic)?;
+                }
+            }
+        }
+        Ok(())
     }
 
     /// One family, verified file by file against the snapshot's slice:
@@ -2474,7 +2644,7 @@ mod tests {
 
         // A vetoed family stays vetoed (drained, but never refetched),
         // and boot no longer enumerates it as a context.
-        hydrator.veto(CTX_A);
+        hydrator.veto(CTX_A).unwrap();
         assert!(hydrator.drained());
         assert!(hydrator.context_stems().is_empty());
         let _ = std::fs::remove_dir_all(&bucket);
@@ -3545,6 +3715,463 @@ mod tests {
         assert_eq!(on_disk["name"], "renamed");
         assert_eq!(on_disk["description"], "patched");
         drop(state);
+        for dir in [bucket, target] {
+            let _ = std::fs::remove_dir_all(dir);
+        }
+    }
+
+    async fn prepared(bucket: &FsPath, target: &FsPath, tag: &str) -> Option<Arc<Hydrator>> {
+        prepare(
+            &local_store(bucket),
+            &StorePath::default(),
+            &url_of(tag),
+            target,
+            false,
+        )
+        .await
+        .unwrap()
+    }
+
+    fn claim_generation(
+        generation: u64,
+        bucket: &FsPath,
+        target: &FsPath,
+        tag: &str,
+        from: Option<u64>,
+    ) {
+        std::fs::write(
+            bucket.join("fence").join(format!("{generation:020}")),
+            b"{}",
+        )
+        .unwrap();
+        ship::write_replication_record(
+            target,
+            &ship::ReplicationRecord {
+                url: url_of(tag),
+                claimed_generation: Some(generation),
+                hydrated_from: from,
+            },
+        )
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_restart_resumes_an_unfinished_hydration_and_keeps_local_work() {
+        let (bucket, writer) = shipped_bucket("resume", true).await;
+        let target = scratch("resume-target");
+        prepared(&bucket, &target, "resume").await.unwrap();
+        claim_generation(2, &bucket, &target, "resume", Some(1));
+        let meta = target.join(format!("{CTX_A}.meta.json"));
+        let renamed = meta_json(CTX_A, "renamed", "patched");
+        std::fs::write(&meta, &renamed).unwrap();
+        std::fs::write(target.join("created-since.ctx"), b"local only").unwrap();
+        let lane = format!("{CTX_A}.wal.jsonl");
+        std::fs::copy(writer.join(&lane), target.join(&lane)).unwrap();
+
+        let resumed = prepared(&bucket, &target, "resume")
+            .await
+            .expect("a family is still owed, so the restart must keep hydrating");
+        assert_eq!(resumed.context_stems(), [CTX_A.to_string()]);
+        assert!(!resumed.drained());
+        assert!(
+            target.join(&lane).exists(),
+            "a log that landed before the cut is reused, not fetched again"
+        );
+
+        resumed.ensure_context(CTX_A).unwrap();
+        assert_eq!(
+            std::fs::read(target.join(format!("{CTX_A}.ctx"))).unwrap(),
+            b"image-v1"
+        );
+        assert_eq!(std::fs::read_to_string(&meta).unwrap(), renamed);
+        assert_eq!(
+            std::fs::read(target.join("created-since.ctx")).unwrap(),
+            b"local only"
+        );
+        assert!(resumed.drained());
+
+        std::fs::write(target.join(format!("{CTX_A}.ctx")), b"flushed since").unwrap();
+        assert!(
+            prepared(&bucket, &target, "resume").await.is_none(),
+            "nothing is owed any more: local disk is the whole truth"
+        );
+        for dir in [bucket, target] {
+            let _ = std::fs::remove_dir_all(dir);
+        }
+    }
+
+    #[test]
+    fn owed_families_are_none_without_a_directory_and_unknown_when_it_cannot_be_read() {
+        let dir = scratch("owed-unreadable");
+        assert!(hydrating_stems(&dir.join("absent")).unwrap().is_empty());
+        let file = dir.join("not-a-directory");
+        std::fs::write(&file, b"").unwrap();
+        hydrating_stems(&file).expect_err("unknown must not pass for none");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn a_restart_fetches_only_the_families_still_owed() {
+        let (bucket, writer) = shipped_bucket("resume-partial", true).await;
+        const CTX_B: &str = "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb";
+        std::fs::write(writer.join(format!("{CTX_B}.ctx")), b"image-b").unwrap();
+        std::fs::write(
+            writer.join(format!("{CTX_B}.meta.json")),
+            meta_json(CTX_B, "ctx_b", "d"),
+        )
+        .unwrap();
+        ship_generation_2(&bucket, &writer, "resume-partial").await;
+
+        let target = scratch("resume-partial-target");
+        let first = prepared(&bucket, &target, "resume-partial").await.unwrap();
+        first.ensure_context(CTX_A).unwrap();
+        std::fs::write(target.join(format!("{CTX_A}.ctx")), b"flushed since").unwrap();
+        claim_generation(3, &bucket, &target, "resume-partial", Some(2));
+
+        let resumed = prepared(&bucket, &target, "resume-partial").await.unwrap();
+        assert_eq!(resumed.context_stems(), [CTX_B.to_string()]);
+        resumed.ensure_context(CTX_A).unwrap();
+        assert_eq!(
+            std::fs::read(target.join(format!("{CTX_A}.ctx"))).unwrap(),
+            b"flushed since",
+            "a family that landed before the restart belongs to this writer"
+        );
+        for dir in [bucket, writer, target] {
+            let _ = std::fs::remove_dir_all(dir);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_family_deleted_before_it_landed_stays_deleted_across_a_restart() {
+        let (bucket, _writer) = shipped_bucket("resume-veto", true).await;
+        let target = scratch("resume-veto-target");
+        let first = prepared(&bucket, &target, "resume-veto").await.unwrap();
+        claim_generation(2, &bucket, &target, "resume-veto", Some(1));
+        first.veto(CTX_A).unwrap();
+        assert!(prepared(&bucket, &target, "resume-veto").await.is_none());
+        for dir in [bucket, target] {
+            let _ = std::fs::remove_dir_all(dir);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_marker_that_cannot_be_cleared_leaves_the_family_unsettled() {
+        let (bucket, _writer) = shipped_bucket("resume-stuck", true).await;
+        let target = scratch("resume-stuck-target");
+        let hydrator = prepared(&bucket, &target, "resume-stuck").await.unwrap();
+        let marker = hydrating_marker_path(&target, CTX_A);
+        std::fs::remove_file(&marker).unwrap();
+        std::fs::create_dir(&marker).unwrap();
+
+        hydrator.ensure_context(CTX_A).unwrap_err();
+        assert!(!hydrator.is_settled(CTX_A));
+
+        let deletion = target.join(format!("{CTX_A}.deleted"));
+        let state = boot_hydrating(&target, hydrator).unwrap();
+        assert!(matches!(state.delete(CTX_A), Some(Err(_))));
+        assert!(deletion.exists(), "the deletion must resume at boot");
+        drop(state);
+
+        claim_generation(2, &bucket, &target, "resume-stuck", Some(1));
+        let resumed = prepared(&bucket, &target, "resume-stuck").await.unwrap();
+        let state = boot_hydrating(&target, resumed).unwrap();
+        assert!(!state.context_id_exists(CTX_A));
+        assert!(deletion.exists(), "still unfinished, so still marked");
+
+        for dir in [bucket, target] {
+            let _ = std::fs::remove_dir_all(dir);
+        }
+    }
+
+    async fn ship_generation_2(bucket: &FsPath, writer: &FsPath, tag: &str) {
+        let mut shipper = Shipper::claim(
+            local_store(bucket),
+            StorePath::default(),
+            url_of(tag),
+            writer.to_path_buf(),
+            Arc::new(ShipProgress::new(crate::registry::DEFAULT_WAL_MAX_BYTES)),
+            AppState::boot(scratch(&format!("{tag}-state")), usize::MAX, None).unwrap(),
+            None,
+        )
+        .await
+        .unwrap();
+        shipper.cycle().await.unwrap();
+        shipper.retire_generation().await;
+    }
+
+    #[tokio::test]
+    async fn a_family_cut_off_before_its_schema_landed_resumes_at_the_next_boot() {
+        let (bucket, writer) = shipped_bucket("resume-schema", true).await;
+        let schema = format!("{CTX_A}.schema.json");
+        std::fs::write(writer.join(&schema), b"{}").unwrap();
+        std::fs::write(
+            writer.join(format!("{CTX_A}.meta.json")),
+            format!(
+                r#"{{"id":"{CTX_A}","name":"ctx_a","schema_digest":"{}"}}"#,
+                crate::sha256::sha256_hex(b"{}")
+            ),
+        )
+        .unwrap();
+        ship_generation_2(&bucket, &writer, "resume-schema").await;
+        let target = scratch("resume-schema-target");
+        prepared(&bucket, &target, "resume-schema").await.unwrap();
+        claim_generation(3, &bucket, &target, "resume-schema", Some(2));
+        std::fs::write(target.join(format!("{CTX_A}.ctx")), b"image-v1").unwrap();
+
+        let resumed = prepared(&bucket, &target, "resume-schema").await.unwrap();
+        let state = boot_hydrating(&target, Arc::clone(&resumed)).unwrap();
+        assert!(state.context_id_exists(CTX_A));
+        resumed.ensure_context(CTX_A).unwrap();
+        assert_eq!(std::fs::read(target.join(schema)).unwrap(), b"{}");
+        for dir in [bucket, writer, target] {
+            let _ = std::fs::remove_dir_all(dir);
+        }
+    }
+
+    #[tokio::test]
+    async fn an_unfinished_import_stays_reported_while_its_context_is_pending() {
+        let (bucket, _writer) = shipped_bucket("pending-import", true).await;
+        let target = scratch("pending-import-target");
+        let hydrator = prepared(&bucket, &target, "pending-import").await.unwrap();
+        let marker = crate::registry::import_marker_path(&target, CTX_A, "doc-1");
+        std::fs::write(
+            &marker,
+            format!(r#"{{"context":"{CTX_A}","source":"doc-1"}}"#),
+        )
+        .unwrap();
+        for image_landed in [false, true] {
+            if image_landed {
+                std::fs::write(target.join(format!("{CTX_A}.ctx")), b"image-v1").unwrap();
+            }
+            drop(boot_hydrating(&target, Arc::clone(&hydrator)).unwrap());
+            assert!(marker.exists(), "image landed: {image_landed}");
+        }
+        for dir in [bucket, target] {
+            let _ = std::fs::remove_dir_all(dir);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_resumed_family_follows_the_generation_unless_it_was_edited_here() {
+        let (bucket, _writer) = shipped_bucket("resume-moved", true).await;
+        let meta = format!("{CTX_A}.meta.json");
+        let lane = format!("{CTX_A}.wal.jsonl");
+        let untouched = scratch("resume-moved-untouched");
+        let edited = scratch("resume-moved-edited");
+        for target in [&untouched, &edited] {
+            prepared(&bucket, target, "resume-moved").await.unwrap();
+        }
+        let renamed = meta_json(CTX_A, "renamed", "here");
+        std::fs::write(edited.join(&meta), &renamed).unwrap();
+        std::fs::write(untouched.join(&lane), b"landed before the cut").unwrap();
+
+        let generation = bucket.join(format!("gen-{:020}", 1));
+        for description in ["moved once", "moved twice"] {
+            let moved = meta_json(CTX_A, "ctx_a", description);
+            std::fs::write(generation.join("files").join(&meta), &moved).unwrap();
+            let complete = generation.join("complete");
+            let mut manifest: Manifest =
+                serde_json::from_slice(&std::fs::read(&complete).unwrap()).unwrap();
+            manifest.files.insert(
+                meta.clone(),
+                ManifestFile {
+                    len: moved.len() as u64,
+                    crc: crate::crc32c::crc32c(moved.as_bytes()),
+                },
+            );
+            manifest.lanes.remove(&lane);
+            std::fs::write(&complete, serde_json::to_vec(&manifest).unwrap()).unwrap();
+
+            for (target, expected) in [(&untouched, &moved), (&edited, &renamed)] {
+                claim_generation(2, &bucket, target, "resume-moved", Some(1));
+                prepared(&bucket, target, "resume-moved").await.unwrap();
+                assert_eq!(
+                    &std::fs::read_to_string(target.join(&meta)).unwrap(),
+                    expected
+                );
+                assert!(!target.join(&lane).exists());
+            }
+        }
+        for dir in [bucket, untouched, edited] {
+            let _ = std::fs::remove_dir_all(dir);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_bucket_that_cannot_supply_the_owed_families_refuses_the_boot() {
+        let (bucket, _writer) = shipped_bucket("resume-elsewhere", true).await;
+        let target = scratch("resume-elsewhere-target");
+        let first = prepared(&bucket, &target, "resume-elsewhere")
+            .await
+            .unwrap();
+        claim_generation(2, &bucket, &target, "resume-elsewhere", Some(1));
+        let empty = scratch("resume-elsewhere-empty");
+        let (other, _) = shipped_bucket("resume-elsewhere-other", true).await;
+        let configured = [
+            (&empty, "resume-elsewhere"),
+            (&empty, "another-bucket"),
+            (&other, "another-bucket"),
+        ];
+        for (configured_bucket, tag) in configured {
+            let error = prepare(
+                &local_store(configured_bucket),
+                &StorePath::default(),
+                &url_of(tag),
+                &target,
+                false,
+            )
+            .await
+            .expect_err("the owed family cannot come from this bucket");
+            assert!(error.to_string().contains("still waits for 1"), "{error}");
+        }
+
+        first.ensure_context(CTX_A).unwrap();
+        for (configured_bucket, tag) in configured {
+            assert!(prepared(configured_bucket, &target, tag).await.is_none());
+        }
+        for dir in [bucket, target, empty, other] {
+            let _ = std::fs::remove_dir_all(dir);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_deletion_is_recorded_before_the_hydration_it_cancels_is_forgotten() {
+        let (bucket, _writer) = shipped_bucket("delete-order", true).await;
+        let target = scratch("delete-order-target");
+        let hydrator = prepared(&bucket, &target, "delete-order").await.unwrap();
+        let state = boot_hydrating(&target, Arc::clone(&hydrator)).unwrap();
+        let in_flight = |state: StemState| {
+            hydrator
+                .inner
+                .lock()
+                .states
+                .insert(CTX_A.to_string(), state);
+            hydrator.settled.notify_all();
+        };
+        in_flight(StemState::InFlight);
+        let recorded = std::thread::scope(|scope| {
+            let deletion = scope.spawn(|| state.delete(CTX_A));
+            let marker = target.join(format!("{CTX_A}.deleted"));
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while !marker.exists() && Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            let recorded = marker.exists() && hydrating_marker_path(&target, CTX_A).exists();
+            in_flight(StemState::Pending);
+            deletion.join().unwrap().unwrap().unwrap();
+            recorded
+        });
+        assert!(recorded, "a crash here must find the deletion on disk");
+        assert!(!hydrating_marker_path(&target, CTX_A).exists());
+        for dir in [bucket, target] {
+            let _ = std::fs::remove_dir_all(dir);
+        }
+    }
+
+    fn boot_without_replication(dir: &FsPath) -> AppState {
+        AppState::boot(dir.to_path_buf(), 64 * 1024 * 1024, None).unwrap()
+    }
+
+    #[tokio::test]
+    async fn a_deletion_resumed_without_replication_stays_deleted_once_it_returns() {
+        let (bucket, _writer) = shipped_bucket("resume-unset", true).await;
+        let target = scratch("resume-unset-target");
+        prepared(&bucket, &target, "resume-unset").await.unwrap();
+        claim_generation(2, &bucket, &target, "resume-unset", Some(1));
+        let deletion = target.join(format!("{CTX_A}.deleted"));
+        std::fs::write(&deletion, b"").unwrap();
+
+        let owed = hydrating_marker_path(&target, CTX_A);
+        std::fs::remove_file(&owed).unwrap();
+        std::fs::create_dir(&owed).unwrap();
+        drop(boot_without_replication(&target));
+        assert!(deletion.exists(), "still unfinished, so still marked");
+
+        std::fs::remove_dir(&owed).unwrap();
+        std::fs::write(&owed, b"").unwrap();
+        drop(boot_without_replication(&target));
+        assert!(!deletion.exists());
+        assert!(prepared(&bucket, &target, "resume-unset").await.is_none());
+        for dir in [bucket, target] {
+            let _ = std::fs::remove_dir_all(dir);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_context_deleted_without_replication_stays_deleted_once_it_returns() {
+        let (bucket, _writer) = shipped_bucket("delete-unset", true).await;
+        let target = scratch("delete-unset-target");
+        let first = prepared(&bucket, &target, "delete-unset").await.unwrap();
+        claim_generation(2, &bucket, &target, "delete-unset", Some(1));
+        first.ensure_context(CTX_A).unwrap();
+        std::fs::write(hydrating_marker_path(&target, CTX_A), b"").unwrap();
+
+        let state = boot_without_replication(&target);
+        state.delete(CTX_A).unwrap().unwrap();
+        drop(state);
+        assert!(prepared(&bucket, &target, "delete-unset").await.is_none());
+        for dir in [bucket, target] {
+            let _ = std::fs::remove_dir_all(dir);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_restart_refuses_when_the_generation_it_still_needs_is_unavailable() {
+        let (bucket, _writer) = shipped_bucket("resume-gone", true).await;
+        let target = scratch("resume-gone-target");
+        prepared(&bucket, &target, "resume-gone").await.unwrap();
+        let store = local_store(&bucket);
+        let boot = || async {
+            prepare(
+                &store,
+                &StorePath::default(),
+                &url_of("resume-gone"),
+                &target,
+                false,
+            )
+            .await
+        };
+
+        claim_generation(2, &bucket, &target, "resume-gone", None);
+        let error = boot().await.expect_err("no generation to resume from");
+        assert!(error.to_string().contains("does not name"), "{error}");
+
+        claim_generation(2, &bucket, &target, "resume-gone", Some(1));
+        let complete = bucket.join(format!("gen-{:020}", 1)).join("complete");
+        std::fs::write(&complete, b"").unwrap();
+        let error = boot().await.expect_err("a marker without a manifest");
+        assert!(
+            error.to_string().contains("no shipping manifest"),
+            "{error}"
+        );
+        std::fs::remove_file(&complete).unwrap();
+        let error = boot().await.expect_err("the generation is gone");
+        assert!(
+            error.to_string().contains("reading generation 1"),
+            "{error}"
+        );
+        assert!(
+            hydrating_marker_path(&target, CTX_A).exists(),
+            "a refused boot must still know what it is owed"
+        );
+        for dir in [bucket, target] {
+            let _ = std::fs::remove_dir_all(dir);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_restart_stops_waiting_for_a_family_its_generation_no_longer_carries() {
+        let (bucket, _writer) = shipped_bucket("resume-dropped", true).await;
+        let target = scratch("resume-dropped-target");
+        prepared(&bucket, &target, "resume-dropped").await.unwrap();
+        claim_generation(2, &bucket, &target, "resume-dropped", Some(1));
+        let dropped = hydrating_marker_path(&target, "deleted-by-the-old-writer");
+        std::fs::write(&dropped, b"").unwrap();
+
+        let resumed = prepared(&bucket, &target, "resume-dropped").await.unwrap();
+        assert_eq!(resumed.context_stems(), [CTX_A.to_string()]);
+        assert!(!dropped.exists());
+        assert!(hydrating_marker_path(&target, CTX_A).exists());
         for dir in [bucket, target] {
             let _ = std::fs::remove_dir_all(dir);
         }

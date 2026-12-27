@@ -146,11 +146,14 @@ impl Shipper {
     /// stops the loop.
     pub(crate) async fn cycle(&mut self) -> Result<bool, ShipError> {
         let scan = self.scan()?;
+        self.ship_scan(scan).await
+    }
+
+    pub(super) async fn ship_scan(&mut self, scan: Scan) -> Result<bool, ShipError> {
         // Under a lazy hydration the baseline is not writable yet (see
         // the `hydration` field): until the hydrator drains, only real
         // local changes make a cycle dirty.
-        let hydration_drained = self.hydration.as_ref().is_none_or(|h| h.drained());
-        let dirty = (!self.baseline_complete && hydration_drained)
+        let dirty = (!self.baseline_complete && scan.hydration_drained)
             || !scan.changed.is_empty()
             || !scan.vanished.is_empty()
             || !scan.lanes.is_empty()
@@ -199,7 +202,8 @@ impl Shipper {
             // `manifest_dirty` (not just `shipped`) gates this: a PUT
             // that failed on an earlier cycle must retry here even if
             // THIS cycle uploaded nothing new — see the field's doc.
-            if (!self.baseline_complete || shipped || self.manifest_dirty) && hydration_drained {
+            if (!self.baseline_complete || shipped || self.manifest_dirty) && scan.hydration_drained
+            {
                 self.put_manifest().await?;
                 self.manifest_dirty = false;
                 shipped = true;
@@ -266,8 +270,11 @@ impl Shipper {
     /// listed every dirty cycle (their tail decides itself whether
     /// anything is new); published files only when their signature
     /// moved; names that vanished since the last scan are retired.
-    fn scan(&self) -> io::Result<Scan> {
-        let mut scan = Scan::default();
+    pub(super) fn scan(&self) -> io::Result<Scan> {
+        let mut scan = Scan {
+            hydration_drained: self.hydration.as_ref().is_none_or(|h| h.drained()),
+            ..Scan::default()
+        };
         let mut seen = std::collections::BTreeSet::new();
         for entry in std::fs::read_dir(&self.data_dir)? {
             let entry = entry?;
@@ -621,7 +628,8 @@ pub(super) fn update_pending_since(lane: &mut LaneState) {
 }
 
 #[derive(Default)]
-struct Scan {
+pub(super) struct Scan {
+    hydration_drained: bool,
     changed: Vec<String>,
     vanished: Vec<String>,
     lanes: Vec<String>,

@@ -196,7 +196,8 @@ pub(super) fn classify(name: &str) -> EntryKind {
     // dropped the object from the next cycle, and a replica hydrating
     // from the stale manifest refused to boot on the vanished object.
     if let Some(extension) = FsPath::new(name).extension().and_then(|e| e.to_str())
-        && crate::storage::is_staging_extension(extension)
+        && (crate::storage::is_staging_extension(extension)
+            || extension == crate::registry::HYDRATING_MARKER_EXTENSION)
     {
         return EntryKind::Skip;
     }
