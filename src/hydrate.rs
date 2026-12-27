@@ -371,17 +371,18 @@ fn mark_hydrating_durably(data_dir: &FsPath, stems: &[String]) -> io::Result<()>
 
 fn sidecar_extent(data_dir: &FsPath, stem: &str) -> Option<ManifestFile> {
     let bytes = std::fs::read(meta_path(data_dir, stem)).ok()?;
-    Some(ManifestFile {
-        len: bytes.len() as u64,
-        crc: crate::crc32c::crc32c(&bytes),
-    })
+    Some(ManifestFile::of(&bytes))
 }
 
 fn sidecar_is_as_landed(data_dir: &FsPath, stem: &str) -> bool {
     let landed = std::fs::read(hydrating_marker_path(data_dir, stem))
         .ok()
         .and_then(|bytes| serde_json::from_slice::<Option<ManifestFile>>(&bytes).ok());
-    landed == Some(sidecar_extent(data_dir, stem))
+    match (landed, sidecar_extent(data_dir, stem)) {
+        (Some(Some(landed)), Some(local)) => landed.is_same_content(&local),
+        (Some(None), None) => true,
+        _ => false,
+    }
 }
 
 fn hydrating_stems(data_dir: &FsPath) -> io::Result<BTreeSet<String>> {
@@ -1327,7 +1328,7 @@ impl Hydrator {
         let pre_stat = std::fs::metadata(&path).ok().map(|meta| FileSig::of(&meta));
         if let Some(sig) = pre_stat {
             let cached = self.file_cache.lock().get(name).copied();
-            if cached == Some((expect, sig)) {
+            if expect.identifies_content() && cached == Some((expect, sig)) {
                 return Ok(false);
             }
         }
@@ -1336,7 +1337,7 @@ impl Hydrator {
         loop {
             if let Ok(local) = std::fs::read(&path)
                 && local.len() as u64 == expect.len
-                && crate::crc32c::crc32c(&local) == expect.crc
+                && expect.is_same_content(&ManifestFile::of(&local))
             {
                 // This branch only ever reads, so the pre-read stat
                 // still describes what is on disk: cache it against
@@ -1703,21 +1704,34 @@ mod tests {
             .into_iter()
             .find(|name| name.ends_with("sake.schema.json"))
             .unwrap();
-        manifest
-            .files
-            .insert(schema_name.clone(), ManifestFile { len: 42, crc: 7 });
+        manifest.files.insert(
+            schema_name.clone(),
+            ManifestFile {
+                len: 42,
+                crc: 7,
+                sha256: None,
+            },
+        );
         // A file this context's family does NOT own must not leak in —
         // proves the loop filters by `context_files`, not "everything
         // the manifest happens to carry."
         manifest.files.insert(
             "other.schema.json".to_string(),
-            ManifestFile { len: 1, crc: 1 },
+            ManifestFile {
+                len: 1,
+                crc: 1,
+                sha256: None,
+            },
         );
 
         let sig = FamilySig::of(&manifest, "sake");
         assert_eq!(
             sig.files.get(&schema_name),
-            Some(&ManifestFile { len: 42, crc: 7 })
+            Some(&ManifestFile {
+                len: 42,
+                crc: 7,
+                sha256: None
+            })
         );
         assert_eq!(
             sig.files.len(),
@@ -1739,9 +1753,14 @@ mod tests {
         let bucket = scratch("passages-hydrate-fail-bucket");
         let target = scratch("passages-hydrate-fail-target");
         let mut manifest = Manifest::default();
-        manifest
-            .files
-            .insert(format!("{CTX_A}.ctx"), ManifestFile { len: 1, crc: 1 });
+        manifest.files.insert(
+            format!("{CTX_A}.ctx"),
+            ManifestFile {
+                len: 1,
+                crc: 1,
+                sha256: None,
+            },
+        );
 
         let hydrator = Arc::new(Hydrator::new(
             local_store(&bucket),
@@ -1792,9 +1811,14 @@ mod tests {
         let bucket = scratch("ensure-hot-hydrate-fail-bucket");
         let target = scratch("ensure-hot-hydrate-fail-target");
         let mut manifest = Manifest::default();
-        manifest
-            .files
-            .insert(format!("{CTX_A}.ctx"), ManifestFile { len: 1, crc: 1 });
+        manifest.files.insert(
+            format!("{CTX_A}.ctx"),
+            ManifestFile {
+                len: 1,
+                crc: 1,
+                sha256: None,
+            },
+        );
 
         let hydrator = Arc::new(Hydrator::new(
             local_store(&bucket),
@@ -1841,12 +1865,22 @@ mod tests {
         let bucket = scratch("stem-name-bucket");
         let target = scratch("stem-name-target");
         let mut manifest = Manifest::default();
-        manifest
-            .files
-            .insert(format!("{CTX_A}.ctx"), ManifestFile { len: 1, crc: 1 });
-        manifest
-            .files
-            .insert(format!("{CTX_B}.ctx"), ManifestFile { len: 1, crc: 1 });
+        manifest.files.insert(
+            format!("{CTX_A}.ctx"),
+            ManifestFile {
+                len: 1,
+                crc: 1,
+                sha256: None,
+            },
+        );
+        manifest.files.insert(
+            format!("{CTX_B}.ctx"),
+            ManifestFile {
+                len: 1,
+                crc: 1,
+                sha256: None,
+            },
+        );
         // The shared hydration pass normally lands every sidecar meta
         // before registration; plant CTX_A's by hand. CTX_B has none —
         // the degraded posture — and must fall back to its stem.
@@ -2976,6 +3010,121 @@ mod tests {
         let _ = std::fs::remove_dir_all(&target);
     }
 
+    fn image_of(object: &str) -> Vec<u8> {
+        let mut context = taguru::context::Context::default();
+        context.associate("s", "l", object, 1.0).unwrap();
+        context.to_bytes()
+    }
+
+    fn publish_image(bucket: &FsPath, image: &[u8], digested: bool) {
+        let name = format!("{CTX_A}.ctx");
+        let generation = bucket.join(format!("gen-{:020}", 1));
+        std::fs::write(generation.join("files").join(&name), image).unwrap();
+        let complete = generation.join("complete");
+        let mut manifest: Manifest =
+            serde_json::from_slice(&std::fs::read(&complete).unwrap()).unwrap();
+        let mut extent = ManifestFile::of(image);
+        if !digested {
+            extent.sha256 = None;
+        }
+        manifest.files.insert(name, extent);
+        std::fs::write(&complete, serde_json::to_vec(&manifest).unwrap()).unwrap();
+    }
+
+    async fn family_hydrator(bucket: &FsPath, target: &FsPath) -> (Hydrator, StorePath, FamilySig) {
+        let store = local_store(bucket);
+        let root = ship::gen_root(&StorePath::default(), 1);
+        let manifest = ship::read_manifest(store.as_ref(), &root)
+            .await
+            .unwrap()
+            .expect("generation 1 has a manifest");
+        let sig = FamilySig::of(&manifest, CTX_A);
+        let hydrator = Hydrator::new(
+            store,
+            1,
+            root.clone(),
+            target.to_path_buf(),
+            manifest,
+            LanePolicy::ShippedExact,
+        );
+        (hydrator, root, sig)
+    }
+
+    #[tokio::test]
+    async fn a_local_image_of_equal_length_but_other_content_is_replaced() {
+        let (ours, theirs) = (image_of("red"), image_of("tan"));
+        assert_eq!(ours.len(), theirs.len());
+        assert_ne!(ours, theirs);
+        for digested in [true, false] {
+            let tag = format!("equal-length-{digested}");
+            let (bucket, _writer) = shipped_bucket(&tag, true).await;
+            let target = scratch(&format!("{tag}-target"));
+            let local = target.join(format!("{CTX_A}.ctx"));
+            std::fs::write(&local, &ours).unwrap();
+            publish_image(&bucket, &theirs, digested);
+
+            let (hydrator, root, sig) = family_hydrator(&bucket, &target).await;
+            hydrator.hydrate_family(CTX_A, &root, &sig).await.unwrap();
+            assert_eq!(
+                std::fs::read(&local).unwrap(),
+                theirs,
+                "digested: {digested}"
+            );
+
+            publish_image(&bucket, &ours, digested);
+            let (_, _, sig) = family_hydrator(&bucket, &target).await;
+            hydrator.hydrate_family(CTX_A, &root, &sig).await.unwrap();
+            assert_eq!(
+                std::fs::read(&local).unwrap(),
+                ours,
+                "digested: {digested}, after an earlier check of the same file"
+            );
+            for dir in [bucket, target] {
+                let _ = std::fs::remove_dir_all(dir);
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn an_image_the_manifest_digest_confirms_is_reused_without_a_download() {
+        let (bucket, _writer) = shipped_bucket("digest-reuse", true).await;
+        let target = scratch("digest-reuse-target");
+        let image = image_of("red");
+        publish_image(&bucket, &image, true);
+        std::fs::write(target.join(format!("{CTX_A}.ctx")), &image).unwrap();
+
+        let (hydrator, root, sig) = family_hydrator(&bucket, &target).await;
+        let counts = hydrator.hydrate_family(CTX_A, &root, &sig).await.unwrap();
+
+        assert_eq!(counts, (1, 1), "only the wal lane is fetched");
+        for dir in [bucket, target] {
+            let _ = std::fs::remove_dir_all(dir);
+        }
+    }
+
+    #[test]
+    fn a_hydrating_marker_from_before_the_digest_still_recognises_its_sidecar() {
+        let dir = scratch("marker-without-digest");
+        let sidecar = meta_json(CTX_A, "sake", "d");
+        std::fs::write(meta_path(&dir, CTX_A), &sidecar).unwrap();
+        let landed = ManifestFile {
+            sha256: None,
+            ..ManifestFile::of(sidecar.as_bytes())
+        };
+        let marker = hydrating_marker_path(&dir, CTX_A);
+        std::fs::write(&marker, serde_json::to_vec(&Some(landed)).unwrap()).unwrap();
+        assert!(sidecar_is_as_landed(&dir, CTX_A));
+
+        std::fs::write(meta_path(&dir, CTX_A), meta_json(CTX_A, "wine", "d")).unwrap();
+        assert!(!sidecar_is_as_landed(&dir, CTX_A));
+
+        std::fs::remove_file(meta_path(&dir, CTX_A)).unwrap();
+        assert!(!sidecar_is_as_landed(&dir, CTX_A));
+        std::fs::write(&marker, b"null").unwrap();
+        assert!(sidecar_is_as_landed(&dir, CTX_A));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[tokio::test]
     async fn prepare_continues_on_local_truth_when_a_non_cache_directory_cannot_reach_the_bucket() {
         // The `!empty && !cache_mode` guard (issue #708): a directory
@@ -4051,13 +4200,9 @@ mod tests {
             let complete = generation.join("complete");
             let mut manifest: Manifest =
                 serde_json::from_slice(&std::fs::read(&complete).unwrap()).unwrap();
-            manifest.files.insert(
-                meta.clone(),
-                ManifestFile {
-                    len: moved.len() as u64,
-                    crc: crate::crc32c::crc32c(moved.as_bytes()),
-                },
-            );
+            manifest
+                .files
+                .insert(meta.clone(), ManifestFile::of(moved.as_bytes()));
             manifest.lanes.remove(&lane);
             std::fs::write(&complete, serde_json::to_vec(&manifest).unwrap()).unwrap();
 

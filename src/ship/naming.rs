@@ -136,10 +136,68 @@ pub(crate) struct Manifest {
     pub(crate) lanes: BTreeMap<String, ManifestLane>,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub(crate) struct ManifestFile {
     pub(crate) len: u64,
     pub(crate) crc: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) sha256: Option<ContentDigest>,
+}
+
+const CRC_OF_ANY_BYTES_ENDING_IN_THEIR_OWN_CRC: u32 = 0x4867_4BC7;
+
+impl ManifestFile {
+    pub(crate) fn of(bytes: &[u8]) -> Self {
+        Self {
+            len: bytes.len() as u64,
+            crc: crate::crc32c::crc32c(bytes),
+            sha256: Some(ContentDigest(crate::sha256::sha256(bytes))),
+        }
+    }
+
+    pub(crate) fn identifies_content(&self) -> bool {
+        self.sha256.is_some() || self.crc != CRC_OF_ANY_BYTES_ENDING_IN_THEIR_OWN_CRC
+    }
+
+    pub(crate) fn is_same_content(&self, other: &Self) -> bool {
+        let both_digested = self.sha256.is_some() && other.sha256.is_some();
+        let crc_tells = self.crc != CRC_OF_ANY_BYTES_ENDING_IN_THEIR_OWN_CRC;
+        (both_digested || crc_tells) && self.is_consistent_with(other)
+    }
+
+    pub(crate) fn is_consistent_with(&self, other: &Self) -> bool {
+        let digests_agree = match (self.sha256, other.sha256) {
+            (Some(ours), Some(theirs)) => ours == theirs,
+            _ => true,
+        };
+        self.len == other.len && self.crc == other.crc && digests_agree
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(into = "String", try_from = "String")]
+pub(crate) struct ContentDigest([u8; 32]);
+
+impl From<ContentDigest> for String {
+    fn from(digest: ContentDigest) -> Self {
+        crate::sha256::hex(&digest.0)
+    }
+}
+
+impl TryFrom<String> for ContentDigest {
+    type Error = String;
+
+    fn try_from(hex: String) -> Result<Self, Self::Error> {
+        let mut digest = [0u8; 32];
+        if hex.len() != 2 * digest.len() || !hex.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+            return Err(format!("{hex:?} is not a SHA-256 digest"));
+        }
+        for (index, byte) in digest.iter_mut().enumerate() {
+            *byte = u8::from_str_radix(&hex[2 * index..2 * index + 2], 16)
+                .map_err(|error| error.to_string())?;
+        }
+        Ok(Self(digest))
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]

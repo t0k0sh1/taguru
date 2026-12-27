@@ -369,7 +369,7 @@ pub(crate) async fn read_manifest(
 /// Refuses downloaded bytes that do not match what the manifest says
 /// was uploaded.
 pub(crate) fn verify_file_bytes(name: &str, bytes: &[u8], expect: ManifestFile) -> io::Result<()> {
-    if bytes.len() as u64 != expect.len || crate::crc32c::crc32c(bytes) != expect.crc {
+    if !expect.is_consistent_with(&ManifestFile::of(bytes)) {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
             format!(

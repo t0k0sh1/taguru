@@ -344,10 +344,7 @@ impl Shipper {
         let metadata = std::fs::metadata(&path).map_err(ShipError::Io)?;
         let sig = FileSig::of(&metadata);
         let bytes = std::fs::read(&path).map_err(ShipError::Io)?;
-        let content = ManifestFile {
-            len: bytes.len() as u64,
-            crc: crate::crc32c::crc32c(&bytes),
-        };
+        let content = ManifestFile::of(&bytes);
         let key = gen_root(&self.root, self.generation)
             .join("files")
             .join(name);

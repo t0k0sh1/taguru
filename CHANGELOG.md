@@ -9,6 +9,17 @@ Entries that change an on-disk format or a response shape say so.
 
 ### Fixed
 
+- A replica, or a server booting from the bucket, no longer keeps an old
+  `context` image or passage snapshot when the bucket holds another one
+  of the same length. Both files end in their own CRC-32C, which makes the
+  CRC-32C of the whole file the same for any content, so the comparison
+  with the bucket's manifest saw only the length. A replica went on
+  serving an old weight, and a former writer coming back after a takeover
+  kept its own image in place of the newer one. The manifest now also
+  carries a SHA-256 for each published file. **On-disk format:** the new
+  field is optional; earlier versions ignore it, and generations written
+  without it still restore. While reading such a generation, these files
+  are downloaded again instead of being reused.
 - A writer restarted while it is still hydrating from the bucket no
   longer drops the `contexts` that had not landed yet. The restart took
   the directory for complete, served without them, and shipped a newest
