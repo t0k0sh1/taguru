@@ -101,6 +101,7 @@ jobs:
             echo "The diff generates no mutants (config-only or test-only change)." >> "$GITHUB_STEP_SUMMARY"
           elif [ "$count" -gt "$MUTANT_BUDGET" ]; then
             echo "run=false" >> "$GITHUB_OUTPUT"
+            echo "over=true" >> "$GITHUB_OUTPUT"
             {
               echo "### Mutants diff: skipped — $count mutants exceeds the per-PR budget ($MUTANT_BUDGET)"
               echo "Over-budget diffs are not mutation-tested while the budget is"
@@ -167,40 +168,64 @@ jobs:
       # in place so pushes don't stack notifications. Silent while
       # nothing was ever missed; once a comment exists it is kept
       # up to date, including flipping to all-caught when a later
-      # push fixes the misses. Same-repo PRs only — a fork PR's
-      # token is read-only and the step would just fail.
+      # push fixes the misses. Timed-out mutants count as findings
+      # beside the missed ones, so "all caught" never covers a hang.
+      # A push that takes the diff over the budget rewrites an existing
+      # comment to say so: its earlier verdict is about code that push
+      # replaced, and nothing tested the new one. Same-repo PRs only —
+      # a fork PR's token is read-only and the step would just fail.
       - name: Upsert sticky PR comment
-        if: always() && steps.budget.outputs.run == 'true' &&
+        if: always() &&
+          (steps.budget.outputs.run == 'true' || steps.budget.outputs.over == 'true') &&
           github.event.pull_request.head.repo.full_name == github.repository
         env:
           GH_TOKEN: ${{ github.token }}
           PR: ${{ github.event.pull_request.number }}
           COUNT: ${{ steps.budget.outputs.count }}
+          OVER: ${{ steps.budget.outputs.over }}
         run: |
           marker='<!-- mutants-diff-report -->'
           missed=0
+          timeouts=0
           [ -f mutants.out/missed.txt ] && missed=$(wc -l < mutants.out/missed.txt)
+          [ -f mutants.out/timeout.txt ] && timeouts=$(wc -l < mutants.out/timeout.txt)
           existing=$(gh api "repos/$GITHUB_REPOSITORY/issues/$PR/comments" --paginate \
             --jq "[.[] | select(.body | startswith(\"$marker\"))][0].id // empty")
-          if [ -z "$existing" ] && [ "$missed" -eq 0 ]; then
-            echo "no missed mutants and no prior comment - staying silent"
+          if [ -z "$existing" ] && { [ "$OVER" = "true" ] || [ "$((missed + timeouts))" -eq 0 ]; }; then
+            echo "nothing to report and no prior comment - staying silent"
             exit 0
           fi
           {
             echo "$marker"
-            if [ "$missed" -eq 0 ]; then
+            if [ "$OVER" = "true" ]; then
+              echo "### Mutants diff: skipped — $COUNT mutants exceeds the per-PR budget ($MUTANT_BUDGET)"
+              echo ""
+              echo "The latest push was not mutation-tested. An earlier result"
+              echo "on this pull request no longer describes its code."
+            elif [ "$((missed + timeouts))" -eq 0 ]; then
               echo "### Mutants diff: all $COUNT mutants caught ✅"
               echo ""
               echo "An earlier push missed some; this one catches everything."
             else
-              echo "### Mutants diff: $missed of $COUNT mutants missed"
+              echo "### Mutants diff: $missed missed, $timeouts timed out, of $COUNT mutants"
               echo ""
-              echo 'Each line is a code change no test noticed. Add a test that'
-              echo 'catches it, or mark it `#[mutants::skip]` with a reason comment.'
-              echo ""
-              echo '```'
-              cat mutants.out/missed.txt
-              echo '```'
+              echo 'Each line is a code change no test noticed, or one that hung'
+              echo 'the tests. Add a test that catches it, or mark it'
+              echo '`#[mutants::skip]` with a reason comment.'
+              if [ "$missed" -gt 0 ]; then
+                echo ""
+                echo "Missed:"
+                echo '```'
+                cat mutants.out/missed.txt
+                echo '```'
+              fi
+              if [ "$timeouts" -gt 0 ]; then
+                echo ""
+                echo "Timed out:"
+                echo '```'
+                cat mutants.out/timeout.txt
+                echo '```'
+              fi
             fi
           } > comment.md
           if [ -n "$existing" ]; then
