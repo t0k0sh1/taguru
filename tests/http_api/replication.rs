@@ -878,6 +878,17 @@ fn a_restart_during_lazy_hydration_keeps_every_context_and_every_accepted_write(
     wait_for("the source baseline", || complete(1));
     let source_dir = source.stop_gracefully();
 
+    let assert_edges = |server: &Server| {
+        for (name, total) in [("landed", 2), ("owed", 1)] {
+            let found = server.ok(
+                "POST",
+                &format!("/contexts/{}/query", ids[name]),
+                Some(json!({"subject": "s"})),
+            );
+            assert_eq!(found["total"], json!(total), "{name}: {found}");
+        }
+    };
+
     let held_back: Vec<(PathBuf, PathBuf)> = ["owed", "doomed"]
         .iter()
         .map(|name| {
@@ -916,14 +927,7 @@ fn a_restart_during_lazy_hydration_keeps_every_context_and_every_accepted_write(
     let third = Server::start_on_with_env("repl-resume-drained", target_dir, &env);
     wait_for("the resumed generation to complete", || complete(4));
     assert_eq!(context_names(&third), expected);
-    for (name, total) in [("landed", 2), ("owed", 1)] {
-        let found = third.ok(
-            "POST",
-            &format!("/contexts/{}/query", ids[name]),
-            Some(json!({"subject": "s"})),
-        );
-        assert_eq!(found["total"], json!(total), "{name}: {found}");
-    }
+    assert_edges(&third);
     let target_dir = third.stop_gracefully();
 
     let restored = scratch("resume-restored");
@@ -936,11 +940,10 @@ fn a_restart_during_lazy_hydration_keeps_every_context_and_every_accepted_write(
         "{}",
         String::from_utf8_lossy(&out.stderr)
     );
-    let images = dir_contents(&restored)
-        .into_keys()
-        .filter(|name| name.ends_with(".ctx"))
-        .count();
-    assert_eq!(images, expected.len());
+    let recovered = Server::start_on_with_env("repl-resume-restored", restored, &[]);
+    assert_eq!(context_names(&recovered), expected);
+    assert_edges(&recovered);
+    let restored = recovered.stop_gracefully();
 
     for dir in [bucket, source_dir, target_dir, restored] {
         let _ = std::fs::remove_dir_all(dir);

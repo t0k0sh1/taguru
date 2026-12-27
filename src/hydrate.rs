@@ -407,10 +407,9 @@ pub(crate) fn abandon_family(
 
 fn clear_hydrating_durably(data_dir: &FsPath, stem: &str) -> io::Result<()> {
     let marker = hydrating_marker_path(data_dir, stem);
-    if !marker.try_exists()? {
-        return Ok(());
+    if marker.try_exists()? {
+        crate::storage::remove_persisted_file(&marker)?;
     }
-    crate::storage::remove_persisted_file(&marker)?;
     crate::storage::fsync_parent_dir(&marker)
 }
 
@@ -3925,6 +3924,29 @@ mod tests {
         resumed.ensure_context(CTX_A).unwrap();
         assert_eq!(std::fs::read(target.join(schema)).unwrap(), b"{}");
         for dir in [bucket, writer, target] {
+            let _ = std::fs::remove_dir_all(dir);
+        }
+    }
+
+    #[tokio::test]
+    async fn an_unfinished_import_stays_reported_while_its_context_is_pending() {
+        let (bucket, _writer) = shipped_bucket("pending-import", true).await;
+        let target = scratch("pending-import-target");
+        let hydrator = prepared(&bucket, &target, "pending-import").await.unwrap();
+        let marker = crate::registry::import_marker_path(&target, CTX_A, "doc-1");
+        std::fs::write(
+            &marker,
+            format!(r#"{{"context":"{CTX_A}","source":"doc-1"}}"#),
+        )
+        .unwrap();
+        for image_landed in [false, true] {
+            if image_landed {
+                std::fs::write(target.join(format!("{CTX_A}.ctx")), b"image-v1").unwrap();
+            }
+            drop(boot_hydrating(&target, Arc::clone(&hydrator)).unwrap());
+            assert!(marker.exists(), "image landed: {image_landed}");
+        }
+        for dir in [bucket, target] {
             let _ = std::fs::remove_dir_all(dir);
         }
     }

@@ -525,7 +525,9 @@ fn scan_data_dir(
         };
         // The marker's `context` is the id (the same stem its file
         // name carries) now that imports address contexts by id.
-        if registry.get_id(&marker.context).is_some() {
+        let still_hydrating =
+            hydrator.is_some_and(|hydrator| !hydrator.is_settled(&marker.context));
+        if still_hydrating || registry.get_id(&marker.context).is_some() {
             tracing::warn!(
                 context = %marker.context,
                 source = %marker.source,
