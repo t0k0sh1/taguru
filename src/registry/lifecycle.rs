@@ -265,6 +265,7 @@ impl AppState {
             .into_iter()
             .map(|file| dir.join(file))
             .chain(import_marker_paths(dir, id))
+            .chain(std::iter::once(hydrating_marker_path(dir, id)))
             .chain(std::iter::once(deleted_marker_path(dir, id)));
         for path in stale {
             if let Err(error) = remove_persisted_file(&path)
@@ -395,18 +396,6 @@ impl AppState {
         // under `inner` and backs off.
         drop(in_flight);
         let stem = entry.id.clone();
-        // A lazy bucket boot: the bucket's copy of this family must
-        // not re-materialize after the unlinks below — veto waits out
-        // any in-flight hydration so the two cannot interleave.
-        // Nothing needs hydrating FIRST: files that never became local
-        // were never shipped into this generation, and the manifest
-        // gate (`Hydrator::drained`) keeps this generation
-        // un-restorable until every family settles one way or the
-        // other, so the deleted family cannot resurrect from either
-        // generation.
-        if let Some(hydrator) = &self.0.hydrator {
-            hydrator.veto(&stem);
-        }
         // The durable half of the acknowledgment: while this marker
         // exists, boot resumes the unlinks — so a partial failure here
         // (a held handle, a flaky mount) can leak bytes only until the
@@ -417,13 +406,23 @@ impl AppState {
         if let Err(error) = write_atomic(&marker, b"") {
             tracing::warn!(context = %name, %error, "deletion marker not persisted; a partial delete would not resume at boot");
         }
+        // A lazy bucket boot: the bucket's copy of this family must
+        // not re-materialize after the unlinks below — veto waits out
+        // any in-flight hydration so the two cannot interleave.
+        // Nothing needs hydrating FIRST: files that never became local
+        // were never shipped into this generation, and the manifest
+        // gate (`Hydrator::drained`) keeps this generation
+        // un-restorable until every family settles one way or the
+        // other, so the deleted family cannot resurrect from either
+        // generation.
+        let mut outcome =
+            crate::hydrate::abandon_family(self.0.hydrator.as_deref(), &self.0.data_dir, &stem);
         // Membership must not outlive the member: drop the name from
         // every group now, before the unlink loop's disk time. Best
         // effort — the delete's own durability rides on the marker
         // alone, and a sweep that could not persist is healed by the
         // next boot's reconciliation.
         self.sweep_context_from_groups(&stem);
-        let mut outcome = Ok(());
         for file in context_files(&stem) {
             if let Err(error) = remove_persisted_file(self.0.data_dir.join(file))
                 && error.kind() != io::ErrorKind::NotFound
@@ -1632,6 +1631,7 @@ mod tests {
             );
             state.delete(&id).unwrap().unwrap();
             fs::write(deleted_marker_path(&dir, &id), b"").unwrap();
+            fs::write(hydrating_marker_path(&dir, &id), b"").unwrap();
             wal::append_batch(
                 &wal_path(&dir, &id),
                 1,
@@ -1653,6 +1653,7 @@ mod tests {
             );
             for leftover in [
                 deleted_marker_path(&dir, &id),
+                hydrating_marker_path(&dir, &id),
                 wal_path(&dir, &id),
                 schema_path(&dir, &id),
             ] {

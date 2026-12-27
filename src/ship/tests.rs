@@ -1331,6 +1331,7 @@ fn classification_and_lane_parents_agree_with_the_family_layout() {
     assert_eq!(classify("x.passages.wal.jsonl"), EntryKind::LogLane);
     assert_eq!(classify("oauth.json"), EntryKind::Published);
     assert_eq!(classify("x.deleted"), EntryKind::Published);
+    assert_eq!(classify("x.hydrating"), EntryKind::Skip);
 
     assert_eq!(parent_snapshot_of("x.wal.jsonl").unwrap(), "x.ctx");
     assert_eq!(
@@ -1580,6 +1581,73 @@ async fn a_cycle_with_undrained_hydration_still_reports_a_shipped_lane() {
         "a lane that genuinely shipped something must report true even when hydration \
          has not drained and the manifest-publish step is skipped entirely"
     );
+    let _ = std::fs::remove_dir_all(&source_dir);
+    let _ = std::fs::remove_dir_all(&target_dir);
+}
+
+#[tokio::test]
+async fn an_empty_directory_still_completes_its_generation() {
+    let dir = scratch_dir("empty-baseline");
+    let progress = Arc::new(ShipProgress::new(crate::registry::DEFAULT_WAL_MAX_BYTES));
+    let store = Arc::new(InMemory::new());
+    let mut shipper = claimed(&store, &dir, &state_for(&dir), &progress).await;
+    shipper.cycle().await.unwrap();
+    let generation_root = gen_root(&StorePath::default(), shipper.generation);
+    read_manifest(store.as_ref(), &generation_root)
+        .await
+        .unwrap()
+        .expect("nothing to upload is still a complete state");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn a_family_landing_after_the_scan_waits_for_the_next_cycle_to_complete_the_generation() {
+    let source_dir = scratch_dir("late-family-source");
+    let source_state = state_for(&source_dir);
+    let progress = Arc::new(ShipProgress::new(crate::registry::DEFAULT_WAL_MAX_BYTES));
+    let store = Arc::new(InMemory::new());
+    std::fs::write(source_dir.join("ctx_a.ctx"), b"image-v1").unwrap();
+    let mut source_shipper = claimed(&store, &source_dir, &source_state, &progress).await;
+    source_shipper.cycle().await.unwrap();
+
+    let target_dir = scratch_dir("late-family-target");
+    let hydrator = crate::hydrate::prepare_replica(
+        &(store.clone() as Arc<dyn ObjectStore>),
+        &StorePath::default(),
+        "mem://test",
+        &target_dir,
+    )
+    .await
+    .unwrap();
+    let mut shipper = Shipper::claim(
+        store.clone() as Arc<dyn ObjectStore>,
+        StorePath::default(),
+        "mem://test".to_string(),
+        target_dir.clone(),
+        Arc::clone(&progress),
+        state_for(&target_dir),
+        Some(Arc::clone(&hydrator)),
+    )
+    .await
+    .unwrap();
+    let generation_root = gen_root(&StorePath::default(), shipper.generation);
+
+    let scan = shipper.scan().unwrap();
+    hydrator.ensure_context("ctx_a").unwrap();
+    shipper.ship_scan(scan).await.unwrap();
+    assert!(
+        read_manifest(store.as_ref(), &generation_root)
+            .await
+            .is_err(),
+        "the scan never saw the family, so the generation is not complete"
+    );
+
+    shipper.cycle().await.unwrap();
+    let manifest = read_manifest(store.as_ref(), &generation_root)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(manifest.files.contains_key("ctx_a.ctx"));
     let _ = std::fs::remove_dir_all(&source_dir);
     let _ = std::fs::remove_dir_all(&target_dir);
 }

@@ -351,10 +351,7 @@ fn scan_data_dir(
             // `Pending` stem this acknowledged delete is still tearing
             // down, and the next boot would find a resurrected family
             // sitting behind a marker that has not yet been removed.
-            if let Some(hydrator) = hydrator {
-                hydrator.veto(&stem);
-            }
-            let mut family_gone = true;
+            let mut family_gone = crate::hydrate::abandon_family(hydrator, data_dir, &stem).is_ok();
             for file in context_files(&stem) {
                 family_gone &= remove_persisted_file_quietly(
                     &data_dir.join(file),
@@ -401,7 +398,8 @@ fn scan_data_dir(
         let Some(stem) = path.file_stem().and_then(|s| s.to_str()) else {
             continue;
         };
-        if still_held.contains(stem) {
+        let still_hydrating = hydrator.is_some_and(|hydrator| !hydrator.is_settled(stem));
+        if still_held.contains(stem) || still_hydrating {
             continue;
         }
         candidates.push(stem.to_string());

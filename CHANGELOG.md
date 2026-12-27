@@ -9,6 +9,21 @@ Entries that change an on-disk format or a response shape say so.
 
 ### Fixed
 
+- A writer restarted while it is still hydrating from the bucket no
+  longer drops the `contexts` that had not landed yet. The restart took
+  the directory for complete, served without them, and shipped a newest
+  restorable generation that lacked them. It now fetches what is still
+  missing and keeps every write accepted in the meantime. If the
+  generation holding the missing `contexts` cannot be read, or
+  `TAGURU_REPLICATE_URL` now names another bucket, the server refuses to
+  start. The data directory gains one small `{id}.hydrating` file per
+  `context` still to be fetched; these are never shipped. A
+  directory already interrupted under an earlier version has no such
+  files and is not repaired; its missing `contexts` remain in the
+  bucket's older generation (#1274).
+- A generation is no longer marked restorable while it lacks a `context`
+  whose files arrived from the bucket just after the shipping cycle had
+  listed the data directory (#1274).
 - Renaming or patching a `context` that a bucket boot has not fetched
   yet is no longer undone on disk when its files arrive (#1291).
 - `langchain-taguru` (Python and TypeScript): an object-storage sync whose
