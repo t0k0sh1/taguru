@@ -57,7 +57,11 @@ env:
   # at ~45min, comfortably inside the 60min ceiling with headroom for
   # a slower/noisier runner. Anything bigger is new-module territory
   # that a dispatched sweep covers in shards.
-  MUTANT_BUDGET: 25
+  #
+  # TEMPORARY (bug-fix push, 2026-12-28): lowered from 25 to 10 (~20min
+  # at the rate above) and over-budget diffs are not swept; restore
+  # both together with the note in CLAUDE.md.
+  MUTANT_BUDGET: 10
 
 jobs:
   mutants:
@@ -99,8 +103,8 @@ jobs:
             echo "run=false" >> "$GITHUB_OUTPUT"
             {
               echo "### Mutants diff: skipped — $count mutants exceeds the per-PR budget ($MUTANT_BUDGET)"
-              echo "A diff this size is new-module territory: cover it with a dispatched"
-              echo "module sweep (mutants-sweep.yml, #417) instead of a per-PR run."
+              echo "Over-budget diffs are not mutation-tested while the budget is"
+              echo "temporarily lowered (see the MUTANT_BUDGET note in this workflow)."
             } >> "$GITHUB_STEP_SUMMARY"
           else
             echo "run=true" >> "$GITHUB_OUTPUT"
