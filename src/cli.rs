@@ -30,7 +30,9 @@ USAGE:
                                         pinned contexts hydrate before the
                                         port opens, the rest on first touch.
                                         --take-over acknowledges deposing a
-                                        recently-live writer on that bucket
+                                        recently-live writer on that bucket,
+                                        or replacing a newer writer's data
+                                        with an older writer's own
                                         (TAGURU_TAKEOVER=1 says the same).
                                         --replica (TAGURU_REPLICA=1) serves
                                         the bucket lineage read-only instead:
@@ -258,7 +260,9 @@ ENVIRONMENT (every knob; unset = the shown default):
   TAGURU_TAKEOVER              1 = same acknowledgment as serve's
                                --take-over: depose the bucket's newest
                                writer even though it was alive within the
-                               last 300s and did not stop cleanly (off)
+                               last 300s and did not stop cleanly, or
+                               replace its data with an older writer's
+                               own (off)
   TAGURU_REPLICA               1 = serve --replica: read-only, tailing the
                                bucket lineage; TAGURU_REPLICATE_INTERVAL_MS
                                is the poll cadence — staleness is bounded

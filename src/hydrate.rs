@@ -45,6 +45,10 @@
 //! writer refuses to start unless the operator states the intent —
 //! `--take-over` / `TAGURU_TAKEOVER=1`. Starting a writer against a
 //! bucket IS the promotion act; the guard just makes it a stated one.
+//! A writer that never hydrated and finds a newer claim than its own
+//! needs that statement even when the newer writer retired: its local
+//! data would replace that writer's. A bucket it could not reach at boot
+//! is asked again before the first claim.
 //! It is ergonomics, not correctness: claims race, clocks skew, and
 //! none of it matters because the fence stays the only arbiter — a
 //! writer that slips past the guard still deposes cleanly, loudly,
@@ -110,16 +114,9 @@ pub(crate) async fn prepare(
         }
         true
     });
-    // A replication record for this bucket already existing — even one
-    // still mid-hydration (`hydrated_from: None`, phase one of the
-    // two-phase write below) — is enough to mark this directory as the
-    // bucket's cache, not independent local truth. Gating on
-    // `hydrated_from.is_some()` instead would let a crash between
-    // phase one and phase two boot a half-materialized directory as
-    // truth at line ~171: nonempty, no verified generation recorded,
-    // and under that stricter gate indistinguishable from a directory
-    // hydration never touched at all.
-    let cache_mode = record.is_some();
+    let cache_mode = record
+        .as_ref()
+        .is_some_and(ship::ReplicationRecord::marks_bucket_cache);
     let empty = essentially_empty(data_dir)?;
 
     let fence = match ship::newest_fence(store, root).await {
@@ -186,7 +183,7 @@ pub(crate) async fn prepare(
         // Real data, no cache marker: the pre-#128 posture, preserved —
         // local disk is the truth and the claim will contest the
         // bucket, not submit to it.
-        return boot_from_local_disk(data_dir);
+        return contest_from_local_disk(data_dir, record.as_ref(), fence.generation, take_over);
     }
 
     let generation = match ship::newest_complete_generation(store.as_ref(), root).await {
@@ -199,7 +196,7 @@ pub(crate) async fn prepare(
                 error = %error,
                 "the bucket has no complete generation; starting fresh from local disk"
             );
-            return boot_from_local_disk(data_dir);
+            return contest_from_local_disk(data_dir, record.as_ref(), fence.generation, take_over);
         }
         Err(error) => return Err(error),
     };
@@ -238,7 +235,7 @@ pub(crate) async fn prepare(
         data_dir,
         &ship::ReplicationRecord {
             url: url.to_string(),
-            claimed_generation: record.as_ref().and_then(|record| record.claimed_generation),
+            claimed_generation: None,
             hydrated_from: record.as_ref().and_then(|record| record.hydrated_from),
         },
     )?;
@@ -257,13 +254,6 @@ pub(crate) async fn prepare(
         data_dir,
         &ship::ReplicationRecord {
             url: url.to_string(),
-            // Cleared, not carried forward: this directory has just
-            // become a verified cache of `generation`, so whatever
-            // generation it may have claimed as a writer in some
-            // earlier lifetime (the warm-restart check above already
-            // ruled out the current fence's generation) no longer
-            // describes this directory's role — carrying it forward
-            // would misidentify this cache as that prior writer.
             claimed_generation: None,
             hydrated_from: Some(generation),
         },
@@ -278,6 +268,24 @@ pub(crate) async fn prepare(
          hydrate on preload, first touch, or the background fill",
     );
     Ok(Some(hydrator))
+}
+
+fn contest_from_local_disk(
+    data_dir: &FsPath,
+    record: Option<&ship::ReplicationRecord>,
+    newest_generation: u64,
+    take_over: bool,
+) -> io::Result<Option<Arc<Hydrator>>> {
+    if !take_over && record.is_some_and(|record| record.is_superseded_writer(newest_generation)) {
+        return Err(io::Error::other(format!(
+            "another writer claimed the bucket (generation {newest_generation}) after this \
+             directory last did, and starting this server would replace that writer's data \
+             with the older data here. If that is intended, pass --take-over or set \
+             TAGURU_TAKEOVER=1; to continue from the bucket instead, start on an empty \
+             directory"
+        )));
+    }
+    boot_from_local_disk(data_dir)
 }
 
 fn boot_from_local_disk(data_dir: &FsPath) -> io::Result<Option<Arc<Hydrator>>> {
@@ -1657,6 +1665,14 @@ mod tests {
         Arc::new(object_store::local::LocalFileSystem::new_with_prefix(bucket).unwrap())
     }
 
+    fn unreachable_store(tag: &str) -> (Arc<dyn ObjectStore>, PathBuf) {
+        let path = scratch(tag);
+        let store = local_store(&path);
+        std::fs::remove_dir_all(&path).unwrap();
+        std::fs::write(&path, b"not a directory").unwrap();
+        (store, path)
+    }
+
     fn associate(subject: &str) -> WalOp {
         WalOp::Associate(crate::registry::AssocOp {
             subject: subject.to_string(),
@@ -1916,6 +1932,7 @@ mod tests {
             Arc::new(ShipProgress::new(crate::registry::DEFAULT_WAL_MAX_BYTES)),
             state,
             None,
+            true,
         )
         .await
         .unwrap();
@@ -1961,6 +1978,7 @@ mod tests {
             Arc::new(ShipProgress::new(crate::registry::DEFAULT_WAL_MAX_BYTES)),
             state,
             None,
+            true,
         )
         .await
         .unwrap();
@@ -2732,6 +2750,7 @@ mod tests {
             Arc::new(ShipProgress::new(crate::registry::DEFAULT_WAL_MAX_BYTES)),
             state,
             None,
+            true,
         )
         .await
         .unwrap();
@@ -2964,14 +2983,11 @@ mod tests {
         // posture — must boot on local truth when the bucket cannot be
         // reached, not refuse. The sibling case (cache_mode OR empty)
         // DOES refuse and is already covered by
-        // a_phase_one_record_with_no_verified_generation_refuses_an_unreachable_bucket.
+        // an_unreachable_bucket_refuses_only_directories_that_cache_it.
         let target = scratch("prepare-local-truth-unreachable");
         std::fs::write(target.join("ctx_a.ctx"), b"pre-existing local data").unwrap();
 
-        let gone = scratch("prepare-local-truth-unreachable-bucket");
-        let unreachable = local_store(&gone);
-        std::fs::remove_dir_all(&gone).unwrap();
-        std::fs::write(&gone, b"not a directory").unwrap();
+        let (unreachable, gone) = unreachable_store("prepare-local-truth-unreachable-bucket");
 
         let hydrator = prepare(
             &unreachable,
@@ -3009,6 +3025,7 @@ mod tests {
             Arc::new(ShipProgress::new(crate::registry::DEFAULT_WAL_MAX_BYTES)),
             writer_state,
             None,
+            true,
         )
         .await
         .unwrap();
@@ -3194,6 +3211,7 @@ mod tests {
             Arc::new(ShipProgress::new(crate::registry::DEFAULT_WAL_MAX_BYTES)),
             state,
             None,
+            true,
         )
         .await
         .unwrap();
@@ -3548,49 +3566,109 @@ mod tests {
         }
     }
 
-    /// The writer-boot counterpart of
-    /// `a_replica_with_nothing_to_tail_serves_what_it_has_and_waits`'s
-    /// "UNVERIFIED conversion" case: a crash between `prepare`'s two
-    /// phases leaves a replication record naming no verified
-    /// generation (`hydrated_from: None`) sitting beside a nonempty,
-    /// half-materialized directory. `cache_mode` must key on the
-    /// record existing at all — not on `hydrated_from` being set — so
-    /// this state still refuses to boot the partial files as
-    /// independent truth when the bucket cannot be reached to
-    /// re-verify them.
     #[tokio::test]
-    async fn a_phase_one_record_with_no_verified_generation_refuses_an_unreachable_bucket() {
-        let target = scratch("writer-phase-one-unreachable");
-        std::fs::write(target.join("ctx_a.ctx"), b"a partially-hydrated file").unwrap();
-        let url = url_of("writer-phase-one-gone");
-        ship::write_replication_record(
-            &target,
-            &ship::ReplicationRecord {
-                url: url.clone(),
-                claimed_generation: None,
-                hydrated_from: None,
-            },
-        )
-        .unwrap();
+    async fn a_writer_that_never_hydrated_contests_a_newer_claim_only_when_told_to() {
+        let tag = "fenced-writer";
+        let (bucket, writer) = shipped_bucket(tag, false).await;
+        let successor = scratch("fenced-writer-successor");
+        ship_generation_2(&bucket, &successor, tag).await;
+        let unshipped = writer.join(format!("{CTX_B}.ctx"));
+        std::fs::write(&unshipped, b"acknowledged here only").unwrap();
 
-        let gone = scratch("writer-phase-one-gone-bucket");
-        let unreachable = local_store(&gone);
-        std::fs::remove_dir_all(&gone).unwrap();
-        std::fs::write(&gone, b"not a directory").unwrap();
-
-        let error = prepare(&unreachable, &StorePath::default(), &url, &target, false)
-            .await
-            .expect_err(
-                "an unverified phase-one record with an unreachable bucket must not \
-                 boot the half-materialized directory as independent truth",
-            );
-        assert!(
-            error.to_string().contains("no independent truth to serve"),
-            "{error}"
+        for (take_over, boots) in [(false, false), (true, true)] {
+            let plan = prepare(
+                &local_store(&bucket),
+                &StorePath::default(),
+                &url_of(tag),
+                &writer,
+                take_over,
+            )
+            .await;
+            match plan {
+                Ok(plan) => assert!(boots && plan.is_none()),
+                Err(error) => assert!(
+                    !boots && error.to_string().contains("--take-over"),
+                    "{error}"
+                ),
+            }
+        }
+        assert_eq!(
+            std::fs::read(&unshipped).unwrap(),
+            b"acknowledged here only"
         );
 
+        for dir in [bucket, writer, successor] {
+            let _ = std::fs::remove_dir_all(dir);
+        }
+    }
+
+    #[tokio::test]
+    async fn an_unreachable_bucket_refuses_only_directories_that_cache_it() {
+        let url = url_of("cache-unreachable");
+        let (unreachable, gone) = unreachable_store("cache-unreachable-bucket");
+
+        for (claimed_generation, hydrated_from, boots) in [
+            (Some(2), None, true),
+            (Some(2), Some(1), false),
+            (None, None, false),
+        ] {
+            let target = scratch("cache-unreachable-target");
+            std::fs::write(target.join("ctx_a.ctx"), b"local data").unwrap();
+            ship::write_replication_record(
+                &target,
+                &ship::ReplicationRecord {
+                    url: url.clone(),
+                    claimed_generation,
+                    hydrated_from,
+                },
+            )
+            .unwrap();
+            let case = format!("claimed {claimed_generation:?}, hydrated from {hydrated_from:?}");
+            match prepare(&unreachable, &StorePath::default(), &url, &target, false).await {
+                Ok(plan) => assert!(boots && plan.is_none(), "{case}"),
+                Err(error) => assert!(
+                    !boots && error.to_string().contains("no independent truth to serve"),
+                    "{case}: {error}"
+                ),
+            }
+            let _ = std::fs::remove_dir_all(&target);
+        }
         let _ = std::fs::remove_file(&gone);
-        let _ = std::fs::remove_dir_all(target);
+    }
+
+    #[tokio::test]
+    async fn an_emptied_writer_cut_off_while_hydrating_hydrates_again() {
+        let tag = "emptied-writer";
+        let (bucket, writer) = shipped_bucket(tag, true).await;
+        let landed_first = "0.group";
+        std::fs::write(writer.join(landed_first), b"{}").unwrap();
+        ship_generation_2(&bucket, &writer, tag).await;
+        let target = scratch("emptied-writer-target");
+        claim_generation(1, &bucket, &target, tag, None);
+        let cut_off: Arc<dyn ObjectStore> = Arc::new(PermanentGetFailStore {
+            inner: local_store(&bucket),
+            fails_on: ship::gen_root(&StorePath::default(), 2)
+                .join("files")
+                .join(format!("{CTX_A}.meta.json")),
+            attempts: Arc::default(),
+        });
+        prepare(
+            &cut_off,
+            &StorePath::default(),
+            &url_of(tag),
+            &target,
+            false,
+        )
+        .await
+        .unwrap_err();
+        assert!(target.join(landed_first).exists());
+
+        let resumed = prepared(&bucket, &target, tag).await.unwrap();
+        assert_eq!(resumed.context_stems(), [CTX_A]);
+
+        for dir in [bucket, writer, target] {
+            let _ = std::fs::remove_dir_all(dir);
+        }
     }
 
     /// A record that EXISTS but cannot be parsed must refuse the boot,
@@ -3892,6 +3970,7 @@ mod tests {
             Arc::new(ShipProgress::new(crate::registry::DEFAULT_WAL_MAX_BYTES)),
             AppState::boot(scratch(&format!("{tag}-state")), usize::MAX, None).unwrap(),
             None,
+            true,
         )
         .await
         .unwrap();
@@ -4423,10 +4502,7 @@ mod tests {
         // (A merely-ABSENT local path lists as empty — i.e. virgin —
         // so "unreachable" here is the path turning into a file, which
         // errors every listing the way a dead endpoint would.)
-        let gone = scratch("replica-gone-bucket");
-        let unreachable = local_store(&gone);
-        std::fs::remove_dir_all(&gone).unwrap();
-        std::fs::write(&gone, b"not a directory").unwrap();
+        let (unreachable, gone) = unreachable_store("replica-gone-bucket");
         let cache = scratch("replica-degraded-cache");
         std::fs::write(cache.join("ctx_a.ctx"), b"cached image").unwrap();
         ship::write_replication_record(

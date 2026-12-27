@@ -43,6 +43,7 @@ impl Shipper {
     /// cycle will run the baseline sync. Everything before the claim
     /// succeeds is refusal-shaped: a bucket that cannot even take the
     /// fence write is a bucket that cannot take data.
+    #[allow(clippy::too_many_arguments)]
     pub(crate) async fn claim(
         store: Arc<dyn ObjectStore>,
         root: StorePath,
@@ -51,11 +52,24 @@ impl Shipper {
         progress: Arc<ShipProgress>,
         state: AppState,
         hydration: Option<Arc<crate::hydrate::Hydrator>>,
+        take_over: bool,
     ) -> Result<Self, ShipError> {
-        let mut generation = newest_fence(&store, &root)
+        let contender = if take_over {
+            None
+        } else {
+            read_replication_record(&data_dir)?.filter(|record| record.url == url)
+        };
+        let refuse_if_superseded = |newer_generation| match &contender {
+            Some(record) if record.is_superseded_writer(newer_generation) => {
+                Err(ShipError::Fenced { newer_generation })
+            }
+            _ => Ok(()),
+        };
+        let newest = newest_fence(&store, &root)
             .await?
-            .map_or(0, |f| f.generation)
-            + 1;
+            .map_or(0, |f| f.generation);
+        refuse_if_superseded(newest)?;
+        let mut generation = newest + 1;
         loop {
             let body = FenceBody {
                 generation,
@@ -81,7 +95,10 @@ impl Shipper {
                 // create fails the condition and it bids one higher —
                 // the loop converges because every retry is caused by
                 // someone else's SUCCESSFUL claim.
-                Err(object_store::Error::AlreadyExists { .. }) => generation += 1,
+                Err(object_store::Error::AlreadyExists { .. }) => {
+                    refuse_if_superseded(generation)?;
+                    generation += 1;
+                }
                 Err(error) => return Err(store_error("claiming the replication fence", error)),
             }
         }
@@ -97,20 +114,19 @@ impl Shipper {
         // guard. Best-effort: without it the next boot just re-verifies
         // (cache mode) or asks for explicit intent (a recent foreign
         // generation).
-        let record = ReplicationRecord {
-            url: url.clone(),
-            claimed_generation: Some(generation),
-            // `.ok()`: boot already refused a corrupt record (see
-            // `hydrate::prepare`), so an error here means it rotted
-            // mid-run — carrying no `hydrated_from` forward is the
-            // same best-effort degradation as the write failing below.
-            hydrated_from: read_replication_record(&data_dir)
-                .ok()
-                .flatten()
-                .filter(|record| record.url == url)
-                .and_then(|record| record.hydrated_from),
-        };
-        if let Err(error) = write_replication_record(&data_dir, &record) {
+        let recorded = read_replication_record(&data_dir).and_then(|existing| {
+            write_replication_record(
+                &data_dir,
+                &ReplicationRecord {
+                    url: url.clone(),
+                    claimed_generation: Some(generation),
+                    hydrated_from: existing
+                        .filter(|record| record.url == url)
+                        .and_then(|record| record.hydrated_from),
+                },
+            )
+        });
+        if let Err(error) = recorded {
             tracing::warn!(%error, "could not persist {REPLICATION_RECORD}");
         }
         Ok(Self {

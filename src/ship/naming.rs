@@ -59,6 +59,21 @@ pub(crate) struct ReplicationRecord {
     pub(crate) hydrated_from: Option<u64>,
 }
 
+impl ReplicationRecord {
+    pub(crate) fn marks_bucket_cache(&self) -> bool {
+        let hydrated_once = self.hydrated_from.is_some();
+        let never_claimed = self.claimed_generation.is_none();
+        hydrated_once || never_claimed
+    }
+
+    pub(crate) fn is_superseded_writer(&self, newest_generation: u64) -> bool {
+        self.hydrated_from.is_none()
+            && self
+                .claimed_generation
+                .is_some_and(|claimed| claimed < newest_generation)
+    }
+}
+
 /// Reads the replication record, distinguishing "never written"
 /// (`Ok(None)` — the pre-#128 posture, a normal state) from "written
 /// but unreadable" (`Err`). The distinction is load-bearing: this

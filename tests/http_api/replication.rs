@@ -37,6 +37,16 @@ fn wait_for(what: &str, mut check: impl FnMut() -> bool) {
     panic!("timed out waiting for {what}");
 }
 
+fn reports_fenced(server: &Server) -> bool {
+    let (status, metrics) = server.call("GET", "/metrics", None);
+    assert_eq!(status, 200);
+    metrics
+        .as_str()
+        .unwrap_or_default()
+        .lines()
+        .any(|line| line == "taguru_replication_fenced 1")
+}
+
 /// Every file under `dir` (one level, files only), name → bytes.
 fn dir_contents(dir: &Path) -> std::collections::BTreeMap<String, Vec<u8>> {
     std::fs::read_dir(dir)
@@ -641,14 +651,7 @@ fn a_second_writer_fences_the_first_which_fail_stops_but_keeps_serving() {
             {"subject": "a", "label": "b", "object": "c", "weight": 1.0},
         ])),
     );
-    wait_for("the fenced metric to latch", || {
-        let (status, metrics) = first.call("GET", "/metrics", None);
-        assert_eq!(status, 200);
-        metrics
-            .as_str()
-            .unwrap_or_default()
-            .contains("taguru_replication_fenced 1")
-    });
+    wait_for("the fenced metric to latch", || reports_fenced(&first));
 
     // Fail-stop means the SHIPPER stopped — the serve path keeps
     // answering from its local truth.
@@ -673,6 +676,50 @@ fn a_second_writer_fences_the_first_which_fail_stops_but_keeps_serving() {
     let _ = std::fs::remove_dir_all(first.stop_gracefully());
     let _ = std::fs::remove_dir_all(second.stop_gracefully());
     let _ = std::fs::remove_dir_all(bucket);
+}
+
+#[test]
+fn a_superseded_writer_booted_during_an_outage_never_deposes_its_successor_unasked() {
+    let bucket = scratch("outage-bucket");
+    let url = bucket_url(&bucket);
+    let env = [
+        ("TAGURU_REPLICATE_URL", url.as_str()),
+        ("TAGURU_REPLICATE_INTERVAL_MS", "100"),
+    ];
+    let complete = |generation: u64| {
+        bucket
+            .join(format!("gen-{generation:020}"))
+            .join("complete")
+            .exists()
+    };
+    let old = Server::start_with_env("repl-outage-old", &env);
+    old.ok("POST", "/contexts", Some(json!({"name": "sake"})));
+    wait_for("the old writer's baseline", || complete(1));
+    let old_dir = old.stop_gracefully();
+    let successor = Server::start_with_env("repl-outage-successor", &env);
+    wait_for("the successor's baseline", || complete(2));
+    let successor_dir = successor.stop_gracefully();
+
+    let fence = bucket.join("fence");
+    let away = bucket.join("fence-away");
+    std::fs::rename(&fence, &away).unwrap();
+    std::fs::write(&fence, b"not a directory").unwrap();
+    let old = Server::start_on_with_env("repl-outage-return", old_dir, &env);
+    std::fs::remove_file(&fence).unwrap();
+    std::fs::rename(&away, &fence).unwrap();
+
+    wait_for("the fenced metric to latch", || reports_fenced(&old));
+    assert!(!fence.join(format!("{:020}", 3)).exists());
+    old.cx("sake");
+
+    let old_dir = old.stop_gracefully();
+    let contesting = [env[0], env[1], ("TAGURU_TAKEOVER", "1")];
+    let old = Server::start_on_with_env("repl-outage-contest", old_dir, &contesting);
+    wait_for("the stated takeover's baseline", || complete(3));
+    old.cx("sake");
+    for dir in [old.stop_gracefully(), successor_dir, bucket] {
+        let _ = std::fs::remove_dir_all(dir);
+    }
 }
 
 #[test]
@@ -1210,7 +1257,9 @@ fn a_replica_serves_reads_tails_the_writer_and_refuses_writes() {
     // The scrape carries the replica shape from boot; the generation
     // gauge lands with the tailer's first poll.
     assert!(
-        metrics_text(&replica).contains("taguru_replica 1"),
+        metrics_text(&replica)
+            .lines()
+            .any(|line| line == "taguru_replica 1"),
         "the role gauge is a boot fact"
     );
     wait_for("the generation gauge to land", || {
