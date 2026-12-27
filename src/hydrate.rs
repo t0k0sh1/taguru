@@ -694,6 +694,10 @@ pub(crate) struct Hydrator {
     file_cache: Mutex<HashMap<String, (ManifestFile, FileSig)>>,
 }
 
+fn landed_by_hydrate_shared(family_file: &str) -> bool {
+    family_file.ends_with(".meta.json")
+}
+
 impl Hydrator {
     fn new(
         store: Arc<dyn ObjectStore>,
@@ -1087,7 +1091,7 @@ impl Hydrator {
             report.removed += 1;
         }
         for (name, expect) in &manifest.files {
-            if family.contains(name) && !name.ends_with(".meta.json") {
+            if family.contains(name) && !landed_by_hydrate_shared(name) {
                 continue;
             }
             match self.fetch_published_if_stale(&root, name, *expect).await? {
@@ -1110,6 +1114,9 @@ impl Hydrator {
         let mut fetched = 0usize;
         let mut reused = 0usize;
         for name in crate::registry::context_files(stem) {
+            if landed_by_hydrate_shared(&name) {
+                continue;
+            }
             let landed = if let Some(expect) = sig.files.get(&name) {
                 self.fetch_published_if_stale(root, &name, *expect).await?
             } else if let Some(lane) = sig.lanes.get(&name) {
@@ -2771,10 +2778,10 @@ mod tests {
         );
 
         let (fetched, reused) = hydrator.hydrate_family(CTX_A, &root, &sig).await.unwrap();
-        assert_eq!((fetched, reused), (3, 0), "image + meta + wal lane");
+        assert_eq!((fetched, reused), (2, 0), "image + wal lane");
 
         let (fetched, reused) = hydrator.hydrate_family(CTX_A, &root, &sig).await.unwrap();
-        assert_eq!((fetched, reused), (0, 3), "every file already matches");
+        assert_eq!((fetched, reused), (0, 2), "every file already matches");
 
         let _ = std::fs::remove_dir_all(&bucket);
         let _ = std::fs::remove_dir_all(&target);
@@ -3494,6 +3501,53 @@ mod tests {
 
         let _ = std::fs::remove_dir_all(&bucket);
         let _ = std::fs::remove_dir_all(&target);
+    }
+
+    fn boot_hydrating(dir: &FsPath, hydrator: Arc<Hydrator>) -> io::Result<AppState> {
+        AppState::boot_with(
+            dir.to_path_buf(),
+            64 * 1024 * 1024,
+            None,
+            crate::registry::BootOptions {
+                hydrator: Some(hydrator),
+                ..crate::registry::BootOptions::default()
+            },
+        )
+    }
+
+    #[tokio::test]
+    async fn a_rename_and_a_patch_made_before_the_family_landed_survive_its_hydration() {
+        let (bucket, _writer) = shipped_bucket("pending-edit", true).await;
+        let target = scratch("pending-edit-target");
+        let hydrator = prepare(
+            &local_store(&bucket),
+            &StorePath::default(),
+            &url_of("pending-edit"),
+            &target,
+            false,
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        let state = boot_hydrating(&target, Arc::clone(&hydrator)).unwrap();
+        state.rename_context(CTX_A, "renamed").ok().unwrap();
+        state
+            .update_meta(CTX_A, Some("patched".into()), None, None, None)
+            .unwrap()
+            .unwrap();
+        assert!(!hydrator.is_settled(CTX_A));
+
+        hydrator.ensure_context(CTX_A).unwrap();
+        let on_disk: serde_json::Value = serde_json::from_slice(
+            &std::fs::read(target.join(format!("{CTX_A}.meta.json"))).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(on_disk["name"], "renamed");
+        assert_eq!(on_disk["description"], "patched");
+        drop(state);
+        for dir in [bucket, target] {
+            let _ = std::fs::remove_dir_all(dir);
+        }
     }
 
     #[tokio::test]

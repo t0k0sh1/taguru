@@ -9,6 +9,8 @@ Entries that change an on-disk format or a response shape say so.
 
 ### Fixed
 
+- Renaming or patching a `context` that a bucket boot has not fetched
+  yet is no longer undone on disk when its files arrive (#1291).
 - `langchain-taguru` (Python and TypeScript): an object-storage sync whose
   listing fails no longer treats every known object as deleted. One 503
   or an expired credential made that pass retract every source under
