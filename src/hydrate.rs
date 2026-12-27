@@ -772,6 +772,8 @@ impl FamilySig {
     }
 }
 
+type SettledFile = (ManifestFile, FileSig, Option<ObjectStamp>);
+
 /// Where one `context` family stands in this hydrator's current target.
 #[derive(Debug, Clone, PartialEq)]
 enum StemState {
@@ -844,7 +846,7 @@ pub(crate) struct Hydrator {
     /// same safety argument: the whole bucket shares one manifest, so
     /// any family's shipping activity re-triggers `hydrate_shared`
     /// over every shared file, most of which did not change.
-    file_cache: Mutex<HashMap<String, (ManifestFile, FileSig, Option<ObjectStamp>)>>,
+    file_cache: Mutex<HashMap<String, SettledFile>>,
 }
 
 fn landed_by_hydrate_shared(family_file: &str) -> bool {
