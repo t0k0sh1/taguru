@@ -291,7 +291,7 @@ pub(super) enum EntryKind {
 /// restart safe to restore from (uploaded BEFORE the new series — see
 /// the module doc). The passage suffix is checked first because both
 /// lanes end in `.wal.jsonl`.
-pub(super) fn parent_snapshot_of(lane_name: &str) -> Option<String> {
+pub(crate) fn parent_snapshot_of(lane_name: &str) -> Option<String> {
     if let Some(stem) = lane_name.strip_suffix(".passages.wal.jsonl") {
         return Some(format!("{stem}.passages.bin"));
     }

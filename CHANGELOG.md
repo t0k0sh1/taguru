@@ -9,6 +9,14 @@ Entries that change an on-disk format or a response shape say so.
 
 ### Fixed
 
+- A former writer that comes back after another writer took over no
+  longer replays its own unshipped writes on top of the other writer's
+  data. Once a flush had emptied a shipped log, any local log passed for
+  its continuation, so weights could add up wrongly, retracted data could
+  return, and part of the tail vanished; passages were affected the same
+  way. The local tail is now kept only when it provably continues what
+  the bucket holds, and is discarded with a warning otherwise. A
+  directory that already mixed two histories is not repaired (#1276).
 - A replica, or a server booting from the bucket, no longer keeps an old
   `context` image or passage snapshot when the bucket holds another one
   of the same length. Both files end in their own CRC-32C, which makes the

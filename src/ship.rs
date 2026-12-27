@@ -146,14 +146,11 @@ mod shipper;
 pub(crate) use config::{ReplicateConfig, open_store};
 use error::{ShipError, store_error};
 pub(crate) use handle::spawn;
-use naming::{
-    COMPLETE_MARKER, EntryKind, FENCE_PREFIX, FenceBody, HEARTBEAT_INTERVAL, classify,
-    parent_snapshot_of,
-};
+use naming::{COMPLETE_MARKER, EntryKind, FENCE_PREFIX, FenceBody, HEARTBEAT_INTERVAL, classify};
 pub(crate) use naming::{
     HEARTBEAT_MARKER, Manifest, ManifestFile, ManifestLane, REPLICATION_RECORD, RETIRED_MARKER,
     ReplicationRecord, TAKEOVER_GRACE, complete_key, fence_key, gen_root, lane_metric_labels,
-    lane_stem, read_replication_record, segment_name, write_replication_record,
+    lane_stem, parent_snapshot_of, read_replication_record, segment_name, write_replication_record,
 };
 pub(crate) use progress::{FileSig, ShipProgress};
 use progress::{LaneState, ShippedFile};

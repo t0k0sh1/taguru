@@ -1579,6 +1579,10 @@ fn snapshot_to_bytes(
     out
 }
 
+pub(crate) fn snapshot_watermark(bytes: &[u8]) -> Option<u64> {
+    snapshot_from_bytes(bytes).map(|(_, _, watermark)| watermark)
+}
+
 #[allow(clippy::type_complexity)]
 fn snapshot_from_bytes(
     bytes: &[u8],
