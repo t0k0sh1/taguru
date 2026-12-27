@@ -57,6 +57,8 @@ pub(crate) struct ReplicationRecord {
     /// the bucket instead of trusting them (see `crate::hydrate`).
     #[serde(default)]
     pub(crate) hydrated_from: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) hydrated_manifest: Option<ContentDigest>,
 }
 
 impl ReplicationRecord {
@@ -134,6 +136,13 @@ pub(crate) struct Manifest {
     /// Log lanes: name → the newest series and its concatenated
     /// extent (every segment in order, as one byte string).
     pub(crate) lanes: BTreeMap<String, ManifestLane>,
+}
+
+impl Manifest {
+    pub(crate) fn digest(&self) -> ContentDigest {
+        let bytes = serde_json::to_vec(self).expect("no unserializable field");
+        ContentDigest(crate::sha256::sha256(&bytes))
+    }
 }
 
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]

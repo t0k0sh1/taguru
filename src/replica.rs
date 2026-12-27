@@ -550,6 +550,7 @@ impl Tailer {
                     url: self.url.clone(),
                     claimed_generation: None,
                     hydrated_from: Some(generation),
+                    hydrated_manifest: None,
                 },
             )?;
         }

@@ -155,8 +155,8 @@ pub(crate) use naming::{
 pub(crate) use progress::{FileSig, ShipProgress};
 use progress::{LaneState, ShippedFile};
 pub(crate) use restore::{
-    fetch, fetch_lane, newest_complete_generation, read_manifest, run, verify_file_bytes,
-    write_restored_file,
+    fetch, fetch_lane, newest_complete_generation, newest_complete_generation_below, read_manifest,
+    run, verify_file_bytes, write_restored_file,
 };
 pub(crate) use shipper::{FenceInfo, Shipper, fence_holder, newest_fence};
 // Re-exported only for the sibling test module below (`use super::*` in

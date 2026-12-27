@@ -115,14 +115,14 @@ impl Shipper {
         // (cache mode) or asks for explicit intent (a recent foreign
         // generation).
         let recorded = read_replication_record(&data_dir).and_then(|existing| {
+            let existing = existing.filter(|record| record.url == url);
             write_replication_record(
                 &data_dir,
                 &ReplicationRecord {
                     url: url.clone(),
                     claimed_generation: Some(generation),
-                    hydrated_from: existing
-                        .filter(|record| record.url == url)
-                        .and_then(|record| record.hydrated_from),
+                    hydrated_from: existing.as_ref().and_then(|record| record.hydrated_from),
+                    hydrated_manifest: existing.and_then(|record| record.hydrated_manifest),
                 },
             )
         });

@@ -1474,6 +1474,7 @@ async fn a_claim_carries_hydrated_from_forward_only_for_the_same_bucket_url() {
             url: "mem://test".to_string(),
             claimed_generation: None,
             hydrated_from: Some(5),
+            hydrated_manifest: ManifestFile::of(b"as hydrated").sha256,
         },
     )
     .unwrap();
@@ -1490,6 +1491,10 @@ async fn a_claim_carries_hydrated_from_forward_only_for_the_same_bucket_url() {
         Some(5),
         "a claim against the SAME bucket must carry the prior hydrated_from forward"
     );
+    assert_eq!(
+        record.hydrated_manifest,
+        ManifestFile::of(b"as hydrated").sha256
+    );
     let _ = std::fs::remove_dir_all(&dir);
 
     // The other half of the `record.url == url` filter: a directory
@@ -1504,6 +1509,7 @@ async fn a_claim_carries_hydrated_from_forward_only_for_the_same_bucket_url() {
             url: "mem://a-different-bucket".to_string(),
             claimed_generation: None,
             hydrated_from: Some(5),
+            hydrated_manifest: ManifestFile::of(b"as hydrated").sha256,
         },
     )
     .unwrap();
@@ -1515,6 +1521,7 @@ async fn a_claim_carries_hydrated_from_forward_only_for_the_same_bucket_url() {
         "a claim against a DIFFERENT bucket than the existing record names must not \
          inherit its hydrated_from"
     );
+    assert_eq!(other_record.hydrated_manifest, None);
     let _ = std::fs::remove_dir_all(&other_dir);
 }
 
@@ -1528,6 +1535,7 @@ async fn a_writer_overtaken_while_claiming_is_fenced_unless_told_to_take_over() 
                 url: "mem://test".to_string(),
                 claimed_generation: Some(1),
                 hydrated_from: None,
+                hydrated_manifest: None,
             },
         )
         .unwrap();
@@ -1595,6 +1603,7 @@ fn only_a_never_hydrated_writer_with_an_older_claim_is_superseded() {
             url: "mem://test".to_string(),
             claimed_generation,
             hydrated_from,
+            hydrated_manifest: None,
         };
         assert_eq!(record.is_superseded_writer(2), superseded, "{record:?}");
     }
