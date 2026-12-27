@@ -1257,7 +1257,9 @@ fn a_replica_serves_reads_tails_the_writer_and_refuses_writes() {
     // The scrape carries the replica shape from boot; the generation
     // gauge lands with the tailer's first poll.
     assert!(
-        metrics_text(&replica).contains("taguru_replica 1"),
+        metrics_text(&replica)
+            .lines()
+            .any(|line| line == "taguru_replica 1"),
         "the role gauge is a boot fact"
     );
     wait_for("the generation gauge to land", || {
