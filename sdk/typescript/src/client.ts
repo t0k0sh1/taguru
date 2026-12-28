@@ -349,7 +349,7 @@ export class Taguru {
         }
         throw new TransportError(describeError(error), { cause: error });
       }
-      if (!response.ok) {
+      if (!response.ok || response.redirected) {
         attempt += 1;
         if (attempt < maxAttempts && shouldRetryStatus(response.status, retryClass)) {
           const delay = parseRetryAfter(response.headers.get("retry-after"));
@@ -1928,7 +1928,7 @@ export class Context {
         redirect: "manual",
         signal: controller.signal,
       });
-      if (!response.ok) {
+      if (!response.ok || response.redirected) {
         throw errorFromResponse(response, await response.text());
       }
       if (response.body === null) {

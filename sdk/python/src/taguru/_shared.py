@@ -84,7 +84,7 @@ def raise_for_response(response: httpx.Response) -> NoReturn:
 
     The body is normally the JSON error shape (whose ``code`` rides onto the
     error); a plain-text body (e.g. a pre-JSON-413 server) still maps by
-    status alone.
+    status alone. A 3xx is refused as a redirect, its body left unparsed.
     """
     status = response.status_code
     if status < 400:

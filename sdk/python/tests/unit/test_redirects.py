@@ -1,5 +1,3 @@
-"""A redirect in front of the server is refused, never followed."""
-
 from __future__ import annotations
 
 import http.server
@@ -23,12 +21,6 @@ ENVELOPE = b'{"status": "ok", "time": 0, "result": {"contexts": [], "next_after"
 
 @dataclass
 class Redirector:
-    """A loopback proxy that answers every request with a redirect, and the
-    server its ``Location`` names. ``base_url(status, origin)`` selects the
-    status and whether the target is the proxy itself (``"same"``) or the
-    second server (``"other"``); ``followed`` lists every request that
-    arrived at a redirect's target."""
-
     proxy_port: int
     target_port: int
     followed: list[str] = field(default_factory=list)
@@ -87,7 +79,8 @@ def running_redirector() -> Iterator[Redirector]:
 
 
 @pytest.fixture
-def redirector(running_redirector: Redirector) -> Redirector:
+def redirector(running_redirector: Redirector, monkeypatch: pytest.MonkeyPatch) -> Redirector:
+    monkeypatch.setenv("NO_PROXY", "127.0.0.1")
     running_redirector.followed.clear()
     return running_redirector
 

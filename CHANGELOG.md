@@ -23,9 +23,11 @@ Entries that change an on-disk format or a response shape say so.
   200. The request now stops at the redirect. The SDKs raise
   `UnexpectedStatusError` with the `Location` in its message, the
   commands print `answered 302` and exit 1, and `taguru-mcp` fails the
-  tool call with `HTTP 302`. This also ends two things that worked: the
-  TypeScript SDK followed a 307 or 308 with the write intact, and the
-  Python SDK followed redirects on an `httpx` client passed in with
+  tool call with `HTTP 302`. This also ends what a redirect let through
+  until now: reads in the TypeScript SDK, the commands and `taguru-mcp`
+  (which now starts with its bundled protocol text), a 307 or 308 that
+  the TypeScript SDK followed with the write intact, and every redirect
+  on an `httpx` client passed to the Python SDK with
   `follow_redirects=True`. Point `base_url`, `--url` or `TAGURU_URL` at
   the address the server itself answers on (#1309).
 - A request value can no longer add a line to the log. The default text

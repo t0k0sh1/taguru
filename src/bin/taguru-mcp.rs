@@ -830,7 +830,8 @@ fn needs_plaintext_token_warning(base: &str, has_token: bool) -> bool {
 }
 
 /// The bridge's HTTP client: 4xx/5xx come back as responses, not
-/// errors, so their JSON error bodies stay readable for `call`.
+/// errors, so their JSON error bodies stay readable for `call`. A 3xx
+/// comes back as a response too, never followed.
 fn bridge_agent(timeout: Duration) -> ureq::Agent {
     ureq::Agent::config_builder()
         .timeout_global(Some(timeout))

@@ -1,5 +1,3 @@
-/** A redirect in front of the server is refused, never followed. */
-
 import http from "node:http";
 import type { AddressInfo } from "node:net";
 
@@ -15,12 +13,6 @@ const REDIRECT_STATUSES = [301, 302, 303, 307, 308];
 const ORIGINS = ["same", "other"] as const;
 type Origin = (typeof ORIGINS)[number];
 
-/**
- * Two loopback servers: a proxy that answers `/<status>-<origin>/...` with
- * that status and a `Location` on itself (`same`) or on the second server
- * (`other`), and the target of those redirects. `followed` lists every
- * request that arrived at a redirect's target.
- */
 const followed: string[] = [];
 let proxyPort = 0;
 let targetPort = 0;
@@ -130,6 +122,58 @@ describe("a redirect is refused", () => {
       expect((await refused(call)).status).toBe(302);
     }
     expect(followed).toEqual([]);
+  });
+
+  it("for an export stream sent to another origin with the method kept", async () => {
+    const client = new Taguru({ base_url: baseUrl(307, "other"), api_key: "secret" });
+    const drain = async (): Promise<void> => {
+      for await (const chunk of client.context(CONTEXT_ID).exportStream()) {
+        void chunk;
+      }
+    };
+    expect((await refused(drain)).status).toBe(307);
+    expect(followed).toEqual([]);
+  });
+
+  it("after the fact when a fetch passed in followed it anyway", async () => {
+    const following: typeof fetch = (input, init) => fetch(input, { ...init, redirect: "follow" });
+    const client = new Taguru({ base_url: baseUrl(302, "same"), fetch: following, retries: 3 });
+    const context = client.context(CONTEXT_ID);
+    const target = `http://127.0.0.1:${proxyPort}/followed`;
+    const message = (path: string): string =>
+      `the fetch in use followed a redirect to ${target}${path}; redirects are not followed, ` +
+      'pass a fetch that honours redirect: "manual"';
+
+    const write = await refused(() => context.storePassages({ a: "text" }));
+    expect(write.message).toBe(message(`/contexts/${CONTEXT_ID}/sources`));
+    expect(write.status).toBe(200);
+    const stream = await refused(async () => {
+      for await (const chunk of context.exportStream()) {
+        void chunk;
+      }
+    });
+    expect(stream.message).toBe(message(`/contexts/${CONTEXT_ID}/export`));
+    expect(followed).toEqual([
+      "GET /followed/version",
+      `GET /followed/contexts/${CONTEXT_ID}/sources`,
+      `GET /followed/contexts/${CONTEXT_ID}/export`,
+    ]);
+  });
+
+  it("by asking a fetch passed in not to follow", async () => {
+    const asked: Array<RequestRedirect | undefined> = [];
+    const recording: typeof fetch = (input, init) => {
+      asked.push(init?.redirect);
+      return fetch(input, init);
+    };
+    const client = new Taguru({ base_url: baseUrl(302, "same"), fetch: recording });
+    await refused(() => client.contexts.list());
+    await refused(async () => {
+      for await (const chunk of client.context(CONTEXT_ID).exportStream()) {
+        void chunk;
+      }
+    });
+    expect(asked).toEqual(["manual", "manual", "manual"]);
   });
 
   it("without a retry", async () => {

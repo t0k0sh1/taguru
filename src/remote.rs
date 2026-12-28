@@ -1890,6 +1890,12 @@ mod tests {
                 .get_raw(&["contexts", "sake", "export"])
                 .expect_err("a redirected raw read must fail");
             assert!(raw.contains(&answered), "{raw}");
+            match api.import_chunk("{}\n", false) {
+                Err(ImportFailure::Refused {
+                    status: refused, ..
+                }) => assert_eq!(refused, status),
+                _ => panic!("a redirected import must be refused with {status}"),
+            }
             let gone = api
                 .confirms_context_is_gone("sake")
                 .expect_err("a redirect confirms nothing");

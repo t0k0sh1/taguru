@@ -127,6 +127,14 @@ export function errorFromBody(
 }
 
 export function errorFromResponse(response: Response, bodyText: string): TaguruError {
+  if (response.redirected) {
+    return errorForStatus(
+      response.status,
+      `the fetch in use followed a redirect to ${response.url}; redirects are not followed, ` +
+        'pass a fetch that honours redirect: "manual"',
+      { body: bodyText },
+    );
+  }
   if (response.status >= 400) {
     return errorFromBody(response.status, response.headers.get("retry-after"), bodyText);
   }
