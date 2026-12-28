@@ -21,9 +21,10 @@
 //!   writer holds the bucket's newest generation (then local disk IS
 //!   the lineage's tip), and
 //!   whether the directory began life as a bucket materialization
-//!   (`hydrated_from`, "cache mode" — then any OTHER newest generation
-//!   means the lineage moved on without us, and local files are
-//!   re-verified against the manifest instead of trusted).
+//!   (`hydrated_from`, "cache mode" — then a newest complete generation
+//!   other than the one hydrated from, or one that changed since, means
+//!   the lineage moved on without us, and local files are re-verified
+//!   against the manifest instead of trusted).
 //! - A directory with real data and NO cache marker never hydrates:
 //!   that is the pre-#128 posture — local disk is the truth, restarting
 //!   a fenced writer contests the bucket rather than submitting to it —
@@ -204,6 +205,13 @@ pub(crate) async fn prepare(
              ship once to refresh the bucket"
         )));
     };
+
+    let ours_since_hydration = record
+        .as_ref()
+        .is_some_and(|record| record.names_landed_hydration(generation, &manifest));
+    if ours_since_hydration && !empty {
+        return resume_hydration(store, root, data_dir, Some(generation)).await;
+    }
 
     // From here the directory IS a cache of the lineage: create it if
     // this is its very first boot, then record cache mode durably
@@ -684,6 +692,15 @@ pub(crate) async fn prepare_replica(
                     "replication bucket unreachable at boot; serving the cache's \
                      last watermark until the tailer reaches it"
                 );
+                if let Some(record) = record.filter(|record| record.hydrated_manifest.is_some()) {
+                    ship::write_replication_record(
+                        data_dir,
+                        &ship::ReplicationRecord {
+                            hydrated_manifest: None,
+                            ..record
+                        },
+                    )?;
+                }
                 return Ok(unprovisioned());
             }
             return Err(io::Error::other(format!(
@@ -771,7 +788,7 @@ pub(crate) async fn prepare_replica(
             claimed_generation: None,
             claims_since: None,
             hydrated_from: record.as_ref().and_then(|record| record.hydrated_from),
-            hydrated_manifest: record.as_ref().and_then(|record| record.hydrated_manifest),
+            hydrated_manifest: None,
         },
     )?;
 
@@ -4455,6 +4472,116 @@ mod tests {
         );
         for dir in [bucket, target] {
             let _ = std::fs::remove_dir_all(dir);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_restart_before_the_first_claim_keeps_local_work() {
+        let tag = "unclaimed";
+        let (bucket, _writer) = shipped_bucket(tag, true).await;
+        let target = scratch("unclaimed-target");
+        prepared(&bucket, &target, tag).await.unwrap();
+        let meta = target.join(format!("{CTX_A}.meta.json"));
+        let renamed = meta_json(CTX_A, "renamed", "patched");
+        std::fs::write(&meta, &renamed).unwrap();
+        let created = target.join("created-since.ctx");
+        std::fs::write(&created, b"local only").unwrap();
+
+        let resumed = prepared(&bucket, &target, tag)
+            .await
+            .expect("a family is still owed");
+        assert_eq!(resumed.context_stems(), [CTX_A]);
+        resumed.ensure_context(CTX_A).unwrap();
+        let image = target.join(format!("{CTX_A}.ctx"));
+        assert_eq!(std::fs::read(&image).unwrap(), b"image-v1");
+        std::fs::write(&image, b"flushed since").unwrap();
+
+        assert!(prepared(&bucket, &target, tag).await.is_none());
+        assert_eq!(std::fs::read_to_string(&meta).unwrap(), renamed);
+        assert_eq!(std::fs::read(&created).unwrap(), b"local only");
+        assert_eq!(std::fs::read(&image).unwrap(), b"flushed since");
+        for dir in [bucket, target] {
+            let _ = std::fs::remove_dir_all(dir);
+        }
+    }
+
+    #[tokio::test]
+    async fn an_unclaimed_directory_is_verified_again_once_the_lineage_moved() {
+        for same_generation in [true, false] {
+            let tag = format!("unclaimed-moved-{same_generation}");
+            let (bucket, writer) = shipped_bucket(&tag, true).await;
+            let target = scratch(&format!("{tag}-target"));
+            prepared(&bucket, &target, &tag).await.unwrap();
+            let created = target.join("created-since.ctx");
+            std::fs::write(&created, b"local only").unwrap();
+            if same_generation {
+                edit_manifest(&bucket, 1, |manifest| {
+                    manifest.lanes.clear();
+                });
+            } else {
+                ship_generation_2(&bucket, &writer, &tag).await;
+            }
+
+            let hydrator = prepared(&bucket, &target, &tag).await.unwrap();
+            assert_eq!(hydrator.generation(), Some(1 + u64::from(!same_generation)));
+            assert!(!created.exists(), "same generation: {same_generation}");
+            for dir in [bucket, writer, target] {
+                let _ = std::fs::remove_dir_all(dir);
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn an_emptied_unclaimed_directory_hydrates_again() {
+        let tag = "unclaimed-emptied";
+        let (bucket, _writer) = shipped_bucket(tag, true).await;
+        let target = scratch("unclaimed-emptied-target");
+        prepared(&bucket, &target, tag).await.unwrap();
+        for entry in std::fs::read_dir(&target).unwrap() {
+            let path = entry.unwrap().path();
+            if !path.ends_with(ship::REPLICATION_RECORD) {
+                std::fs::remove_file(path).unwrap();
+            }
+        }
+
+        let hydrator = prepared(&bucket, &target, tag).await.unwrap();
+        assert_eq!(hydrator.context_stems(), [CTX_A]);
+        for dir in [bucket, target] {
+            let _ = std::fs::remove_dir_all(dir);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_replica_conversion_cut_off_midway_is_not_taken_for_the_writers_own_work() {
+        for bucket_was_reachable in [true, false] {
+            let tag = format!("unclaimed-converted-{bucket_was_reachable}");
+            let (bucket, _writer) = shipped_bucket(&tag, true).await;
+            let target = scratch(&format!("{tag}-target"));
+            let first = prepared(&bucket, &target, &tag).await.unwrap();
+            first.ensure_context(CTX_A).unwrap();
+            let sidecar = format!("{CTX_A}.meta.json");
+            std::fs::write(target.join(&sidecar), b"patched").unwrap();
+            let (unreachable, gone) = unreachable_store(&format!("{tag}-gone"));
+            let store = match bucket_was_reachable {
+                true => Arc::new(PermanentGetFailStore {
+                    inner: local_store(&bucket),
+                    fails_on: published_key(&bucket, 1, &sidecar),
+                    attempts: Arc::default(),
+                }),
+                false => unreachable,
+            };
+            let converted =
+                prepare_replica(&store, &StorePath::default(), &url_of(&tag), &target).await;
+            assert_eq!(converted.is_err(), bucket_was_reachable);
+
+            let hydrator = prepared(&bucket, &target, &tag)
+                .await
+                .expect("a half-converted directory is verified against the bucket");
+            assert_eq!(hydrator.context_stems(), [CTX_A]);
+            let _ = std::fs::remove_file(&gone);
+            for dir in [bucket, target] {
+                let _ = std::fs::remove_dir_all(dir);
+            }
         }
     }
 

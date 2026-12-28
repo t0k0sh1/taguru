@@ -54,9 +54,10 @@ pub(crate) struct ReplicationRecord {
     pub(crate) claims_since: Option<u64>,
     /// Present iff the directory began life as a materialization of
     /// the bucket — from this generation. A directory carrying this is
-    /// a CACHE of the bucket lineage: any boot that cannot prove it is
-    /// the lineage's own newest writer re-verifies local files against
-    /// the bucket instead of trusting them (see `crate::hydrate`).
+    /// a CACHE of the bucket lineage: any boot that can prove neither
+    /// that it is the lineage's own newest writer nor that the lineage
+    /// is unchanged since re-verifies local files against the bucket
+    /// instead of trusting them (see `crate::hydrate`).
     #[serde(default)]
     pub(crate) hydrated_from: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -68,6 +69,10 @@ impl ReplicationRecord {
         let hydrated_once = self.hydrated_from.is_some();
         let never_claimed = self.claimed_generation.is_none();
         hydrated_once || never_claimed
+    }
+
+    pub(crate) fn names_landed_hydration(&self, generation: u64, manifest: &Manifest) -> bool {
+        self.hydrated_from == Some(generation) && self.hydrated_manifest == Some(manifest.digest())
     }
 
     pub(crate) fn is_superseded_writer(&self, newest_generation: u64) -> bool {

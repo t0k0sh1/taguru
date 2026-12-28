@@ -158,7 +158,7 @@ impl Shipper {
         // proves "the bucket's newest writer was me" by comparing this
         // number against the newest fence — the warm-restart shortcut,
         // and the reason a plain restart never trips the takeover
-        // guard. Best-effort: without it the next boot just re-verifies
+        // guard. Best-effort: without it the next boot may re-verify
         // (cache mode) or asks for explicit intent (a recent foreign
         // generation).
         let recorded = read_replication_record(&data_dir).and_then(|existing| {
