@@ -100,14 +100,16 @@ pub(crate) async fn prepare(
 ) -> io::Result<Option<Arc<Hydrator>>> {
     let on_disk = ship::read_replication_record(data_dir)?;
     let record = on_disk.clone().filter(|record| speaks_about(record, url));
-    let cache_mode = record
-        .as_ref()
-        .is_some_and(ship::ReplicationRecord::marks_bucket_cache);
+    let marks_bucket_cache = |record: &Option<ship::ReplicationRecord>| {
+        record
+            .as_ref()
+            .is_some_and(ship::ReplicationRecord::marks_bucket_cache)
+    };
+    let cache_mode = marks_bucket_cache(&record);
     let empty = essentially_empty(data_dir)?;
 
-    let (fence, landed) = match newest_fence_and_own_claim(store, root, url, on_disk.as_ref()).await
-    {
-        Ok(found) => found,
+    let fence = match ship::newest_fence(store, root).await {
+        Ok(fence) => fence,
         Err(error) => {
             // Unreachable bucket. A directory with its own truth boots
             // degraded (the shipper retries in the background, as
@@ -136,7 +138,10 @@ pub(crate) async fn prepare(
         // A virgin bucket: nothing to hydrate from, nothing to depose.
         return boot_from_local_disk(data_dir);
     };
-    let record = landed.or(record);
+    let record = own_landed_claim(store, root, url, on_disk.as_ref(), fence)
+        .await?
+        .or(record);
+    let cache_mode = marks_bucket_cache(&record);
 
     if record.as_ref().and_then(|record| record.claimed_generation) == Some(fence.generation) {
         // The bucket's newest writer was this very directory: local
@@ -291,21 +296,29 @@ fn speaks_about(record: &ship::ReplicationRecord, url: &str) -> bool {
     record.url == url
 }
 
-async fn newest_fence_and_own_claim(
+async fn own_landed_claim(
     store: &Arc<dyn ObjectStore>,
     root: &StorePath,
     url: &str,
     on_disk: Option<&ship::ReplicationRecord>,
-) -> io::Result<(Option<ship::FenceInfo>, Option<ship::ReplicationRecord>)> {
-    let fence = ship::newest_fence(store, root).await?;
-    let (Some(newest), Some(record)) = (fence, on_disk) else {
-        return Ok((fence, None));
+    newest: ship::FenceInfo,
+) -> io::Result<Option<ship::ReplicationRecord>> {
+    let Some(record) = on_disk else {
+        return Ok(None);
     };
-    let landed = ship::landed_claim(store, root, url, record, newest.generation).await?;
-    Ok((
-        fence,
-        landed.map(|generation| record.with_claim(url, generation)),
-    ))
+    let landed = ship::landed_claim(store, root, url, record, newest.generation)
+        .await
+        .map_err(|error| {
+            io::Error::new(
+                error.kind(),
+                format!(
+                    "cannot tell whether this directory made the bucket's newest claim \
+                     (generation {}): {error}",
+                    newest.generation
+                ),
+            )
+        })?;
+    Ok(landed.map(|generation| record.with_claim(url, generation)))
 }
 
 fn if_readable<T>(outcome: io::Result<T>) -> io::Result<Option<T>> {
@@ -698,9 +711,8 @@ pub(crate) async fn prepare_replica(
         ))
     };
 
-    let (fence, landed) = match newest_fence_and_own_claim(store, root, url, on_disk.as_ref()).await
-    {
-        Ok(found) => found,
+    let fence = match ship::newest_fence(store, root).await {
+        Ok(fence) => fence,
         Err(error) => {
             // Degraded boot serves only a VERIFIED cache: a directory
             // whose record carries `hydrated_from` completed a shared
@@ -740,7 +752,11 @@ pub(crate) async fn prepare_replica(
         }
     };
 
-    let record = landed.or(record);
+    let record = match fence {
+        Some(fence) => own_landed_claim(store, root, url, on_disk.as_ref(), fence).await?,
+        None => None,
+    }
+    .or(record);
     if let Some(fence) = fence
         && record.as_ref().and_then(|record| record.claimed_generation) == Some(fence.generation)
     {
@@ -4655,17 +4671,87 @@ mod tests {
 
         let error = try_prepared(&bucket, &target, tag).await.unwrap_err();
         assert!(error.to_string().contains("--take-over"), "{error}");
+        let store = local_store(&bucket);
         let on_disk = ship::read_replication_record(&target).unwrap();
-        let (newest, own) = newest_fence_and_own_claim(
-            &local_store(&bucket),
+        let newest = ship::newest_fence(&store, &StorePath::default())
+            .await
+            .unwrap()
+            .unwrap();
+        let own = own_landed_claim(
+            &store,
             &StorePath::default(),
             &url_of(tag),
             on_disk.as_ref(),
+            newest,
         )
         .await
         .unwrap();
-        assert_eq!(newest.unwrap().generation, 4);
         assert_eq!(own.unwrap().claimed_generation, Some(3));
+        for dir in [bucket, target] {
+            let _ = std::fs::remove_dir_all(dir);
+        }
+    }
+
+    #[tokio::test]
+    async fn an_unrecorded_first_claim_makes_a_former_replica_directory_a_writers_own() {
+        let tag = "cut-off-former-replica";
+        let (bucket, writer) = shipped_bucket(tag, true).await;
+        ship_generation_2(&bucket, &writer, tag).await;
+        let target = scratch(&format!("{tag}-target"));
+        ship::write_replication_record(
+            &target,
+            &ship::ReplicationRecord {
+                url: url_of(tag),
+                ..ship::ReplicationRecord::of_no_bucket()
+            },
+        )
+        .unwrap();
+        cut_off_claim(2, &bucket, &target, tag);
+        ship_generation_3_over(&bucket);
+        let created = target.join("created-since.ctx");
+        std::fs::write(&created, b"local only").unwrap();
+
+        for (take_over, boots) in [(false, false), (true, true)] {
+            let plan = prepare(
+                &local_store(&bucket),
+                &StorePath::default(),
+                &url_of(tag),
+                &target,
+                take_over,
+            )
+            .await;
+            assert_eq!(plan.is_ok(), boots);
+            assert_eq!(std::fs::read(&created).unwrap(), b"local only");
+        }
+        for dir in [bucket, writer, target] {
+            let _ = std::fs::remove_dir_all(dir);
+        }
+    }
+
+    fn ship_generation_3_over(bucket: &FsPath) {
+        let generation = |n: u64| bucket.join(format!("gen-{n:020}"));
+        std::fs::rename(generation(2), generation(3)).unwrap();
+        std::fs::write(bucket.join("fence").join(format!("{:020}", 3)), b"{}").unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_claim_that_cannot_be_looked_up_refuses_the_boot() {
+        let tag = "cut-off-unreadable";
+        let (bucket, _writer) = shipped_bucket(tag, true).await;
+        let target = scratch(&format!("{tag}-target"));
+        prepared(&bucket, &target, tag).await.unwrap();
+        cut_off_claim(2, &bucket, &target, tag);
+        let store: Arc<dyn ObjectStore> = Arc::new(AlwaysFailsGetStore {
+            inner: local_store(&bucket),
+            attempts: Arc::default(),
+        });
+        let (root, url) = (StorePath::default(), url_of(tag));
+
+        let writer = prepare(&store, &root, &url, &target, true).await;
+        let replica = prepare_replica(&store, &root, &url, &target).await;
+        for error in [writer.unwrap_err(), replica.unwrap_err()] {
+            assert!(error.to_string().contains("newest claim"), "{error}");
+        }
         for dir in [bucket, target] {
             let _ = std::fs::remove_dir_all(dir);
         }

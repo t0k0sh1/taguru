@@ -2292,6 +2292,29 @@ async fn a_claim_the_store_client_sent_twice_is_won_once() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+#[tokio::test]
+async fn a_take_over_that_cannot_read_the_record_makes_no_claim() {
+    let dir = scratch_dir("claim-unreadable-for-now");
+    let state = state_for(&dir);
+    std::fs::create_dir(dir.join(REPLICATION_RECORD)).unwrap();
+    let bucket = Arc::new(InMemory::new());
+
+    let claim = Shipper::claim(
+        Arc::clone(&bucket) as Arc<dyn ObjectStore>,
+        StorePath::default(),
+        "mem://test".to_string(),
+        dir.clone(),
+        Arc::new(ShipProgress::new(crate::registry::DEFAULT_WAL_MAX_BYTES)),
+        state,
+        None,
+        true,
+    )
+    .await;
+    assert!(matches!(claim, Err(ShipError::Io(_))));
+    assert!(object_names(&bucket).await.is_empty());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 #[cfg(unix)]
 #[tokio::test]
 async fn a_directory_that_cannot_record_a_claim_makes_none() {

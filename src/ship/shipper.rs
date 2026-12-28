@@ -103,7 +103,7 @@ impl Shipper {
     ) -> Result<Self, ShipError> {
         let on_disk = match read_replication_record(&data_dir) {
             Ok(record) => Some(record.unwrap_or_else(ReplicationRecord::of_no_bucket)),
-            Err(error) if take_over => {
+            Err(error) if take_over && error.kind() == io::ErrorKind::InvalidData => {
                 tracing::warn!(%error, "claiming without a usable {REPLICATION_RECORD}");
                 None
             }
