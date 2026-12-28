@@ -26,7 +26,10 @@ serde = { version = "1.0.228", features = ["derive"] }
 # its serialized bytes and re-embedded verbatim, so a hit is
 # byte-identical to the fill that produced it (round-tripping through
 # Value would widen f32 scores to f64 and change the wire text).
-serde_json = { version = "1.0.145", features = ["raw_value"] }
+# float_roundtrip makes a parsed number the exact value its text names:
+# a match cursor, a shard's page in the router and a WAL record all
+# carry weights that have to come back unchanged (#1292).
+serde_json = { version = "1.0.145", features = ["float_roundtrip", "raw_value"] }
 tokio = { version = "1.52.3", features = ["rt-multi-thread", "macros", "net", "signal", "sync", "time"] }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", default-features = false, features = ["fmt", "env-filter", "json"] }

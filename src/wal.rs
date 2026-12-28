@@ -189,11 +189,11 @@ fn canonical_record_bytes<Op: Serialize>(seq: u64, op: Op) -> serde_json::Result
 ///
 /// This does NOT re-derive the bytes by parsing the record and
 /// re-encoding it through [`canonical_record_bytes`] — that would be
-/// unsound: serde_json's float formatter does not always round-trip
-/// bit-exact (a handful of `f64` values re-serialize one ULP off from
-/// how they were first written), which would fail the checksum of a
-/// perfectly intact record. Working from the original bytes sidesteps
-/// the question entirely.
+/// unsound: built without its `float_roundtrip` feature, serde_json
+/// does not always round-trip bit-exact (a handful of `f64` values
+/// re-serialize one ULP off from how they were first written), which
+/// would fail the checksum of a perfectly intact record. Working from
+/// the original bytes sidesteps the question entirely.
 ///
 /// `None` only if `crc` was somehow absent from the line despite the
 /// record parsing with `crc: Some(_)` moments earlier — a format
@@ -1296,16 +1296,12 @@ mod tests {
         // parse bug and no longer reproducing it.
         //
         // The premise is build-dependent, not just serde_json-version-
-        // dependent: any dev-dependency that requires serde_json's
-        // `float_roundtrip` cargo feature (e.g. `jsonschema`, used by
-        // the extract.rs schema-fixture tests) flips it on for this
-        // whole test binary via Cargo's feature unification, which
-        // eliminates the drift here too (confirmed empirically: zero
-        // mismatches over 20M random f64 round-trips under that
-        // feature). `cargo build --release` never pulls in a dev-
-        // dependency, so production parses this the same as always
-        // either way. Skip rather than fail when that happens — it
-        // is not a regression in this crate.
+        // dependent: serde_json's `float_roundtrip` cargo feature
+        // eliminates the drift (confirmed empirically: zero mismatches
+        // over 20M random f64 round-trips under that feature), and
+        // this crate has enabled it for every build since #1292. Skip
+        // rather than fail while it is on — the guard only has
+        // something to catch in a build that drops the feature.
         const ULP_DRIFT_WEIGHT: f64 = -434820.72978759644;
         let reparsed =
             serde_json::from_str::<f64>(&serde_json::to_string(&ULP_DRIFT_WEIGHT).unwrap())
@@ -1313,8 +1309,8 @@ mod tests {
         if reparsed == ULP_DRIFT_WEIGHT {
             println!(
                 "skipping: serde_json round-tripped {ULP_DRIFT_WEIGHT} bit-exact in this \
-                 build (likely `float_roundtrip` pulled in by a dev-dependency) — nothing \
-                 to guard here in this configuration"
+                 build (`float_roundtrip` is on) — nothing to guard here in this \
+                 configuration"
             );
             return;
         }

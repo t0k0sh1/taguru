@@ -2951,6 +2951,43 @@ mod tests {
         );
     }
 
+    fn serde_json_dependency(manifest: &str) -> &str {
+        let normal = manifest.split("[dev-dependencies").next().unwrap();
+        if let Some(inline) = normal
+            .lines()
+            .find(|line| line.starts_with("serde_json = "))
+        {
+            return inline;
+        }
+        let table = normal
+            .split_once("[dependencies.serde_json]")
+            .expect("Cargo.toml declares serde_json as a dependency")
+            .1;
+        table.split("\n[").next().unwrap()
+    }
+
+    #[test]
+    fn a_shipped_binary_parses_a_cursor_weight_to_the_value_it_was_printed_from() {
+        let manifest = include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/Cargo.toml"));
+        let dependency = serde_json_dependency(manifest);
+        assert!(
+            dependency.contains("\"float_roundtrip\""),
+            "without float_roundtrip a build that leaves out the dev-dependencies parses \
+             0.39999999999999997 as 0.4, and a page resumed from that cursor repeats or \
+             skips every edge tied on the weight (#1292): {dependency}"
+        );
+
+        for (low, high) in [(0.1, 0.7), (0.05, 0.8)] {
+            let averaged: f64 = (low + high) / 2.0;
+            let cursor: MatchCursor = serde_json::from_str(&format!(
+                r#"{{"weight":{},"subject":"s","label":"l","object":"o"}}"#,
+                serde_json::to_string(&averaged).unwrap()
+            ))
+            .unwrap();
+            assert_eq!(cursor.weight.to_bits(), averaged.to_bits());
+        }
+    }
+
     fn recollection(object: &str, distance: usize) -> Recollection {
         Recollection {
             distance,

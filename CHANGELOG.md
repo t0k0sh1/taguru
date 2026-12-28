@@ -70,6 +70,23 @@ Entries that change an on-disk format or a response shape say so.
   search index takes in a store or a retraction. No response shape or
   status code changes, and the `revision` counters in `GET /contexts`
   count as before (#1293).
+- Paging no longer repeats or skips matches that share a weight. The
+  server read some numbers one unit in the last place away from their
+  text, about one in ten of those with seventeen significant digits, such
+  as the averaged weight 0.39999999999999997. A page resumed from such an
+  `after` cursor then either returned the same matches again on every
+  page or ended early and left the rest out, while `total` stayed right.
+  This affected `recall`, `query`, the coverage, drift and schema audits
+  and their MCP tools. `taguru router` also changed such weights in the
+  pages it merged, so its matches could carry a weight no shard holds.
+  Numbers are now read exactly everywhere: requests, the router,
+  `taguru-mcp`, import streams and the write-ahead log. Responses and the
+  cursor keep their shape, and a cursor taken from a server before this
+  release continues correctly. A cursor taken through an older router can
+  carry a changed weight: the first page resumed from it may repeat or
+  skip the matches tied on that weight once, and the pages after it are
+  right. Behind a router the fix needs the shards upgraded as well
+  (#1292).
 - A `context`'s description, pin, `dice_floor` or `semantic_floor` changed
   while a flush was writing that `context`'s image is no longer lost at the
   next restart. The flush wrote the settings file from the values it had
