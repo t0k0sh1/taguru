@@ -16,6 +16,7 @@ import pytest
 from google.api_core.exceptions import (
     Forbidden,
     NotFound,
+    RetryError,
     ServiceUnavailable,
     TooManyRequests,
 )
@@ -140,6 +141,7 @@ def test_list_on_a_missing_bucket_is_permanent_not_object_not_found() -> None:
         (ServiceUnavailable("503"), TransientStoreError),
         (TooManyRequests("429"), TransientStoreError),
         (ConnectionResetError("reset"), TransientStoreError),
+        (RetryError("deadline exceeded while retrying", cause=None), TransientStoreError),
     ],
 )
 def test_list_error_classification(error: Exception, expected: type[Exception]) -> None:
@@ -180,6 +182,20 @@ def test_get_not_found_from_the_service_is_object_not_found() -> None:
     store = _store(FakeClient(fake_bucket=FakeBucket(error=NotFound("stale generation"))))
     with pytest.raises(ObjectNotFoundError):
         store.get("a", version_id="6")
+
+
+def test_get_whose_retries_run_out_is_transient() -> None:
+    error = RetryError("deadline exceeded while retrying", cause=None)
+    store = _store(FakeClient(fake_bucket=FakeBucket(error=error)))
+    with pytest.raises(TransientStoreError, match="deadline exceeded while retrying"):
+        store.get("a")
+
+
+def test_object_tags_whose_retries_run_out_are_transient() -> None:
+    error = RetryError("deadline exceeded while retrying", cause=None)
+    store = _store(FakeClient(fake_bucket=FakeBucket(error=error)))
+    with pytest.raises(TransientStoreError, match="deadline exceeded while retrying"):
+        store.object_tags("a")
 
 
 def test_get_permission_denial_is_permanent() -> None:

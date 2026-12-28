@@ -21,6 +21,12 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 
 import { FakeListChatModel } from "@langchain/core/utils/testing";
+import {
+  AuthenticationError,
+  IncompatibleServerError,
+  NotFoundError,
+  PermissionDeniedError,
+} from "taguru";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import type { IngestEvent, IngestEventCallback } from "../../src/events.js";
@@ -165,19 +171,32 @@ class StubIngester {
   }
 }
 
-/** An ingester whose `ingestText` throws — unlike a connector's own
- * `read()`, `syncReferences` does not wrap the bridge call in a try/catch,
- * so this exercises `RunRecorder` being managed by a `try`/`finally`:
- * `eventsOut`'s file handle must still close. Mirrors the Python suite's
- * `_RaisingIngester`. */
 class RaisingIngester {
   on_event: IngestEventCallback | undefined;
   raise_on_error = false;
+  calls = 0;
+
+  constructor(private readonly error: Error) {}
 
   async ingestText(_text: string, _options: unknown): Promise<IngestOutcome> {
-    throw new Error("ingester exploded");
+    this.calls += 1;
+    throw this.error;
   }
 }
+
+class ProviderDown extends Error {}
+
+const ERRORS_NO_DOCUMENT_CAN_GET_PAST: Error[] = [
+  new AuthenticationError("wrong key", { status: 401 }),
+  new PermissionDeniedError("key lacks the write role", { status: 403 }),
+  new NotFoundError("context not found", { status: 404 }),
+  new IncompatibleServerError("no shared http_contract", {
+    sdk_version: "0.13.1",
+    server_version: "0.1.0",
+    supported_contracts: [2],
+    server_contracts: [1],
+  }),
+];
 
 function asIngester(stub: { on_event: IngestEventCallback | undefined }): TaguruIngester {
   return stub as unknown as TaguruIngester;
@@ -681,15 +700,95 @@ describe("syncReferences / planReferences (ADR 0007 §11, issue #353)", () => {
     try {
       await expect(
         syncReferences([reference], {
-          ingester: asIngester(new RaisingIngester()),
+          ingester: asIngester(
+            new RaisingIngester(new PermissionDeniedError("key lacks the write role", { status: 403 })),
+          ),
           checkpoints: new RecordingCheckpointStore(),
           eventsOut: eventsPath,
         }),
-      ).rejects.toThrow("ingester exploded");
+      ).rejects.toThrow("key lacks the write role");
       expect(closeSpy).toHaveBeenCalled();
     } finally {
       closeSpy.mockRestore();
     }
+  });
+
+  it.each(ERRORS_NO_DOCUMENT_CAN_GET_PAST.map((error) => [error.name, error] as const))(
+    "an error no document can get past (%s) stops the run at the first document",
+    async (_name, error) => {
+      const references = ["a", "b"].map((name) => write(dir, `${name}.md`, `paragraph ${name}.`));
+      const raising = new RaisingIngester(error);
+
+      await expect(
+        syncReferences(references, {
+          ingester: asIngester(raising),
+          checkpoints: new RecordingCheckpointStore(),
+        }),
+      ).rejects.toBe(error);
+
+      expect(raising.calls).toBe(1);
+    },
+  );
+
+  it("an ingester that keeps raising stops the run at the fifth document in a row", async () => {
+    const references = [0, 1, 2, 3, 4, 5, 6].map((index) =>
+      write(dir, `${index}.md`, `paragraph ${index}.`),
+    );
+    const raising = new RaisingIngester(new ProviderDown("the model provider is down"));
+
+    await expect(
+      syncReferences(references, {
+        ingester: asIngester(raising),
+        checkpoints: new RecordingCheckpointStore(),
+      }),
+    ).rejects.toThrow("the model provider is down");
+
+    expect(raising.calls).toBe(5);
+  });
+
+  it("four documents in a row that raise cost only themselves", async () => {
+    const references = [0, 1, 2, 3].map((index) => write(dir, `${index}.md`, `paragraph ${index}.`));
+    const raising = new RaisingIngester(new ProviderDown("the model provider timed out"));
+
+    const report = await syncReferences(references, {
+      ingester: asIngester(raising),
+      checkpoints: new RecordingCheckpointStore(),
+    });
+
+    expect(report.failed).toBe(4);
+    const failedEvents = report.events.filter((event) => event.phase === "failed");
+    expect(failedEvents.map((event) => event.diagnostic?.message)).toEqual(
+      Array(4).fill("the model provider timed out"),
+    );
+  });
+
+  it("a document the model cannot extract fails only that document", async () => {
+    const a = write(dir, "a.md", "paragraph one.");
+    const b = write(dir, "b.md", "paragraph two.");
+    const server = new FakeServer();
+    const checkpoints = new RecordingCheckpointStore();
+
+    const report = await syncReferences([a, b], {
+      ingester: ingester(server, {
+        llm: new FakeListChatModel({ responses: ["not json", "not json", EMPTY_ANSWER] }),
+      }),
+      checkpoints,
+    });
+
+    expect(report.failed).toBe(1);
+    expect(report.imported).toBe(1);
+    const failedEvents = report.events.filter((event) => event.phase === "failed");
+    expect(failedEvents.length).toBe(1);
+    expect(failedEvents[0]!.source.endsWith("/a.md")).toBe(true);
+    expect(failedEvents[0]!.diagnostic?.message).toContain(
+      "the model would not produce the JSON object",
+    );
+
+    const retried = await syncReferences([a, b], { ingester: ingester(server), checkpoints });
+
+    expect(retried.imported).toBe(1);
+    expect(retried.unchanged).toBe(1);
+    expect(server.imported.length).toBe(2);
   });
 
   it("a connector that raises is reported failed not propagated", async () => {

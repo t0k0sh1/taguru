@@ -68,10 +68,11 @@
  */
 
 import type { CheckpointStore } from "../checkpoints.js";
-import type { ShouldStop, TaguruIngester } from "../ingest.js";
+import type { IngestOutcome, ShouldStop, TaguruIngester } from "../ingest.js";
 import { ingestConnectorDocument, normalizeStop } from "./bridge.js";
 import { ConnectorCheckpoint, FileProbe, FileProbeCheckpoint } from "./checkpoint.js";
 import { type ConnectorDocument, Diagnostic, type DiagnosticCode } from "./document.js";
+import { failureMessage, IngestFailures } from "./failures.js";
 import { DocxConnector } from "./docx.js";
 import { HtmlConnector } from "./html.js";
 import { RunRecorder, type RunReport, type SourceEventSinkTarget } from "./observability.js";
@@ -542,6 +543,10 @@ async function dryRunPlan(
  * so writing to it does not violate dry-run's "touch nothing else"
  * contract.
  *
+ * One reference that cannot be ingested costs only itself, and an error no
+ * document can get past, or the fifth error of the same type in a row from
+ * the ingest, still throws: the rule is `syncObjectStorage`'s (s3.ts).
+ *
  * Every reference is classified and dispatched (`planReferences`) — and
  * every non-duplicate reference reported `discovered` — before any of them
  * is read, so an interruption (`shouldStop`) after the Nth reference still
@@ -563,11 +568,12 @@ export async function syncReferences(
   const activeConnectors = options.connectors ?? defaultConnectors();
   const connectorCheckpoint = new ConnectorCheckpoint(options.checkpoints);
   const fileProbeCheckpoint = new FileProbeCheckpoint(options.checkpoints);
+  const failures = new IngestFailures();
 
   // try/finally, not a bare construct-then-close: `eventsOut`'s file handle
-  // must close even when something below throws (a connector's `read()`
-  // catches its own exceptions, but `ingestConnectorDocument`,
-  // `connectorCheckpoint.load`/`save`, or `recorder.record` itself do not)
+  // must close even when something below throws (an
+  // `ingestConnectorDocument` failure that stops the run,
+  // `connectorCheckpoint.load`/`save`, or `recorder.record` itself)
   // — `recorder.close()` at the end of a straight-line function body never
   // runs in that case. Mirrors the Python original's `with RunRecorder(...)
   // as recorder:`.
@@ -657,9 +663,20 @@ export async function syncReferences(
         continue;
       }
 
-      const outcome = await recorder.attached(options.ingester, () =>
-        ingestConnectorDocument(options.ingester, document, { shouldStop: options.shouldStop }),
-      );
+      let outcome: IngestOutcome;
+      try {
+        outcome = await recorder.attached(options.ingester, () =>
+          ingestConnectorDocument(options.ingester, document, { shouldStop: options.shouldStop }),
+        );
+      } catch (error) {
+        if (!failures.costsOnlyTheDocument(error)) {
+          throw error;
+        }
+        recorder.record(source, "failed", {
+          diagnostic: new Diagnostic({ code: "unreadable", message: failureMessage(error), source }),
+        });
+        continue;
+      }
 
       recorder.addDropped({
         locators: outcome.locators_dropped,
@@ -682,6 +699,7 @@ export async function syncReferences(
         continue;
       }
 
+      failures.imported();
       await connectorCheckpoint.save(document);
       await saveFileProbe(fileProbeCheckpoint, plan, document);
       recorder.record(source, "imported", { parser: document.fingerprintInputs.parser });

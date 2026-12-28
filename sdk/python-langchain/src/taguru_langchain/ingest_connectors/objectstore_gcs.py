@@ -55,12 +55,13 @@ if TYPE_CHECKING:
     from google.cloud.storage import Blob, Client
 
 try:
-    from google.api_core.exceptions import GoogleAPICallError
+    from google.api_core.exceptions import GoogleAPICallError, GoogleAPIError
     from google.auth.exceptions import GoogleAuthError
     from google.cloud import storage
 except ImportError as _gcs_import_error:  # pragma: no cover - exercised only without the extra
     storage = None
     GoogleAPICallError = Exception  # type: ignore[assignment, misc]
+    GoogleAPIError = Exception  # type: ignore[assignment, misc]
     GoogleAuthError = Exception  # type: ignore[assignment, misc]
     _GCS_IMPORT_ERROR: ImportError | None = _gcs_import_error
 else:
@@ -153,7 +154,7 @@ class GCSObjectStore:
         try:
             for blob in client.list_blobs(self._bucket, prefix=prefix):
                 yield _meta_of(blob)
-        except (GoogleAuthError, GoogleAPICallError, OSError) as error:
+        except (GoogleAuthError, GoogleAPIError, OSError) as error:
             # A 404 here is the BUCKET missing — a configuration error
             # (`NoSuchBucket`'s posture in the S3 backend), never an
             # `ObjectNotFoundError`, which `list()`'s contract promises
@@ -169,7 +170,7 @@ class GCSObjectStore:
                 raise ObjectNotFoundError(f"gs://{self._bucket}/{key}: no such object")
             body: bytes = blob.download_as_bytes()
             return FetchedObject(body=body, content_type=blob.content_type)
-        except (GoogleAuthError, GoogleAPICallError, OSError) as error:
+        except (GoogleAuthError, GoogleAPIError, OSError) as error:
             raise _classify(error, not_found=ObjectNotFoundError(str(error))) from error
 
     def object_tags(self, key: str) -> Mapping[str, str]:
@@ -181,7 +182,7 @@ class GCSObjectStore:
             blob = self._client_or_build().bucket(self._bucket).get_blob(key)
         except PermanentStoreError:
             return {}
-        except (GoogleAuthError, GoogleAPICallError, OSError) as error:
+        except (GoogleAuthError, GoogleAPIError, OSError) as error:
             classified = _classify(error, not_found=ObjectNotFoundError(str(error)))
             if isinstance(classified, TransientStoreError):
                 # Transient failures re-raise (retry next pass) exactly as

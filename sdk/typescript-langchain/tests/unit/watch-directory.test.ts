@@ -232,6 +232,25 @@ describe("watchDirectory", () => {
     ).rejects.toThrow(/intervalSecs/);
   });
 
+  test("a document that cannot be ingested does not end the watch", async () => {
+    writeFileSync(join(dir, "a.md"), "alpha paragraph.");
+    writeFileSync(join(dir, "b.md"), "beta paragraph.");
+    const server = new FakeServer();
+    const llm = new FakeListChatModel({
+      responses: ["not json", "not json", EMPTY_ANSWER, EMPTY_ANSWER],
+    });
+    const watcher = await watch(dir, ingester(server, { llm }));
+
+    const first = await watcher.next();
+    expect(first.value!.failed).toBe(1);
+    expect(first.value!.imported).toBe(1);
+
+    const second = await watcher.next();
+    expect(second.value!.imported).toBe(1);
+    expect(second.value!.unchanged).toBe(1);
+    expect(server.imported.length).toBe(2);
+  });
+
   test("each pass yields a report and a quiet pass is all unchanged", async () => {
     writeFileSync(join(dir, "a.md"), "alpha paragraph.");
     const server = new FakeServer();

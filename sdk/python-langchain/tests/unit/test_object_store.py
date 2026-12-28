@@ -468,6 +468,74 @@ def test_get_raises_transient_for_an_unrecognized_error_code() -> None:
         store.get("a.pdf")
 
 
+class _BrokenConnection:
+    def read(self, amount: int | None = None) -> bytes:
+        from urllib3.exceptions import ProtocolError
+
+        raise ProtocolError("Connection broken: IncompleteRead(3 bytes read, 10 more expected)")
+
+
+def test_get_raises_transient_when_the_connection_breaks_while_the_body_is_read() -> None:
+    pytest.importorskip("boto3")
+    from botocore.response import StreamingBody
+
+    store, stubber = _stubbed_store()
+    stubber.add_response(
+        "get_object",
+        {"Body": StreamingBody(_BrokenConnection(), 13)},
+        {"Bucket": "test-bucket", "Key": "a.pdf"},
+    )
+    with stubber, pytest.raises(TransientStoreError, match="Connection broken"):
+        store.get("a.pdf")
+
+
+def test_get_raises_transient_when_the_body_ends_short_of_its_declared_length() -> None:
+    pytest.importorskip("boto3")
+    from botocore.response import StreamingBody
+
+    store, stubber = _stubbed_store()
+    stubber.add_response(
+        "get_object",
+        {"Body": StreamingBody(io.BytesIO(b"abc"), 13)},
+        {"Bucket": "test-bucket", "Key": "a.pdf"},
+    )
+    with (
+        stubber,
+        pytest.raises(TransientStoreError, match="3 read, but total bytes expected is 13"),
+    ):
+        store.get("a.pdf")
+
+
+def _unreachable(*args: object, **kwargs: object) -> object:
+    from botocore.exceptions import EndpointConnectionError
+
+    raise EndpointConnectionError(endpoint_url="https://s3.example.invalid")
+
+
+def test_object_tags_raises_transient_when_the_endpoint_cannot_be_reached() -> None:
+    pytest.importorskip("boto3")
+    store, stubber = _stubbed_store()
+    stubber.client.get_object_tagging = _unreachable  # type: ignore[attr-defined]
+    with pytest.raises(TransientStoreError, match="s3.example.invalid"):
+        store.object_tags("a.pdf")
+
+
+def test_get_raises_transient_when_the_endpoint_cannot_be_reached() -> None:
+    pytest.importorskip("boto3")
+    store, stubber = _stubbed_store()
+    stubber.client.get_object = _unreachable  # type: ignore[attr-defined]
+    with pytest.raises(TransientStoreError, match="s3.example.invalid"):
+        store.get("a.pdf")
+
+
+def test_list_raises_transient_when_the_endpoint_cannot_be_reached() -> None:
+    pytest.importorskip("boto3")
+    store, stubber = _stubbed_store()
+    stubber.client.get_paginator = _unreachable  # type: ignore[attr-defined]
+    with pytest.raises(TransientStoreError, match="s3.example.invalid"):
+        list(store.list(""))
+
+
 def test_object_tags_returns_a_mapping() -> None:
     pytest.importorskip("boto3")
     store, stubber = _stubbed_store()

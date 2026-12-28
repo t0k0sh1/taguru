@@ -55,6 +55,30 @@ def test_a_negative_interval_is_refused(
         _watch(tmp_path, _ingester(sync_client, async_client), interval_secs=-1.0)
 
 
+def test_a_document_that_cannot_be_ingested_does_not_end_the_watch(
+    tmp_path: Path, sync_client: Taguru, fake_server: FakeServer
+) -> None:
+    from langchain_core.language_models.fake_chat_models import FakeListChatModel
+
+    (tmp_path / "a.md").write_bytes(b"alpha paragraph.")
+    (tmp_path / "b.md").write_bytes(b"beta paragraph.")
+    ingester = TaguruIngester(
+        context="sake",
+        llm=FakeListChatModel(responses=["not json", "not json", EMPTY_ANSWER, EMPTY_ANSWER]),
+        client=sync_client,
+    )
+    watcher = _watch(tmp_path, ingester)
+
+    first = next(watcher)
+    assert first.failed == 1
+    assert first.imported == 1
+
+    second = next(watcher)
+    assert second.imported == 1
+    assert second.unchanged == 1
+    assert len(fake_server.imported) == 2
+
+
 def test_each_pass_yields_a_report_and_a_quiet_pass_is_all_unchanged(
     tmp_path: Path, sync_client: Taguru, async_client: AsyncTaguru, fake_server: FakeServer
 ) -> None:

@@ -17,7 +17,16 @@ from pathlib import Path
 
 import pytest
 from langchain_core.language_models.fake_chat_models import FakeListChatModel
-from taguru import AsyncTaguru, PermissionDeniedError, Taguru
+from taguru import (
+    AsyncTaguru,
+    AuthenticationError,
+    ConflictError,
+    NotFoundError,
+    PermissionDeniedError,
+    ServerError,
+    Taguru,
+    TaguruError,
+)
 
 from taguru_langchain import TaguruIngester
 from taguru_langchain.ingest_connectors import (
@@ -678,6 +687,340 @@ def test_a_permanent_fetch_failure_fails_only_that_object(
 
     assert report.failed == 1
     assert report.imported == 1
+
+
+def _ingester_answering(sync_client: Taguru, answers: list[str]) -> TaguruIngester:
+    return TaguruIngester(
+        context="sake", llm=FakeListChatModel(responses=answers), client=sync_client
+    )
+
+
+def _import_attempts(fake_server: FakeServer) -> int:
+    return sum(1 for path, _ in fake_server.calls if path == "/import")
+
+
+def test_a_document_the_model_cannot_extract_fails_only_that_document(
+    sync_client: Taguru, fake_server: FakeServer
+) -> None:
+    store = FakeObjectStore("reports")
+    store.put("a.md", b"alpha", etag="a1")
+    store.put("b.md", b"beta", etag="b1")
+    checkpoints = RecordingCheckpointStore()
+
+    report = sync_object_storage(
+        store,
+        "",
+        ingester=_ingester_answering(sync_client, ["not json", "not json", EMPTY_ANSWER]),
+        checkpoints=checkpoints,
+    )
+
+    assert report.failed == 1
+    assert report.imported == 1
+    failed = [event for event in report.events if event.phase == "failed"]
+    assert [event.source for event in failed] == ["s3://reports/a.md"]
+    assert failed[0].diagnostic is not None
+    assert failed[0].diagnostic.code == "unreadable"
+    assert "the model would not produce the JSON object" in failed[0].diagnostic.message
+    assert S3ObjectCheckpoint(checkpoints).load("s3://reports/a.md") is None
+    assert S3ObjectCheckpoint(checkpoints).load("s3://reports/b.md") is not None
+
+    retried = sync_object_storage(
+        store,
+        "",
+        ingester=_ingester_answering(sync_client, [EMPTY_ANSWER]),
+        checkpoints=checkpoints,
+    )
+
+    assert retried.imported == 1
+    assert retried.unchanged == 1
+    assert store.get_calls == {"a.md": 2, "b.md": 1}
+
+
+@pytest.mark.parametrize("status", [400, 413, 422])
+def test_an_import_the_server_rejects_fails_only_that_document(
+    sync_client: Taguru, async_client: AsyncTaguru, fake_server: FakeServer, status: int
+) -> None:
+    store = FakeObjectStore("reports")
+    store.put("a.md", b"alpha", etag="a1")
+    store.put("b.md", b"beta", etag="b1")
+    checkpoints = RecordingCheckpointStore()
+    fake_server.import_status_by_source = {"s3://reports/a.md": status}
+
+    report = sync_object_storage(
+        store, "", ingester=_ingester(sync_client, async_client), checkpoints=checkpoints
+    )
+
+    assert report.failed == 1
+    assert report.imported == 1
+    failed = [event for event in report.events if event.phase == "failed"]
+    assert [event.source for event in failed] == ["s3://reports/a.md"]
+    assert failed[0].diagnostic is not None
+    assert failed[0].diagnostic.message == f"simulated {status}"
+
+    fake_server.import_status_by_source = {}
+    retried = sync_object_storage(
+        store, "", ingester=_ingester(sync_client, async_client), checkpoints=checkpoints
+    )
+
+    assert retried.imported == 1
+    assert retried.unchanged == 1
+
+
+def test_document_scoped_failures_never_stop_the_run_however_many_follow_each_other(
+    sync_client: Taguru, async_client: AsyncTaguru, fake_server: FakeServer
+) -> None:
+    store = FakeObjectStore("reports")
+    for index in range(8):
+        store.put(f"{index}.md", b"content %d" % index)
+    fake_server.import_status_by_source = {f"s3://reports/{index}.md": 422 for index in range(7)}
+
+    report = sync_object_storage(
+        store,
+        "",
+        ingester=_ingester(sync_client, async_client),
+        checkpoints=RecordingCheckpointStore(),
+    )
+
+    assert report.failed == 7
+    assert report.imported == 1
+
+
+def test_documents_the_model_cannot_extract_never_stop_the_run_however_many_follow_each_other(
+    sync_client: Taguru, fake_server: FakeServer
+) -> None:
+    store = FakeObjectStore("reports")
+    for index in range(8):
+        store.put(f"{index}.md", b"content %d" % index)
+
+    report = sync_object_storage(
+        store,
+        "",
+        ingester=_ingester_answering(sync_client, ["not json"] * 14 + [EMPTY_ANSWER]),
+        checkpoints=RecordingCheckpointStore(),
+    )
+
+    assert report.failed == 7
+    assert report.imported == 1
+
+
+@pytest.mark.parametrize(
+    ("status", "error_type"),
+    [(401, AuthenticationError), (403, PermissionDeniedError), (404, NotFoundError)],
+)
+def test_an_error_no_document_can_get_past_stops_the_run_at_the_first_document(
+    sync_client: Taguru,
+    async_client: AsyncTaguru,
+    fake_server: FakeServer,
+    status: int,
+    error_type: type[TaguruError],
+) -> None:
+    store = FakeObjectStore("reports")
+    store.put("a.md", b"alpha")
+    store.put("b.md", b"beta")
+    checkpoints = RecordingCheckpointStore()
+    fake_server.import_status_by_source = {
+        "s3://reports/a.md": status,
+        "s3://reports/b.md": status,
+    }
+
+    with pytest.raises(error_type):
+        sync_object_storage(
+            store, "", ingester=_ingester(sync_client, async_client), checkpoints=checkpoints
+        )
+
+    assert _import_attempts(fake_server) == 1
+    assert S3ObjectCheckpoint(checkpoints).load("s3://reports/a.md") is None
+
+
+def test_a_server_that_keeps_failing_stops_the_run_at_the_fifth_document_in_a_row(
+    sync_client: Taguru, async_client: AsyncTaguru, fake_server: FakeServer
+) -> None:
+    store = FakeObjectStore("reports")
+    for index in range(8):
+        store.put(f"{index}.md", b"content %d" % index)
+    checkpoints = RecordingCheckpointStore()
+    fake_server.fail_import = True
+
+    with pytest.raises(ServerError, match="simulated import failure"):
+        sync_object_storage(
+            store, "", ingester=_ingester(sync_client, async_client), checkpoints=checkpoints
+        )
+
+    assert _import_attempts(fake_server) == 5
+    assert all(
+        S3ObjectCheckpoint(checkpoints).load(f"s3://reports/{index}.md") is None
+        for index in range(8)
+    )
+
+
+def test_an_imported_document_ends_a_run_of_failures(
+    sync_client: Taguru, async_client: AsyncTaguru, fake_server: FakeServer
+) -> None:
+    store = FakeObjectStore("reports")
+    for index in range(9):
+        store.put(f"{index}.md", b"content %d" % index)
+    fake_server.import_status_by_source = {
+        f"s3://reports/{index}.md": 500 for index in range(9) if index != 4
+    }
+
+    report = sync_object_storage(
+        store,
+        "",
+        ingester=_ingester(sync_client, async_client),
+        checkpoints=RecordingCheckpointStore(),
+    )
+
+    assert report.failed == 8
+    assert report.imported == 1
+
+
+def test_failures_of_different_kinds_do_not_add_up_to_a_stop(
+    sync_client: Taguru, async_client: AsyncTaguru, fake_server: FakeServer
+) -> None:
+    store = FakeObjectStore("reports")
+    for index in range(8):
+        store.put(f"{index}.md", b"content %d" % index)
+    fake_server.import_status_by_source = {
+        f"s3://reports/{index}.md": 500 if index < 4 else 409 for index in range(8)
+    }
+
+    report = sync_object_storage(
+        store,
+        "",
+        ingester=_ingester(sync_client, async_client),
+        checkpoints=RecordingCheckpointStore(),
+    )
+
+    assert report.failed == 8
+
+
+def test_the_fifth_failure_of_one_kind_in_a_row_stops_the_run_after_another_kind(
+    sync_client: Taguru, async_client: AsyncTaguru, fake_server: FakeServer
+) -> None:
+    store = FakeObjectStore("reports")
+    for index in range(8):
+        store.put(f"{index}.md", b"content %d" % index)
+    fake_server.import_status_by_source = {
+        f"s3://reports/{index}.md": 500 if index < 2 else 409 for index in range(8)
+    }
+
+    with pytest.raises(ConflictError):
+        sync_object_storage(
+            store,
+            "",
+            ingester=_ingester(sync_client, async_client),
+            checkpoints=RecordingCheckpointStore(),
+        )
+
+    assert _import_attempts(fake_server) == 7
+
+
+@pytest.mark.parametrize("deletion_policy", ["retract", "mirror"])
+def test_a_document_that_fails_to_ingest_is_never_retracted(
+    sync_client: Taguru,
+    async_client: AsyncTaguru,
+    fake_server: FakeServer,
+    deletion_policy: DeletionPolicy,
+) -> None:
+    store = FakeObjectStore("reports")
+    store.put("a.md", b"alpha", etag="a1")
+    store.put("b.md", b"beta", etag="b1")
+    checkpoints = RecordingCheckpointStore()
+    sync_object_storage(
+        store, "", ingester=_ingester(sync_client, async_client), checkpoints=checkpoints
+    )
+    fake_server.sources = ["s3://reports/a.md", "s3://reports/b.md"]
+    store.put("a.md", b"alpha, edited", etag="a2")
+    fake_server.import_status_by_source = {"s3://reports/a.md": 500}
+
+    report = sync_object_storage(
+        store,
+        "",
+        ingester=_ingester(sync_client, async_client),
+        checkpoints=checkpoints,
+        deletion_policy=deletion_policy,
+    )
+
+    assert report.failed == 1
+    assert report.deleted_detected == 0
+    assert report.retracted == 0
+    assert fake_server.retracted == []
+
+    fake_server.import_status_by_source = {}
+    retried = sync_object_storage(
+        store,
+        "",
+        ingester=_ingester(sync_client, async_client),
+        checkpoints=checkpoints,
+        deletion_policy=deletion_policy,
+    )
+
+    assert retried.imported == 1
+    assert retried.deleted_detected == 0
+    assert fake_server.retracted == []
+
+
+@pytest.mark.parametrize("deletion_policy", ["retract", "mirror"])
+def test_an_object_whose_read_fails_in_an_unforeseen_way_fails_alone_and_is_never_retracted(
+    sync_client: Taguru,
+    async_client: AsyncTaguru,
+    fake_server: FakeServer,
+    deletion_policy: DeletionPolicy,
+) -> None:
+    store = FakeObjectStore("reports")
+    store.put("a.md", b"alpha", etag="a1")
+    store.put("b.md", b"beta", etag="b1")
+    checkpoints = RecordingCheckpointStore()
+    sync_object_storage(
+        store, "", ingester=_ingester(sync_client, async_client), checkpoints=checkpoints
+    )
+    fake_server.sources = ["s3://reports/a.md", "s3://reports/b.md"]
+    remembered = S3ObjectCheckpoint(checkpoints).load("s3://reports/a.md")
+    store.put("a.md", b"alpha, edited", etag="a2")
+    store.put("b.md", b"beta, edited", etag="b2")
+    real_get = FakeObjectStore.get
+
+    def cut_off_get(key: str, *, version_id: str | None = None) -> object:
+        if key == "a.md":
+            raise RuntimeError("body ended after 3 of 13 bytes")
+        return real_get(store, key, version_id=version_id)
+
+    store.get = cut_off_get  # type: ignore[method-assign]
+
+    report = sync_object_storage(
+        store,
+        "",
+        ingester=_ingester(sync_client, async_client),
+        checkpoints=checkpoints,
+        deletion_policy=deletion_policy,
+    )
+
+    assert report.failed == 1
+    assert report.imported == 1
+    failed = [event for event in report.events if event.phase == "failed"]
+    assert [event.source for event in failed] == ["s3://reports/a.md"]
+    assert failed[0].diagnostic is not None
+    assert failed[0].diagnostic.message == "body ended after 3 of 13 bytes"
+    assert report.deleted_detected == 0
+    assert fake_server.retracted == []
+    assert remembered is not None
+    assert S3ObjectCheckpoint(checkpoints).load("s3://reports/a.md") == remembered
+
+
+def test_tags_that_fail_to_read_in_an_unforeseen_way_leave_the_object_untagged() -> None:
+    store = FakeObjectStore("reports")
+    store.put("a.md", b"alpha", tags={"team": "ingest"})
+
+    def broken_tags(key: str) -> object:
+        raise RuntimeError("connection reset while reading tags")
+
+    store.object_tags = broken_tags  # type: ignore[method-assign]
+
+    result = S3Connector(store).read_object_result(next(store.list("")))
+
+    assert result.document.text == "alpha"
+    assert result.document.metadata.tags == ()
+    assert result.tags_dropped == 0
 
 
 class _MissingDependencyConnector:

@@ -224,6 +224,8 @@ async function schemaDigest(schema: SchemaDocument | null): Promise<string> {
   return sha256Hex(stableStringify(schema));
 }
 
+export class DocumentRejected extends Error {}
+
 function normalizeStop(shouldStop: ShouldStop | undefined): () => boolean {
   if (shouldStop === undefined) {
     return () => false;
@@ -603,7 +605,7 @@ function finishStageTwo(
       // Its position in this run, as every Stage 2 label: a reused piece
       // carries the chunkIndex of the run that wrote it.
       const [recordIndex, issues] = failure;
-      throw new Error(
+      throw new DocumentRejected(
         `chunk ${recordIndex + 1}/${chunkTotal}: still has ${issues.length} cross-chunk ` +
           `issue(s) after correction: ${issues.join("; ")}`,
       );
@@ -873,7 +875,7 @@ export class TaguruIngester {
         stage: "cross_chunk",
         validation_issues: result.issues,
       });
-      throw new Error(message);
+      throw new DocumentRejected(message);
     }
 
     finishStageTwo(records, schema, chunkTotal);
@@ -907,7 +909,7 @@ export class TaguruIngester {
     const stop = normalizeStop(options.should_stop);
     const outcome = emptyOutcome(options.source);
     if (this.include_passage && Buffer.byteLength(text, "utf-8") > MAX_PASSAGE_BYTES) {
-      throw new Error(`document exceeds the ${MAX_PASSAGE_BYTES}-byte passage cap`);
+      throw new DocumentRejected(`document exceeds the ${MAX_PASSAGE_BYTES}-byte passage cap`);
     }
     this.emit({
       kind: "document_started",
@@ -1036,7 +1038,7 @@ export class TaguruIngester {
             stage: "item",
             validation_issues: null,
           });
-          throw new Error(message);
+          throw new DocumentRejected(message);
         }
 
         if (result.kind === "empty" && emptyCorrected) {
@@ -1054,7 +1056,7 @@ export class TaguruIngester {
             stage: "item",
             validation_issues: null,
           });
-          throw new Error(message);
+          throw new DocumentRejected(message);
         }
         if (result.kind === "empty") {
           emptyCorrected = true;
@@ -1080,7 +1082,7 @@ export class TaguruIngester {
       }
 
       if (chunkRecord === null) {
-        throw new Error(lastDiagnosis);
+        throw new DocumentRejected(lastDiagnosis);
       }
       records.push(chunkRecord);
       await this.recordCheckpoint(checkpoints, options.source, chunks[index]!, chunkRecord);

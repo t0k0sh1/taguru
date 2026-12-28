@@ -113,6 +113,10 @@ DEFAULT_MAX_ATTEMPTS = 2
 MAX_ATTEMPTS_CEILING = 10
 
 
+class _DocumentRejected(ValueError):
+    pass
+
+
 @dataclass
 class IngestOutcome:
     """What one document's ingest amounted to.
@@ -432,7 +436,7 @@ def _finish_stage_two(
             # Its position in this run, as every Stage 2 label: a reused
             # piece carries the chunk_index of the run that wrote it.
             record_index, issues = failure
-            raise ValueError(
+            raise _DocumentRejected(
                 f"chunk {record_index + 1}/{chunk_total}: still has {len(issues)} cross-chunk "
                 f"issue(s) after correction: {'; '.join(issues)}"
             )
@@ -982,7 +986,7 @@ class TaguruIngester:
         stop = _normalize_stop(should_stop)
         outcome = IngestOutcome(source=source, ok=False)
         if self.include_passage and len(text.encode("utf-8")) > MAX_PASSAGE_BYTES:
-            raise ValueError(f"document exceeds the {MAX_PASSAGE_BYTES}-byte passage cap")
+            raise _DocumentRejected(f"document exceeds the {MAX_PASSAGE_BYTES}-byte passage cap")
         self._emit(DocumentStarted(source=source, text_bytes=len(text.encode("utf-8"))))
 
         vocabulary = self._fetch_vocabulary(dry_run=dry_run)
@@ -1083,7 +1087,7 @@ class TaguruIngester:
                             length_limited=False,
                         )
                     )
-                    raise ValueError(message)
+                    raise _DocumentRejected(message)
 
                 if result.kind == "empty" and empty_corrected:
                     diagnosis = _diagnosis(result)
@@ -1099,7 +1103,7 @@ class TaguruIngester:
                             length_limited=False,
                         )
                     )
-                    raise ValueError(diagnosis)
+                    raise _DocumentRejected(diagnosis)
                 if result.kind == "empty":
                     empty_corrected = True
 
@@ -1122,7 +1126,7 @@ class TaguruIngester:
                 prior_bad_answer = result.content
 
             if record is None:
-                raise ValueError(last_diagnosis)
+                raise _DocumentRejected(last_diagnosis)
             records.append(record)
             self._record_checkpoint(checkpoints, source, piece, record)
             self._emit(
@@ -1441,7 +1445,7 @@ class TaguruIngester:
                     validation_issues=result.issues,
                 )
             )
-            raise ValueError(message)
+            raise _DocumentRejected(message)
 
         _finish_stage_two(records, schema, chunk_total)
 
@@ -1469,7 +1473,7 @@ class TaguruIngester:
         stop = _normalize_stop(should_stop)
         outcome = IngestOutcome(source=source, ok=False)
         if self.include_passage and len(text.encode("utf-8")) > MAX_PASSAGE_BYTES:
-            raise ValueError(f"document exceeds the {MAX_PASSAGE_BYTES}-byte passage cap")
+            raise _DocumentRejected(f"document exceeds the {MAX_PASSAGE_BYTES}-byte passage cap")
         self._emit(DocumentStarted(source=source, text_bytes=len(text.encode("utf-8"))))
 
         vocabulary = await self._afetch_vocabulary(dry_run=dry_run)
@@ -1570,7 +1574,7 @@ class TaguruIngester:
                             length_limited=False,
                         )
                     )
-                    raise ValueError(message)
+                    raise _DocumentRejected(message)
 
                 if result.kind == "empty" and empty_corrected:
                     diagnosis = _diagnosis(result)
@@ -1586,7 +1590,7 @@ class TaguruIngester:
                             length_limited=False,
                         )
                     )
-                    raise ValueError(diagnosis)
+                    raise _DocumentRejected(diagnosis)
                 if result.kind == "empty":
                     empty_corrected = True
 
@@ -1609,7 +1613,7 @@ class TaguruIngester:
                 prior_bad_answer = result.content
 
             if record is None:
-                raise ValueError(last_diagnosis)
+                raise _DocumentRejected(last_diagnosis)
             records.append(record)
             await self._arecord_checkpoint(checkpoints, source, piece, record)
             self._emit(
@@ -1959,7 +1963,7 @@ class TaguruIngester:
                     validation_issues=result.issues,
                 )
             )
-            raise ValueError(message)
+            raise _DocumentRejected(message)
 
         _finish_stage_two(records, schema, chunk_total)
 

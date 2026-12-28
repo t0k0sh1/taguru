@@ -28,10 +28,10 @@
  * - `eventsOut is closed even when the pass raises` (below) triggers the
  *   exception a different way than the Python original's own
  *   `test_events_out_is_closed_even_when_the_pass_raises` (which relies on
- *   the now-inapplicable missing-sync-client `ValueError`): a store whose
- *   `get` throws a plain, unclassified `Error` — the one exception shape
- *   `syncObjectStorage`'s own catch blocks deliberately do not swallow —
- *   proves the same `try`/`finally` guarantee.
+ *   the now-inapplicable missing-sync-client `ValueError`): an import the
+ *   server answers 403 — an error `syncObjectStorage` lets through because
+ *   no document can get past it — proves the same `try`/`finally`
+ *   guarantee.
  */
 
 import { createHash } from "node:crypto";
@@ -43,7 +43,14 @@ import { fileURLToPath } from "node:url";
 import { strToU8, zipSync } from "fflate";
 
 import { FakeListChatModel } from "@langchain/core/utils/testing";
-import { PermissionDeniedError, Taguru } from "taguru";
+import {
+  AuthenticationError,
+  ConflictError,
+  NotFoundError,
+  PermissionDeniedError,
+  ServerError,
+  Taguru,
+} from "taguru";
 import { describe, expect, test, vi } from "vitest";
 
 import { docxBytes, para } from "../docx.js";
@@ -125,6 +132,8 @@ async function firstMeta(store: ObjectStore, prefix: string): Promise<ObjectMeta
 class FakeServer {
   imported: string[] = [];
   failImport = false;
+  importStatusBySource: Record<string, number> = {};
+  importAttempts = 0;
   importResultOverride: Record<string, unknown> | null = null;
   embeddingsRefreshStatus: 200 | 501 | 502 = 501;
   schemaDocument: Record<string, unknown> | null = null;
@@ -237,6 +246,16 @@ class FakeServer {
       return ok({ total, entries: candidates.map((id) => ({ id })) });
     }
     if (path === "/import") {
+      this.importAttempts += 1;
+      const batch = typeof init?.body === "string" ? init.body : "";
+      for (const [source, status] of Object.entries(this.importStatusBySource)) {
+        if (batch.includes(JSON.stringify(source))) {
+          return new Response(
+            JSON.stringify({ status: "error", code: "simulated", error: `simulated ${status}`, time: 0.001 }),
+            { status },
+          );
+        }
+      }
       if (this.failImport) {
         return new Response(
           JSON.stringify({ status: "error", code: "internal", error: "simulated failure", time: 0.001 }),
@@ -280,6 +299,26 @@ class FakeServer {
   client(): Taguru {
     return new Taguru({ base_url: "http://test", api_key: "", fetch: this.fetch });
   }
+}
+
+function ingesterAnswering(server: FakeServer, answers: string[]): TaguruIngester {
+  return new TaguruIngester({
+    context: "sake",
+    llm: new FakeListChatModel({ responses: answers }),
+    client: server.client(),
+  });
+}
+
+function eightDocuments(): FakeObjectStore {
+  const store = new FakeObjectStore("reports");
+  for (let index = 0; index < 8; index += 1) {
+    store.put(`${index}.md`, enc(`content ${index}`));
+  }
+  return store;
+}
+
+function failedEvents(report: { events: readonly SourceEvent[] }): SourceEvent[] {
+  return report.events.filter((event) => event.phase === "failed");
 }
 
 function ingester(server: FakeServer, overrides: Partial<TaguruIngesterFields> = {}): TaguruIngester {
@@ -731,19 +770,18 @@ describe("syncObjectStorage", () => {
     const store = new FakeObjectStore("reports");
     store.put("a.md", enc("alpha"));
     const checkpoints = new RecordingCheckpointStore();
-    store.get = async () => {
-      throw new Error("simulated unexpected failure");
-    };
+    const server = new FakeServer();
+    server.importStatusBySource = { "s3://reports/a.md": 403 };
     const closeSpy = vi.spyOn(RunRecorder.prototype, "close");
     const dir = mkdtempSync(join(tmpdir(), "taguru-s3-events-raise-"));
     try {
       await expect(
         syncObjectStorage(store, "", {
-          ingester: ingester(new FakeServer()),
+          ingester: ingester(server),
           checkpoints,
           eventsOut: join(dir, "events.jsonl"),
         }),
-      ).rejects.toThrow("simulated unexpected failure");
+      ).rejects.toBeInstanceOf(PermissionDeniedError);
       expect(closeSpy).toHaveBeenCalled();
     } finally {
       closeSpy.mockRestore();
@@ -807,6 +845,272 @@ describe("syncObjectStorage", () => {
 
     expect(report.failed).toBe(1);
     expect(report.imported).toBe(1);
+  });
+
+  test("a document the model cannot extract fails only that document", async () => {
+    const server = new FakeServer();
+    const store = new FakeObjectStore("reports");
+    store.put("a.md", enc("alpha"), { etag: "a1" });
+    store.put("b.md", enc("beta"), { etag: "b1" });
+    const checkpoints = new RecordingCheckpointStore();
+
+    const report = await syncObjectStorage(store, "", {
+      ingester: ingesterAnswering(server, ["not json", "not json", EMPTY_ANSWER]),
+      checkpoints,
+    });
+
+    expect(report.failed).toBe(1);
+    expect(report.imported).toBe(1);
+    const failed = failedEvents(report);
+    expect(failed.map((event) => event.source)).toEqual(["s3://reports/a.md"]);
+    expect(failed[0]!.diagnostic?.code).toBe("unreadable");
+    expect(failed[0]!.diagnostic?.message).toContain("the model would not produce the JSON object");
+    expect(await new S3ObjectCheckpoint(checkpoints).load("s3://reports/a.md")).toBeNull();
+    expect(await new S3ObjectCheckpoint(checkpoints).load("s3://reports/b.md")).not.toBeNull();
+
+    const retried = await syncObjectStorage(store, "", {
+      ingester: ingesterAnswering(server, [EMPTY_ANSWER]),
+      checkpoints,
+    });
+
+    expect(retried.imported).toBe(1);
+    expect(retried.unchanged).toBe(1);
+    expect(store.getCalls.get("a.md")).toBe(2);
+    expect(store.getCalls.get("b.md")).toBe(1);
+  });
+
+  test.each([400, 413, 422])(
+    "an import the server rejects with %d fails only that document",
+    async (status) => {
+      const server = new FakeServer();
+      const store = new FakeObjectStore("reports");
+      store.put("a.md", enc("alpha"), { etag: "a1" });
+      store.put("b.md", enc("beta"), { etag: "b1" });
+      const checkpoints = new RecordingCheckpointStore();
+      server.importStatusBySource = { "s3://reports/a.md": status };
+
+      const report = await syncObjectStorage(store, "", { ingester: ingester(server), checkpoints });
+
+      expect(report.failed).toBe(1);
+      expect(report.imported).toBe(1);
+      const failed = failedEvents(report);
+      expect(failed.map((event) => event.source)).toEqual(["s3://reports/a.md"]);
+      expect(failed[0]!.diagnostic?.message).toBe(`simulated ${status}`);
+
+      server.importStatusBySource = {};
+      const retried = await syncObjectStorage(store, "", { ingester: ingester(server), checkpoints });
+
+      expect(retried.imported).toBe(1);
+      expect(retried.unchanged).toBe(1);
+    },
+  );
+
+  test("document-scoped failures never stop the run however many follow each other", async () => {
+    const server = new FakeServer();
+    const store = eightDocuments();
+    for (let index = 0; index < 7; index += 1) {
+      server.importStatusBySource[`s3://reports/${index}.md`] = 422;
+    }
+
+    const report = await syncObjectStorage(store, "", {
+      ingester: ingester(server),
+      checkpoints: new RecordingCheckpointStore(),
+    });
+
+    expect(report.failed).toBe(7);
+    expect(report.imported).toBe(1);
+  });
+
+  test("documents the model cannot extract never stop the run however many follow each other", async () => {
+    const server = new FakeServer();
+    const store = eightDocuments();
+
+    const report = await syncObjectStorage(store, "", {
+      ingester: ingesterAnswering(server, [...(Array(14).fill("not json") as string[]), EMPTY_ANSWER]),
+      checkpoints: new RecordingCheckpointStore(),
+    });
+
+    expect(report.failed).toBe(7);
+    expect(report.imported).toBe(1);
+  });
+
+  test.each([
+    [401, AuthenticationError],
+    [403, PermissionDeniedError],
+    [404, NotFoundError],
+  ] as const)(
+    "an error no document can get past (%d) stops the run at the first document",
+    async (status, errorType) => {
+      const server = new FakeServer();
+      const store = new FakeObjectStore("reports");
+      store.put("a.md", enc("alpha"));
+      store.put("b.md", enc("beta"));
+      const checkpoints = new RecordingCheckpointStore();
+      server.importStatusBySource = { "s3://reports/a.md": status, "s3://reports/b.md": status };
+
+      await expect(
+        syncObjectStorage(store, "", { ingester: ingester(server), checkpoints }),
+      ).rejects.toBeInstanceOf(errorType);
+
+      expect(server.importAttempts).toBe(1);
+      expect(await new S3ObjectCheckpoint(checkpoints).load("s3://reports/a.md")).toBeNull();
+    },
+  );
+
+  test("a server that keeps failing stops the run at the fifth document in a row", async () => {
+    const server = new FakeServer();
+    const store = eightDocuments();
+    server.failImport = true;
+
+    const pass = syncObjectStorage(store, "", {
+      ingester: ingester(server),
+      checkpoints: new RecordingCheckpointStore(),
+    });
+
+    await expect(pass).rejects.toBeInstanceOf(ServerError);
+    await expect(pass).rejects.toThrow("simulated failure");
+    expect(server.importAttempts).toBe(5);
+  });
+
+  test("an imported document ends a run of failures", async () => {
+    const server = new FakeServer();
+    const store = new FakeObjectStore("reports");
+    for (let index = 0; index < 9; index += 1) {
+      store.put(`${index}.md`, enc(`content ${index}`));
+      if (index !== 4) {
+        server.importStatusBySource[`s3://reports/${index}.md`] = 500;
+      }
+    }
+
+    const report = await syncObjectStorage(store, "", {
+      ingester: ingester(server),
+      checkpoints: new RecordingCheckpointStore(),
+    });
+
+    expect(report.failed).toBe(8);
+    expect(report.imported).toBe(1);
+  });
+
+  test("failures of different kinds do not add up to a stop", async () => {
+    const server = new FakeServer();
+    const store = eightDocuments();
+    for (let index = 0; index < 8; index += 1) {
+      server.importStatusBySource[`s3://reports/${index}.md`] = index < 4 ? 500 : 409;
+    }
+
+    const report = await syncObjectStorage(store, "", {
+      ingester: ingester(server),
+      checkpoints: new RecordingCheckpointStore(),
+    });
+
+    expect(report.failed).toBe(8);
+  });
+
+  test("the fifth failure of one kind in a row stops the run after another kind", async () => {
+    const server = new FakeServer();
+    const store = eightDocuments();
+    for (let index = 0; index < 8; index += 1) {
+      server.importStatusBySource[`s3://reports/${index}.md`] = index < 2 ? 500 : 409;
+    }
+
+    await expect(
+      syncObjectStorage(store, "", {
+        ingester: ingester(server),
+        checkpoints: new RecordingCheckpointStore(),
+      }),
+    ).rejects.toBeInstanceOf(ConflictError);
+
+    expect(server.importAttempts).toBe(7);
+  });
+
+  test.each(["retract", "mirror"] as const)(
+    "a document that fails to ingest is never retracted under %s",
+    async (deletionPolicy) => {
+      const server = new FakeServer();
+      const store = new FakeObjectStore("reports");
+      store.put("a.md", enc("alpha"), { etag: "a1" });
+      store.put("b.md", enc("beta"), { etag: "b1" });
+      const checkpoints = new RecordingCheckpointStore();
+      await syncObjectStorage(store, "", { ingester: ingester(server), checkpoints });
+      server.sources = ["s3://reports/a.md", "s3://reports/b.md"];
+      store.put("a.md", enc("alpha, edited"), { etag: "a2" });
+      server.importStatusBySource = { "s3://reports/a.md": 500 };
+
+      const report = await syncObjectStorage(store, "", {
+        ingester: ingester(server),
+        checkpoints,
+        deletionPolicy,
+      });
+
+      expect(report.failed).toBe(1);
+      expect(report.deletedDetected).toBe(0);
+      expect(report.retracted).toBe(0);
+      expect(server.retracted).toEqual([]);
+
+      server.importStatusBySource = {};
+      const retried = await syncObjectStorage(store, "", {
+        ingester: ingester(server),
+        checkpoints,
+        deletionPolicy,
+      });
+
+      expect(retried.imported).toBe(1);
+      expect(retried.deletedDetected).toBe(0);
+      expect(server.retracted).toEqual([]);
+    },
+  );
+
+  test.each(["retract", "mirror"] as const)(
+    "an object whose read fails in an unforeseen way fails alone and is never retracted under %s",
+    async (deletionPolicy) => {
+      const server = new FakeServer();
+      const store = new FakeObjectStore("reports");
+      store.put("a.md", enc("alpha"), { etag: "a1" });
+      store.put("b.md", enc("beta"), { etag: "b1" });
+      const checkpoints = new RecordingCheckpointStore();
+      await syncObjectStorage(store, "", { ingester: ingester(server), checkpoints });
+      server.sources = ["s3://reports/a.md", "s3://reports/b.md"];
+      const remembered = await new S3ObjectCheckpoint(checkpoints).load("s3://reports/a.md");
+      store.put("a.md", enc("alpha, edited"), { etag: "a2" });
+      store.put("b.md", enc("beta, edited"), { etag: "b2" });
+      const realGet = store.get.bind(store);
+      store.get = async (key, options) => {
+        if (key === "a.md") {
+          throw new Error("body ended after 3 of 13 bytes");
+        }
+        return realGet(key, options);
+      };
+
+      const report = await syncObjectStorage(store, "", {
+        ingester: ingester(server),
+        checkpoints,
+        deletionPolicy,
+      });
+
+      expect(report.failed).toBe(1);
+      expect(report.imported).toBe(1);
+      const failed = failedEvents(report);
+      expect(failed.map((event) => event.source)).toEqual(["s3://reports/a.md"]);
+      expect(failed[0]!.diagnostic?.message).toBe("body ended after 3 of 13 bytes");
+      expect(report.deletedDetected).toBe(0);
+      expect(server.retracted).toEqual([]);
+      expect(remembered).not.toBeNull();
+      expect(await new S3ObjectCheckpoint(checkpoints).load("s3://reports/a.md")).toEqual(remembered);
+    },
+  );
+
+  test("tags that fail to read in an unforeseen way leave the object untagged", async () => {
+    const store = new FakeObjectStore("reports");
+    store.put("a.md", enc("alpha"), { tags: { team: "ingest" } });
+    store.objectTags = async () => {
+      throw new Error("connection reset while reading tags");
+    };
+
+    const result = await new S3Connector(store).readObjectResult(await firstMeta(store, ""));
+
+    expect(result.document.text).toBe("alpha");
+    expect(result.document.metadata.tags).toEqual([]);
+    expect(result.tagsDropped).toBe(0);
   });
 
   test("a throwing connector fails only that object", async () => {

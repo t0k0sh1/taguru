@@ -94,6 +94,7 @@ class FakeServer:
         # When set, /import fails with a 500 — exercises the "checkpoints
         # survive an import failure" case (issue #211).
         self.fail_import = False
+        self.import_status_by_source: dict[str, int] = {}
         # Overrides the one canned ImportOutcome /import always answers
         # with below — set per test to assert a specific server-reported
         # field (e.g. sections_stored/locators_dropped, issue #347) copies
@@ -471,6 +472,18 @@ class FakeServer:
                         "time": 0.001,
                     },
                 )
+            batch = request.content.decode("utf-8")
+            for source, status in self.import_status_by_source.items():
+                if json.dumps(source) in batch:
+                    return httpx.Response(
+                        status,
+                        json={
+                            "status": "error",
+                            "code": "simulated",
+                            "error": f"simulated {status}",
+                            "time": 0.001,
+                        },
+                    )
             self.imported.append(body if isinstance(body, str) else "")
             batch_result = self.import_result_override or {
                 "context_id": "sake",

@@ -60,9 +60,10 @@
 import type { Taguru } from "taguru";
 
 import type { CheckpointStore } from "../checkpoints.js";
-import type { ShouldStop, TaguruIngester } from "../ingest.js";
+import type { IngestOutcome, ShouldStop, TaguruIngester } from "../ingest.js";
 import { ingestConnectorDocument, normalizeStop } from "./bridge.js";
 import { ConnectorCheckpoint } from "./checkpoint.js";
+import { failureMessage, IngestFailures } from "./failures.js";
 import {
   byteLen,
   ConnectorDocument,
@@ -277,15 +278,8 @@ async function mappedTags(store: ObjectStore, key: string): Promise<[readonly st
   let rawTags: Record<string, string>;
   try {
     rawTags = await store.objectTags(key);
-  } catch (error) {
-    if (
-      error instanceof TransientStoreError ||
-      error instanceof PermanentStoreError ||
-      error instanceof ObjectNotFoundError
-    ) {
-      return [[], 0];
-    }
-    throw error;
+  } catch {
+    return [[], 0];
   }
   const formatted = Object.entries(rawTags)
     .map(([name, value]) => (value ? `${name}=${value}` : name))
@@ -847,6 +841,22 @@ async function handleDeletions(options: {
  * detected as deleted nor retracted, and everything else is synced as
  * usual.
  *
+ * One document that cannot be ingested costs only itself: it is reported as
+ * one `failed` event carrying the error's message, no checkpoint records it
+ * (so the next run tries it again), it is never taken for a deleted object,
+ * and the run goes on. That covers an object whose read fails, a document
+ * the model would not extract (its attempts ran out, a refusal, the passage
+ * cap) and an import the server rejects for its content (400, 413, 415,
+ * 422). An error no document can get past still throws at the first
+ * document: `AuthenticationError`, `PermissionDeniedError`, `NotFoundError`
+ * (the context is missing) and `IncompatibleServerError`. Any other error
+ * from the ingest (a rate limit, a 5xx, a transport failure or a timeout
+ * once the client's own retries are spent, an exception from the model
+ * provider) fails its document too, but the fifth error of the same type in
+ * a row, with no document imported in between, is thrown instead: a server
+ * or provider that is down ends the run rather than failing every document
+ * left. A run that throws detects and retracts no deletions.
+ *
  * `dryRun` tallies every listed object as would-be-`parsed` or
  * `unchanged` — never `discovered`, since the report's counts reflect
  * each source's LAST phase only; the full `discovered` → `parsed`/
@@ -879,6 +889,7 @@ export async function syncObjectStorage(
   const objectCheckpoint = new S3ObjectCheckpoint(options.checkpoints);
   const connectorCheckpoint = new ConnectorCheckpoint(options.checkpoints);
   const registry = new SourceIdRegistry();
+  const failures = new IngestFailures();
 
   // try/finally, not a bare construct-then-close: `eventsOut`'s file
   // handle must close even when something below throws — `recorder.close()`
@@ -962,13 +973,10 @@ export async function syncObjectStorage(
           });
           continue;
         }
-        if (error instanceof TransientStoreError || error instanceof PermanentStoreError) {
-          recorder.record(source, "failed", {
-            diagnostic: new Diagnostic({ code: "unreadable", message: errorMessage(error), source }),
-          });
-          continue;
-        }
-        throw error;
+        recorder.record(source, "failed", {
+          diagnostic: new Diagnostic({ code: "unreadable", message: failureMessage(error), source }),
+        });
+        continue;
       }
 
       recorder.addDropped({ tags: result.tagsDropped });
@@ -996,9 +1004,20 @@ export async function syncObjectStorage(
         continue;
       }
 
-      const outcome = await recorder.attached(options.ingester, () =>
-        ingestConnectorDocument(options.ingester, document, { shouldStop: options.shouldStop }),
-      );
+      let outcome: IngestOutcome;
+      try {
+        outcome = await recorder.attached(options.ingester, () =>
+          ingestConnectorDocument(options.ingester, document, { shouldStop: options.shouldStop }),
+        );
+      } catch (error) {
+        if (!failures.costsOnlyTheDocument(error)) {
+          throw error;
+        }
+        recorder.record(source, "failed", {
+          diagnostic: new Diagnostic({ code: "unreadable", message: failureMessage(error), source }),
+        });
+        continue;
+      }
 
       recorder.addDropped({
         locators: outcome.locators_dropped,
@@ -1021,6 +1040,7 @@ export async function syncObjectStorage(
         continue;
       }
 
+      failures.imported();
       await connectorCheckpoint.save(document);
       if (fingerprint !== null) {
         await objectCheckpoint.save(source, fingerprint);

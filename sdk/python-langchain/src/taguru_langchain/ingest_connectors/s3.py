@@ -48,6 +48,7 @@ from typing import Final, Literal, TextIO, cast, get_args
 
 from ..checkpoints import CheckpointStore
 from ..ingest import TaguruIngester, _normalize_stop
+from ._failures import IngestFailures, failure_message
 from .bridge import ingest_connector_document
 from .checkpoint import ConnectorCheckpoint
 from .document import (
@@ -186,7 +187,7 @@ def _mapped_tags(store: ObjectStore, key: str) -> tuple[tuple[str, ...], int]:
     never a failed object over a tags-only gap."""
     try:
         raw_tags = store.object_tags(key)
-    except (TransientStoreError, PermanentStoreError, ObjectNotFoundError):
+    except Exception:  # noqa: BLE001 - a tags-only gap must not fail the object
         return (), 0
     formatted = sorted(f"{name}={value}" if value else name for name, value in raw_tags.items())
     kept: list[str] = []
@@ -668,6 +669,23 @@ def sync_object_storage(
     prefixes are neither detected as deleted nor retracted, and everything
     else is synced as usual.
 
+    One document that cannot be ingested costs only itself: it is reported
+    as one ``failed`` event carrying the error's message, no checkpoint
+    records it (so the next run tries it again), it is never taken for a
+    deleted object, and the run goes on. That covers an object whose read
+    fails, a document the model would not extract (its attempts ran out, a
+    refusal, the passage cap) and an import the server rejects for its
+    content (400, 413, 415, 422). An error no document can get past still
+    raises at the first document: ``AuthenticationError``,
+    ``PermissionDeniedError``, ``NotFoundError`` (the context is missing)
+    and ``IncompatibleServerError``. Any other error from the ingest (a
+    rate limit, a 5xx, a transport failure or a timeout once the client's
+    own retries are spent, an exception from the model provider) fails its
+    document too, but the fifth error of the same type in a row, with no
+    document imported in between, is raised instead: a server or provider
+    that is down ends the run rather than failing every document left. A
+    run that raises detects and retracts no deletions.
+
     ``dry_run`` tallies every listed object as would-be-``parsed`` or
     ``unchanged`` — never ``discovered``, since the report's counts
     reflect each source's LAST phase only; the full ``discovered`` →
@@ -699,12 +717,13 @@ def sync_object_storage(
     object_checkpoint = S3ObjectCheckpoint(checkpoints)
     connector_checkpoint = ConnectorCheckpoint(checkpoints)
     registry = SourceIdRegistry()
+    failures = IngestFailures()
 
     # A `with` block, not a bare construct-then-close: `events_out`'s file
     # handle must close even when something below raises (a deletion-policy
-    # `ValueError`, a connector bug `read_object_result` doesn't catch, an
-    # `ingest_connector_document` failure) — `recorder.close()` at the end
-    # of a straight-line function body never runs in that case.
+    # `ValueError`, an `ingest_connector_document` failure that stops the
+    # run) — `recorder.close()` at the end of a straight-line function body
+    # never runs in that case.
     with RunRecorder(connector=PARSER_NAME, events_out=events_out) as recorder:
         listing_failed = False
         unlisted: tuple[str, ...] = ()
@@ -777,11 +796,13 @@ def sync_object_storage(
                     ),
                 )
                 continue
-            except (TransientStoreError, PermanentStoreError) as error:
+            except Exception as error:  # noqa: BLE001 - one object's read must not abort the sync
                 recorder.record(
                     source,
                     "failed",
-                    diagnostic=Diagnostic(code="unreadable", message=str(error), source=source),
+                    diagnostic=Diagnostic(
+                        code="unreadable", message=failure_message(error), source=source
+                    ),
                 )
                 continue
 
@@ -810,8 +831,20 @@ def sync_object_storage(
                 recorder.record(source, "unchanged")
                 continue
 
-            with recorder.attached(ingester):
-                outcome = ingest_connector_document(ingester, document, should_stop=should_stop)
+            try:
+                with recorder.attached(ingester):
+                    outcome = ingest_connector_document(ingester, document, should_stop=should_stop)
+            except Exception as error:
+                if not failures.costs_only_the_document(error):
+                    raise
+                recorder.record(
+                    source,
+                    "failed",
+                    diagnostic=Diagnostic(
+                        code="unreadable", message=failure_message(error), source=source
+                    ),
+                )
+                continue
 
             recorder.add_dropped(
                 locators=outcome.locators_dropped, sections=outcome.sections_dropped
@@ -833,6 +866,7 @@ def sync_object_storage(
                 )
                 continue
 
+            failures.imported()
             connector_checkpoint.save(document)
             if fingerprint is not None:
                 object_checkpoint.save(source, fingerprint)

@@ -48,20 +48,18 @@ try:
     import boto3
     from botocore.exceptions import (
         ClientError,
-        ConnectionClosedError,
-        ConnectTimeoutError,
-        EndpointConnectionError,
+        HTTPClientError,
+        IncompleteReadError,
         NoCredentialsError,
-        ReadTimeoutError,
     )
+    from botocore.exceptions import ConnectionError as BotoConnectionError
 except ImportError as _boto3_import_error:  # pragma: no cover - exercised only without boto3
     boto3 = None  # type: ignore[assignment]
     ClientError = Exception  # type: ignore[assignment, misc]
-    ConnectionClosedError = Exception  # type: ignore[assignment, misc]
-    ConnectTimeoutError = Exception  # type: ignore[assignment, misc]
-    EndpointConnectionError = Exception  # type: ignore[assignment, misc]
+    HTTPClientError = Exception  # type: ignore[assignment, misc]
+    IncompleteReadError = Exception  # type: ignore[assignment, misc]
     NoCredentialsError = Exception  # type: ignore[assignment, misc]
-    ReadTimeoutError = Exception  # type: ignore[assignment, misc]
+    BotoConnectionError = Exception  # type: ignore[assignment, misc]
     _BOTO3_IMPORT_ERROR: ImportError | None = _boto3_import_error
 else:
     _BOTO3_IMPORT_ERROR = None
@@ -361,6 +359,9 @@ _PERMANENT_ERROR_CODES: Final = frozenset(
 _NOT_FOUND_ERROR_CODES: Final = frozenset({"NoSuchKey", "NoSuchVersion", "404"})
 
 
+_CONNECTION_FAILURES: Final = (BotoConnectionError, HTTPClientError, IncompleteReadError)
+
+
 def _classify_client_error(error: ClientError) -> Exception:
     response = getattr(error, "response", {}) or {}
     code = response.get("Error", {}).get("Code", "")
@@ -448,12 +449,7 @@ class S3ObjectStore:
             raise _classify_client_error(error) from error
         except NoCredentialsError as error:
             raise PermanentStoreError(str(error)) from error
-        except (
-            EndpointConnectionError,
-            ConnectTimeoutError,
-            ReadTimeoutError,
-            ConnectionClosedError,
-        ) as error:
+        except _CONNECTION_FAILURES as error:
             raise TransientStoreError(str(error)) from error
 
     def _list_v2(self, prefix: str) -> Iterator[ObjectMeta]:
@@ -499,12 +495,7 @@ class S3ObjectStore:
             raise _classify_client_error(error) from error
         except NoCredentialsError as error:
             raise PermanentStoreError(str(error)) from error
-        except (
-            EndpointConnectionError,
-            ConnectTimeoutError,
-            ReadTimeoutError,
-            ConnectionClosedError,
-        ) as error:
+        except _CONNECTION_FAILURES as error:
             raise TransientStoreError(str(error)) from error
 
     def object_tags(self, key: str) -> Mapping[str, str]:
@@ -523,6 +514,8 @@ class S3ObjectStore:
             raise classified from error
         except NoCredentialsError:
             return {}
+        except _CONNECTION_FAILURES as error:
+            raise TransientStoreError(str(error)) from error
         return {tag["Key"]: tag["Value"] for tag in response.get("TagSet", [])}
 
 

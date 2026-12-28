@@ -73,6 +73,13 @@ def watch_directory(
     inter-pass wait — a :class:`threading.Event` ends the wait the
     moment it is set.
 
+    A file that cannot be ingested is one ``failed`` event in its pass's
+    report and is tried again on the next pass; the watch goes on. A pass
+    that raises (an error no document can get past, or the fifth error of
+    the same type in a row from the ingest — see
+    :func:`~taguru_langchain.ingest_connectors.s3.sync_object_storage`)
+    raises out of the generator and ends the watch.
+
     The directory must exist when this is called (the same
     no-silent-``mkdir`` contract :class:`FileObjectStore` holds) and for
     the watch's lifetime — a tree that vanishes mid-watch raises out of
