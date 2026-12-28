@@ -533,6 +533,7 @@ test.each([
   ["100<br>200", "| 100 200 |"],
   ["100<br/>200", "| 100 200 |"],
   ["100 <br> 200", "| 100 200 |"],
+  ["100<BR>200<P>300</P>", "| 100 200 300 |"],
   ["<p>Tokyo</p><p>Osaka</p>", "| Tokyo Osaka |"],
   ["one<hr>two", "| one two |"],
   ["<div>a</div><div>b</div>", "| a b |"],
@@ -605,6 +606,15 @@ test.each([
   expect(document.text).toBe(`${expected}\n\nBody.`);
   expect(document.sections.map((s) => [s.paragraph, s.section])).toEqual([[0, expected]]);
   expect(document.metadata.title).toBe(expected);
+});
+
+test("a heading without sections is still one separated line", async () => {
+  const document = await new HtmlConnector({ extractHeadings: false }).read(
+    write("doc.html", "<html><body><h1>Title<br>Sub</h1></body></html>"),
+  );
+
+  expect(document.text).toBe("Title Sub");
+  expect(document.sections).toEqual([]);
 });
 
 test("a heading of breaks and white space alone is no paragraph", async () => {

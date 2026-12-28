@@ -170,10 +170,11 @@ _VOID_TAGS: Final = frozenset(
 _HEADING_TAGS: Final = frozenset({"h1", "h2", "h3", "h4", "h5", "h6"})
 # Block-level: each one flushes whatever inline text preceded it into its
 # own paragraph, and is itself followed by a flush — so nesting (`<div><p>
-# ...`) never bleeds one block's text into a sibling's. `tr` is included as
-# a fallback for a stray `<tr>` outside any `<table>` (malformed markup);
-# ordinarily table rows are consumed whole by the table handler below and
-# never reach this generic dispatch.
+# ...`) never bleeds one block's text into a sibling's. The table parts
+# (`tr`, `td`, `caption`, ...) are included as a fallback for a stray one
+# outside any `<table>` (malformed markup); ordinarily a table is consumed
+# whole by the table handler below and its parts never reach this generic
+# dispatch.
 _BLOCK_TAGS: Final = frozenset(
     {
         "address",
@@ -621,7 +622,7 @@ class _Extractor:
                     parts.append("\n")
                 if not self._should_drop(child):
                     visit(child)
-                if separates and child.tag != "br":
+                if separates:
                     parts.append("\n")
 
         visit(node)

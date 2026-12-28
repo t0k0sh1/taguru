@@ -529,6 +529,7 @@ def _read_body(tmp_path: Path, body: str) -> str:
         ("100<br>200", "| 100 200 |"),
         ("100<br/>200", "| 100 200 |"),
         ("100 <br> 200", "| 100 200 |"),
+        ("100<BR>200<P>300</P>", "| 100 200 300 |"),
         ("<p>Tokyo</p><p>Osaka</p>", "| Tokyo Osaka |"),
         ("one<hr>two", "| one two |"),
         ("<div>a</div><div>b</div>", "| a b |"),
@@ -605,6 +606,14 @@ def test_a_heading_is_one_line_separated_at_breaks_and_blocks(
     assert document.text == f"{expected}\n\nBody."
     assert [(s.paragraph, s.section) for s in document.sections] == [(0, expected)]
     assert document.metadata.title == expected
+
+
+def test_a_heading_without_sections_is_still_one_separated_line(tmp_path: Path) -> None:
+    path = _write(tmp_path, "doc.html", "<html><body><h1>Title<br>Sub</h1></body></html>")
+    document = HtmlConnector(extract_headings=False).read(str(path))
+
+    assert document.text == "Title Sub"
+    assert document.sections == ()
 
 
 def test_a_heading_of_breaks_and_white_space_alone_is_no_paragraph(tmp_path: Path) -> None:

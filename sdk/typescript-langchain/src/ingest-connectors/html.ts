@@ -183,10 +183,11 @@ const RAW_TEXT_TAGS: ReadonlySet<string> = new Set(["script", "style"]);
 const HEADING_TAGS: ReadonlySet<string> = new Set(["h1", "h2", "h3", "h4", "h5", "h6"]);
 // Block-level: each one flushes whatever inline text preceded it into its
 // own paragraph, and is itself followed by a flush — so nesting
-// (`<div><p>...`) never bleeds one block's text into a sibling's. `tr` is
-// included as a fallback for a stray `<tr>` outside any `<table>`
-// (malformed markup); ordinarily table rows are consumed whole by the
-// table handler below and never reach this generic dispatch.
+// (`<div><p>...`) never bleeds one block's text into a sibling's. The
+// table parts (`tr`, `td`, `caption`, ...) are included as a fallback for
+// a stray one outside any `<table>` (malformed markup); ordinarily a table
+// is consumed whole by the table handler below and its parts never reach
+// this generic dispatch.
 const BLOCK_TAGS: ReadonlySet<string> = new Set([
   "address",
   "article",
@@ -1174,7 +1175,7 @@ class Extractor {
         if (!this.shouldDrop(child)) {
           visit(child);
         }
-        if (separates && child.tag !== "br") {
+        if (separates) {
           parts.push("\n");
         }
       }

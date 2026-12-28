@@ -119,7 +119,10 @@ Entries that change an on-disk format or a response shape say so.
   as do `<summary>`, `<details>`, `<address>`, `<figure>`, lists, an
   article's own `<header>` and `<footer>`, table parts outside a table,
   and a dropped `<nav>`, `<aside>` or `<form>`, which joined the text
-  before and after them. Inside `<pre>` a block element starts a new
+  before and after them. A block element dropped for `aria-hidden="true"`
+  or a landmark `role` ends the paragraph too, and a `<br>` carrying one
+  of them is a line break; with the `hidden` attribute neither separates
+  anything in the body. Inside `<pre>` a block element starts a new
   line. A page that relied on these being joined gets more paragraphs, so
   the paragraph numbers of its locators and sections move. The parser
   version of both connectors moved to 1.3.0, so a connector checkpoint
