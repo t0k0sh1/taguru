@@ -189,11 +189,11 @@ fn canonical_record_bytes<Op: Serialize>(seq: u64, op: Op) -> serde_json::Result
 ///
 /// This does NOT re-derive the bytes by parsing the record and
 /// re-encoding it through [`canonical_record_bytes`] — that would be
-/// unsound: serde_json's float formatter does not always round-trip
-/// bit-exact (a handful of `f64` values re-serialize one ULP off from
-/// how they were first written), which would fail the checksum of a
-/// perfectly intact record. Working from the original bytes sidesteps
-/// the question entirely.
+/// unsound: built without its `float_roundtrip` feature, serde_json
+/// does not always round-trip bit-exact (a handful of `f64` values
+/// re-serialize one ULP off from how they were first written), which
+/// would fail the checksum of a perfectly intact record. Working from
+/// the original bytes sidesteps the question entirely.
 ///
 /// `None` only if `crc` was somehow absent from the line despite the
 /// record parsing with `crc: Some(_)` moments earlier — a format
@@ -238,9 +238,10 @@ fn canonical_bytes_of_line(line: &[u8]) -> Option<Vec<u8>> {
 /// every `skip_serializing_if` field above serializes to `null` or an
 /// array, never a bare non-negative integer. So a stray key is only
 /// treated as the renamed crc field when its value fits `u32` — never
-/// comparing a re-encoded VALUE otherwise, so serde_json's occasional
-/// one-ULP float round-trip drift (see [`canonical_bytes_of_line`]'s
-/// doc comment) still cannot produce a false positive here.
+/// comparing a re-encoded VALUE otherwise, so the one-ULP float
+/// round-trip drift of a serde_json built without `float_roundtrip`
+/// (see [`canonical_bytes_of_line`]'s doc comment) still cannot
+/// produce a false positive here.
 ///
 /// `raw.as_object()` is always `Some`: both call sites reach here only
 /// after `WalRecord` — which `#[serde(flatten)]`s — already
@@ -1283,29 +1284,23 @@ mod tests {
 
     #[test]
     fn a_weight_serde_json_cannot_parse_bit_exact_still_replays_clean() {
-        // serde_json (1.0.150, pinned) mis-rounds this exact literal by
-        // 1 ULP on the PARSE side (`f64::from_str` gets it right —
-        // confirmed as a serde_json bug, not this crate's). Before
+        // serde_json built without `float_roundtrip` mis-rounds this
+        // exact literal by 1 ULP on the PARSE side (`f64::from_str`
+        // gets it right). Before
         // `canonical_bytes_of_line` existed, replay re-derived its
         // checksum input by re-encoding the freshly reparsed op, so
         // that drift changed the bytes being hashed and a record that
         // landed on disk untouched failed its own checksum — a false
         // "corrupt" on data nothing had corrupted. Pinning the exact
-        // value here catches a regression in either direction: this
-        // crate reintroducing a re-encode, or serde_json fixing the
-        // parse bug and no longer reproducing it.
+        // value here catches this crate reintroducing a re-encode.
         //
         // The premise is build-dependent, not just serde_json-version-
-        // dependent: any dev-dependency that requires serde_json's
-        // `float_roundtrip` cargo feature (e.g. `jsonschema`, used by
-        // the extract.rs schema-fixture tests) flips it on for this
-        // whole test binary via Cargo's feature unification, which
-        // eliminates the drift here too (confirmed empirically: zero
-        // mismatches over 20M random f64 round-trips under that
-        // feature). `cargo build --release` never pulls in a dev-
-        // dependency, so production parses this the same as always
-        // either way. Skip rather than fail when that happens — it
-        // is not a regression in this crate.
+        // dependent: serde_json's `float_roundtrip` cargo feature
+        // eliminates the drift (confirmed empirically: zero mismatches
+        // over 20M random f64 round-trips under that feature), and
+        // this crate has enabled it for every build since #1292. Skip
+        // rather than fail while it is on — the guard only has
+        // something to catch in a build that drops the feature.
         const ULP_DRIFT_WEIGHT: f64 = -434820.72978759644;
         let reparsed =
             serde_json::from_str::<f64>(&serde_json::to_string(&ULP_DRIFT_WEIGHT).unwrap())
@@ -1313,8 +1308,8 @@ mod tests {
         if reparsed == ULP_DRIFT_WEIGHT {
             println!(
                 "skipping: serde_json round-tripped {ULP_DRIFT_WEIGHT} bit-exact in this \
-                 build (likely `float_roundtrip` pulled in by a dev-dependency) — nothing \
-                 to guard here in this configuration"
+                 build (`float_roundtrip` is on) — nothing to guard here in this \
+                 configuration"
             );
             return;
         }
@@ -2081,10 +2076,10 @@ mod tests {
         /// inside the format's actual domain.
         ///
         /// Also filtered to values `serde_json` itself parses back
-        /// bit-exact: the pinned `serde_json` (1.0.150) mis-rounds a
-        /// minority of 17-significant-digit decimals by 1 ULP on the
-        /// PARSE side (confirmed against `f64::from_str`, which gets
-        /// them right). That no longer affects `parse_log`'s CHECKSUM
+        /// bit-exact: built without `float_roundtrip`, `serde_json`
+        /// mis-rounds a minority of 17-significant-digit decimals by
+        /// 1 ULP on the PARSE side (confirmed against `f64::from_str`,
+        /// which gets them right). That no longer affects `parse_log`'s CHECKSUM
         /// (which now verifies the raw line straight off disk — see
         /// `canonical_bytes_of_line` — rather than re-encoding the
         /// parsed op), but the OP VALUE this test asserts equality on

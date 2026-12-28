@@ -161,3 +161,138 @@ fn cross_recall_warns_once_it_floors_a_zero_concurrency_knob() {
         );
     }
 }
+
+fn paged_objects(
+    server: &Server,
+    path: &str,
+    body: serde_json::Value,
+    key: &[&str],
+) -> Vec<String> {
+    let mut objects = Vec::new();
+    let mut after = serde_json::Value::Null;
+    for _ in 0..8 {
+        let mut request = body.clone();
+        request["limit"] = json!(2);
+        request["after"] = after;
+        let page = server.ok("POST", path, Some(request));
+        assert_eq!(page["total"], json!(5), "{path}: {page}");
+        let matches = page["matches"].as_array().unwrap();
+        let Some(last) = matches.last() else {
+            break;
+        };
+        objects.extend(
+            matches
+                .iter()
+                .map(|found| found["object"].as_str().unwrap().to_string()),
+        );
+        after = key
+            .iter()
+            .map(|field| (field.to_string(), last[*field].clone()))
+            .collect::<serde_json::Map<_, _>>()
+            .into();
+    }
+    objects
+}
+
+/// #1292: five edges tied on a weight whose shortest decimal text has
+/// seventeen digits (the mean of 0.1 and 0.7 prints as
+/// 0.39999999999999997, the mean of 0.05 and 0.8 as
+/// 0.42500000000000004). A cursor built from the last match, as a
+/// client builds it, has to resume inside the tie on every surface
+/// that pages by weight, the router included.
+#[test]
+fn paging_through_edges_tied_on_an_averaged_weight_returns_each_exactly_once() {
+    let shard = Server::start("recall-tied-average");
+    let router = Server::start_router(
+        "recall-tied-average-router",
+        &format!("* = {}\n", shard.base),
+        &[],
+    );
+    let id = shard.create_context("tied");
+    let expected: Vec<String> = (0..5).map(|k| format!("o{k}")).collect();
+    let single = ["weight", "subject", "label", "object"];
+    let cross = ["weight", "context_id", "subject", "label", "object"];
+
+    for (low, high, subject) in [
+        (0.1, 0.7, "mean-of-0.1-and-0.7"),
+        (0.05, 0.8, "mean-of-0.05-and-0.8"),
+    ] {
+        let edges: Vec<serde_json::Value> = expected
+            .iter()
+            .flat_map(|object| {
+                [low, high].map(|weight| {
+                    json!({"subject": subject, "label": "l", "object": object, "weight": weight})
+                })
+            })
+            .collect();
+        shard.ok(
+            "POST",
+            &format!("/contexts/{id}/associations"),
+            Some(json!(edges)),
+        );
+
+        let stored = shard.ok(
+            "POST",
+            &format!("/contexts/{id}/query"),
+            Some(json!({"subject": subject, "limit": 1})),
+        )["matches"][0]["weight"]
+            .clone();
+        assert_eq!(stored, json!((low + high) / 2.0));
+        let routed = router.ok(
+            "POST",
+            "/query",
+            Some(json!({"context_ids": [id], "subject": subject, "limit": 1})),
+        )["matches"][0]["weight"]
+            .clone();
+        assert_eq!(
+            routed, stored,
+            "the router must hand on the weight the shard holds"
+        );
+
+        let surfaces: [(&Server, String, serde_json::Value, &[&str]); 6] = [
+            (
+                &shard,
+                format!("/contexts/{id}/recall"),
+                json!({"cue": subject}),
+                &single,
+            ),
+            (
+                &shard,
+                format!("/contexts/{id}/query"),
+                json!({"subject": subject}),
+                &single,
+            ),
+            (
+                &shard,
+                "/recall".to_string(),
+                json!({"context_ids": [id], "cue": subject}),
+                &cross,
+            ),
+            (
+                &shard,
+                "/query".to_string(),
+                json!({"context_ids": [id], "subject": subject}),
+                &cross,
+            ),
+            (
+                &router,
+                "/recall".to_string(),
+                json!({"context_ids": [id], "cue": subject}),
+                &cross,
+            ),
+            (
+                &router,
+                "/query".to_string(),
+                json!({"context_ids": [id], "subject": subject}),
+                &cross,
+            ),
+        ];
+        for (index, (server, path, body, key)) in surfaces.into_iter().enumerate() {
+            assert_eq!(
+                paged_objects(server, &path, body, key),
+                expected,
+                "{subject}, surface {index} ({path})"
+            );
+        }
+    }
+}
