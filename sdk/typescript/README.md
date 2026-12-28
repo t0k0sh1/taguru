@@ -45,8 +45,8 @@ The client never follows an HTTP redirect: every request is sent with
 http-to-https redirect, a login page) throws `UnexpectedStatusError`, on Node
 with the `Location` in its message. Set `base_url` to the address the server
 itself answers on. A `fetch` you pass in has to honour `redirect: "manual"`;
-an answer it reached by following a redirect anyway is refused with the same
-error, after the fact.
+an answer it marks as `redirected` is refused with the same error, after the
+fact.
 
 `taguru/testing` (Node-only) spawns a real server binary for integration
 tests — the twin of Python's `taguru.testing`.

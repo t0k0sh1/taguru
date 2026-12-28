@@ -1,6 +1,6 @@
 /** Transport-independent pieces: envelope handling, error mapping, batching. */
 
-import { TaguruError, errorForStatus } from "./errors.js";
+import { TaguruError, UnexpectedStatusError, errorForStatus } from "./errors.js";
 import type {
   AssocOp,
   GroupImportOutcome,
@@ -128,11 +128,10 @@ export function errorFromBody(
 
 export function errorFromResponse(response: Response, bodyText: string): TaguruError {
   if (response.redirected) {
-    return errorForStatus(
-      response.status,
+    return new UnexpectedStatusError(
       `the fetch in use followed a redirect to ${response.url}; redirects are not followed, ` +
         'pass a fetch that honours redirect: "manual"',
-      { body: bodyText },
+      { status: response.status, body: bodyText },
     );
   }
   if (response.status >= 400) {

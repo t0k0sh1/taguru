@@ -160,6 +160,32 @@ describe("a redirect is refused", () => {
     ]);
   });
 
+  it.each([404, 503])(
+    "after the fact, unretried, when the followed redirect ended in a %i",
+    async (status) => {
+      let calls = 0;
+      const following: typeof fetch = async () => {
+        calls += 1;
+        const answer = new Response("elsewhere", { status, headers: { "retry-after": "0" } });
+        Object.defineProperty(answer, "redirected", { value: true });
+        Object.defineProperty(answer, "url", { value: "http://other.test/login" });
+        return answer;
+      };
+      const client = new Taguru({ base_url: "http://test", fetch: following, retries: 3 });
+
+      const error = await refused(() => client.contexts.list());
+
+      expect(error.constructor).toBe(UnexpectedStatusError);
+      expect(error.status).toBe(status);
+      expect(error.message).toBe(
+        "the fetch in use followed a redirect to http://other.test/login; " +
+          'redirects are not followed, pass a fetch that honours redirect: "manual"',
+      );
+      expect(error.body).toBe("elsewhere");
+      expect(calls).toBe(2);
+    },
+  );
+
   it("by asking a fetch passed in not to follow", async () => {
     const asked: Array<RequestRedirect | undefined> = [];
     const recording: typeof fetch = (input, init) => {

@@ -144,7 +144,8 @@ export class TransportError extends TaguruError {}
  *
  * Also every 3xx: the client never follows a redirect, so an answer from an
  * intermediary that redirects (http to https, a login page) throws this
- * with the `Location` it named in the message.
+ * with the `Location` it named in the message. An answer that a `fetch`
+ * passed in reports as `redirected` throws it too, whatever its status.
  */
 export class UnexpectedStatusError extends TaguruError {}
 

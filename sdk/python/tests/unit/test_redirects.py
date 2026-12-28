@@ -81,6 +81,7 @@ def running_redirector() -> Iterator[Redirector]:
 @pytest.fixture
 def redirector(running_redirector: Redirector, monkeypatch: pytest.MonkeyPatch) -> Redirector:
     monkeypatch.setenv("NO_PROXY", "127.0.0.1")
+    monkeypatch.setenv("no_proxy", "127.0.0.1")
     running_redirector.followed.clear()
     return running_redirector
 

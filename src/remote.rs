@@ -1825,10 +1825,13 @@ mod tests {
                 _ => return,
             }
         }
-        let length: usize = String::from_utf8_lossy(&head)
-            .to_ascii_lowercase()
+        let head = String::from_utf8_lossy(&head).to_ascii_lowercase();
+        if head.contains("expect: 100-continue") {
+            return;
+        }
+        let length: usize = head
             .lines()
-            .find_map(|line| line.strip_prefix("content-length:").map(str::to_string))
+            .find_map(|line| line.strip_prefix("content-length:"))
             .and_then(|value| value.trim().parse().ok())
             .unwrap_or(0);
         let _ = stream.read_exact(&mut vec![0u8; length]);

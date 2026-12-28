@@ -351,7 +351,11 @@ export class Taguru {
       }
       if (!response.ok || response.redirected) {
         attempt += 1;
-        if (attempt < maxAttempts && shouldRetryStatus(response.status, retryClass)) {
+        if (
+          attempt < maxAttempts &&
+          !response.redirected &&
+          shouldRetryStatus(response.status, retryClass)
+        ) {
           const delay = parseRetryAfter(response.headers.get("retry-after"));
           await sleep(delay ?? backoffDelay(attempt - 1));
           continue;
