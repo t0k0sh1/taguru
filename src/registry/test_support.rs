@@ -2,6 +2,8 @@ use std::sync::atomic::AtomicUsize;
 
 use super::*;
 
+pub(crate) use super::passages::arm_before_index_fold_checkpoint;
+
 /// Log lines at `level` and above, captured on the calling thread for
 /// as long as this lives.
 pub(crate) struct CapturedLogs {

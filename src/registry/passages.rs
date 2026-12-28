@@ -42,6 +42,32 @@ fn hit_quota_write_checkpoint() {
 #[mutants::skip] // dead under cfg(test) — mirrors context/consolidation.rs's injected_merge_evidence_loop_expiry
 fn hit_quota_write_checkpoint() {}
 
+#[cfg(test)]
+thread_local! {
+    static BEFORE_INDEX_FOLD_CHECKPOINT: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(test)]
+pub(crate) fn arm_before_index_fold_checkpoint(hook: impl FnOnce() + 'static) {
+    BEFORE_INDEX_FOLD_CHECKPOINT.with(|cell| *cell.borrow_mut() = Some(Box::new(hook)));
+}
+
+#[cfg(test)]
+pub(super) fn hit_before_index_fold_checkpoint() {
+    if let Some(hook) = BEFORE_INDEX_FOLD_CHECKPOINT.with(|cell| cell.borrow_mut().take()) {
+        hook();
+    }
+}
+
+#[cfg(not(test))]
+#[mutants::skip] // dead under cfg(test) — mirrors hit_quota_write_checkpoint
+pub(super) fn hit_before_index_fold_checkpoint() {}
+
+pub(super) fn rekey_passage_searches(entry: &super::Entry) {
+    entry.annotation_revision.fetch_add(1, Ordering::Relaxed);
+}
+
 /// Why a passage store was refused — the write path's two failure
 /// families kept apart so a handler can answer 507 for the policy
 /// refusal and 500 for the disk one, instead of flattening both into
@@ -115,10 +141,12 @@ impl AppState {
                 // reads them; the index folding below needs no gate.
                 drop(admission);
                 if stored.is_ok() {
+                    hit_before_index_fold_checkpoint();
                     // Every store lock is released again; fold the new
                     // paragraphs into the resident index.
                     self.refresh_bm25(&entry, &store, &sources);
                     entry.passages_embed_dirty.store(true, Ordering::Relaxed);
+                    rekey_passage_searches(&entry);
                     // Bump AFTER the batch applied (a reader observing
                     // the new value sees the new passages); fetch_max
                     // because concurrent batches finish out of order.

@@ -2824,6 +2824,123 @@ mod tests {
         );
     }
 
+    async fn searched_sources(state: &AppState, id: &str, query: &str) -> Vec<String> {
+        let request = SearchPassagesRequest {
+            query: query.to_string(),
+            limit: None,
+            semantic_floor: None,
+            tags: Vec::new(),
+            since: None,
+            until: None,
+        };
+        let response = search_passages(
+            State(state.clone()),
+            ContextIdPath(id.to_string()),
+            axum::Extension(Deadline::unbounded()),
+            AppJson(request),
+        )
+        .await;
+        let bytes = axum::body::to_bytes(response.into_body(), 1 << 20)
+            .await
+            .unwrap();
+        let body: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        body["result"]["hits"]
+            .as_array()
+            .unwrap_or_else(|| panic!("no hits in {body}"))
+            .iter()
+            .map(|hit| hit["source_id"].as_str().unwrap().to_string())
+            .collect()
+    }
+
+    fn store_one(state: &AppState, id: &str, source: &str, text: &str) {
+        let passages = std::collections::BTreeMap::from([(source.to_string(), text.to_string())]);
+        state
+            .store_passages(id, crate::registry::test_support::plain(passages))
+            .unwrap()
+            .unwrap();
+    }
+
+    fn run_held_before_its_index_fold(
+        write: impl FnOnce() + Send + 'static,
+    ) -> (std::sync::mpsc::Sender<()>, std::thread::JoinHandle<()>) {
+        let (reached, wait_reached) = std::sync::mpsc::channel();
+        let (release, wait_release) = std::sync::mpsc::channel();
+        let writer = std::thread::spawn(move || {
+            crate::registry::test_support::arm_before_index_fold_checkpoint(move || {
+                reached.send(()).unwrap();
+                wait_release.recv().unwrap();
+            });
+            write();
+        });
+        wait_reached
+            .recv_timeout(std::time::Duration::from_secs(60))
+            .expect("the write never reached its index fold");
+        (release, writer)
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_page_cached_before_a_concurrent_store_was_indexed_is_not_served_after_it() {
+        let (state, dir) = scratch_state("search-cache-concurrent-store");
+        state.create("sake", ContextMeta::default()).unwrap();
+        let id = state.stem_of("sake").unwrap();
+        store_one(&state, &id, "seed", "seed text");
+        assert_eq!(searched_sources(&state, &id, "seed").await, ["seed"]);
+
+        let (release, late_store) = run_held_before_its_index_fold({
+            let (state, id) = (state.clone(), id.clone());
+            move || store_one(&state, &id, "late", "needle late")
+        });
+        store_one(&state, &id, "early", "needle early");
+        assert_eq!(searched_sources(&state, &id, "needle").await, ["early"]);
+        release.send(()).unwrap();
+        late_store.join().unwrap();
+
+        let mut after = searched_sources(&state, &id, "needle").await;
+        after.sort();
+        assert_eq!(after, ["early", "late"]);
+
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_page_cached_before_a_concurrent_retraction_was_indexed_is_not_served_after_it() {
+        let (state, dir) = scratch_state("search-cache-concurrent-retract");
+        state.create("sake", ContextMeta::default()).unwrap();
+        let id = state.stem_of("sake").unwrap();
+        let crowd = vec!["needle"; 60].join("\n\n");
+        store_one(&state, &id, "crowd", &crowd);
+        store_one(
+            &state,
+            &id,
+            "survivor",
+            "needle among many other words that lower its rank",
+        );
+        assert!(
+            !searched_sources(&state, &id, "needle")
+                .await
+                .contains(&"survivor".to_string()),
+            "the crowd must fill the whole candidate pool for this test to prove anything"
+        );
+
+        let (release, retraction) = run_held_before_its_index_fold({
+            let (state, id) = (state.clone(), id.clone());
+            move || {
+                state.retract_source(&id, "crowd").unwrap();
+            }
+        });
+        store_one(&state, &id, "bystander", "unrelated text");
+        assert_eq!(
+            searched_sources(&state, &id, "needle").await,
+            Vec::<String>::new()
+        );
+        release.send(()).unwrap();
+        retraction.join().unwrap();
+
+        assert_eq!(searched_sources(&state, &id, "needle").await, ["survivor"]);
+
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
     /// issue #620 (所見3): `explain_search_passages`'s own twin of the
     /// two tests above.
     #[tokio::test(flavor = "multi_thread")]
