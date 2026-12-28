@@ -206,7 +206,12 @@ class TransportError(TaguruError):
 
 
 class UnexpectedStatusError(TaguruError):
-    """Any status with no specific mapping (e.g. 405) — exhaustiveness fallback."""
+    """Any status with no specific mapping (e.g. 405) — exhaustiveness fallback.
+
+    Also every 3xx: the client never follows a redirect, so an answer from
+    an intermediary that redirects (http to https, a login page) raises
+    this with the ``Location`` it named in the message.
+    """
 
 
 class IncompatibleServerError(TaguruError):

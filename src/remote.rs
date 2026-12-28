@@ -216,6 +216,7 @@ impl Api {
             agent: ureq::Agent::config_builder()
                 .timeout_global(Some(Duration::from_secs(35)))
                 .http_status_as_error(false)
+                .max_redirects(0)
                 .build()
                 .into(),
             base,
@@ -626,6 +627,7 @@ impl Api {
         let agent: ureq::Agent = ureq::Agent::config_builder()
             .timeout_global(Some(HEALTH_PREFLIGHT_TIMEOUT))
             .http_status_as_error(false)
+            .max_redirects(0)
             .build()
             .into();
         let mut response = self.bearer(agent.get(&url)).call().ok()?;
@@ -669,6 +671,7 @@ impl Api {
         let agent: ureq::Agent = ureq::Agent::config_builder()
             .timeout_global(Some(HEALTH_PREFLIGHT_TIMEOUT))
             .http_status_as_error(false)
+            .max_redirects(0)
             .build()
             .into();
         let mut response = match self.bearer(agent.get(&url)).call() {
@@ -978,10 +981,11 @@ fn loopback_of(addr: &str) -> String {
 #[cfg(test)]
 mod tests {
     use std::io::{Read, Write};
-    use std::net::TcpListener;
+    use std::net::{TcpListener, TcpStream};
 
     use serde_json::json;
 
+    use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::{Arc, Mutex};
 
     use super::{
@@ -1805,5 +1809,104 @@ mod tests {
             .into_message();
         assert!(message.contains("503"), "{message}");
         assert!(message.contains("(Retry-After: 3)"), "{message}");
+    }
+
+    struct RedirectingProxy {
+        base: String,
+        followed: Arc<AtomicUsize>,
+    }
+
+    fn read_whole_request(stream: &mut TcpStream) {
+        let mut head = Vec::new();
+        let mut byte = [0u8; 1];
+        while !head.ends_with(b"\r\n\r\n") {
+            match stream.read(&mut byte) {
+                Ok(1) => head.extend_from_slice(&byte),
+                _ => return,
+            }
+        }
+        let length: usize = String::from_utf8_lossy(&head)
+            .to_ascii_lowercase()
+            .lines()
+            .find_map(|line| line.strip_prefix("content-length:").map(str::to_string))
+            .and_then(|value| value.trim().parse().ok())
+            .unwrap_or(0);
+        let _ = stream.read_exact(&mut vec![0u8; length]);
+    }
+
+    fn answer_every_request(listener: TcpListener, response: String, served: Arc<AtomicUsize>) {
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let Ok(mut stream) = stream else { return };
+                read_whole_request(&mut stream);
+                served.fetch_add(1, Ordering::SeqCst);
+                let _ = stream.write_all(response.as_bytes());
+            }
+        });
+    }
+
+    fn redirecting_proxy(status: u16) -> RedirectingProxy {
+        let target = TcpListener::bind("127.0.0.1:0").unwrap();
+        let location = format!("http://{}/followed", target.local_addr().unwrap());
+        let followed = Arc::new(AtomicUsize::new(0));
+        let envelope = r#"{"status":"ok","result":{}}"#;
+        answer_every_request(
+            target,
+            format!(
+                "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{envelope}",
+                envelope.len()
+            ),
+            Arc::clone(&followed),
+        );
+        let proxy = TcpListener::bind("127.0.0.1:0").unwrap();
+        let base = format!("http://{}", proxy.local_addr().unwrap());
+        answer_every_request(
+            proxy,
+            format!(
+                "HTTP/1.1 {status} Redirect\r\nlocation: {location}\r\ncontent-length: 5\r\nconnection: close\r\n\r\nlogin"
+            ),
+            Arc::new(AtomicUsize::new(0)),
+        );
+        RedirectingProxy { base, followed }
+    }
+
+    #[test]
+    fn a_redirect_is_reported_as_the_answer_and_never_followed() {
+        for status in [301, 302, 303, 307, 308] {
+            let proxy = redirecting_proxy(status);
+            let api = Api::new(proxy.base.clone());
+            let answered = format!("answered {status}: login");
+
+            let written = api
+                .post_envelope(&["contexts", "sake", "compact"], &json!({}))
+                .expect_err("a redirected write must fail")
+                .into_message();
+            assert!(written.contains(&answered), "{written}");
+            let read = api
+                .get(&["contexts"])
+                .expect_err("a redirected read must fail");
+            assert!(read.contains(&answered), "{read}");
+            let raw = api
+                .get_raw(&["contexts", "sake", "export"])
+                .expect_err("a redirected raw read must fail");
+            assert!(raw.contains(&answered), "{raw}");
+            let gone = api
+                .confirms_context_is_gone("sake")
+                .expect_err("a redirect confirms nothing");
+            assert!(gone.contains(&answered), "{gone}");
+            match api.record_formats() {
+                RecordFormats::Unavailable(reason) => {
+                    assert_eq!(reason, format!("GET /version answered {status}"));
+                }
+                other => panic!("a redirected /version is unavailable, got {other:?}"),
+            }
+            assert_eq!(api.version_skew_line("export"), None);
+
+            assert_eq!(
+                proxy.followed.load(Ordering::SeqCst),
+                0,
+                "no request may reach the redirect's target ({status})"
+            );
+        }
     }
 }

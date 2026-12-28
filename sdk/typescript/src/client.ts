@@ -95,7 +95,7 @@ import {
   describeError,
   dropUndefined,
   encodeName,
-  errorFromBody,
+  errorFromResponse,
   isPreConnectFailure,
   normalizeHeaders,
   normalizeImportOutcomes,
@@ -317,6 +317,7 @@ export class Taguru {
           method,
           headers,
           body: body as BodyInit | undefined,
+          redirect: "manual",
           signal: AbortSignal.timeout(this.timeoutSecs * 1000),
         });
       } catch (error) {
@@ -348,14 +349,14 @@ export class Taguru {
         }
         throw new TransportError(describeError(error), { cause: error });
       }
-      if (response.status >= 400) {
+      if (!response.ok) {
         attempt += 1;
         if (attempt < maxAttempts && shouldRetryStatus(response.status, retryClass)) {
           const delay = parseRetryAfter(response.headers.get("retry-after"));
           await sleep(delay ?? backoffDelay(attempt - 1));
           continue;
         }
-        throw errorFromBody(response.status, response.headers.get("retry-after"), bodyText);
+        throw errorFromResponse(response, bodyText);
       }
       return { status: response.status, headers: response.headers, text: bodyText };
     }
@@ -1921,13 +1922,14 @@ export class Context {
     };
     try {
       arm();
-      const response = await fetchImpl(url, { method: "GET", headers, signal: controller.signal });
-      if (response.status >= 400) {
-        throw errorFromBody(
-          response.status,
-          response.headers.get("retry-after"),
-          await response.text(),
-        );
+      const response = await fetchImpl(url, {
+        method: "GET",
+        headers,
+        redirect: "manual",
+        signal: controller.signal,
+      });
+      if (!response.ok) {
+        throw errorFromResponse(response, await response.text());
       }
       if (response.body === null) {
         return;

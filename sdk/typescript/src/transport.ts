@@ -126,6 +126,20 @@ export function errorFromBody(
   return errorForStatus(status, message, { body: parsed, code, time, retry_after });
 }
 
+export function errorFromResponse(response: Response, bodyText: string): TaguruError {
+  if (response.status >= 400) {
+    return errorFromBody(response.status, response.headers.get("retry-after"), bodyText);
+  }
+  const location = response.headers.get("location");
+  const target = location ? `a redirect to ${location}` : "not a taguru response";
+  return errorForStatus(
+    response.status,
+    `HTTP ${response.status}: ${target}; redirects are not followed, ` +
+      "point base_url at the address the server itself answers on",
+    { body: bodyText },
+  );
+}
+
 /** Extract `result` from the `{"result", "status": "ok", "time"}` envelope. */
 export function unwrapEnvelope(status: number, bodyText: string): unknown {
   return unwrapEnvelopeFull(status, bodyText).result;

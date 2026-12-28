@@ -40,6 +40,12 @@ durable write.
 The behavioral contract is the server's own protocol document — read it from
 the deployment you target: `await client.protocol()` (`GET /protocol`).
 
+The client never follows an HTTP redirect: every request is sent with
+`redirect: "manual"`, also through a `fetch` you pass in. A 3xx from something
+in front of the server (an http-to-https redirect, a login page) throws
+`UnexpectedStatusError` with the `Location` in its message. Set `base_url` to
+the address the server itself answers on.
+
 `taguru/testing` (Node-only) spawns a real server binary for integration
 tests — the twin of Python's `taguru.testing`.
 

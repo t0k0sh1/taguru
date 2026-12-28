@@ -290,6 +290,71 @@ fn health_exits_nonzero_when_nothing_listens() {
     );
 }
 
+fn answer_every_request(
+    listener: std::net::TcpListener,
+    response: String,
+    served: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+) {
+    use std::io::Write;
+    std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            let Ok(mut stream) = stream else { return };
+            let mut head = Vec::new();
+            let mut byte = [0u8; 1];
+            while !head.ends_with(b"\r\n\r\n") {
+                match stream.read(&mut byte) {
+                    Ok(1) => head.extend_from_slice(&byte),
+                    _ => break,
+                }
+            }
+            served.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            let _ = stream.write_all(response.as_bytes());
+        }
+    });
+}
+
+#[test]
+fn health_reports_a_redirect_as_unhealthy_and_never_follows_it() {
+    for status in [301, 302, 303, 307, 308] {
+        let target = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let location = format!("http://{}/health", target.local_addr().unwrap());
+        let followed = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let healthy = r#"{"status":"ok"}"#;
+        answer_every_request(
+            target,
+            format!(
+                "HTTP/1.1 200 OK\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{healthy}",
+                healthy.len()
+            ),
+            std::sync::Arc::clone(&followed),
+        );
+        let proxy = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let base = format!("http://{}", proxy.local_addr().unwrap());
+        answer_every_request(
+            proxy,
+            format!(
+                "HTTP/1.1 {status} Redirect\r\nlocation: {location}\r\ncontent-length: 5\r\nconnection: close\r\n\r\nlogin"
+            ),
+            std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+        );
+
+        let output = run(&["health", &base]);
+
+        assert_eq!(output.status.code(), Some(1), "{status}");
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            stderr.contains(&format!("{base}/health answered {status}: login")),
+            "{stderr}"
+        );
+        assert!(output.stdout.is_empty(), "{status}");
+        assert_eq!(
+            followed.load(std::sync::atomic::Ordering::SeqCst),
+            0,
+            "no request may reach the redirect's target ({status})"
+        );
+    }
+}
+
 #[test]
 fn health_refuses_trailing_arguments() {
     let output = run(&["health", "http://127.0.0.1:1", "extra"]);

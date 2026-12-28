@@ -39,6 +39,12 @@ durable write.
 contract is the server's own protocol document — read it from the deployment
 you target: `client.protocol()` (`GET /protocol`).
 
+The client never follows an HTTP redirect. A 3xx from something in front of
+the server (an http-to-https redirect, a login page) raises
+`UnexpectedStatusError` with the `Location` in its message, also on an
+`http_client` you pass in with `follow_redirects=True`. Set `base_url` to the
+address the server itself answers on.
+
 ## Tracing
 
 `retrieve()` composes a client-side loop the same way the server's own

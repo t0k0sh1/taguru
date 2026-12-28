@@ -9,6 +9,25 @@ Entries that change an on-disk format or a response shape say so.
 
 ### Security
 
+- The SDKs, the `taguru` commands that talk to a running server
+  (`--url`, `taguru health`) and `taguru-mcp` no longer follow an HTTP
+  redirect, and no longer take a 3xx answer for a success. Behind a proxy
+  that redirects, for example from http to https or to a login page, a
+  request could leave for an address the configured URL did not name, and
+  a failed call could look like a success: the TypeScript SDK, the
+  commands and `taguru-mcp` followed a 301, 302 or 303 and sent a write
+  again as a GET, so `storePassages` resolved although nothing was
+  stored; the Python SDK's `health()` passed, `metrics()` returned the
+  proxy's page and `export_to_file()` replaced a good backup with it;
+  `taguru health` exited 0 when the redirect led to any page that answers
+  200. The request now stops at the redirect. The SDKs raise
+  `UnexpectedStatusError` with the `Location` in its message, the
+  commands print `answered 302` and exit 1, and `taguru-mcp` fails the
+  tool call with `HTTP 302`. This also ends two things that worked: the
+  TypeScript SDK followed a 307 or 308 with the write intact, and the
+  Python SDK followed redirects on an `httpx` client passed in with
+  `follow_redirects=True`. Point `base_url`, `--url` or `TAGURU_URL` at
+  the address the server itself answers on (#1309).
 - A request value can no longer add a line to the log. The default text
   format wrote line breaks as they came, so a key with write access could
   put one in, for example, the `source_id` of a retraction and forge a
