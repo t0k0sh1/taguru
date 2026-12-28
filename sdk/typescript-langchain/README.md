@@ -252,12 +252,19 @@ never pays for a PDF parser:
   body walked in real document order; heading breadcrumbs become
   `sections`; each table becomes exactly one paragraph (each row written
   `| a | b |`) carrying a `{"kind": "table", "value": ...}` locator.
-  Password-protected packages
-  are `encrypted`, unreachable footnote/comment/text-box content is one
-  `partial_extraction` diagnostic, and `.doc`/`.docm` are
+  The text is the final document's: a tracked insertion, a content
+  control, a simple field's result, a smart tag, custom XML and a
+  bidirectional run are read where they stand, a tracked deletion and a
+  table row marked deleted are not, a tracked move is read where it went,
+  and of an `mc:AlternateContent` the first choice, or the fallback when
+  there is none. Password-protected packages
+  are `encrypted`, unreachable footnote/comment/text-box content, and
+  run text the walk does not reach (`unrecognized markup`), is
+  one `partial_extraction` diagnostic, and `.doc`/`.docm` are
   `unsupported_format`.
 - `PptxConnector` (issue #352; same package as `DocxConnector`) —
-  shapes walked in document order; every body paragraph carries a
+  shapes walked in document order, those of the first choice (or of the
+  fallback when there is none) in place of an `mc:AlternateContent`; every body paragraph carries a
   `{"kind": "slide", "value": ...}` locator, speaker notes carry
   `{"kind": "speaker_notes", ...}`, and slide titles double as
   `sections`. A table becomes one paragraph, each row written `| a | b |`.

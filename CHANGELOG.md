@@ -152,6 +152,39 @@ Entries that change an on-disk format or a response shape say so.
   left, so `timeout` 5 with `interval` 10 probes at the start and at 5
   seconds and gives up there, where it probed again at 10 seconds and
   gave up then (#1310).
+- `DocxConnector` and `PptxConnector`, in Python and TypeScript, no longer
+  drop text that sits inside a wrapper, without a diagnostic. A `.docx`
+  whose amount was a tracked insertion read `Total:` where Word shows
+  `Total: 500 yen`. Both now read, where it stands, the text of a tracked
+  insertion and of the place a tracked move went to, of a content control
+  (around paragraphs, tables, rows, cells or part of a paragraph, so a form
+  built from content controls is read), of a simple field such as a
+  cross-reference, and of a smart tag, custom XML and a bidirectional run.
+  A `.pptx` shape, table or chart that PowerPoint writes inside
+  `mc:AlternateContent`, as it does for a text box holding an equation, is
+  read, also when it is the slide's title, inside a group or in the notes.
+  The text is the final document's: a tracked deletion and the place a
+  tracked move came from are not read, a table row marked as deleted is no
+  longer read, and of `mc:AlternateContent` only the first choice is read,
+  or the fallback when there is no choice, as for flow diagrams (ADR 0064),
+  so text that both alternatives hold comes once. A
+  content control that shows its placeholder gives the placeholder text,
+  and a table of contents, a cover page or a bibliography that Word keeps
+  in a content control is now part of the text. A
+  `.docx` whose body holds run text (`w:t`) the walk still does not reach,
+  such as a ruby annotation with its base text, now names
+  `unrecognized markup` in its `partial_extraction` diagnostic; a document
+  that reads completely gets no new diagnostic. An equation is still
+  neither read nor named. In Python, a column of more than about 990
+  vertically merged cells no longer makes the document `corrupt`, a
+  `.docx` whose table text alone is over the passage cap is
+  `content_too_large` before that text is built, and a slide with a
+  `p:contentPart` (ink) right in its shape tree reads, as in TypeScript,
+  where it was `corrupt`; one in the notes no longer hides them. The
+  parser versions moved
+  (`DocxConnector` to 1.6.0 in Python and 1.14.0 in TypeScript,
+  `PptxConnector` to 1.9.0 and 1.15.0), so a checkpointed `.docx` or
+  `.pptx` is read again (#1307).
 - The TypeScript `DocxConnector` now reads the text of hyperlinks. It took
   a paragraph's text from its plain runs only, so the visible text of
   every link was missing from the paragraph, the table cell or the

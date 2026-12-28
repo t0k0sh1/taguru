@@ -18,6 +18,7 @@ import {
 } from "../../src/ingest-connectors/document.js";
 import {
   addBody,
+  alternateContent,
   addCategoryChart,
   addChart,
   addGroup,
@@ -28,15 +29,20 @@ import {
   blankPresentation,
   corruptPptx,
   encryptedPptx,
+  groupOf,
   pptxBytes,
   replacePart,
   saveBytes,
   setCoreTitle,
+  smartartFrame,
+  textShape,
   withAlternateContentChart,
   withRelocatedPresentation,
   withOleObject,
   withRewrittenPrefixes,
+  withShapes,
   withSmartart,
+  withWrappedInAlternateContent,
 } from "../pptx.js";
 import { rewritten, withShadowedCoreProperties } from "../xml-gate.js";
 
@@ -460,9 +466,10 @@ test("a deck of only unreadable charts names them in ocr_required", async () => 
 });
 
 test("a chart the walk never reaches is still named", async () => {
-  // A chart inside `mc:AlternateContent` gets no paragraph; the marker
-  // scan names it because the slides hold more chart references than the
-  // walk reached (ADR 0059 §2.8).
+  // A chart reference inside `mc:AlternateContent` below a frame's
+  // `a:graphicData` gets no paragraph; the marker scan names it because
+  // the slides hold more chart references than the walk reached (ADR 0059
+  // §2.8).
   const raw = withAlternateContentChart(pptxBytes({ bodies: ["Body."], chart: true }));
   const path = await write("deck.pptx", raw);
   const document = await new PptxConnector().read(path);
@@ -1148,7 +1155,7 @@ test("the parser version moved when character references began to be decoded", (
   // decodes numeric character references and refuses the references XML
   // forbids (issue #1152). A checkpoint recorded under any of them must not
   // skip re-reading the deck.
-  expect(new PptxConnector().parserVersion).toBe("1.14.0");
+  expect(new PptxConnector().parserVersion).toBe("1.15.0");
 });
 
 test("numeric-looking slide and table text is kept verbatim", async () => {
@@ -1586,6 +1593,208 @@ describe("a chart part under a type python-pptx does not register (#1171)", () =
 
     expect(document.diagnostics.map((diagnostic) => [diagnostic.code, diagnostic.message])).toEqual([
       ["corrupt", 'Error: malformed XML in ppt/charts/chart1.xml: declares encoding "utf8"'],
+    ]);
+  });
+});
+
+describe("shapes inside mc:AlternateContent (issue #1307)", () => {
+  // The Python twin has the same cases.
+  test.each([
+    [
+      "a choice and a fallback",
+      alternateContent([textShape("Shown.", 9101)], textShape("Not shown.", 9101)),
+      "Body.\n\nShown.",
+    ],
+    [
+      "two choices",
+      alternateContent([textShape("First.", 9101), textShape("Second.", 9101)]),
+      "Body.\n\nFirst.",
+    ],
+    [
+      "no choice",
+      alternateContent([], textShape("Only a fallback.", 9101)) +
+        alternateContent([]) +
+        textShape("After.", 9102),
+      "Body.\n\nOnly a fallback.\n\nAfter.",
+    ],
+    [
+      "ink, as PowerPoint writes it",
+      alternateContent(
+        [
+          '<p:contentPart xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/' +
+            'relationships" r:id="rId99"/>',
+        ],
+        textShape("A picture of the ink.", 9190),
+      ) + textShape("After.", 9191),
+      "Body.\n\nAfter.",
+    ],
+    [
+      "ink right in the shape tree",
+      '<p:contentPart xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/' +
+        'relationships" r:id="rId99"/>' +
+        textShape("After.", 9191),
+      "Body.\n\nAfter.",
+    ],
+    [
+      "inside a group",
+      groupOf(
+        textShape("First in the group.", 9111) +
+          alternateContent([textShape("Shown in the group.", 9112)], textShape("Not shown.", 9112)),
+        9110,
+      ),
+      "Body.\n\nFirst in the group.\n\nShown in the group.",
+    ],
+    [
+      "around a group that holds another",
+      alternateContent(
+        [groupOf(alternateContent([textShape("Grouped.", 9121)]), 9120)],
+        groupOf(textShape("Not shown.", 9121), 9120),
+      ),
+      "Body.\n\nGrouped.",
+    ],
+    [
+      "one right inside another",
+      alternateContent(
+        [
+          alternateContent([textShape("Inner choice.", 9131)], textShape("Inner fallback.", 9131)) +
+            textShape("Beside it.", 9132),
+        ],
+        textShape("Outer fallback.", 9131),
+      ),
+      "Body.\n\nInner choice.\n\nBeside it.",
+    ],
+  ])("%s is read from the shown alternative", async (_name, shapes, text) => {
+    const raw = withShapes(pptxBytes({ bodies: ["Body."] }), shapes);
+    const document = await new PptxConnector().read(await write("deck.pptx", raw));
+
+    expect(document.diagnostics).toEqual([]);
+    expect(document.text).toBe(text);
+    expect(new Set(document.locators.map((entry) => JSON.stringify(entry.locator)))).toEqual(
+      new Set([JSON.stringify({ kind: "slide", value: "1" })]),
+    );
+  });
+
+  test("a title inside alternate content names its slide", async () => {
+    const title = textShape("Wrapped title", 9150, '<p:ph type="title"/>');
+    const raw = withShapes(pptxBytes({ bodies: ["Body."] }), alternateContent([title], title));
+    const document = await new PptxConnector().read(await write("deck.pptx", raw));
+
+    expect(document.text).toBe("Body.\n\nWrapped title");
+    expect(document.sections.map((entry) => [entry.paragraph, entry.section])).toEqual([
+      [1, "Wrapped title"],
+    ]);
+    expect(document.metadata.title).toBe("Wrapped title");
+  });
+
+  test.each([
+    ["a table", { table: [["a", "b"], ["c", "d"]] }],
+    ["a chart", { chart: true }],
+  ])("%s frame inside alternate content reads as it does outside", async (_name, deck) => {
+    const plain = pptxBytes({ bodies: ["Body."], ...deck });
+    const wrapped = withWrappedInAlternateContent(
+      plain,
+      "ppt/slides/slide1.xml",
+      /<p:graphicFrame>.*<\/p:graphicFrame>/s,
+      textShape("A picture of it.", 9160),
+    );
+    const expected = await new PptxConnector().read(await write("plain.pptx", plain));
+    const document = await new PptxConnector().read(await write("wrapped.pptx", wrapped));
+
+    expect(expected.text.split("\n\n")).toHaveLength(2);
+    expect(document.text).toBe(expected.text);
+    expect(document.diagnostics).toEqual([]);
+  });
+
+  test("notes inside alternate content are read", async () => {
+    const plain = pptxBytes({ bodies: ["Body."], notes: ["Say this.", "Then that."] });
+    const wrapped = withWrappedInAlternateContent(
+      plain,
+      "ppt/notesSlides/notesSlide1.xml",
+      /<p:sp>.*<\/p:sp>/s,
+    );
+    const document = await new PptxConnector().read(await write("wrapped.pptx", wrapped));
+
+    expect(document.diagnostics).toEqual([]);
+    expect(document.text).toBe("Body.\n\nSay this.\n\nThen that.");
+    expect(document.locators.map((entry) => [entry.paragraph, entry.locator])).toEqual([
+      [0, { kind: "slide", value: "1" }],
+      [1, { kind: "speaker_notes", value: "1" }],
+      [2, { kind: "speaker_notes", value: "1" }],
+    ]);
+  });
+
+  test("alternate content outside a shape tree is left as it is", async () => {
+    const paragraph = "<a:p><a:r><a:t>Unseen.</a:t></a:r></a:p>";
+    const shape = textShape("Shape.", 9170).replace(
+      "</p:txBody>",
+      `${alternateContent([paragraph], paragraph)}</p:txBody>`,
+    );
+    const raw = withShapes(pptxBytes({ bodies: ["Body."] }), shape);
+    const document = await new PptxConnector().read(await write("deck.pptx", raw));
+
+    expect(document.diagnostics).toEqual([]);
+    expect(document.text).toBe("Body.\n\nShape.");
+  });
+
+  test.each([
+    ["in the slide's shape tree", (group: string) => group, []],
+    [
+      "in a group the shape walk never enters",
+      (group: string) => `<p:extLst><p:ext uri="urn:example">${group}</p:ext></p:extLst>`,
+      [
+        "partial_extraction: SmartArt diagram content is present but not extracted by this connector",
+      ],
+    ],
+  ])(
+    "a marker is left out only in an alternative the walk does not show: %s",
+    async (_name, around, messages) => {
+      const group = groupOf(alternateContent([""], smartartFrame()), 9180);
+      const raw = withShapes(pptxBytes({ bodies: ["Body."] }), around(group));
+      const document = await new PptxConnector().read(await write("deck.pptx", raw));
+
+      expect(document.text).toBe("Body.");
+      expect(document.diagnostics.map((d) => `${d.code}: ${d.message}`)).toEqual(messages);
+    },
+  );
+
+  test("a marker in alternate content but in no alternative is named", async () => {
+    const outside = alternateContent([textShape("Shown.", 9185)]).replace(
+      "</mc:AlternateContent>",
+      `${smartartFrame()}</mc:AlternateContent>`,
+    );
+    const raw = withShapes(pptxBytes({ bodies: ["Body."] }), outside);
+    const document = await new PptxConnector().read(await write("deck.pptx", raw));
+
+    expect(document.text).toBe("Body.\n\nShown.");
+    expect(document.diagnostics.map((d) => `${d.code}: ${d.message}`)).toEqual([
+      "partial_extraction: SmartArt diagram content is present but not extracted by this connector",
+    ]);
+  });
+
+  test("many alternate contents, deep and wide, are each read once", async () => {
+    let deep = textShape("Deep.", 9300);
+    for (let level = 0; level < 60; level += 1) {
+      deep = alternateContent([groupOf(deep, 9200 + level)], textShape("Not shown.", 9300));
+    }
+    const wide = Array.from({ length: 2_000 }, (_, number) =>
+      alternateContent(
+        [alternateContent([textShape(`Shape ${number}.`, 10_000 + number)])],
+        textShape("Not shown.", 10_000 + number),
+      ),
+    ).join("");
+    const notShown = alternateContent(
+      [textShape("Shown.", 9400)],
+      groupOf(alternateContent([textShape("Not shown.", 9401)]).repeat(2_000), 9402),
+    );
+    const raw = withShapes(pptxBytes({ bodies: ["Body."] }), deep + wide + notShown);
+    const document = await new PptxConnector().read(await write("deck.pptx", raw));
+
+    expect(document.diagnostics).toEqual([]);
+    expect(document.text.split("\n\n")).toEqual([
+      "Body.",
+      "Deep.",
+      ...Array.from({ length: 2_000 }, (_, number) => `Shape ${number}.`),
+      "Shown.",
     ]);
   });
 });

@@ -538,25 +538,91 @@ function injectMarker(
   return zipSync(entries);
 }
 
-// A chart graphicFrame wrapped in `mc:AlternateContent`, which the shape
-// walk does not enter.
+const MC_NS = "http://schemas.openxmlformats.org/markup-compatibility/2006";
+
+// A chart reference inside `mc:AlternateContent` below a frame's
+// `a:graphicData`, which the shape walk does not enter.
 const ALTERNATE_CONTENT_CHART =
+  '<p:graphicFrame><p:nvGraphicFramePr><p:cNvPr id="9003" name="Frame"/>' +
+  "<p:cNvGraphicFramePr/><p:nvPr/></p:nvGraphicFramePr>" +
+  '<p:xfrm><a:off x="0" y="0"/><a:ext cx="1" cy="1"/></p:xfrm>' +
+  '<a:graphic><a:graphicData uri="http://example.invalid/another-kind-of-graphic">' +
   '<mc:AlternateContent xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006">' +
   '<mc:Choice Requires="c14" ' +
   'xmlns:c14="http://schemas.microsoft.com/office/drawing/2007/8/2/chart">' +
-  '<p:graphicFrame><p:nvGraphicFramePr><p:cNvPr id="9003" name="Chart"/>' +
-  "<p:cNvGraphicFramePr/><p:nvPr/></p:nvGraphicFramePr>" +
-  '<p:xfrm><a:off x="0" y="0"/><a:ext cx="1" cy="1"/></p:xfrm>' +
-  '<a:graphic><a:graphicData uri="http://schemas.openxmlformats.org/drawingml/2006/chart">' +
   '<c:chart xmlns:c="http://schemas.openxmlformats.org/drawingml/2006/chart" r:id="rId9003"/>' +
-  "</a:graphicData></a:graphic></p:graphicFrame></mc:Choice><mc:Fallback/>" +
-  "</mc:AlternateContent>";
+  "</mc:Choice><mc:Fallback/></mc:AlternateContent>" +
+  "</a:graphicData></a:graphic></p:graphicFrame>";
 
 export function withAlternateContentChart(
   raw: Uint8Array,
   slideNumber = 1,
 ): Uint8Array {
   return injectMarker(raw, ALTERNATE_CONTENT_CHART, slideNumber);
+}
+
+export function textShape(text: string, shapeId: number, placeholder = ""): string {
+  return (
+    `<p:sp><p:nvSpPr><p:cNvPr id="${shapeId}" name="Shape ${shapeId}"/><p:cNvSpPr/>` +
+    `<p:nvPr>${placeholder}</p:nvPr></p:nvSpPr><p:spPr/>` +
+    `<p:txBody><a:bodyPr/><a:p><a:r><a:t>${text}</a:t></a:r></a:p></p:txBody></p:sp>`
+  );
+}
+
+export function groupOf(shapes: string, shapeId: number): string {
+  return (
+    `<p:grpSp><p:nvGrpSpPr><p:cNvPr id="${shapeId}" name="Group ${shapeId}"/>` +
+    `<p:cNvGrpSpPr/><p:nvPr/></p:nvGrpSpPr><p:grpSpPr/>${shapes}</p:grpSp>`
+  );
+}
+
+export function alternateContent(
+  choices: readonly string[],
+  fallback: string | null = null,
+): string {
+  const alternatives =
+    choices
+      .map(
+        (choice) =>
+          `<mc:Choice Requires="a14" ` +
+          `xmlns:a14="http://schemas.microsoft.com/office/drawing/2010/main">${choice}</mc:Choice>`,
+      )
+      .join("") + (fallback === null ? "" : `<mc:Fallback>${fallback}</mc:Fallback>`);
+  return `<mc:AlternateContent xmlns:mc="${MC_NS}">${alternatives}</mc:AlternateContent>`;
+}
+
+export function withShapes(raw: Uint8Array, shapes: string, slideNumber = 1): Uint8Array {
+  return injectMarker(raw, shapes, slideNumber);
+}
+
+/** `raw` with the first match of `pattern` in `part` made the one choice
+ * of an `mc:AlternateContent`. */
+export function withWrappedInAlternateContent(
+  raw: Uint8Array,
+  part: string,
+  pattern: RegExp,
+  fallback: string | null = null,
+): Uint8Array {
+  const bytes = unzipSync(raw)[part];
+  if (!bytes) {
+    throw new Error(`${part} not in the package`);
+  }
+  const xml = new TextDecoder("utf-8").decode(bytes);
+  const match = pattern.exec(xml);
+  if (match === null) {
+    throw new Error(`${pattern} not in ${part}`);
+  }
+  return replacePart(
+    raw,
+    part,
+    xml.slice(0, match.index) +
+      alternateContent([match[0]], fallback) +
+      xml.slice(match.index + match[0].length),
+  );
+}
+
+export function smartartFrame(): string {
+  return SMARTART_MARKER;
 }
 
 export function withSmartart(raw: Uint8Array, slideNumber = 1): Uint8Array {

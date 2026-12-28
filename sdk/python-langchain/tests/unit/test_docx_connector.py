@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import io
 import re
+import time
 import zipfile
 from pathlib import Path
 
@@ -16,9 +17,12 @@ from taguru_langchain._extract import MAX_PASSAGE_BYTES, split_paragraphs  # noq
 from taguru_langchain.ingest_connectors import DocxConnector  # noqa: E402
 
 from .._docx import (  # noqa: E402
+    alternate_content,
     anchor_link,
+    cell_of,
     comment_reference_para,
     complex_field_link,
+    content_control,
     corrupt_docx,
     docx_bytes,
     encrypted_docx,
@@ -30,14 +34,19 @@ from .._docx import (  # noqa: E402
     outline_heading,
     para,
     para_of,
+    row_of,
+    ruby,
     runs,
     table,
+    table_from,
     table_of,
     table_with_nested_cell,
     table_with_nested_cells,
     textbox_para,
+    tracked_deletion,
     with_relocated_parts,
     with_rewritten_prefixes,
+    wrapped,
     zip_bomb_docx,
 )
 from .._xml_gate import (  # noqa: E402
@@ -366,7 +375,7 @@ def test_parser_version_moved_when_unread_content_began_to_be_found_by_namespace
     """1.1.0 changed the table row format; 1.2.0 names unread content under
     another prefix (issue #1122). A checkpoint recorded under either must
     not skip re-reading the file."""
-    assert DocxConnector().parser_version == "1.5.0"
+    assert DocxConnector().parser_version == "1.6.0"
 
 
 @pytest.mark.parametrize(
@@ -1128,7 +1137,7 @@ def test_a_body_reads_256_elements_deep_and_is_corrupt_at_257(
     document = DocxConnector().read(str(_write(tmp_path, "doc.docx", docx_bytes(body))))
 
     if reads:
-        assert document.text.startswith("shallow")
+        assert document.text == "shallow\n\ndeep"
         assert not document.diagnostics
     else:
         assert [diagnostic.code for diagnostic in document.diagnostics] == ["corrupt"]
@@ -1223,3 +1232,574 @@ def test_a_part_loaded_under_an_id_a_later_relationship_reuses_passes_the_gate(
     assert [(d.code, d.message) for d in document.diagnostics] == [
         ("corrupt", 'part docProps/shadowed.xml declares encoding "utf8"')
     ]
+
+
+_WRAPPED_TEXT_CASES = [
+    pytest.param(
+        para_of(runs("Total: ") + wrapped("ins", runs("500 yen")))
+        + content_control(para("Content control paragraph"))
+        + para_of(runs("See ") + wrapped("fldSimple", runs("Table 1"))),
+        "Total: 500 yen\n\nContent control paragraph\n\nSee Table 1",
+        id="the document of issue 1307",
+    ),
+    pytest.param(
+        para_of(runs("A ") + wrapped("moveFrom", runs("moved ")) + runs("B"))
+        + para_of(wrapped("moveTo", runs("moved ")) + runs("C")),
+        "A B\n\nmoved C",
+        id="a move is read at its destination only",
+    ),
+    pytest.param(
+        para_of(runs("Keep ") + tracked_deletion("gone ") + runs("this.")),
+        "Keep this.",
+        id="a tracked deletion is not read",
+    ),
+    pytest.param(
+        para_of(wrapped("ins", tracked_deletion("typed, then deleted ")) + runs("stays")),
+        "stays",
+        id="a deletion inside an insertion is not read",
+    ),
+    pytest.param(
+        para_of(runs("Name: ") + content_control(runs("Alice Example")) + runs(".")),
+        "Name: Alice Example.",
+        id="a content control around runs",
+    ),
+    pytest.param(
+        para_of(
+            wrapped("fldSimple", wrapped("fldSimple", runs("inner ")) + anchor_link("link"))
+            + runs(" tail")
+        ),
+        "inner link tail",
+        id="a field inside a field, with a link",
+    ),
+    pytest.param(
+        para_of(anchor_link("old ") + wrapped("ins", anchor_link("new link"))),
+        "old new link",
+        id="a link inside an insertion",
+    ),
+    pytest.param(
+        para_of(
+            '<w:hyperlink w:anchor="chapter_two">'
+            + wrapped("ins", runs("new "))
+            + runs("old")
+            + "</w:hyperlink>"
+        ),
+        "new old",
+        id="an insertion inside a link",
+    ),
+    pytest.param(
+        para_of(wrapped("smartTag", runs("smart ")) + wrapped("customXml", runs("custom")))
+        + wrapped("customXml", para("custom block")),
+        "smart custom\n\ncustom block",
+        id="a smart tag and custom XML around runs and around a paragraph",
+    ),
+    pytest.param(
+        para_of(wrapped("dir", runs("embedded ")) + wrapped("bdo", runs("overridden"))),
+        "embedded overridden",
+        id="bidirectional runs",
+    ),
+    pytest.param(
+        content_control(
+            para_of(
+                wrapped("ins", content_control(runs("deep ")) + wrapped("fldSimple", runs("field")))
+            )
+        ),
+        "deep field",
+        id="wrappers inside one another",
+    ),
+    pytest.param(
+        para_of(runs("x ") + alternate_content(runs("choice"), runs("fallback")))
+        + alternate_content(para("choice paragraph"), para("fallback paragraph")),
+        "x choice\n\nchoice paragraph",
+        id="alternate content gives its first choice",
+    ),
+    pytest.param(
+        para_of(
+            alternate_content(None, runs("only a fallback"))
+            + alternate_content(None, None)
+            + alternate_content(alternate_content(runs(" inner choice"), None), runs("unseen"))
+        ),
+        "only a fallback inner choice",
+        id="alternate content without a choice gives its fallback",
+    ),
+]
+
+
+@pytest.mark.parametrize(("body", "text"), _WRAPPED_TEXT_CASES)
+def test_text_inside_a_wrapper_is_read_where_it_stands(
+    tmp_path: Path, body: str, text: str
+) -> None:
+    # Issue #1307: the TypeScript twin has the same cases.
+    document = DocxConnector().read(str(_write(tmp_path, "doc.docx", docx_bytes(body))))
+
+    assert document.diagnostics == ()
+    assert document.text == text
+
+
+def test_wrappers_under_another_prefix_are_read_too(tmp_path: Path) -> None:
+    body = para_of(runs("Total: ") + wrapped("ins", runs("500 yen"))) + content_control(
+        para_of(wrapped("fldSimple", runs("Table 1")))
+    )
+    document = DocxConnector().read(
+        str(_write(tmp_path, "doc.docx", with_rewritten_prefixes(docx_bytes(body))))
+    )
+
+    assert document.diagnostics == ()
+    assert document.text == "Total: 500 yen\n\nTable 1"
+
+
+def test_content_controls_around_tables_rows_and_cells_keep_the_table_whole(
+    tmp_path: Path,
+) -> None:
+    first = content_control(
+        table_from(
+            row_of(cell_of(para("h1")) + cell_of(para("h2")))
+            + content_control(row_of(cell_of(para("r1")) + content_control(cell_of(para("r2")))))
+        )
+    )
+    nested = content_control(table_of([[para("inner")]]))
+    second = table_from(
+        row_of(cell_of(content_control(para("c1")) + para("c1b")) + cell_of(nested + para("")))
+    )
+    document = DocxConnector().read(
+        str(_write(tmp_path, "doc.docx", docx_bytes(first + para("between") + second)))
+    )
+
+    assert document.diagnostics == ()
+    assert document.text == ("| h1 | h2 |\n| r1 | r2 |\n\nbetween\n\n| c1\nc1b | |\n\n| inner |")
+    assert [(entry.paragraph, entry.locator) for entry in document.locators] == [
+        (0, Locator(kind="table", value="1")),
+        (2, Locator(kind="table", value="2")),
+        (3, Locator(kind="table", value="2.1")),
+    ]
+
+
+def test_a_heading_inside_a_content_control_names_its_section_and_the_document(
+    tmp_path: Path,
+) -> None:
+    body = content_control(
+        para_of(wrapped("ins", runs("Chapter ")) + runs("One"), style="Heading1")
+    ) + para("Body.")
+    document = DocxConnector().read(str(_write(tmp_path, "doc.docx", docx_bytes(body))))
+
+    assert document.text == "Chapter One\n\nBody."
+    assert [(entry.paragraph, entry.section) for entry in document.sections] == [(0, "Chapter One")]
+    assert document.metadata.title == "Chapter One"
+
+
+def test_a_text_box_in_alternate_content_is_named_once_and_its_text_not_read(
+    tmp_path: Path,
+) -> None:
+    box = textbox_para("Boxed.")
+    inner = box.removeprefix("<w:p><w:r>").removesuffix("</w:r></w:p>")
+    assert inner != box
+    body = para_of(runs("Anchor.") + f"<w:r>{alternate_content(inner, inner)}</w:r>")
+    document = DocxConnector().read(str(_write(tmp_path, "doc.docx", docx_bytes(body))))
+
+    assert document.text == "Anchor."
+    assert [(d.code, d.message) for d in document.diagnostics] == [
+        (
+            "partial_extraction",
+            "text box content is present but not extracted by this connector",
+        )
+    ]
+
+
+@pytest.mark.parametrize(
+    ("body", "text", "kinds"),
+    [
+        pytest.param(
+            para_of(ruby("漢字", "かんじ") + runs("を読む")),
+            "を読む",
+            "unrecognized markup",
+            id="a ruby annotation",
+        ),
+        pytest.param(
+            footnote_reference_para("Noted.") + wrapped("ins", runs("a run outside a paragraph")),
+            "Noted.",
+            "footnote, unrecognized markup",
+            id="a run right under the body, after a footnote",
+        ),
+        pytest.param(
+            para("Kept.") + table_from(para("a paragraph right under a table")),
+            "Kept.",
+            "unrecognized markup",
+            id="a paragraph right under a table",
+        ),
+        pytest.param(
+            para_of(runs("Kept.") + f"<w:r>{runs('a run inside a run')}</w:r>"),
+            "Kept.",
+            "unrecognized markup",
+            id="a run inside a run",
+        ),
+        pytest.param(
+            para_of(runs("Kept.") + alternate_content(ruby("選", "えら"), runs("unseen"))),
+            "Kept.",
+            "unrecognized markup",
+            id="unread text in the shown alternative",
+        ),
+        pytest.param(
+            para_of(runs("Kept.") + f"<w:r>{wrapped('ins', '<w:t>in a run</w:t>')}</w:r>"),
+            "Kept.",
+            "unrecognized markup",
+            id="a wrapper inside a run",
+        ),
+        pytest.param(
+            para("Kept.") + f"<w:sdt>{para('outside the content')}</w:sdt>",
+            "Kept.",
+            "unrecognized markup",
+            id="a paragraph in a content control but not in its content",
+        ),
+        pytest.param(
+            para_of(
+                runs("Kept.")
+                + alternate_content(None, None).replace(
+                    "</mc:AlternateContent>", runs("in no alternative") + "</mc:AlternateContent>"
+                )
+            ),
+            "Kept.",
+            "unrecognized markup",
+            id="a run in alternate content but in no alternative",
+        ),
+    ],
+)
+def test_text_in_markup_the_walk_does_not_know_is_named(
+    tmp_path: Path, body: str, text: str, kinds: str
+) -> None:
+    # Issue #1307: the TypeScript twin has the same cases.
+    document = DocxConnector().read(str(_write(tmp_path, "doc.docx", docx_bytes(body))))
+
+    assert document.text == text
+    assert [(d.code, d.message) for d in document.diagnostics] == [
+        ("partial_extraction", f"{kinds} content is present but not extracted by this connector")
+    ]
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        pytest.param(
+            para_of(runs("Kept.") + alternate_content(runs(""), ruby("選", "えら"))),
+            id="unread text in the alternative that is not shown",
+        ),
+        pytest.param(
+            para_of(runs("Kept.") + wrapped("moveFrom", ruby("選", "えら"))),
+            id="unread text in a move's origin",
+        ),
+        pytest.param(
+            para_of(runs("Kept.") + ruby("", "")),
+            id="markup the walk does not know that holds no text",
+        ),
+    ],
+)
+def test_text_a_reader_of_the_final_document_does_not_see_is_not_named(
+    tmp_path: Path, body: str
+) -> None:
+    document = DocxConnector().read(str(_write(tmp_path, "doc.docx", docx_bytes(body))))
+
+    assert document.text == "Kept."
+    assert document.diagnostics == ()
+
+
+def test_a_wrapper_inside_text_is_not_read_through(tmp_path: Path) -> None:
+    body = para_of(f"<w:r><w:t>Pay 100{wrapped('ins', '')}0000</w:t></w:r>")
+    document = DocxConnector().read(str(_write(tmp_path, "doc.docx", docx_bytes(body))))
+
+    assert document.text == "Pay 100"
+    assert document.diagnostics == ()
+
+
+def test_a_table_row_marked_deleted_is_not_read_and_one_marked_inserted_is(
+    tmp_path: Path,
+) -> None:
+    nested = table_of([[para("in a deleted row")]])
+    body = table_from(
+        row_of(cell_of(para("kept")) + cell_of(para("a")))
+        + row_of(cell_of(para("gone")) + cell_of(nested + para("")), marked="del")
+        + row_of(
+            cell_of(para("new")) + cell_of(table_of([[para("inner")]]) + para("")), marked="ins"
+        )
+    )
+    document = DocxConnector().read(str(_write(tmp_path, "doc.docx", docx_bytes(body))))
+
+    assert document.diagnostics == ()
+    assert document.text == "| kept | a |\n| new | |\n\n| inner |"
+    assert [(entry.paragraph, entry.locator) for entry in document.locators] == [
+        (0, Locator(kind="table", value="1")),
+        (1, Locator(kind="table", value="1.1")),
+    ]
+
+
+def _merged_cell(text: str, *, span: int | None = None, merge: str | None = None) -> str:
+    properties = "" if span is None else f'<w:gridSpan w:val="{span}"/>'
+    if merge is not None:
+        properties += "<w:vMerge/>" if merge == "continue" else f'<w:vMerge w:val="{merge}"/>'
+    return f"<w:tc><w:tcPr>{properties}</w:tcPr>{para(text)}</w:tc>"
+
+
+def test_properties_inside_a_wrapper_are_not_the_row_s_or_the_paragraph_s(
+    tmp_path: Path,
+) -> None:
+    deleted_mark = '<w:trPr><w:del w:id="1" w:author="a"/></w:trPr>'
+    heading_style = '<w:pPr><w:pStyle w:val="Heading1"/></w:pPr>'
+    body = table_from(
+        row_of(cell_of(para("kept")))
+        + f"<w:tr>{wrapped('ins', deleted_mark)}{cell_of(para('also kept'))}</w:tr>"
+    ) + para_of(wrapped("ins", heading_style) + runs("Not a heading"))
+    document = DocxConnector().read(str(_write(tmp_path, "doc.docx", docx_bytes(body))))
+
+    assert document.diagnostics == ()
+    assert document.text == "| kept |\n| also kept |\n\nNot a heading"
+    assert document.sections == ()
+    assert document.metadata.title is None
+
+
+def test_a_cell_merged_into_a_deleted_row_reads_as_itself(tmp_path: Path) -> None:
+    body = table_from(
+        row_of(_merged_cell("deleted top", merge="restart"), marked="del")
+        + row_of(_merged_cell("below", merge="continue"))
+        + row_of(_merged_cell("", merge="continue"))
+    )
+    document = DocxConnector().read(str(_write(tmp_path, "doc.docx", docx_bytes(body))))
+
+    assert document.diagnostics == ()
+    assert document.text == "| below |\n| below |"
+
+
+def test_many_wrappers_deep_and_wide_are_each_read_once(tmp_path: Path) -> None:
+    fields = "".join(
+        wrapped("fldSimple", wrapped("ins", content_control(runs("x")))) for _ in range(10_000)
+    )
+    deep = "<w:ins>" * 200 + runs(*("y" * 5_000)) + "</w:ins>" * 200
+    blocks = "".join(
+        content_control(wrapped("customXml", content_control(para(f"block {number}"))))
+        for number in range(1_000)
+    )
+    not_shown = alternate_content(
+        runs("shown"), "".join(wrapped("ins", runs("not shown")) for _ in range(10_000))
+    )
+    body = para_of(fields) + para_of(deep) + para_of(not_shown) + blocks
+    document = DocxConnector().read(str(_write(tmp_path, "doc.docx", docx_bytes(body))))
+
+    assert document.diagnostics == ()
+    assert document.text.split("\n\n") == [
+        "x" * 10_000,
+        "y" * 5_000,
+        "shown",
+        *(f"block {number}" for number in range(1_000)),
+    ]
+
+
+def _merged_table() -> str:
+    return table_from(
+        row_of(
+            _merged_cell("wide", span=2, merge="restart") + _merged_cell("tall", merge="restart")
+        )
+        + row_of(
+            _merged_cell("under wide", span=2, merge="continue")
+            + _merged_cell("under tall", merge="continue")
+        )
+        + '<w:tr><w:trPr><w:gridBefore w:val="2"/></w:trPr>'
+        + _merged_cell("still under tall", merge="continue")
+        + "</w:tr>"
+        + row_of(_merged_cell("a") + content_control(_merged_cell("b")) + _merged_cell("c"))
+    )
+
+
+def test_merged_cells_read_as_python_docx_gives_them(tmp_path: Path) -> None:
+    import docx
+
+    from taguru_langchain.ingest_connectors._structure import table_row
+
+    plain = _merged_table().replace(content_control(_merged_cell("b")), _merged_cell("b"))
+    assert plain != _merged_table()
+    rows = docx.Document(io.BytesIO(docx_bytes(plain))).tables[0].rows
+    expected = "\n".join(table_row([cell.text for cell in row.cells]) for row in rows)
+    assert expected == ("| wide | wide | tall |\n| wide | wide | tall |\n| tall |\n| a | b | c |")
+
+    for body in (plain, _merged_table()):
+        document = DocxConnector().read(str(_write(tmp_path, "doc.docx", docx_bytes(body))))
+
+        assert document.diagnostics == ()
+        assert document.text == expected
+
+
+@pytest.mark.parametrize(
+    "rows",
+    [
+        pytest.param(row_of(_merged_cell("a", merge="continue")), id="in the first row"),
+        pytest.param(
+            row_of(_merged_cell("a", span=2))
+            + row_of(cell_of(para("b")) + _merged_cell("c", merge="continue")),
+            id="under the middle of a wider cell",
+        ),
+    ],
+)
+def test_a_vertical_merge_that_continues_no_cell_is_corrupt_as_in_python_docx(
+    tmp_path: Path, rows: str
+) -> None:
+    document = DocxConnector().read(str(_write(tmp_path, "doc.docx", docx_bytes(table_from(rows)))))
+
+    assert [diagnostic.code for diagnostic in document.diagnostics] == ["corrupt"]
+
+
+def test_a_long_vertical_merge_is_read(tmp_path: Path) -> None:
+    rows = (
+        row_of(_merged_cell("top", merge="restart"))
+        + row_of(_merged_cell("", merge="continue")) * 1_500
+    )
+    document = DocxConnector().read(str(_write(tmp_path, "doc.docx", docx_bytes(table_from(rows)))))
+
+    assert document.diagnostics == ()
+    assert document.text.split("\n") == ["| top |"] * 1_501
+
+
+def test_a_wide_row_of_vertically_merged_cells_is_read_in_one_pass(tmp_path: Path) -> None:
+    rows = row_of(_merged_cell("top", merge="restart") * 8_000) + row_of(
+        _merged_cell("", merge="continue") * 8_000
+    )
+    path = _write(tmp_path, "doc.docx", docx_bytes(table_from(rows)))
+    started = time.perf_counter()
+    document = DocxConnector().read(str(path))
+
+    assert time.perf_counter() - started < 10
+    assert document.diagnostics == ()
+    assert document.text.split("\n") == ["|" + " top |" * 8_000] * 2
+
+
+def test_table_text_over_the_passage_cap_is_refused_without_being_built(
+    tmp_path: Path,
+) -> None:
+    body = table_from(row_of(_merged_cell("wide", span=2_000_000_000)))
+    document = DocxConnector().read(str(_write(tmp_path, "doc.docx", docx_bytes(body))))
+
+    assert document.text == ""
+    assert [(d.code, d.message) for d in document.diagnostics] == [
+        (
+            "content_too_large",
+            f"at least 14000000001 bytes of table text exceeds the {MAX_PASSAGE_BYTES}-byte "
+            "passage cap",
+        )
+    ]
+
+
+def test_elements_in_a_long_namespace_cost_nothing_by_its_length(tmp_path: Path) -> None:
+    body = para("Kept.") + "<q:b/>" * 20_000 + f"<q:w>{para('unread')}</q:w>" * 2_000
+    raw = docx_bytes(body)
+    with zipfile.ZipFile(io.BytesIO(raw)) as archive:
+        document_xml = archive.read("word/document.xml")
+    long_namespace = b'<w:document xmlns:q="urn:' + b"a" * 1_000_000 + b'" '
+    patched = document_xml.replace(b"<w:document ", long_namespace, 1)
+    assert patched != document_xml
+    buffer = io.BytesIO()
+    with (
+        zipfile.ZipFile(io.BytesIO(raw)) as source,
+        zipfile.ZipFile(buffer, "w", zipfile.ZIP_DEFLATED) as archive,
+    ):
+        for member in source.namelist():
+            data = patched if member == "word/document.xml" else source.read(member)
+            archive.writestr(member, data)
+    path = _write(tmp_path, "doc.docx", buffer.getvalue())
+    started = time.perf_counter()
+    document = DocxConnector().read(str(path))
+
+    assert time.perf_counter() - started < 10
+    assert document.text == "Kept."
+    assert [d.message for d in document.diagnostics] == [
+        "unrecognized markup content is present but not extracted by this connector"
+    ]
+
+
+def test_cells_with_a_span_below_one_are_left_out_as_python_docx_leaves_them_out(
+    tmp_path: Path,
+) -> None:
+    import docx
+
+    from taguru_langchain.ingest_connectors._structure import table_row
+
+    nested = table_of([[para("nested")]])
+    body = table_from(
+        row_of(
+            _merged_cell("zero", span=0).replace("</w:tc>", nested + "<w:p/></w:tc>")
+            + _merged_cell("kept")
+            + _merged_cell("negative", span=-1)
+        )
+        + row_of(_merged_cell("only a zero span", span=0))
+    )
+    rows = docx.Document(io.BytesIO(docx_bytes(body))).tables[0].rows
+    assert [table_row([cell.text for cell in row.cells]) for row in rows] == ["| kept |", "|"]
+    document = DocxConnector().read(str(_write(tmp_path, "doc.docx", docx_bytes(body))))
+
+    assert document.diagnostics == ()
+    assert document.text == "| kept |"
+    assert [entry.locator for entry in document.locators] == [Locator(kind="table", value="1")]
+
+
+def test_a_negative_span_does_not_put_the_row_lookup_back_to_one_walk_per_cell(
+    tmp_path: Path,
+) -> None:
+    import docx
+
+    from taguru_langchain.ingest_connectors._structure import table_row
+
+    def table_of_width(width: int) -> str:
+        return table_from(
+            row_of(
+                _merged_cell("back", span=-1, merge="restart")
+                + _merged_cell("top", merge="restart") * (width + 2)
+            )
+            + row_of(_merged_cell("", merge="continue") * width)
+        )
+
+    small = docx_bytes(table_of_width(6))
+    rows = docx.Document(io.BytesIO(small)).tables[0].rows
+    expected = "\n".join(table_row([cell.text for cell in row.cells]) for row in rows)
+    assert expected == "|" + " top |" * 8 + "\n|" + " top |" * 5
+    assert DocxConnector().read(str(_write(tmp_path, "small.docx", small))).text == expected
+
+    path = _write(tmp_path, "doc.docx", docx_bytes(table_of_width(8_000)))
+    started = time.perf_counter()
+    document = DocxConnector().read(str(path))
+
+    assert time.perf_counter() - started < 10
+    assert document.diagnostics == ()
+    assert document.text == "|" + " top |" * 8_002 + "\n|" + " top |" * 7_999
+
+
+def test_text_repeated_down_a_long_merge_is_refused_once_it_cannot_fit(tmp_path: Path) -> None:
+    rows = (
+        row_of(_merged_cell("x" * 100_000, merge="restart"))
+        + row_of(_merged_cell("", merge="continue")) * 4_000
+    )
+    document = DocxConnector().read(str(_write(tmp_path, "doc.docx", docx_bytes(table_from(rows)))))
+
+    assert [(d.code, d.message) for d in document.diagnostics] == [
+        (
+            "content_too_large",
+            f"at least 8400336 bytes of table text exceeds the {MAX_PASSAGE_BYTES}-byte "
+            "passage cap",
+        )
+    ]
+
+
+def test_blank_lines_inside_a_cell_are_dropped_as_before(tmp_path: Path) -> None:
+    cell = cell_of(para("first") + para("  ") + para("") + para("last") + para(""))
+    body = table_from(row_of(cell + cell_of(para(""))))
+    document = DocxConnector().read(str(_write(tmp_path, "doc.docx", docx_bytes(body))))
+
+    assert document.text == "| first\nlast\n | |"
+
+
+def test_a_text_element_full_of_children_is_looked_at_once(tmp_path: Path) -> None:
+    children = "<w:x/>t" * 20_000 + "<!-- c -->t" * 20_000
+    body = para_of(
+        runs("Kept.")
+        + f"<w:r><w:t>{children}</w:t></w:r>"
+        + f"<w:r><w:ruby><w:rubyBase><w:r><w:t>{children}</w:t></w:r></w:rubyBase></w:ruby></w:r>"
+    )
+    path = _write(tmp_path, "doc.docx", docx_bytes(body))
+    started = time.perf_counter()
+    document = DocxConnector().read(str(path))
+
+    assert time.perf_counter() - started < 10
+    assert document.text == "Kept."
+    assert document.diagnostics == ()
