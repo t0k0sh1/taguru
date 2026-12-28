@@ -145,49 +145,80 @@ struct Builtin {
 
 const DIGIT_GROUPS: &str = r"(?-u:\b)[0-9]+(?:[ -][0-9]+)*(?-u:\b)";
 
-const CREDENTIAL_ASSIGNMENT: &str = r#"(?ix)
-    (?-u:\b) [a-z0-9_]*
-    (?: password | passwd | secret(?:_access)?_key(?:_base)? | secret | token | api[_-]?key )
-    (?: [\\"'`*]+ \]? )?
+macro_rules! credential_keyword {
+    () => {
+        "(?:password|passwd|secret(?:_access)?_key(?:_base)?|secret|token|api[_-]?key)"
+    };
+}
+
+const CREDENTIAL_ASSIGNMENT: &str = concat!(
+    r#"(?ix)
+    (?-u:\b) [a-z0-9_]* "#,
+    credential_keyword!(),
+    r#"
+    (?<quoted_key> [\\"'`*]+ \]? )?
     \s* [=:]+ >? (?: \*{1,2} [\t\x20] )?
     (?:
-        [\t\r\x20]* \n \s* [a-z0-9_]*
-        (?: password | passwd | secret(?:_access)?_key(?:_base)? | secret | token | api[_-]?key )
-        [\t\x20]* [=:] [\t\x20]*
-      | [\t\x20]+ [a-z0-9_]*
-        (?: password | passwd | secret(?:_access)?_key(?:_base)? | secret | token | api[_-]?key )
-        [\t\x20]* [=:] [\t\x20]+
+        [\t\r\x20]* \n \s* [a-z0-9_]* "#,
+    credential_keyword!(),
+    r#" [\t\x20]* [=:] [\t\x20]*
+      | [\t\x20]+ [a-z0-9_]* "#,
+    credential_keyword!(),
+    r#" [\t\x20]* [=:] [\t\x20]+
+      | [\s\[\{(-]* [\\"'`]+ [a-z0-9_]* "#,
+    credential_keyword!(),
+    r#" [\\"'`]+ \s* [=:]+ >?
     )*
     (?:
         [\t\r\x20]* \n \s*
-        ( [a-z0-9_.-]+ : [\t\x20]+
-          (?: " (?: [^"\\\n] | \\. )+ "? | ' (?: [^'\\\n] | \\. )+ '? | [^\s"',;]+ ) )
-      | \s* (?: (?: bearer | basic | - | \| | !![a-z]+ ) [\t\x20]+ )?
+        ( [a-z0-9_.-]+ : [\t\x20]+ (?: " (?: [^"\\\n] | \\. )+ "? | ' (?: [^'\\\n] | \\. )+ '? | [^\s"',;]+ ) )
+      | \s*
+        (?:
+            (?: bearer | basic | - | \| | !![a-z]+ | \[ ) [\t\x20]+
+          | \( [\t\r\x20]* \n \s*
+          | \\ \r? \n \s*
+          | \{ \s* ["']? (?: value | default ) ["']? \s* [=:]+ >? \s*
+        )?
         (?:
             " ( (?: [^"\\\n] | \\. | "" )+ ) "?
           | ' ( (?: [^'\\\n] | \\. | '' )+ ) '?
           | ( ` [^`\n]+ `? )
           | “ ( [^”\n]+ )
+          | ‘ ( [^’\n]+ )
           | 「 ( [^」\n]+ )
+          | 『 ( [^』\n]+ )
           | \\" ( (?: [^"\\\n] | \\[^"\\\n] | \\\\ (?: \\. | [^"\\\n] ) )+ ) (?: \\" )?
-          | \[ \s* (
-                (?: " (?: [^"\\\n] | \\. )+ " | ' (?: [^'\\\n] | \\. )+ ' )
-                (?: \s* , \s* (?: " (?: [^"\\\n] | \\. )+ " | ' (?: [^'\\\n] | \\. )+ ' ) )*
-            )
+          | \[ \s* ( (?: " (?: [^"\\\n] | \\. )+ " | ' (?: [^'\\\n] | \\. )+ ' ) (?: \s* , \s* (?: " (?: [^"\\\n] | \\. )+ " | ' (?: [^'\\\n] | \\. )+ ' ) )* )
           | \{ \s* ( " (?: [^"\\\n] | \\. )+ " | ' (?: [^'\\\n] | \\. )+ ' ) \s* \}
           | [|>] [0-9+-]{0,2} [\t\r\x20]* \n [\t\x20]* ( [^\n]+ )
           | (
-                (?: [bfru$@]{1,2} \#{0,3}
-                  | [^\s"',;«]* [:(] [\t\x20]*
-                  | [^\s",;=«]+ (?: \x20 [^\s",;=«]+ ){0,2} [\t\x20]+ = [\t\x20]*
-                )
+                (?: [bfru$@]{1,2} \#{0,3} | [^\s"',;«]* [:(] [\t\x20]* )
                 (?: " (?: [^"\\\n] | \\. )+ "? | ' (?: [^'\\\n] | \\. )+ '? )
+            )
+          | (
+                [^\s"',;=«] [^\s",;=«\[]* (?: \[ [^\]\n]{0,64} \] )?
+                (?: \x20 [^\s",;=«]+ ){0,2} [\t\x20]+ = [\t\x20]*
+                (?:
+                    (?: [bfru$@]{1,2} \#{0,3} | [^\s"',;«]* \( )? (?: " (?: [^"\\\n] | \\. )+ "? | ' (?: [^'\\\n] | \\. )+ '? )
+                  | ` [^`\n]+ `?
+                  | [^\s"',;«]+
+                )
             )
           | \\+ " ( [^"\n]+ )
           | \\+ ' ( [^'\n]+ )
           | ( [^\s"',;]+ )
         )
-    )"#;
+    )"#
+);
+
+static TRAILING_CREDENTIAL_KEY: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(concat!(
+        r"(?i)[a-z0-9_]*",
+        credential_keyword!(),
+        r#"[\\"'`*]*\]?\s*[=:]+>?$"#
+    ))
+    .expect("valid credential key pattern")
+});
 
 /// The built-ins, in ADR 0038 §3.1's order — the tie-break order
 /// [`scan`] applies between candidates starting at the same offset
@@ -257,7 +288,7 @@ const BUILTINS: &[Builtin] = &[
         group: Group::Secrets,
         pattern: CREDENTIAL_ASSIGNMENT,
         value_only: true,
-        locate: Some(credential_value_spans),
+        locate: None,
     },
     Builtin {
         name: "authorization_header",
@@ -595,13 +626,26 @@ pub(crate) fn scan(text: &str, rules: &RuleSet) -> Vec<Match> {
             }
         }
         for (order, rule) in rules.rules.iter().enumerate() {
-            for captures in rule.regex.captures_iter(paragraph) {
+            let mut resume = 0;
+            while resume <= paragraph.len()
+                && let Some(captures) = rule.regex.captures_at(paragraph, resume)
+            {
                 let whole = captures.get(0).expect("group 0 always participates");
+                resume = if whole.is_empty() {
+                    let skipped = paragraph[whole.end()..].chars().next();
+                    whole.end() + skipped.map_or(1, char::len_utf8)
+                } else {
+                    whole.end()
+                };
                 let (value, owned_until) = if rule.value_only {
-                    match captures.iter().skip(1).flatten().next() {
-                        Some(value) => (value, Some(whole.end())),
-                        None => continue,
+                    let value = captures.iter().flatten().last().unwrap_or(whole);
+                    if captures.name("quoted_key").is_some() && is_json_syntax(value.as_str()) {
+                        continue;
                     }
+                    if let Some(key) = TRAILING_CREDENTIAL_KEY.find(value.as_str()) {
+                        resume = value.start() + key.start();
+                    }
+                    (value, Some(whole.end()))
                 } else {
                     (whole, None)
                 };
@@ -813,17 +857,12 @@ fn distinguishing_prefix(digests: &[&str]) -> usize {
     full
 }
 
-fn credential_value_spans(value: &str) -> Vec<Range<usize>> {
-    let only_opens_a_structure = value.chars().all(|c| "{}[]()\\".contains(c));
-    let is_json_literal = matches!(
-        value.trim_end_matches(['}', ']']),
-        "null" | "true" | "false"
-    );
-    if only_opens_a_structure || is_json_literal {
-        Vec::new()
-    } else {
-        std::iter::once(0..value.len()).collect()
-    }
+fn is_json_syntax(value: &str) -> bool {
+    value.chars().all(|c| "{}[]()\\".contains(c))
+        || matches!(
+            value.trim_end_matches(['}', ']']),
+            "null" | "true" | "false"
+        )
 }
 
 fn digit_groups(run: &str) -> Vec<Range<usize>> {
@@ -1773,6 +1812,75 @@ mod tests {
                     "`password`: <credential_assignment> next",
                 ),
                 (
+                    "secret:\n  - password: hunter2",
+                    "secret:\n  - <credential_assignment> <credential_assignment>",
+                ),
+                (
+                    "Password:\n- Password: hunter2\n- Token: abc",
+                    "Password:\n- <credential_assignment> <credential_assignment>\n- Token: <credential_assignment>",
+                ),
+                (
+                    r##""secret": {db_password: hunter2, n: x}"##,
+                    r##""secret": <credential_assignment> <credential_assignment>, n: x}"##,
+                ),
+                (
+                    "**API Token**: API-Token: hunter2",
+                    "**API Token**: <credential_assignment> <credential_assignment>",
+                ),
+                (
+                    "| Secret: | password: hunter2 |",
+                    "| Secret: | <credential_assignment> <credential_assignment> |",
+                ),
+                (
+                    "secret:\n  \"password\": \"hunter2\"",
+                    "secret:\n  \"password\": \"<credential_assignment>\"",
+                ),
+                (
+                    "'token' => ['secret' => 'hunter2']",
+                    "'token' => ['secret' => '<credential_assignment>']",
+                ),
+                (
+                    "password = (\n  \"hunter2\"\n)",
+                    "password = (\n  \"<credential_assignment>\"\n)",
+                ),
+                (
+                    "password = \\\n  \"hunter2\"",
+                    "password = \\\n  \"<credential_assignment>\"",
+                ),
+                (
+                    r##"password: { value: "hunter2" }"##,
+                    r##"password: { value: "<credential_assignment>" }"##,
+                ),
+                (
+                    "password: [ hunter2 ]",
+                    "password: [ <credential_assignment> ]",
+                ),
+                ("password: { x", "password: <credential_assignment> x"),
+                (
+                    r##"const PASSWORD: &str = r#"correct horse"#;"##,
+                    "const PASSWORD: <credential_assignment>#;",
+                ),
+                (
+                    r##"let token: String = String::from("hunter2");"##,
+                    "let token: <credential_assignment>);",
+                ),
+                (
+                    "password: string = `correct horse`",
+                    "password: <credential_assignment>",
+                ),
+                (
+                    "password: Union[str, None] = hunter2",
+                    "password: <credential_assignment>",
+                ),
+                (
+                    "password: 『correct horse』",
+                    "password: 『<credential_assignment>』",
+                ),
+                (
+                    "password: ‘correct horse’",
+                    "password: ‘<credential_assignment>’",
+                ),
+                (
                     "password: |\n  correct horse\nnext: 1",
                     "password: |\n  <credential_assignment>\nnext: 1",
                 ),
@@ -1895,6 +2003,7 @@ mod tests {
             r#"{"type": "password", "required": ["password"], "password": ""}"#,
             r#"The "token" is not a "password"; the Authorization header is."#,
             "Authorization: Bearer",
+            r#"password='' user = "bob""#,
             "supports authentication, authorization, basic reporting and export",
             "{ Authorization: 'Bearer ' + value }",
             "2015 2016 2017 2018 2019 2020 2021 2022 2023 2024 2025 2026",
