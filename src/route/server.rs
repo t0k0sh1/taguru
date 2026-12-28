@@ -7,6 +7,10 @@ use super::*;
 // ---------------------------------------------------------------------------
 // Boot
 
+fn is_set_and_not_blank(key: &str) -> bool {
+    std::env::var_os(key).is_some_and(|value| !value.to_string_lossy().trim().is_empty())
+}
+
 #[tokio::main]
 pub(crate) async fn run(config: Option<PathBuf>) {
     let tracer_provider = crate::init_telemetry();
@@ -16,7 +20,7 @@ pub(crate) async fn run(config: Option<PathBuf>) {
     // that silently ignored a keyring would advertise enforcement that
     // never happens.
     for var in ["TAGURU_API_TOKEN", "TAGURU_API_TOKENS", "TAGURU_KEY_GRANTS"] {
-        if std::env::var(var).is_ok_and(|value| !value.trim().is_empty()) {
+        if is_set_and_not_blank(var) {
             tracing::error!(
                 "{var} is set, but the router holds no key store — it forwards \
                  Authorization verbatim and the shards enforce it. Configure keys on \
@@ -25,7 +29,7 @@ pub(crate) async fn run(config: Option<PathBuf>) {
             std::process::exit(1);
         }
     }
-    if std::env::var("TAGURU_PUBLIC_URL").is_ok_and(|value| !value.trim().is_empty()) {
+    if is_set_and_not_blank("TAGURU_PUBLIC_URL") {
         tracing::error!(
             "TAGURU_PUBLIC_URL enables OAuth, and OAuth registrations/consents are durable \
              state a stateless router fleet cannot hold — terminate OAuth on a single \

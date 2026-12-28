@@ -153,6 +153,14 @@ impl HttpEmbeddings {
             tracing::info!(taguru.reason = "vector_off", "taguru.degrade");
             return None;
         };
+        let api_key = match crate::env::env_text("TAGURU_EMBED_API_KEY") {
+            Ok(api_key) => api_key,
+            Err(error) => {
+                tracing::warn!("{error}; the embedding lane stays off");
+                tracing::info!(taguru.reason = "vector_off", "taguru.degrade");
+                return None;
+            }
+        };
         // The per-attempt ceiling (TAGURU_EMBED_TIMEOUT_SECS, default
         // 60): one provider round trip never runs longer — and a
         // request deadline tighter than this bounds the attempt
@@ -163,7 +171,7 @@ impl HttpEmbeddings {
         Some(Self {
             url,
             model,
-            api_key: std::env::var("TAGURU_EMBED_API_KEY").ok(),
+            api_key,
             agent: ureq::Agent::config_builder()
                 .timeout_global(Some(timeout))
                 .build()

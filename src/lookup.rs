@@ -226,7 +226,7 @@ pub fn run(directory: Directory, args: &[String]) -> i32 {
 
     let config = args
         .config
-        .or_else(|| std::env::var("TAGURU_CONFIG").ok().map(PathBuf::from));
+        .or_else(|| std::env::var_os("TAGURU_CONFIG").map(PathBuf::from));
     if let Some(path) = &config {
         load_config(path);
     }

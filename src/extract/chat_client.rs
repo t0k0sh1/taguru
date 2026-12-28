@@ -219,7 +219,7 @@ impl ChatClient {
         Ok(Self {
             url,
             model,
-            api_key: std::env::var("TAGURU_EXTRACT_API_KEY").ok(),
+            api_key: crate::env::env_text("TAGURU_EXTRACT_API_KEY")?,
             agent: config.build().into(),
         })
     }

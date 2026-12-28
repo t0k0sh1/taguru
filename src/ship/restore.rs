@@ -79,7 +79,7 @@ pub(crate) fn run(args: &[String]) -> i32 {
             }
         }
     }
-    let config = config.or_else(|| std::env::var("TAGURU_CONFIG").ok().map(PathBuf::from));
+    let config = config.or_else(|| std::env::var_os("TAGURU_CONFIG").map(PathBuf::from));
     if let Some(path) = &config {
         crate::config::load_config(path);
     }

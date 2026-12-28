@@ -539,7 +539,7 @@ fn parse_route(args: &[String]) -> RouteArgs {
             other => usage_error(&format!("'router' does not take '{other}'")),
         }
     }
-    let config = config.or_else(|| std::env::var("TAGURU_CONFIG").ok().map(PathBuf::from));
+    let config = config.or_else(|| std::env::var_os("TAGURU_CONFIG").map(PathBuf::from));
     RouteArgs { config }
 }
 
@@ -568,7 +568,7 @@ fn parse_serve(args: &[String]) -> ServeArgs {
     }
     // The flag beats the variable, so a shell override works even when
     // a container image bakes TAGURU_CONFIG in.
-    let config = config.or_else(|| std::env::var("TAGURU_CONFIG").ok().map(PathBuf::from));
+    let config = config.or_else(|| std::env::var_os("TAGURU_CONFIG").map(PathBuf::from));
     ServeArgs {
         config,
         take_over,
@@ -632,7 +632,7 @@ fn health(args: &[String]) -> i32 {
     // The flag beats the variable, both beat the built-in default —
     // the same rule serve applies. Sound here for the same reason:
     // dispatch() runs before any runtime or second thread exists.
-    let config = config.or_else(|| std::env::var("TAGURU_CONFIG").ok().map(PathBuf::from));
+    let config = config.or_else(|| std::env::var_os("TAGURU_CONFIG").map(PathBuf::from));
     if let Some(path) = &config {
         load_config(path);
     }

@@ -208,12 +208,19 @@ impl HttpReranker {
                 return None;
             }
         };
+        let api_key = match crate::env::env_text("TAGURU_RERANK_API_KEY") {
+            Ok(api_key) => api_key,
+            Err(error) => {
+                tracing::warn!("{error}; the reranker stays off");
+                return None;
+            }
+        };
         let timeout_secs = crate::env::env_number("TAGURU_RERANK_TIMEOUT_SECS", 5).max(1);
         let timeout = Duration::from_secs(timeout_secs as u64);
         Some(Self {
             url,
             model,
-            api_key: std::env::var("TAGURU_RERANK_API_KEY").ok(),
+            api_key,
             agent: ureq::Agent::config_builder()
                 .timeout_global(Some(timeout))
                 .build()
