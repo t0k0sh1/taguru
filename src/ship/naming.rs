@@ -128,6 +128,19 @@ pub(crate) fn write_replication_record(
     )
 }
 
+pub(crate) fn forget_landed_hydration(data_dir: &FsPath) -> io::Result<()> {
+    match read_replication_record(data_dir)? {
+        Some(record) if record.hydrated_manifest.is_some() => write_replication_record(
+            data_dir,
+            &ReplicationRecord {
+                hydrated_manifest: None,
+                ..record
+            },
+        ),
+        _ => Ok(()),
+    }
+}
+
 /// What `gen-{N}/complete` holds since issue #128: the exact shipped
 /// state, so a reader can verify every downloaded byte and decide
 /// whether a LOCAL file already matches without downloading anything.

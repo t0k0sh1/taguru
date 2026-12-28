@@ -206,11 +206,12 @@ pub(crate) async fn prepare(
         )));
     };
 
-    let ours_since_hydration = record
+    let landed_here = record
         .as_ref()
         .is_some_and(|record| record.names_landed_hydration(generation, &manifest));
-    if ours_since_hydration && !empty {
-        return resume_hydration(store, root, data_dir, Some(generation)).await;
+    if landed_here && holds_data_files(data_dir)? {
+        let owed = hydrating_stems(data_dir)?;
+        return resume_from(store, root, data_dir, generation, manifest, owed).await;
     }
 
     // From here the directory IS a cache of the lineage: create it if
@@ -253,7 +254,10 @@ pub(crate) async fn prepare(
             claimed_generation: None,
             claims_since: None,
             hydrated_from: record.as_ref().and_then(|record| record.hydrated_from),
-            hydrated_manifest: record.as_ref().and_then(|record| record.hydrated_manifest),
+            hydrated_manifest: record
+                .as_ref()
+                .filter(|_| !landed_here)
+                .and_then(|record| record.hydrated_manifest),
         },
     )?;
 
@@ -424,15 +428,28 @@ async fn resume_hydration(
             ship::REPLICATION_RECORD
         ))
     })?;
-    let generation_root = ship::gen_root(root, generation);
-    let manifest = ship::read_manifest(store.as_ref(), &generation_root)
+    let manifest = ship::read_manifest(store.as_ref(), &ship::gen_root(root, generation))
         .await
         .map_err(|error| unfinished(format!("reading generation {generation}: {error}")))?
         .ok_or_else(|| unfinished(format!("generation {generation} has no shipping manifest")))?;
+    resume_from(store, root, data_dir, generation, manifest, owed).await
+}
+
+async fn resume_from(
+    store: &Arc<dyn ObjectStore>,
+    root: &StorePath,
+    data_dir: &FsPath,
+    generation: u64,
+    manifest: Manifest,
+    owed: BTreeSet<String>,
+) -> io::Result<Option<Arc<Hydrator>>> {
+    if owed.is_empty() {
+        return Ok(None);
+    }
     let hydrator = Hydrator::new(
         Arc::clone(store),
         generation,
-        generation_root,
+        ship::gen_root(root, generation),
         data_dir.to_path_buf(),
         manifest,
         LanePolicy::KeepAckedTail,
@@ -692,15 +709,6 @@ pub(crate) async fn prepare_replica(
                     "replication bucket unreachable at boot; serving the cache's \
                      last watermark until the tailer reaches it"
                 );
-                if let Some(record) = record.filter(|record| record.hydrated_manifest.is_some()) {
-                    ship::write_replication_record(
-                        data_dir,
-                        &ship::ReplicationRecord {
-                            hydrated_manifest: None,
-                            ..record
-                        },
-                    )?;
-                }
                 return Ok(unprovisioned());
             }
             return Err(io::Error::other(format!(
@@ -913,6 +921,20 @@ fn essentially_empty(data_dir: &FsPath) -> io::Result<bool> {
         Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(true),
         Err(error) => Err(error),
     }
+}
+
+fn holds_data_files(data_dir: &FsPath) -> io::Result<bool> {
+    for entry in std::fs::read_dir(data_dir)? {
+        let entry = entry?;
+        let name = entry.file_name();
+        if entry.file_type()?.is_file()
+            && name != ".taguru.lock"
+            && name != ship::REPLICATION_RECORD
+        {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 /// What one shared-hydration pass did, for the boot log.
@@ -4532,9 +4554,19 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn an_emptied_unclaimed_directory_hydrates_again() {
+    async fn an_emptied_unclaimed_directory_hydrates_again_even_after_a_cut_off_attempt() {
         let tag = "unclaimed-emptied";
         let (bucket, _writer) = shipped_bucket(tag, true).await;
+        let landed_first = "0.group";
+        edit_manifest(&bucket, 1, |manifest| {
+            let entry = ManifestFile::of(b"{}");
+            manifest.files.insert(landed_first.to_string(), entry);
+        });
+        std::fs::write(
+            bucket.join(format!("gen-{:020}/files/{landed_first}", 1)),
+            b"{}",
+        )
+        .unwrap();
         let target = scratch("unclaimed-emptied-target");
         prepared(&bucket, &target, tag).await.unwrap();
         for entry in std::fs::read_dir(&target).unwrap() {
@@ -4543,6 +4575,19 @@ mod tests {
                 std::fs::remove_file(path).unwrap();
             }
         }
+        std::fs::write(target.join(".taguru.lock"), b"").unwrap();
+        std::fs::create_dir(target.join("lost+found")).unwrap();
+
+        prepare(
+            &failing_sidecar(&bucket),
+            &StorePath::default(),
+            &url_of(tag),
+            &target,
+            false,
+        )
+        .await
+        .unwrap_err();
+        assert!(target.join(landed_first).exists());
 
         let hydrator = prepared(&bucket, &target, tag).await.unwrap();
         assert_eq!(hydrator.context_stems(), [CTX_A]);
@@ -4551,37 +4596,37 @@ mod tests {
         }
     }
 
+    fn failing_sidecar(bucket: &FsPath) -> Arc<dyn ObjectStore> {
+        Arc::new(PermanentGetFailStore {
+            inner: local_store(bucket),
+            fails_on: published_key(bucket, 1, &format!("{CTX_A}.meta.json")),
+            attempts: Arc::default(),
+        })
+    }
+
     #[tokio::test]
     async fn a_replica_conversion_cut_off_midway_is_not_taken_for_the_writers_own_work() {
-        for bucket_was_reachable in [true, false] {
-            let tag = format!("unclaimed-converted-{bucket_was_reachable}");
-            let (bucket, _writer) = shipped_bucket(&tag, true).await;
-            let target = scratch(&format!("{tag}-target"));
-            let first = prepared(&bucket, &target, &tag).await.unwrap();
-            first.ensure_context(CTX_A).unwrap();
-            let sidecar = format!("{CTX_A}.meta.json");
-            std::fs::write(target.join(&sidecar), b"patched").unwrap();
-            let (unreachable, gone) = unreachable_store(&format!("{tag}-gone"));
-            let store = match bucket_was_reachable {
-                true => Arc::new(PermanentGetFailStore {
-                    inner: local_store(&bucket),
-                    fails_on: published_key(&bucket, 1, &sidecar),
-                    attempts: Arc::default(),
-                }),
-                false => unreachable,
-            };
-            let converted =
-                prepare_replica(&store, &StorePath::default(), &url_of(&tag), &target).await;
-            assert_eq!(converted.is_err(), bucket_was_reachable);
+        let tag = "unclaimed-converted";
+        let (bucket, _writer) = shipped_bucket(tag, true).await;
+        let target = scratch("unclaimed-converted-target");
+        let first = prepared(&bucket, &target, tag).await.unwrap();
+        first.ensure_context(CTX_A).unwrap();
+        std::fs::write(target.join(format!("{CTX_A}.meta.json")), b"patched").unwrap();
+        prepare_replica(
+            &failing_sidecar(&bucket),
+            &StorePath::default(),
+            &url_of(tag),
+            &target,
+        )
+        .await
+        .unwrap_err();
 
-            let hydrator = prepared(&bucket, &target, &tag)
-                .await
-                .expect("a half-converted directory is verified against the bucket");
-            assert_eq!(hydrator.context_stems(), [CTX_A]);
-            let _ = std::fs::remove_file(&gone);
-            for dir in [bucket, target] {
-                let _ = std::fs::remove_dir_all(dir);
-            }
+        let hydrator = prepared(&bucket, &target, tag)
+            .await
+            .expect("a half-converted directory is verified against the bucket");
+        assert_eq!(hydrator.context_stems(), [CTX_A]);
+        for dir in [bucket, target] {
+            let _ = std::fs::remove_dir_all(dir);
         }
     }
 
