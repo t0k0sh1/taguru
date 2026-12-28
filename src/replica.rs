@@ -554,6 +554,7 @@ impl Tailer {
                     hydrated_from: Some(generation),
                     hydrated_manifest: None,
                     hydration_landed: false,
+                    pending_claim: None,
                 },
             )?;
         }

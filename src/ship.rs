@@ -87,7 +87,9 @@
 //! permanently, loudly (metric + `taguru::audit` line) — while the
 //! serve path keeps running on its local truth. No TTL, no renewal, no
 //! clock: failure semantics stay fail-stop and human-legible. The
-//! fence object's body carries `{generation, holder, claimed_at}` so a
+//! fence object's body carries `{generation, holder, claimed_at}`, and
+//! the `claim_id` the claimant recorded locally before it bid, so a
+//! claim it could not finish recording is still known as its own. A
 //! lease layer (a TTL, heartbeats) could be added later without
 //! redesigning the medium — today's fence is a permanent lease with
 //! TTL 0.
@@ -168,10 +170,10 @@ use naming::{
     lane_prefix,
 };
 pub(crate) use naming::{
-    HEARTBEAT_MARKER, Manifest, ManifestFile, ManifestLane, REPLICATION_RECORD, RETIRED_MARKER,
-    ReplicationRecord, TAKEOVER_GRACE, complete_key, fence_key, forget_landed_hydration, gen_root,
-    lane_metric_labels, lane_stem, parent_snapshot_of, read_replication_record, segment_name,
-    write_replication_record,
+    HEARTBEAT_MARKER, Manifest, ManifestFile, ManifestLane, PendingClaim, REPLICATION_RECORD,
+    RETIRED_MARKER, ReplicationRecord, TAKEOVER_GRACE, complete_key, fence_key,
+    forget_landed_hydration, gen_root, lane_metric_labels, lane_stem, parent_snapshot_of,
+    read_replication_record, segment_name, write_replication_record,
 };
 pub(crate) use progress::{FileSig, ShipProgress};
 use progress::{LaneState, ShippedFile};
@@ -179,7 +181,7 @@ pub(crate) use restore::{
     fetch, fetch_lane, newest_complete_generation, newest_complete_generation_below, read_manifest,
     run, verify_file_bytes, write_restored_file,
 };
-pub(crate) use shipper::{FenceInfo, Shipper, fence_holder, newest_fence};
+pub(crate) use shipper::{FenceInfo, Shipper, fence_holder, landed_claim, newest_fence};
 // Re-exported only for the sibling test module below (`use super::*` in
 // ship/tests.rs) — not reachable from outside `#[cfg(test)]` builds.
 #[cfg(test)]
