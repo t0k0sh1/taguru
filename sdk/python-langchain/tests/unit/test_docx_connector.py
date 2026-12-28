@@ -1436,6 +1436,38 @@ def test_a_text_box_in_alternate_content_is_named_once_and_its_text_not_read(
             "unrecognized markup",
             id="unread text in the shown alternative",
         ),
+        pytest.param(
+            para_of(runs("Kept.") + f"<w:r>{wrapped('ins', '<w:t>in a run</w:t>')}</w:r>"),
+            "Kept.",
+            "unrecognized markup",
+            id="a wrapper inside a run",
+        ),
+        pytest.param(
+            para("Kept.") + f"<w:sdt>{para('outside the content')}</w:sdt>",
+            "Kept.",
+            "unrecognized markup",
+            id="a paragraph in a content control but not in its content",
+        ),
+        pytest.param(
+            para_of(
+                runs("Kept.")
+                + alternate_content(None, None).replace(
+                    "</mc:AlternateContent>", runs("in no alternative") + "</mc:AlternateContent>"
+                )
+            ),
+            "Kept.",
+            "unrecognized markup",
+            id="a run in alternate content but in no alternative",
+        ),
+        pytest.param(
+            para_of(
+                runs("Kept.") + "<w:r><w:ruby><w:rubyBase><w:r><w:t><!-- note -->base</w:t></w:r>"
+                "</w:rubyBase></w:ruby></w:r>"
+            ),
+            "Kept.",
+            "unrecognized markup",
+            id="unread text after a comment",
+        ),
     ],
 )
 def test_text_in_markup_the_walk_does_not_know_is_named(
@@ -1476,6 +1508,35 @@ def test_text_a_reader_of_the_final_document_does_not_see_is_not_named(
     assert document.diagnostics == ()
 
 
+def test_a_wrapper_inside_text_is_not_read_through(tmp_path: Path) -> None:
+    body = para_of(f"<w:r><w:t>Pay 100{wrapped('ins', '')}0000</w:t></w:r>")
+    document = DocxConnector().read(str(_write(tmp_path, "doc.docx", docx_bytes(body))))
+
+    assert document.text == "Pay 100"
+    assert document.diagnostics == ()
+
+
+def test_a_table_row_marked_deleted_is_not_read_and_one_marked_inserted_is(
+    tmp_path: Path,
+) -> None:
+    nested = table_of([[para("in a deleted row")]])
+    body = table_from(
+        row_of(cell_of(para("kept")) + cell_of(para("a")))
+        + row_of(cell_of(para("gone")) + cell_of(nested + para("")), marked="del")
+        + row_of(
+            cell_of(para("new")) + cell_of(table_of([[para("inner")]]) + para("")), marked="ins"
+        )
+    )
+    document = DocxConnector().read(str(_write(tmp_path, "doc.docx", docx_bytes(body))))
+
+    assert document.diagnostics == ()
+    assert document.text == "| kept | a |\n| new | |\n\n| inner |"
+    assert [(entry.paragraph, entry.locator) for entry in document.locators] == [
+        (0, Locator(kind="table", value="1")),
+        (1, Locator(kind="table", value="1.1")),
+    ]
+
+
 def test_many_wrappers_deep_and_wide_are_each_read_once(tmp_path: Path) -> None:
     fields = "".join(
         wrapped("fldSimple", wrapped("ins", content_control(runs("x")))) for _ in range(10_000)
@@ -1485,12 +1546,87 @@ def test_many_wrappers_deep_and_wide_are_each_read_once(tmp_path: Path) -> None:
         content_control(wrapped("customXml", content_control(para(f"block {number}"))))
         for number in range(1_000)
     )
-    body = para_of(fields) + para_of(deep) + blocks
+    not_shown = alternate_content(
+        runs("shown"), "".join(wrapped("ins", runs("not shown")) for _ in range(10_000))
+    )
+    body = para_of(fields) + para_of(deep) + para_of(not_shown) + blocks
     document = DocxConnector().read(str(_write(tmp_path, "doc.docx", docx_bytes(body))))
 
     assert document.diagnostics == ()
     assert document.text.split("\n\n") == [
         "x" * 10_000,
         "y" * 5_000,
+        "shown",
         *(f"block {number}" for number in range(1_000)),
     ]
+
+
+def _merged_cell(text: str, *, span: int | None = None, merge: str | None = None) -> str:
+    properties = "" if span is None else f'<w:gridSpan w:val="{span}"/>'
+    if merge is not None:
+        properties += "<w:vMerge/>" if merge == "continue" else f'<w:vMerge w:val="{merge}"/>'
+    return f"<w:tc><w:tcPr>{properties}</w:tcPr>{para(text)}</w:tc>"
+
+
+def _merged_table() -> str:
+    return table_from(
+        row_of(
+            _merged_cell("wide", span=2, merge="restart") + _merged_cell("tall", merge="restart")
+        )
+        + row_of(
+            _merged_cell("under wide", span=2, merge="continue")
+            + _merged_cell("under tall", merge="continue")
+        )
+        + '<w:tr><w:trPr><w:gridBefore w:val="2"/></w:trPr>'
+        + _merged_cell("still under tall", merge="continue")
+        + "</w:tr>"
+        + row_of(_merged_cell("a") + content_control(_merged_cell("b")) + _merged_cell("c"))
+    )
+
+
+def test_merged_cells_read_as_python_docx_gives_them(tmp_path: Path) -> None:
+    import docx
+
+    from taguru_langchain.ingest_connectors._structure import table_row
+
+    plain = _merged_table().replace(content_control(_merged_cell("b")), _merged_cell("b"))
+    assert plain != _merged_table()
+    rows = docx.Document(io.BytesIO(docx_bytes(plain))).tables[0].rows
+    expected = "\n".join(table_row([cell.text for cell in row.cells]) for row in rows)
+    assert expected == ("| wide | wide | tall |\n| wide | wide | tall |\n| tall |\n| a | b | c |")
+
+    for body in (plain, _merged_table()):
+        document = DocxConnector().read(str(_write(tmp_path, "doc.docx", docx_bytes(body))))
+
+        assert document.diagnostics == ()
+        assert document.text == expected
+
+
+@pytest.mark.parametrize(
+    "rows",
+    [
+        pytest.param(row_of(_merged_cell("a", merge="continue")), id="in the first row"),
+        pytest.param(
+            row_of(_merged_cell("a", span=2))
+            + row_of(cell_of(para("b")) + _merged_cell("c", merge="continue")),
+            id="under the middle of a wider cell",
+        ),
+    ],
+)
+def test_a_vertical_merge_that_continues_no_cell_is_corrupt_as_in_python_docx(
+    tmp_path: Path, rows: str
+) -> None:
+    document = DocxConnector().read(str(_write(tmp_path, "doc.docx", docx_bytes(table_from(rows)))))
+
+    assert [diagnostic.code for diagnostic in document.diagnostics] == ["corrupt"]
+
+
+def test_a_long_vertical_merge_is_read(tmp_path: Path) -> None:
+    rows = (
+        row_of(_merged_cell("top", merge="restart"))
+        + row_of(_merged_cell("", merge="continue")) * 1_500
+    )
+    document = DocxConnector().read(str(_write(tmp_path, "doc.docx", docx_bytes(table_from(rows)))))
+
+    assert document.diagnostics == ()
+    assert document.text.split("\n") == ["| top |"] * 1_501

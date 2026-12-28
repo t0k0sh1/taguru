@@ -164,16 +164,20 @@ Entries that change an on-disk format or a response shape say so.
   `mc:AlternateContent`, as it does for a text box holding an equation, is
   read, also when it is the slide's title, inside a group or in the notes.
   The text is the final document's: a tracked deletion and the place a
-  tracked move came from are not read, and of `mc:AlternateContent` only
-  the alternative Office shows is read, the first choice or the fallback
-  when there is none, so text that both alternatives hold comes once. A
+  tracked move came from are not read, a table row marked as deleted is no
+  longer read, and of `mc:AlternateContent` only the first choice is read,
+  or the fallback when there is no choice, as for flow diagrams (ADR 0064),
+  so text that both alternatives hold comes once. A
   content control that shows its placeholder gives the placeholder text,
   and a table of contents, a cover page or a bibliography that Word keeps
   in a content control is now part of the text. A
-  `.docx` whose body holds text in other markup the walk does not read,
+  `.docx` whose body holds run text (`w:t`) the walk still does not reach,
   such as a ruby annotation with its base text, now names
   `unrecognized markup` in its `partial_extraction` diagnostic; a document
-  that reads completely gets no new diagnostic. The parser versions moved
+  that reads completely gets no new diagnostic. An equation is still
+  neither read nor named. In Python, a column of more than about 990
+  vertically merged cells no longer makes the document `corrupt`. The
+  parser versions moved
   (`DocxConnector` to 1.6.0 in Python and 1.14.0 in TypeScript,
   `PptxConnector` to 1.9.0 and 1.15.0), so a checkpointed `.docx` or
   `.pptx` is read again (#1307).

@@ -152,8 +152,9 @@ def cell_of(content: str) -> str:
     return f"<w:tc><w:tcPr/>{content}</w:tc>"
 
 
-def row_of(cells: str) -> str:
-    return f"<w:tr>{cells}</w:tr>"
+def row_of(cells: str, *, marked: str | None = None) -> str:
+    properties = "" if marked is None else f'<w:trPr><w:{marked} w:id="1" w:author="a"/></w:trPr>'
+    return f"<w:tr>{properties}{cells}</w:tr>"
 
 
 def table_from(rows: str) -> str:

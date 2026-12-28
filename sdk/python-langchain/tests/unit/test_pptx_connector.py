@@ -1800,7 +1800,16 @@ def test_many_alternate_contents_deep_and_wide_are_each_read_once(tmp_path: Path
         )
         for number in range(2_000)
     )
-    raw = _pptx.with_shapes(_pptx.pptx_bytes(bodies=["Body."]), deep + wide)
+    not_shown = _pptx.alternate_content(
+        _pptx.text_shape("Shown.", 9400),
+        fallback=_pptx.group_of(
+            "".join(
+                _pptx.alternate_content(_pptx.text_shape("Not shown.", 9401)) for _ in range(2_000)
+            ),
+            9402,
+        ),
+    )
+    raw = _pptx.with_shapes(_pptx.pptx_bytes(bodies=["Body."]), deep + wide + not_shown)
     document = PptxConnector().read(str(_write(tmp_path, "deck.pptx", raw)))
 
     assert document.diagnostics == ()
@@ -1808,4 +1817,5 @@ def test_many_alternate_contents_deep_and_wide_are_each_read_once(tmp_path: Path
         "Body.",
         "Deep.",
         *(f"Shape {number}." for number in range(2_000)),
+        "Shown.",
     ]

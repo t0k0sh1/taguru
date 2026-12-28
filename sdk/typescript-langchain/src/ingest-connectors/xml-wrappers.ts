@@ -27,14 +27,22 @@ function childrenOf(node: XmlNode): XmlNode[] {
   return Array.isArray(children) ? (children as XmlNode[]) : [];
 }
 
-/** The children of the one alternative Office shows: the first choice, or
- * the fallback when there is none (ADR 0064 §2.1). */
-export function shownAlternative(alternateContent: XmlNode): XmlNode[] {
+export const MC_ALTERNATIVE_TAGS: ReadonlySet<string> = new Set([MC_CHOICE, MC_FALLBACK]);
+
+/** The one alternative Office shows: the first choice, or the fallback
+ * when there is none (ADR 0064 §2.1). */
+export function shownAlternative(alternateContent: XmlNode): XmlNode | null {
   const alternatives = childrenOf(alternateContent);
-  const shown =
+  return (
     alternatives.find((child) => tagOf(child) === MC_CHOICE) ??
-    alternatives.find((child) => tagOf(child) === MC_FALLBACK);
-  return shown === undefined ? [] : childrenOf(shown);
+    alternatives.find((child) => tagOf(child) === MC_FALLBACK) ??
+    null
+  );
+}
+
+export function shownAlternativeContent(alternateContent: XmlNode): XmlNode[] {
+  const shown = shownAlternative(alternateContent);
+  return shown === null ? [] : childrenOf(shown);
 }
 
 /** Puts, everywhere below `root`, the nodes `contentOf(node, parentTag)`

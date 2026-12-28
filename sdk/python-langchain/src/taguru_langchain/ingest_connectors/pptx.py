@@ -80,7 +80,7 @@ from __future__ import annotations
 import hashlib
 import io
 import xml.etree.ElementTree as ET
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Iterable, Iterator
 from pathlib import Path
 from typing import Any, Final
 
@@ -88,6 +88,7 @@ from taguru import Locator
 
 try:
     from pptx import Presentation as _Presentation
+    from pptx.enum.shapes import PP_PLACEHOLDER as _PP_PLACEHOLDER
     from pptx.exc import InvalidXmlError as _InvalidXmlError
     from pptx.opc.package import PartFactory as _PptxPartFactory
     from pptx.opc.package import XmlPart as _PptxXmlPart
@@ -98,6 +99,7 @@ try:
 except ImportError as _python_pptx_import_error:  # pragma: no cover - exercised only
     # without python-pptx installed
     _Presentation = None  # type: ignore[assignment]
+    _PP_PLACEHOLDER = None  # type: ignore[assignment, misc]
     _PptxXmlPart = None  # type: ignore[assignment, misc]
     _PptxPartFactory = None  # type: ignore[assignment, misc]
     _PptxPackageLoader = None  # type: ignore[assignment, misc]
@@ -125,7 +127,7 @@ from ._structure import (
     table_row,
     xml_text,
 )
-from ._wrappers import MC_ALTERNATE_CONTENT, replace_wrappers_by_content, shown_alternative
+from ._wrappers import MC_ALTERNATE_CONTENT, shown_alternative, shown_children
 from .document import (
     MAX_SECTION_BYTES,
     ConnectorDocument,
@@ -157,8 +159,9 @@ PARSER_NAME: Final = "taguru-pptx-connector"
 # 1.8.0: a package whose central directory, a member's local header, size or
 # CRC-32 contradict each other is corrupt, as the TypeScript twin refuses it,
 # also when the member is one no parser reads (issue #1306).
-# 1.9.0: a shape inside `mc:AlternateContent` in a slide's or a group's shape
-# tree is read, from the one alternative PowerPoint shows (issue #1307).
+# 1.9.0: a shape inside `mc:AlternateContent` in a slide's, a group's or the
+# notes' shape tree is read, from the one alternative PowerPoint shows (issue
+# #1307).
 PARSER_VERSION: Final = "1.9.0"
 
 _SUPPORTED_SUFFIXES: Final = frozenset({".pptx"})
@@ -208,17 +211,48 @@ _PARTIAL_CONTENT_MARKERS: Final = (
 )
 
 _P_NS: Final = "http://schemas.openxmlformats.org/presentationml/2006/main"
-_SHAPE_TREE_TAGS: Final = frozenset({f"{{{_P_NS}}}spTree", f"{{{_P_NS}}}grpSp"})
+_GROUP_TAG: Final = f"{{{_P_NS}}}grpSp"
+_SHAPE_TAGS: Final = frozenset(
+    f"{{{_P_NS}}}{name}" for name in ("sp", "grpSp", "graphicFrame", "cxnSp", "pic", "contentPart")
+)
 
 _EMPTY_SHA256: Final = hashlib.sha256(b"").hexdigest()
 
 
-def _shown_shapes(alternate_content: Any, parent: Any) -> list[Any] | None:
-    return shown_alternative(alternate_content) if parent.tag in _SHAPE_TREE_TAGS else None
+def _shown_alternative_content(element: Any) -> Iterable[Any] | None:
+    if element.tag != MC_ALTERNATE_CONTENT:
+        return None
+    shown = shown_alternative(element)
+    return () if shown is None else shown
 
 
-def _show_one_alternative_of_each_shape(part_element: Any) -> None:
-    replace_wrappers_by_content(part_element, (MC_ALTERNATE_CONTENT,), _shown_shapes)
+def _shown_shape_elements(shape_tree: Any) -> Iterator[Any]:
+    """The shape elements of a ``p:spTree`` or ``p:grpSp`` in document
+    order, as ``python-pptx``'s ``iter_shape_elms`` gives them, with those
+    of the one alternative PowerPoint shows in the place of an
+    ``mc:AlternateContent`` (issue #1307)."""
+    return (
+        child
+        for child in shown_children(shape_tree, _shown_alternative_content)
+        if child.tag in _SHAPE_TAGS
+    )
+
+
+def _markers_in_alternatives_not_shown(shape_tree: Any, tags: Iterable[str]) -> list[str]:
+    found: list[str] = []
+    pending = [shape_tree]
+    while pending:
+        for child in pending.pop():
+            if child.tag == _GROUP_TAG:
+                pending.append(child)
+            elif child.tag == MC_ALTERNATE_CONTENT:
+                shown = shown_alternative(child)
+                for alternative in child:
+                    if alternative is shown:
+                        pending.append(alternative)
+                    else:
+                        found.extend(element.tag for element in alternative.iter(*tags))
+    return found
 
 
 class _BodyResult:
@@ -337,6 +371,18 @@ def _handle_chart(
         )
 
 
+def _notes_text_frame(notes_slide: Any) -> Any | None:
+    """As python-pptx's ``NotesSlide.notes_text_frame``: the text frame of
+    the first body placeholder in the notes' shape tree."""
+    placeholders = notes_slide.placeholders
+    for element in _shown_shape_elements(notes_slide.element.spTree):
+        if element.has_ph_elm:
+            placeholder = placeholders._shape_factory(element)
+            if placeholder.placeholder_format.type == _PP_PLACEHOLDER.BODY:
+                return placeholder.text_frame
+    return None
+
+
 def _build_slide(
     slide: _Slide,
     slide_number: int,
@@ -350,7 +396,7 @@ def _build_slide(
     max_chart_rows: int,
 ) -> None:
     body_locator = Locator(kind="slide", value=str(slide_number))
-    _show_one_alternative_of_each_shape(slide.element)
+    shape_tree = slide.element.spTree
 
     def commit(text: str, locator: Locator) -> int | None:
         clean = sanitize_paragraph_text(text)
@@ -361,20 +407,25 @@ def _build_slide(
         result.locators.append(LocatorEntry(paragraph=index, locator=locator))
         return index
 
+    # As python-pptx's `SlideShapes.title`: the first placeholder right in
+    # the slide's shape tree whose `idx` is 0. The element, not a shape built
+    # around it, is what the walk below compares against.
+    title_element = None
     try:
-        title_shape = slide.shapes.title if extract_titles else None
+        if extract_titles:
+            title_element = next(
+                (
+                    element
+                    for element in _shown_shape_elements(shape_tree)
+                    if element.has_ph_elm and element.ph_idx == 0
+                ),
+                None,
+            )
     except Exception:  # noqa: BLE001 - a malformed layout reference degrades
         # to "no title", never raised — the same posture
         # DocxConnector._document_title takes for a malformed core
         # properties part.
-        title_shape = None
-    # `slide.shapes.title` and the same placeholder as yielded by iterating
-    # `slide.shapes` below are two distinct Python wrapper objects
-    # python-pptx constructs independently around the same underlying XML
-    # element — `shape is title_shape` would therefore never match. `.element`
-    # (a public accessor on every shape) is what's actually stable across
-    # both, so title detection below compares that instead.
-    title_element = title_shape.element if title_shape is not None else None
+        title_element = None
 
     title_index: int | None = None
     title_label: str | None = None
@@ -385,8 +436,9 @@ def _build_slide(
     def handle_shape(shape: object) -> None:
         nonlocal title_index, title_label, chart_count
         if isinstance(shape, _GroupShape):
-            for child in shape.shapes:
-                handle_shape(child)
+            group_shapes = shape.shapes
+            for element in _shown_shape_elements(shape.element):
+                handle_shape(group_shapes._shape_factory(element))
             return
         if extract_tables and getattr(shape, "has_table", False):
             _handle_table(shape, lambda text: commit(text, body_locator))
@@ -428,8 +480,9 @@ def _build_slide(
                     title_index = index
                     title_label = label
 
-    for shape in slide.shapes:
-        handle_shape(shape)
+    slide_shapes = slide.shapes
+    for element in _shown_shape_elements(shape_tree):
+        handle_shape(slide_shapes._shape_factory(element))
 
     if extract_flows:
         # ADR 0064 §2.5: the slide's flow steps, after its body and before
@@ -465,9 +518,7 @@ def _build_slide(
     if not has_notes:
         return
     try:
-        notes_slide = slide.notes_slide
-        _show_one_alternative_of_each_shape(notes_slide.element)
-        notes_text_frame = notes_slide.notes_text_frame
+        notes_text_frame = _notes_text_frame(slide.notes_slide)
     except Exception:  # noqa: BLE001 - a malformed notes part degrades to
         # "no notes", never raised.
         notes_text_frame = None
@@ -575,6 +626,8 @@ def _marker_message(
     for slide in presentation.slides:
         for element in slide.element.iter(*tags):
             counts[tags[element.tag]] += 1
+        for tag in _markers_in_alternatives_not_shown(slide.element.spTree, tags):
+            counts[tags[tag]] -= 1
     # With chart extraction on, `chart` is named only when the slides hold
     # more chart references than the walked chart frames do: a reference
     # inside `mc:AlternateContent` below a frame's `a:graphicData`, which the

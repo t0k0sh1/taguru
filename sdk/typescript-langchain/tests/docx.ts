@@ -181,8 +181,10 @@ export function cellOf(content: string): string {
   return `<w:tc><w:tcPr/>${content}</w:tc>`;
 }
 
-export function rowOf(cells: string): string {
-  return `<w:tr>${cells}</w:tr>`;
+export function rowOf(cells: string, marked: string | null = null): string {
+  const properties =
+    marked === null ? "" : `<w:trPr><w:${marked} w:id="1" w:author="a"/></w:trPr>`;
+  return `<w:tr>${properties}${cells}</w:tr>`;
 }
 
 export function tableFrom(rows: string): string {

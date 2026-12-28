@@ -64,17 +64,18 @@
  * leaves the package a normal, readable zip; this connector does not —
  * and should not — treat it as `encrypted`.
  *
- * The walk reads only what sits directly in the body, a cell, a paragraph
- * or a hyperlink, so the body's wrappers are first replaced by the content
- * a reader of the final document sees (issue #1307): a tracked insertion
+ * The walk reads only what sits directly in the body, a cell, a row, a
+ * table, a paragraph or a hyperlink, so the wrappers among their children
+ * are first replaced by the content a reader of the final document sees
+ * (issue #1307): a tracked insertion
  * or move destination (`w:ins`, `w:moveTo`), a content control (`w:sdt`,
  * around blocks, rows, cells or runs), a simple field's result
  * (`w:fldSimple`), a smart tag, custom XML, a bidirectional run
  * (`w:smartTag`, `w:customXml`, `w:dir`, `w:bdo`), and of an
  * `mc:AlternateContent` the one alternative Word shows: the first choice,
  * or the fallback when there is none. A tracked deletion and a move's
- * origin (`w:del`, `w:moveFrom`) are not part of the final document and
- * are not read.
+ * origin (`w:del`, `w:moveFrom`) and a table row marked deleted are not
+ * part of the final document and are not read.
  *
  * Footnote/endnote text, comment text, and text-box content are none of
  * them reachable through a paragraph's own run text (a footnote/endnote/
@@ -83,8 +84,9 @@
  * and text-box content lives in a nested `w:txbxContent` a paragraph's own
  * run walk never descends into) — a document whose body references any of
  * them is named in a single `partial_extraction` diagnostic rather than
- * silently short-changed, and so is text in markup the walk does not know
- * (a ruby annotation, for one), as `unrecognized markup`. Nested `<table>`-in-`<table>` content the reader
+ * silently short-changed, and so is a `w:t` in the body that the walk does
+ * not reach (a ruby annotation and its base text, for one), as
+ * `unrecognized markup`. Nested `<table>`-in-`<table>` content the reader
  * cannot express any other way (a merged cell spanning columns, for
  * instance) is read the way row-major text naturally reads it: this port
  * additionally simplifies `docx.py`'s own `row.cells` (which repeats a
@@ -128,8 +130,10 @@ import { resolveReferences } from "./xml-references.js";
 import { xmlText } from "./xml-text.js";
 import {
   MC_ALTERNATE_CONTENT,
+  MC_ALTERNATIVE_TAGS,
   replaceWrappersByContent,
   shownAlternative,
+  shownAlternativeContent,
 } from "./xml-wrappers.js";
 
 export const PARSER_NAME = "taguru-docx-connector";
@@ -168,9 +172,9 @@ export const PARSER_NAME = "taguru-docx-connector";
 // python-docx reads it (issue #1305).
 // 1.14.0: text inside a tracked insertion or move destination, a content
 // control, a simple field, a smart tag, custom XML, a bidirectional run and
-// the shown alternative of `mc:AlternateContent` is read, and text in other
-// markup the walk does not know is named in `partial_extraction` (issue
-// #1307).
+// the shown alternative of `mc:AlternateContent` is read, a table row marked
+// deleted is not, and a `w:t` the walk does not reach is named in
+// `partial_extraction` (issue #1307).
 export const PARSER_VERSION = "1.14.0";
 
 const SUPPORTED_SUFFIXES: ReadonlySet<string> = new Set([".docx"]);
@@ -243,6 +247,8 @@ const WRAPPER_TAGS: ReadonlySet<string> = new Set([
   "w:customXml",
   "w:dir",
   "w:bdo",
+  "w:sdt",
+  MC_ALTERNATE_CONTENT,
 ]);
 const NOT_IN_THE_FINAL_DOCUMENT_OR_NAMED_BY_A_MARKER: ReadonlySet<string> = new Set([
   "w:del",
@@ -259,6 +265,9 @@ const CHILDREN_THE_WALK_READS: ReadonlyMap<string, ReadonlySet<string>> = new Ma
   ["w:hyperlink", new Set(["w:r"])],
   ["w:r", new Set(["w:t"])],
 ]);
+const WHERE_WRAPPERS_ARE_READ_THROUGH: ReadonlySet<string> = new Set(
+  [...CHILDREN_THE_WALK_READS.keys()].filter((tag) => tag !== "w:r"),
+);
 const NOTHING: ReadonlySet<string> = new Set();
 
 // The relationship types python-docx follows to its parts (issue #1125):
@@ -772,38 +781,63 @@ function runText(run: XmlNode): string {
   return text;
 }
 
-function wrappedContent(node: XmlNode): XmlNode[] | null {
+function wrappedContent(node: XmlNode, parentTag: string): XmlNode[] | null {
   const tag = xmlTagName(node);
+  if (tag === null || !WRAPPER_TAGS.has(tag) || !WHERE_WRAPPERS_ARE_READ_THROUGH.has(parentTag)) {
+    return null;
+  }
   if (tag === "w:sdt") {
     return xmlChildrenNamed(node, "w:sdtContent").flatMap(xmlChildren);
   }
   if (tag === MC_ALTERNATE_CONTENT) {
-    return shownAlternative(node);
+    return shownAlternativeContent(node);
   }
-  return tag !== null && WRAPPER_TAGS.has(tag) ? xmlChildren(node) : null;
+  return xmlChildren(node);
 }
 
 function holdsTextTheWalkDoesNotRead(body: XmlNode): boolean {
-  const pending: [XmlNode, boolean][] = [[body, true]];
+  const pending: [XmlNode, string | null][] = [[body, "w:body"]];
   while (pending.length > 0) {
-    const [parent, parentIsRead] = pending.pop()!;
-    const readChildren = CHILDREN_THE_WALK_READS.get(xmlTagName(parent) ?? "") ?? NOTHING;
+    const [parent, readAs] = pending.pop()!;
+    const readChildren = CHILDREN_THE_WALK_READS.get(readAs ?? "") ?? NOTHING;
+    const readsThroughWrappers = readAs !== null && WHERE_WRAPPERS_ARE_READ_THROUGH.has(readAs);
     for (const child of xmlChildren(parent)) {
       const tag = xmlTagName(child);
       if (tag === null || NOT_IN_THE_FINAL_DOCUMENT_OR_NAMED_BY_A_MARKER.has(tag)) {
         continue;
       }
-      const isRead = parentIsRead && readChildren.has(tag);
       if (tag === "w:t") {
-        if (xmlTextOf(child) !== "" && !isRead) {
+        if (!readChildren.has(tag) && xmlTextOf(child) !== "") {
           return true;
         }
+      } else if (xmlChildren(child).length === 0) {
         continue;
+      } else if (!readsThroughWrappers || !WRAPPER_TAGS.has(tag)) {
+        pending.push([child, readChildren.has(tag) ? tag : null]);
+      } else if (tag === "w:sdt") {
+        for (const part of xmlChildren(child)) {
+          pending.push([part, xmlTagName(part) === "w:sdtContent" ? readAs : null]);
+        }
+      } else if (tag === MC_ALTERNATE_CONTENT) {
+        const shown = shownAlternative(child);
+        for (const part of xmlChildren(child)) {
+          if (part === shown) {
+            pending.push([part, readAs]);
+          } else if (!MC_ALTERNATIVE_TAGS.has(xmlTagName(part) ?? "")) {
+            pending.push([part, null]);
+          }
+        }
+      } else {
+        pending.push([child, readAs]);
       }
-      pending.push([child, isRead]);
     }
   }
   return false;
+}
+
+function isDeleted(row: XmlNode): boolean {
+  const properties = xmlFirstChildNamed(row, "w:trPr");
+  return properties !== null && xmlFirstChildNamed(properties, "w:del") !== null;
 }
 
 function hyperlinkText(hyperlink: XmlNode): string {
@@ -1062,7 +1096,7 @@ function buildBody(
   // (see this module's own docstring): each `w:tc` child of a `w:tr` is
   // read once, in document order.
   const handleTable = (table: XmlNode, path: readonly number[]): void => {
-    const rows = xmlChildrenNamed(table, "w:tr");
+    const rows = xmlChildrenNamed(table, "w:tr").filter((row) => !isDeleted(row));
     const rowsText: string[] = [];
     for (const row of rows) {
       const cells = xmlChildrenNamed(row, "w:tc").map(cellText);
@@ -1103,6 +1137,7 @@ function buildBody(
     // the Python twin fails it as corrupt rather than empty.
     throw new Error(`${documentPart} has no w:document/w:body root element`);
   }
+  result.holdsUnreadText = holdsTextTheWalkDoesNotRead(bodyNode);
   replaceWrappersByContent(bodyNode, wrappedContent);
   let tableCounter = 0;
   for (const item of xmlChildren(bodyNode)) {
@@ -1120,7 +1155,6 @@ function buildBody(
     }
   }
 
-  result.holdsUnreadText = holdsTextTheWalkDoesNotRead(bodyNode);
   return result;
 }
 

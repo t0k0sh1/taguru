@@ -118,7 +118,7 @@ import { xmlText } from "./xml-text.js";
 import {
   MC_ALTERNATE_CONTENT,
   replaceWrappersByContent,
-  shownAlternative,
+  shownAlternativeContent,
 } from "./xml-wrappers.js";
 
 export const PARSER_NAME = "taguru-pptx-connector";
@@ -155,9 +155,9 @@ export const PARSER_NAME = "taguru-pptx-connector";
 // Python's `zipfile` finds them, never bytes inside a member; a package
 // that directory, a member's local header, size or CRC-32 contradicts is
 // corrupt (issue #1306).
-// 1.15.0: a shape inside `mc:AlternateContent` in a slide's or a group's
-// shape tree is read, from the one alternative PowerPoint shows (issue
-// #1307).
+// 1.15.0: a shape inside `mc:AlternateContent` in a slide's, a group's or
+// the notes' shape tree is read, from the one alternative PowerPoint shows
+// (issue #1307).
 export const PARSER_VERSION = "1.15.0";
 
 const SUPPORTED_SUFFIXES: ReadonlySet<string> = new Set([".pptx"]);
@@ -224,7 +224,7 @@ const SHAPE_TREE_TAGS: ReadonlySet<string> = new Set(["p:spTree", "p:grpSp"]);
 
 function shownShapes(node: XmlNode, parentTag: string): XmlNode[] | null {
   return SHAPE_TREE_TAGS.has(parentTag) && xmlTagName(node) === MC_ALTERNATE_CONTENT
-    ? shownAlternative(node)
+    ? shownAlternativeContent(node)
     : null;
 }
 

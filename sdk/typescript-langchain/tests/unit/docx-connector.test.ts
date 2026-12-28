@@ -1408,6 +1408,40 @@ describe("text inside wrappers (issue #1307)", () => {
       "Kept.",
       "unrecognized markup",
     ],
+    [
+      "a wrapper inside a run",
+      paraOf(runs("Kept.") + `<w:r>${wrapped("ins", "<w:t>in a run</w:t>")}</w:r>`),
+      "Kept.",
+      "unrecognized markup",
+    ],
+    [
+      "a paragraph in a content control but not in its content",
+      para("Kept.") + `<w:sdt>${para("outside the content")}</w:sdt>`,
+      "Kept.",
+      "unrecognized markup",
+    ],
+    [
+      "a run in alternate content but in no alternative",
+      paraOf(
+        runs("Kept.") +
+          alternateContent(null, null).replace(
+            "</mc:AlternateContent>",
+            `${runs("in no alternative")}</mc:AlternateContent>`,
+          ),
+      ),
+      "Kept.",
+      "unrecognized markup",
+    ],
+    [
+      "unread text after a comment",
+      paraOf(
+        runs("Kept.") +
+          "<w:r><w:ruby><w:rubyBase><w:r><w:t><!-- note -->base</w:t></w:r>" +
+          "</w:rubyBase></w:ruby></w:r>",
+      ),
+      "Kept.",
+      "unrecognized markup",
+    ],
   ])("text in markup the walk does not know is named: %s", async (_name, body, text, kinds) => {
     const document = await new DocxConnector().read(await write("doc.docx", docxBytes(body)));
 
@@ -1437,6 +1471,31 @@ describe("text inside wrappers (issue #1307)", () => {
     expect(document.diagnostics).toEqual([]);
   });
 
+  test("a wrapper inside text is not read through", async () => {
+    const body = paraOf(`<w:r><w:t>Pay 100${wrapped("ins", "")}0000</w:t></w:r>`);
+    const document = await new DocxConnector().read(await write("doc.docx", docxBytes(body)));
+
+    expect(document.text).toBe("Pay 100");
+    expect(document.diagnostics).toEqual([]);
+  });
+
+  test("a table row marked deleted is not read and one marked inserted is", async () => {
+    const nested = tableOf([[para("in a deleted row")]]);
+    const body = tableFrom(
+      rowOf(cellOf(para("kept")) + cellOf(para("a"))) +
+        rowOf(cellOf(para("gone")) + cellOf(nested + para("")), "del") +
+        rowOf(cellOf(para("new")) + cellOf(tableOf([[para("inner")]]) + para("")), "ins"),
+    );
+    const document = await new DocxConnector().read(await write("doc.docx", docxBytes(body)));
+
+    expect(document.diagnostics).toEqual([]);
+    expect(document.text).toBe("| kept | a |\n| new | |\n\n| inner |");
+    expect(document.locators.map((entry) => [entry.paragraph, entry.locator])).toEqual([
+      [0, { kind: "table", value: "1" }],
+      [1, { kind: "table", value: "1.1" }],
+    ]);
+  });
+
   test("many wrappers, deep and wide, are each read once", async () => {
     const fields = wrapped("fldSimple", wrapped("ins", contentControl(runs("x")))).repeat(10_000);
     const deep =
@@ -1444,13 +1503,18 @@ describe("text inside wrappers (issue #1307)", () => {
     const blocks = Array.from({ length: 1_000 }, (_, number) =>
       contentControl(wrapped("customXml", contentControl(para(`block ${number}`)))),
     ).join("");
-    const body = paraOf(fields) + paraOf(deep) + blocks;
+    const notShown = alternateContent(
+      runs("shown"),
+      wrapped("ins", runs("not shown")).repeat(10_000),
+    );
+    const body = paraOf(fields) + paraOf(deep) + paraOf(notShown) + blocks;
     const document = await new DocxConnector().read(await write("doc.docx", docxBytes(body)));
 
     expect(document.diagnostics).toEqual([]);
     expect(document.text.split("\n\n")).toEqual([
       "x".repeat(10_000),
       "y".repeat(5_000),
+      "shown",
       ...Array.from({ length: 1_000 }, (_, number) => `block ${number}`),
     ]);
   });

@@ -6,12 +6,11 @@ preserving paragraphs, heading hierarchy, and tables.
 packaging decision, the same one ``pdf.py`` already applies to ``pypdf``) — no
 dependency forced on a caller who never ingests DOCX.
 
-The document body is walked with ``python-docx``'s own
-``iter_inner_content()`` — the one traversal that yields paragraphs and
-top-level tables interleaved in real document order (``document.paragraphs``/
-``document.tables`` are each individually ordered, but not against each
-other). Headers and footers are never visited: they are separate parts, not
-children of ``w:body``, so nothing needs to filter them out.
+The document body's children are walked in document order, paragraphs and
+top-level tables interleaved (``document.paragraphs``/``document.tables``
+are each individually ordered, but not against each other). Headers and
+footers are never visited: they are separate parts, not children of
+``w:body``, so nothing needs to filter them out.
 
 A heading is a paragraph whose style name matches ``Heading N`` (the
 `BabelFish`-translated UI name ``python-docx`` gives every localized
@@ -49,17 +48,19 @@ in ``word/settings.xml``) is a different, weaker mechanism that leaves the
 package a normal, readable zip; this connector does not — and should not —
 treat it as `encrypted`.
 
-``python-docx`` reads only what sits directly in the body, a cell, a
-paragraph or a hyperlink, so the body's wrappers are first replaced by the
-content a reader of the final document sees (issue #1307): a tracked
-insertion or move destination (``w:ins``, ``w:moveTo``), a content control
-(``w:sdt``, around blocks, rows, cells or runs), a simple field's result
-(``w:fldSimple``), a smart tag, custom XML, a bidirectional run
-(``w:smartTag``, ``w:customXml``, ``w:dir``, ``w:bdo``), and of an
-``mc:AlternateContent`` the one alternative Word shows: the first choice,
-or the fallback when there is none. A tracked deletion and a move's origin
-(``w:del``, ``w:moveFrom``) are not part of the final document and are not
-read.
+``python-docx`` reads only what sits directly in the body, a cell, a row, a
+table, a paragraph or a hyperlink, so this module walks those itself and
+reads through the wrappers among their children to the content a reader of
+the final document sees (issue #1307): a tracked insertion or move
+destination (``w:ins``, ``w:moveTo``), a content control (``w:sdt``, around
+blocks, rows, cells or runs), a simple field's result (``w:fldSimple``), a
+smart tag, custom XML, a bidirectional run (``w:smartTag``,
+``w:customXml``, ``w:dir``, ``w:bdo``), and of an ``mc:AlternateContent``
+the one alternative Word shows: the first choice, or the fallback when
+there is none. A tracked deletion and a move's origin (``w:del``,
+``w:moveFrom``) and a table row marked deleted are not part of the final
+document and are not read. A run's own text, a paragraph's style and a
+table's merged cells are still ``python-docx``'s.
 
 Footnote/endnote text, comment text, and text-box content are none of them
 reachable through a paragraph's own ``.text`` (``python-docx`` has no read
@@ -67,8 +68,8 @@ API for the first three at all, and text-box content lives in a nested
 ``w:txbxContent`` a paragraph's own run text never descends into) — a
 document whose body references any of them is named in a single
 `partial_extraction` diagnostic rather than silently short-changed, and so
-is text in markup the walk does not know (a ruby annotation, for one), as
-``unrecognized markup``. Nested
+is a ``w:t`` in the body that the walk does not reach (a ruby annotation
+and its base text, for one), as ``unrecognized markup``. Nested
 ``<table>``-in-``<table>`` content the reader cannot express any other way
 (a merged cell spanning columns, for instance) is read the way row-major
 text naturally reads it: repeated once per spanned position, the same
@@ -84,7 +85,7 @@ from __future__ import annotations
 import hashlib
 import io
 import re
-from collections.abc import Iterator
+from collections.abc import Iterable, Iterator
 from pathlib import Path
 from typing import Any, Final
 
@@ -96,8 +97,6 @@ try:
     from docx.opc.part import PartFactory as _DocxPartFactory
     from docx.opc.part import XmlPart as _DocxXmlPart
     from docx.opc.pkgreader import PackageReader as _DocxPackageReader
-    from docx.table import Table as _DocxTable
-    from docx.table import _Cell as _DocxCell
     from docx.text.paragraph import Paragraph as _DocxParagraph
 except ImportError as _python_docx_import_error:  # pragma: no cover - exercised only
     # without python-docx installed
@@ -106,8 +105,6 @@ except ImportError as _python_docx_import_error:  # pragma: no cover - exercised
     _DocxPartFactory = None  # type: ignore[assignment, misc]
     _DocxPackageReader = None  # type: ignore[assignment, misc]
     _DocxDocumentType = None  # type: ignore[assignment, misc]
-    _DocxTable = None  # type: ignore[assignment, misc]
-    _DocxCell = None  # type: ignore[assignment, misc]
     _DocxParagraph = None  # type: ignore[assignment, misc]
     _PYTHON_DOCX_IMPORT_ERROR: ImportError | None = _python_docx_import_error
 else:
@@ -123,7 +120,12 @@ from ._structure import (
     sanitize_paragraph_text,
     table_row,
 )
-from ._wrappers import MC_ALTERNATE_CONTENT, replace_wrappers_by_content, shown_alternative
+from ._wrappers import (
+    MC_ALTERNATE_CONTENT,
+    MC_ALTERNATIVE_TAGS,
+    shown_alternative,
+    shown_children,
+)
 from .document import (
     MAX_SECTION_BYTES,
     ConnectorDocument,
@@ -151,9 +153,9 @@ PARSER_NAME: Final = "taguru-docx-connector"
 # also when the member is one no parser reads (issue #1306).
 # 1.6.0: text inside a tracked insertion or move destination, a content
 # control, a simple field, a smart tag, custom XML, a bidirectional run and
-# the shown alternative of `mc:AlternateContent` is read, and text in other
-# markup the walk does not know is named in `partial_extraction` (issue
-# #1307).
+# the shown alternative of `mc:AlternateContent` is read, a table row marked
+# deleted is not, and a `w:t` the walk does not reach is named in
+# `partial_extraction` (issue #1307).
 PARSER_VERSION: Final = "1.6.0"
 
 _SUPPORTED_SUFFIXES: Final = frozenset({".docx"})
@@ -229,49 +231,151 @@ _WRAPPER_TAGS: Final = frozenset(
         MC_ALTERNATE_CONTENT,
     }
 )
+_P_TAG: Final = _w("p")
+_TBL_TAG: Final = _w("tbl")
+_TR_TAG: Final = _w("tr")
+_TC_TAG: Final = _w("tc")
+_R_TAG: Final = _w("r")
+_HYPERLINK_TAG: Final = _w("hyperlink")
 _TEXT_TAG: Final = _w("t")
+_TR_PROPERTIES_TAG: Final = _w("trPr")
+_DELETED_TAG: Final = _w("del")
 _NOT_IN_THE_FINAL_DOCUMENT_OR_NAMED_BY_A_MARKER: Final = frozenset(
-    {_w("del"), _w("moveFrom"), _w("txbxContent")}
+    {_DELETED_TAG, _w("moveFrom"), _w("txbxContent")}
 )
-_BLOCK_TAGS: Final = frozenset({_w("p"), _w("tbl")})
+_BLOCK_TAGS: Final = frozenset({_P_TAG, _TBL_TAG})
 _CHILDREN_THE_WALK_READS: Final = {
     _w("body"): _BLOCK_TAGS,
-    _w("tc"): _BLOCK_TAGS,
-    _w("tbl"): frozenset({_w("tr")}),
-    _w("tr"): frozenset({_w("tc")}),
-    _w("p"): frozenset({_w("r"), _w("hyperlink")}),
-    _w("hyperlink"): frozenset({_w("r")}),
-    _w("r"): frozenset({_TEXT_TAG}),
+    _TC_TAG: _BLOCK_TAGS,
+    _TBL_TAG: frozenset({_TR_TAG}),
+    _TR_TAG: frozenset({_TC_TAG}),
+    _P_TAG: frozenset({_R_TAG, _HYPERLINK_TAG}),
+    _HYPERLINK_TAG: frozenset({_R_TAG}),
+    _R_TAG: frozenset({_TEXT_TAG}),
 }
+_WHERE_WRAPPERS_ARE_READ_THROUGH: Final = frozenset(_CHILDREN_THE_WALK_READS) - {_R_TAG}
 _NOTHING: Final = frozenset[str]()
 
 _EMPTY_SHA256: Final = hashlib.sha256(b"").hexdigest()
 
 
-def _wrapped_content(wrapper: Any, _parent: Any) -> list[Any]:
-    if wrapper.tag == _SDT_TAG:
-        return [child for content in wrapper.iterchildren(_SDT_CONTENT_TAG) for child in content]
-    if wrapper.tag == MC_ALTERNATE_CONTENT:
-        return shown_alternative(wrapper)
-    return list(wrapper)
+def _wrapped_content(element: Any) -> Iterable[Any] | None:
+    tag = element.tag
+    if tag not in _WRAPPER_TAGS:
+        return None
+    if tag == _SDT_TAG:
+        return [child for content in element.iterchildren(_SDT_CONTENT_TAG) for child in content]
+    if tag == MC_ALTERNATE_CONTENT:
+        shown = shown_alternative(element)
+        return () if shown is None else shown
+    return element  # type: ignore[no-any-return]
+
+
+def _shown(parent: Any, tag: str) -> Iterator[Any]:
+    return (child for child in shown_children(parent, _wrapped_content) if child.tag == tag)
+
+
+def _text_around_leading_comments(element: Any) -> str:
+    """``element``'s text up to its first child that is not a comment, as
+    the TypeScript twin reads it: its parser drops comments."""
+    text: str = element.text or ""
+    for child in element:
+        if getattr(child.tag, "__name__", None) != "Comment":
+            break
+        text += child.tail or ""
+    return text
 
 
 def _holds_text_the_walk_does_not_read(body: Any) -> bool:
-    pending = [(body, True)]
+    pending: list[tuple[Any, str | None]] = [(body, body.tag)]
     while pending:
-        parent, parent_is_read = pending.pop()
-        read_children = _CHILDREN_THE_WALK_READS.get(parent.tag, _NOTHING)
+        parent, read_as = pending.pop()
+        read_children = _CHILDREN_THE_WALK_READS.get(read_as, _NOTHING)  # type: ignore[arg-type]
+        reads_through_wrappers = read_as in _WHERE_WRAPPERS_ARE_READ_THROUGH
         for child in parent:
             tag = child.tag
             if tag in _NOT_IN_THE_FINAL_DOCUMENT_OR_NAMED_BY_A_MARKER:
                 continue
-            is_read = parent_is_read and tag in read_children
             if tag == _TEXT_TAG:
-                if child.text and not is_read:
+                if tag not in read_children and _text_around_leading_comments(child):
                     return True
+            elif not len(child):
                 continue
-            pending.append((child, is_read))
+            elif not reads_through_wrappers or tag not in _WRAPPER_TAGS:
+                pending.append((child, tag if tag in read_children else None))
+            elif tag == _SDT_TAG:
+                pending.extend(
+                    (part, read_as if part.tag == _SDT_CONTENT_TAG else None) for part in child
+                )
+            elif tag == MC_ALTERNATE_CONTENT:
+                shown = shown_alternative(child)
+                pending.extend(
+                    (part, read_as if part is shown else None)
+                    for part in child
+                    if part is shown or part.tag not in MC_ALTERNATIVE_TAGS
+                )
+            else:
+                pending.append((child, read_as))
     return False
+
+
+def _paragraph_text(paragraph: Any) -> str:
+    parts: list[str] = []
+    for child in shown_children(paragraph, _wrapped_content):
+        if child.tag == _R_TAG:
+            parts.append(child.text)
+        elif child.tag == _HYPERLINK_TAG:
+            parts.extend(run.text for run in _shown(child, _R_TAG))
+    return "".join(parts)
+
+
+def _cell_text(cell: Any) -> str:
+    return "\n".join(_paragraph_text(paragraph) for paragraph in _shown(cell, _P_TAG))
+
+
+def _is_deleted(row: Any) -> bool:
+    properties = row.find(_TR_PROPERTIES_TAG)
+    return properties is not None and properties.find(_DELETED_TAG) is not None
+
+
+def _cell_at_grid_offset(row: Any, cells: list[Any], grid_offset: int) -> Any:
+    remaining = grid_offset - row.grid_before
+    for cell in cells:
+        if remaining < 0:
+            break
+        if remaining == 0:
+            return cell
+        remaining -= cell.grid_span
+    raise ValueError(f"no `tc` element at grid_offset={grid_offset}")
+
+
+def _rows_as_python_docx_gives_them(table: Any) -> list[tuple[Any, list[Any]]]:
+    """Each ``w:tr`` of ``table`` with its cells as ``python-docx``'s
+    ``_Row.cells`` gives them: a cell once per grid column it spans, and the
+    cell that starts a vertical merge in the place of each one continuing
+    it. ``python-docx`` finds a row's cells and the row above only where
+    they sit directly in their parent."""
+    rows = [(row, list(_shown(row, _TC_TAG))) for row in _shown(table, _TR_TAG)]
+    merge_start: dict[Any, Any] = {}
+    given: list[tuple[Any, list[Any]]] = []
+    for index, (row, cells) in enumerate(rows):
+        row_cells: list[Any] = []
+        offset = 0
+        summed = 0
+        for position, cell in enumerate(cells):
+            start = cell
+            if cell.vMerge == "continue":
+                if index == 0:
+                    raise ValueError("no tr above topmost tr in w:tbl")
+                while summed < position:
+                    offset += cells[summed].grid_span
+                    summed += 1
+                above = _cell_at_grid_offset(*rows[index - 1], row.grid_before + offset)
+                start = merge_start[above]
+            merge_start[cell] = start
+            row_cells.extend([start] * start.grid_span)
+        given.append((row, row_cells))
+    return given
 
 
 def _heading_level(paragraph: _DocxParagraph) -> int | None:
@@ -308,7 +412,7 @@ def _heading_level(paragraph: _DocxParagraph) -> int | None:
 
 
 class _BodyResult:
-    """The one pass over a document's `iter_inner_content()` builds all
+    """The one pass over a document's body builds all
     three at once — mirrors `html.py`'s `_Extractor`, one paragraph-indexed
     pass producing `text` plus paragraph-indexed `locators`/`sections`
     together, so they can never drift out of sync with each other."""
@@ -333,7 +437,8 @@ def _build_body(
     result = _BodyResult()
     heading_stack: list[tuple[int, str]] = []
     body = document.element.body
-    replace_wrappers_by_content(body, _WRAPPER_TAGS, _wrapped_content)
+    if body is None:
+        raise ValueError("the document part has no w:body")
 
     def commit(text: str) -> int | None:
         text = sanitize_paragraph_text(text)
@@ -343,9 +448,9 @@ def _build_body(
         result.paragraphs.append(text)
         return index
 
-    def handle_heading(paragraph: _DocxParagraph, level: int) -> None:
-        label = paragraph.text.strip()
-        index = commit(paragraph.text)
+    def handle_heading(text: str, level: int) -> None:
+        label = text.strip()
+        index = commit(text)
         if index is None:
             return
         if not extract_headings:
@@ -367,10 +472,17 @@ def _build_body(
         if breadcrumb is not None:
             result.sections.append(SectionEntry(paragraph=index, section=breadcrumb))
 
-    def handle_table(table: _DocxTable, path: list[int]) -> None:
+    def handle_table(table: Any, path: list[int]) -> None:
+        rows = [
+            cells for row, cells in _rows_as_python_docx_gives_them(table) if not _is_deleted(row)
+        ]
+        cell_texts: dict[Any, str] = {}
         rows_text = []
-        for row in table.rows:
-            cells = [cell.text for cell in row.cells]
+        for row_cells in rows:
+            for cell in row_cells:
+                if cell not in cell_texts:
+                    cell_texts[cell] = _cell_text(cell)
+            cells = [cell_texts[cell] for cell in row_cells]
             if any(cell.strip() for cell in cells):
                 rows_text.append(table_row(cells))
         if rows_text:
@@ -389,38 +501,26 @@ def _build_body(
         # of text (§7.3: a table's position must stay distinguishable from
         # its container's). A horizontally-merged cell is repeated verbatim
         # across every column position it spans (the same simplification
-        # `_handle_table` above accepts for row text); deduplicated here by
-        # underlying element identity so a merged cell's own nested table
-        # isn't walked — and counted — more than once.
-        # An `id(cell._tc)`-keyed set turns the old O(cells²) linear scan
-        # into O(cells) — `seen_cells` still keeps every already-seen
-        # `_Cell` (and therefore its `_tc`) alive for the rest of this scan,
-        # since a `_tc` freed mid-scan could have its `id()` reused by a
-        # later cell's `_tc` and silently defeat the dedup.
-        seen_tc_ids: set[int] = set()
-        seen_cells: list[_DocxCell] = []
-        for row in table.rows:
-            for cell in row.cells:
-                tc_id = id(cell._tc)  # noqa: SLF001
-                if tc_id not in seen_tc_ids:
-                    seen_tc_ids.add(tc_id)
-                    seen_cells.append(cell)
+        # `_handle_table` above accepts for row text); `cell_texts` holds
+        # each cell once, in the order the rows first give it, so a merged
+        # cell's own nested table isn't walked — and counted — more than
+        # once.
         nested_index = 0
-        for cell in seen_cells:
-            for item in cell.iter_inner_content():
-                if isinstance(item, _DocxTable):
-                    nested_index += 1
-                    handle_table(item, [*path, nested_index])
+        for cell in cell_texts:
+            for nested in _shown(cell, _TBL_TAG):
+                nested_index += 1
+                handle_table(nested, [*path, nested_index])
 
     table_counter = 0
-    for item in document.iter_inner_content():
-        if isinstance(item, _DocxParagraph):
-            level = _heading_level(item)
+    for item in shown_children(body, _wrapped_content):
+        if item.tag == _P_TAG:
+            level = _heading_level(_DocxParagraph(item, document))
+            text = _paragraph_text(item)
             if level is not None:
-                handle_heading(item, level)
+                handle_heading(text, level)
             else:
-                commit(item.text)
-        elif isinstance(item, _DocxTable):
+                commit(text)
+        elif item.tag == _TBL_TAG:
             table_counter += 1
             handle_table(item, [table_counter])
 

@@ -1728,7 +1728,11 @@ describe("shapes inside mc:AlternateContent (issue #1307)", () => {
         textShape("Not shown.", 10_000 + number),
       ),
     ).join("");
-    const raw = withShapes(pptxBytes({ bodies: ["Body."] }), deep + wide);
+    const notShown = alternateContent(
+      [textShape("Shown.", 9400)],
+      groupOf(alternateContent([textShape("Not shown.", 9401)]).repeat(2_000), 9402),
+    );
+    const raw = withShapes(pptxBytes({ bodies: ["Body."] }), deep + wide + notShown);
     const document = await new PptxConnector().read(await write("deck.pptx", raw));
 
     expect(document.diagnostics).toEqual([]);
@@ -1736,6 +1740,7 @@ describe("shapes inside mc:AlternateContent (issue #1307)", () => {
       "Body.",
       "Deep.",
       ...Array.from({ length: 2_000 }, (_, number) => `Shape ${number}.`),
+      "Shown.",
     ]);
   });
 });
