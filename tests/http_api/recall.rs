@@ -213,7 +213,10 @@ fn paging_through_edges_tied_on_an_averaged_weight_returns_each_exactly_once() {
     let single = ["weight", "subject", "label", "object"];
     let cross = ["weight", "context_id", "subject", "label", "object"];
 
-    for (low, high, subject) in [(0.1, 0.7, "rounds-down"), (0.05, 0.8, "rounds-up")] {
+    for (low, high, subject) in [
+        (0.1, 0.7, "mean-of-0.1-and-0.7"),
+        (0.05, 0.8, "mean-of-0.05-and-0.8"),
+    ] {
         let edges: Vec<serde_json::Value> = expected
             .iter()
             .flat_map(|object| {
