@@ -125,7 +125,11 @@ Entries that change an on-disk format or a response shape say so.
   `timeout` or an `interval` that is not a number, such as the string
   `"30"`, now throws `TypeError`; it was read as a number before.
   `waitUntilReady` / `wait_until_ready` refuse a NaN `timeout`, which
-  polled without end, and a negative or NaN `interval` (#1310).
+  polled without end, and a negative or NaN `interval`. They now end at
+  `timeout` in both SDKs: the pause between probes is cut to the time
+  left, so `timeout` 5 with `interval` 10 probes at the start and at 5
+  seconds and gives up there, where it probed again at 10 seconds and
+  gave up then (#1310).
 - The TypeScript `DocxConnector` now reads the text of hyperlinks. It took
   a paragraph's text from its plain runs only, so the visible text of
   every link was missing from the paragraph, the table cell or the

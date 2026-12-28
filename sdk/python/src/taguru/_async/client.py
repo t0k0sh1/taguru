@@ -416,7 +416,8 @@ class AsyncTaguru:
 
         Both arguments are seconds. A ``timeout`` of zero or less probes
         once and ``inf`` waits without limit; ``interval`` is the pause
-        between probes. A NaN ``timeout`` and a negative or NaN
+        between probes, cut to the time left, so the last probe starts no
+        later than ``timeout``. A NaN ``timeout`` and a negative or NaN
         ``interval`` raise ``ValueError``.
         """
         check_wait_options(timeout, interval)
@@ -437,11 +438,12 @@ class AsyncTaguru:
                 raise
             except TaguruError as exc:
                 last_error = exc
-            if time.monotonic() >= deadline:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
                 if last_error is not None:
                     raise last_error
                 raise TaguruError(f"server not ready after {timeout} seconds")
-            await asyncio.sleep(timer_secs(interval))
+            await asyncio.sleep(timer_secs(min(interval, remaining)))
 
     def context(self, context_id: str) -> AsyncContext:
         """A handle bound to one ``context`` by its id — the ``id`` column of

@@ -165,7 +165,7 @@ def _down_then_up():  # type: ignore[no-untyped-def]
     return handler
 
 
-@pytest.mark.parametrize(("interval", "slept_for"), [(0.0105, 0.0105), (INF, MAX_TIMER_SECS)])
+@pytest.mark.parametrize(("interval", "slept_for"), [(0.0105, 0.0105), (8.0, 8.0)])
 def test_wait_until_ready_sleeps_the_interval(
     monkeypatch: pytest.MonkeyPatch, interval: float, slept_for: float
 ) -> None:
@@ -175,7 +175,7 @@ def test_wait_until_ready_sleeps_the_interval(
     assert slept == [slept_for]
 
 
-@pytest.mark.parametrize(("interval", "slept_for"), [(0.0105, 0.0105), (INF, MAX_TIMER_SECS)])
+@pytest.mark.parametrize(("interval", "slept_for"), [(0.0105, 0.0105), (8.0, 8.0)])
 async def test_wait_until_ready_sleeps_the_interval_async(
     monkeypatch: pytest.MonkeyPatch, interval: float, slept_for: float
 ) -> None:
@@ -187,6 +187,113 @@ async def test_wait_until_ready_sleeps_the_interval_async(
     monkeypatch.setattr("taguru._async.client.asyncio.sleep", record)
     await async_client(_down_then_up()).wait_until_ready(timeout=16.1, interval=interval)
     assert slept == [slept_for]
+
+
+class _Clock:
+    """Stands in for ``time`` in a client module: a sleep moves the clock."""
+
+    def __init__(self) -> None:
+        self.now = 1000.0
+        self.slept: list[float] = []
+
+    def monotonic(self) -> float:
+        return self.now
+
+    def sleep(self, delay: float) -> None:
+        self.slept.append(delay)
+        self.now += delay
+
+    async def async_sleep(self, delay: float) -> None:
+        self.sleep(delay)
+
+
+def _down_until(up_after: float):  # type: ignore[no-untyped-def]
+    probes = {"n": 0}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        probes["n"] += 1
+        if probes["n"] <= up_after:
+            raise httpx.ConnectError("refused")
+        return httpx.Response(200)
+
+    return handler, probes
+
+
+DEADLINE_CASES = [
+    (30, 1e12, [30], 2),
+    (30, INF, [30], 2),
+    (5, 10, [5], 2),
+    (5, 2, [2, 2, 1], 4),
+    (16.5, 16.5, [16.5], 2),
+]
+
+
+@pytest.mark.parametrize(("timeout", "interval", "slept", "probes"), DEADLINE_CASES)
+def test_wait_until_ready_gives_up_at_the_deadline(
+    monkeypatch: pytest.MonkeyPatch,
+    timeout: float,
+    interval: float,
+    slept: list[float],
+    probes: int,
+) -> None:
+    clock = _Clock()
+    monkeypatch.setattr("taguru._sync.client.time", clock)
+    handler, seen = _down_until(INF)
+    with pytest.raises(TransportError):
+        sync_client(handler).wait_until_ready(timeout=timeout, interval=interval)
+    assert clock.slept == slept
+    assert clock.now == 1000.0 + timeout
+    assert seen["n"] == probes
+
+
+@pytest.mark.parametrize(("timeout", "interval", "slept", "probes"), DEADLINE_CASES)
+async def test_wait_until_ready_gives_up_at_the_deadline_async(
+    monkeypatch: pytest.MonkeyPatch,
+    timeout: float,
+    interval: float,
+    slept: list[float],
+    probes: int,
+) -> None:
+    clock = _Clock()
+    monkeypatch.setattr("taguru._async.client.time", clock)
+    monkeypatch.setattr("taguru._async.client.asyncio.sleep", clock.async_sleep)
+    handler, seen = _down_until(INF)
+    with pytest.raises(TransportError):
+        await async_client(handler).wait_until_ready(timeout=timeout, interval=interval)
+    assert clock.slept == slept
+    assert clock.now == 1000.0 + timeout
+    assert seen["n"] == probes
+
+
+def test_wait_until_ready_probes_once_more_at_the_deadline(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    clock = _Clock()
+    monkeypatch.setattr("taguru._sync.client.time", clock)
+    handler, _ = _down_until(1)
+    sync_client(handler).wait_until_ready(timeout=5, interval=10)
+    assert clock.slept == [5]
+
+
+def test_wait_until_ready_keeps_the_interval_while_the_timeout_is_unlimited(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    clock = _Clock()
+    monkeypatch.setattr("taguru._sync.client.time", clock)
+    handler, _ = _down_until(2)
+    sync_client(handler).wait_until_ready(timeout=INF, interval=1e12)
+    assert clock.slept == [MAX_TIMER_SECS, MAX_TIMER_SECS]
+
+
+async def test_wait_until_ready_keeps_the_interval_while_the_timeout_is_unlimited_async(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    clock = _Clock()
+    monkeypatch.setattr("taguru._async.client.time", clock)
+    monkeypatch.setattr("taguru._async.client.asyncio.sleep", clock.async_sleep)
+    handler, _ = _down_until(2)
+    await async_client(handler).wait_until_ready(timeout=INF, interval=INF)
+    assert clock.slept == [MAX_TIMER_SECS, MAX_TIMER_SECS]
 
 
 def _never_called(request: httpx.Request) -> httpx.Response:

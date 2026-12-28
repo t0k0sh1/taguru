@@ -481,7 +481,8 @@ export class Taguru {
   /**
    * Poll `live` then `health` until both pass or `timeout` elapses. Both
    * options are seconds. A `timeout` of zero or less probes once and
-   * `Infinity` waits without limit; `interval` is the pause between probes.
+   * `Infinity` waits without limit; `interval` is the pause between probes,
+   * cut to the time left, so the last probe starts no later than `timeout`.
    * A NaN `timeout` and a negative or NaN `interval` throw `RangeError`;
    * an option that is neither a number nor `undefined` or `null` throws
    * `TypeError`.
@@ -518,10 +519,11 @@ export class Taguru {
         }
         lastError = error instanceof TaguruError ? error : new TaguruError(describeError(error));
       }
-      if (performance.now() >= deadline) {
+      const remainingSecs = (deadline - performance.now()) / 1000;
+      if (remainingSecs <= 0) {
         throw lastError ?? new TaguruError(`server not ready after ${timeout} seconds`);
       }
-      await sleep(interval);
+      await sleep(Math.min(interval, remainingSecs));
     }
   }
 

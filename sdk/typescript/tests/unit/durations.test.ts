@@ -252,6 +252,66 @@ describe("waitUntilReady options", () => {
     expect(calls).toBe(1);
   });
 
+  function fakeClock(): { delays: number[]; elapsedMs: () => number } {
+    let now = 1000;
+    const delays: number[] = [];
+    vi.spyOn(performance, "now").mockImplementation(() => now);
+    vi.spyOn(globalThis, "setTimeout").mockImplementation(((
+      callback: () => void,
+      delay: number,
+    ) => {
+      delays.push(delay);
+      now += delay;
+      queueMicrotask(callback);
+      return 0;
+    }) as unknown as typeof setTimeout);
+    return { delays, elapsedMs: () => now - 1000 };
+  }
+
+  function downClient(probes: { count: number }, upAfter = Infinity): Taguru {
+    return liveClient(30, async () => {
+      probes.count += 1;
+      if (probes.count <= upAfter) {
+        throw new TypeError("fetch failed");
+      }
+      return new Response("", { status: 200 });
+    });
+  }
+
+  it.each([
+    { timeout: 30, interval: 1e12, delays: [30000], probes: 2 },
+    { timeout: 30, interval: Infinity, delays: [30000], probes: 2 },
+    { timeout: 5, interval: 10, delays: [5000], probes: 2 },
+    { timeout: 5, interval: 2, delays: [2000, 2000, 1000], probes: 4 },
+    { timeout: 16.5, interval: 16.5, delays: [16500], probes: 2 },
+  ])(
+    "gives up at the deadline with timeout $timeout and interval $interval",
+    async ({ timeout, interval, delays, probes }) => {
+      const clock = fakeClock();
+      const seen = { count: 0 };
+      await expect(downClient(seen).waitUntilReady({ timeout, interval })).rejects.toThrow(
+        TransportError,
+      );
+      expect(clock.delays).toEqual(delays);
+      expect(clock.elapsedMs()).toBe(timeout * 1000);
+      expect(seen.count).toBe(probes);
+    },
+  );
+
+  it("probes once more at the deadline and takes a server that came up", async () => {
+    const clock = fakeClock();
+    const seen = { count: 0 };
+    await downClient(seen, 1).waitUntilReady({ timeout: 5, interval: 10 });
+    expect(clock.delays).toEqual([5000]);
+  });
+
+  it("keeps the whole interval while the timeout is unlimited", async () => {
+    const clock = fakeClock();
+    const seen = { count: 0 };
+    await downClient(seen, 2).waitUntilReady({ timeout: Infinity, interval: 1e12 });
+    expect(clock.delays).toEqual([MAX_TIMER_MS, MAX_TIMER_MS]);
+  });
+
   it("pauses a fractional interval between probes", async () => {
     let calls = 0;
     const flaky = liveClient(30, async () => {
