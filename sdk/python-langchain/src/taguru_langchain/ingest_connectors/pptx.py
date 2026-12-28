@@ -219,11 +219,9 @@ _SHAPE_TAGS: Final = frozenset(
 _EMPTY_SHA256: Final = hashlib.sha256(b"").hexdigest()
 
 
-def _shown_alternative_content(element: Any) -> Iterable[Any] | None:
-    if element.tag != MC_ALTERNATE_CONTENT:
-        return None
-    shown = shown_alternative(element)
-    return () if shown is None else shown
+def _shown_alternative_holder(alternate_content: Any) -> Iterable[Any]:
+    shown = shown_alternative(alternate_content)
+    return () if shown is None else (shown,)
 
 
 def _shown_shape_elements(shape_tree: Any) -> Iterator[Any]:
@@ -231,10 +229,8 @@ def _shown_shape_elements(shape_tree: Any) -> Iterator[Any]:
     order, as ``python-pptx``'s ``iter_shape_elms`` gives them, with those
     of the one alternative PowerPoint shows in the place of an
     ``mc:AlternateContent`` (issue #1307)."""
-    return (
-        child
-        for child in shown_children(shape_tree, _shown_alternative_content)
-        if child.tag in _SHAPE_TAGS
+    return shown_children(
+        shape_tree, _SHAPE_TAGS, (MC_ALTERNATE_CONTENT,), _shown_alternative_holder
     )
 
 
@@ -242,10 +238,10 @@ def _markers_in_alternatives_not_shown(shape_tree: Any, tags: Iterable[str]) -> 
     found: list[str] = []
     pending = [shape_tree]
     while pending:
-        for child in pending.pop():
+        for child in pending.pop().iterchildren(_GROUP_TAG, MC_ALTERNATE_CONTENT):
             if child.tag == _GROUP_TAG:
                 pending.append(child)
-            elif child.tag == MC_ALTERNATE_CONTENT:
+            else:
                 shown = shown_alternative(child)
                 for alternative in child:
                     if alternative is shown:
@@ -407,8 +403,8 @@ def _build_slide(
         result.locators.append(LocatorEntry(paragraph=index, locator=locator))
         return index
 
-    # As python-pptx's `SlideShapes.title`: the first placeholder right in
-    # the slide's shape tree whose `idx` is 0. The element, not a shape built
+    # As python-pptx's `SlideShapes.title`: the first placeholder among the
+    # shapes right in the slide's shape tree whose `idx` is 0. The element, not a shape built
     # around it, is what the walk below compares against.
     title_element = None
     try:

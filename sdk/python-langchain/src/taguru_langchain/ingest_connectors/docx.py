@@ -60,7 +60,8 @@ the one alternative Word shows: the first choice, or the fallback when
 there is none. A tracked deletion and a move's origin (``w:del``,
 ``w:moveFrom``) and a table row marked deleted are not part of the final
 document and are not read. A run's own text, a paragraph's style and a
-table's merged cells are still ``python-docx``'s.
+cell's grid span and vertical merge are still ``python-docx``'s; the rule
+that turns them into a row's cells is repeated here from its ``_Row.cells``.
 
 Footnote/endnote text, comment text, and text-box content are none of them
 reachable through a paragraph's own ``.text`` (``python-docx`` has no read
@@ -253,78 +254,82 @@ _CHILDREN_THE_WALK_READS: Final = {
     _HYPERLINK_TAG: frozenset({_R_TAG}),
     _R_TAG: frozenset({_TEXT_TAG}),
 }
-_WHERE_WRAPPERS_ARE_READ_THROUGH: Final = frozenset(_CHILDREN_THE_WALK_READS) - {_R_TAG}
-_NOTHING: Final = frozenset[str]()
 
 _EMPTY_SHA256: Final = hashlib.sha256(b"").hexdigest()
 
 
-def _wrapped_content(element: Any) -> Iterable[Any] | None:
-    tag = element.tag
-    if tag not in _WRAPPER_TAGS:
-        return None
-    if tag == _SDT_TAG:
-        return [child for content in element.iterchildren(_SDT_CONTENT_TAG) for child in content]
-    if tag == MC_ALTERNATE_CONTENT:
-        shown = shown_alternative(element)
-        return () if shown is None else shown
-    return element  # type: ignore[no-any-return]
+def _holders_of_content(wrapper: Any) -> Iterable[Any]:
+    if wrapper.tag == _SDT_TAG:
+        return wrapper.iterchildren(_SDT_CONTENT_TAG)  # type: ignore[no-any-return]
+    if wrapper.tag == MC_ALTERNATE_CONTENT:
+        shown = shown_alternative(wrapper)
+        return () if shown is None else (shown,)
+    return (wrapper,)
 
 
-def _shown(parent: Any, tag: str) -> Iterator[Any]:
-    return (child for child in shown_children(parent, _wrapped_content) if child.tag == tag)
+def _shown(parent: Any, *tags: str) -> Iterator[Any]:
+    return shown_children(parent, tags, _WRAPPER_TAGS, _holders_of_content)
 
 
-def _text_around_leading_comments(element: Any) -> str:
-    """``element``'s text up to its first child that is not a comment, as
-    the TypeScript twin reads it: its parser drops comments."""
-    text: str = element.text or ""
-    for child in element:
-        if getattr(child.tag, "__name__", None) != "Comment":
+def _holds_text(text_element: Any) -> bool:
+    """Whether a ``w:t`` holds text before its first child that is not a
+    comment, as the TypeScript twin sees it: its parser drops comments. The
+    child's class is asked, not its tag, which costs the length of a
+    namespace the file chose."""
+    if text_element.text:
+        return True
+    for child in text_element:
+        if type(child).__name__ != "_Comment":
             break
-        text += child.tail or ""
-    return text
+        if child.tail:
+            return True
+    return False
+
+
+def _texts_that_could_be_read(root: Any) -> int:
+    """How many ``w:t`` at or below ``root`` hold text, leaving out those
+    in a deletion, a move's origin or a text box."""
+    count = sum(1 for text in root.iter(_TEXT_TAG) if _holds_text(text))
+    left_out = root.iter(*_NOT_IN_THE_FINAL_DOCUMENT_OR_NAMED_BY_A_MARKER)
+    for outermost in left_out:
+        count -= sum(1 for text in outermost.iter(_TEXT_TAG) if _holds_text(text))
+        inside = sum(1 for _ in outermost.iter(*_NOT_IN_THE_FINAL_DOCUMENT_OR_NAMED_BY_A_MARKER))
+        for _ in range(inside - 1):
+            next(left_out)
+    return count
 
 
 def _holds_text_the_walk_does_not_read(body: Any) -> bool:
-    pending: list[tuple[Any, str | None]] = [(body, body.tag)]
+    unread = _texts_that_could_be_read(body)
+    pending = [(body, body.tag)]
     while pending:
-        parent, read_as = pending.pop()
-        read_children = _CHILDREN_THE_WALK_READS.get(read_as, _NOTHING)  # type: ignore[arg-type]
-        reads_through_wrappers = read_as in _WHERE_WRAPPERS_ARE_READ_THROUGH
-        for child in parent:
+        holder, read_as = pending.pop()
+        wanted = _CHILDREN_THE_WALK_READS[read_as]
+        if read_as == _R_TAG:
+            unread -= sum(1 for text in holder.iterchildren(*wanted) if _holds_text(text))
+            continue
+        for child in holder.iterchildren(*wanted, *_WRAPPER_TAGS):
             tag = child.tag
-            if tag in _NOT_IN_THE_FINAL_DOCUMENT_OR_NAMED_BY_A_MARKER:
-                continue
-            if tag == _TEXT_TAG:
-                if tag not in read_children and _text_around_leading_comments(child):
-                    return True
-            elif not len(child):
-                continue
-            elif not reads_through_wrappers or tag not in _WRAPPER_TAGS:
-                pending.append((child, tag if tag in read_children else None))
-            elif tag == _SDT_TAG:
-                pending.extend(
-                    (part, read_as if part.tag == _SDT_CONTENT_TAG else None) for part in child
-                )
+            if tag in wanted:
+                pending.append((child, tag))
             elif tag == MC_ALTERNATE_CONTENT:
                 shown = shown_alternative(child)
-                pending.extend(
-                    (part, read_as if part is shown else None)
-                    for part in child
-                    if part is shown or part.tag not in MC_ALTERNATIVE_TAGS
-                )
+                for alternative in child.iterchildren(*MC_ALTERNATIVE_TAGS):
+                    if alternative is shown:
+                        pending.append((alternative, read_as))
+                    else:
+                        unread -= _texts_that_could_be_read(alternative)
             else:
-                pending.append((child, read_as))
-    return False
+                pending.extend((part, read_as) for part in _holders_of_content(child))
+    return unread > 0
 
 
 def _paragraph_text(paragraph: Any) -> str:
     parts: list[str] = []
-    for child in shown_children(paragraph, _wrapped_content):
+    for child in _shown(paragraph, _R_TAG, _HYPERLINK_TAG):
         if child.tag == _R_TAG:
             parts.append(child.text)
-        elif child.tag == _HYPERLINK_TAG:
+        else:
             parts.extend(run.text for run in _shown(child, _R_TAG))
     return "".join(parts)
 
@@ -338,43 +343,95 @@ def _is_deleted(row: Any) -> bool:
     return properties is not None and properties.find(_DELETED_TAG) is not None
 
 
-def _cell_at_grid_offset(row: Any, cells: list[Any], grid_offset: int) -> Any:
-    remaining = grid_offset - row.grid_before
-    for cell in cells:
-        if remaining < 0:
-            break
-        if remaining == 0:
-            return cell
-        remaining -= cell.grid_span
-    raise ValueError(f"no `tc` element at grid_offset={grid_offset}")
+class _TableRowTooWideError(Exception):
+    pass
 
 
-def _rows_as_python_docx_gives_them(table: Any) -> list[tuple[Any, list[Any]]]:
-    """Each ``w:tr`` of ``table`` with its cells as ``python-docx``'s
-    ``_Row.cells`` gives them: a cell once per grid column it spans, and the
-    cell that starts a vertical merge in the place of each one continuing
-    it. ``python-docx`` finds a row's cells and the row above only where
-    they sit directly in their parent."""
-    rows = [(row, list(_shown(row, _TC_TAG))) for row in _shown(table, _TR_TAG)]
+class _Row:
+    """One ``w:tr`` and its cells, answering ``python-docx``'s
+    ``CT_Row.tc_at_grid_offset`` without walking the row once per question.
+    It reads ``grid_before`` and each ``grid_span`` no sooner than
+    ``python-docx`` does, so a value that makes it raise fails the same
+    documents."""
+
+    __slots__ = ("element", "cells", "is_deleted", "_before", "_cell_at", "_next", "_start")
+
+    def __init__(self, element: Any) -> None:
+        self.element = element
+        self.cells = list(_shown(element, _TC_TAG))
+        self.is_deleted = _is_deleted(element)
+        self._before: int | None = None
+        self._cell_at: dict[int, Any] | None = {}
+        self._next = 0
+        self._start = 0
+
+    @property
+    def grid_before(self) -> int:
+        if self._before is None:
+            self._before = self.element.grid_before
+        return self._before
+
+    def cell_at_grid_offset(self, grid_offset: int) -> Any:
+        wanted = grid_offset - self.grid_before
+        if self._cell_at is None:
+            return self._cell_at_by_walking(wanted, grid_offset)
+        if wanted in self._cell_at:
+            return self._cell_at[wanted]
+        while self._next < len(self.cells) and self._start <= wanted:
+            cell = self.cells[self._next]
+            self._cell_at.setdefault(self._start, cell)
+            if self._start == wanted:
+                return cell
+            span = cell.grid_span
+            if span < 0:
+                self._cell_at = None
+                return self._cell_at_by_walking(wanted, grid_offset)
+            self._start += span
+            self._next += 1
+        raise ValueError(f"no `tc` element at grid_offset={grid_offset}")
+
+    def _cell_at_by_walking(self, remaining: int, grid_offset: int) -> Any:
+        for cell in self.cells:
+            if remaining < 0:
+                break
+            if remaining == 0:
+                return cell
+            remaining -= cell.grid_span
+        raise ValueError(f"no `tc` element at grid_offset={grid_offset}")
+
+
+def _rows_as_python_docx_gives_them(table: Any) -> list[list[tuple[Any, int]]]:
+    """The cells of each ``w:tr`` of ``table`` that is not marked deleted,
+    as ``python-docx``'s ``_Row.cells`` gives them: each cell with the number
+    of grid columns it spans, and the cell that starts a vertical merge in
+    the place of each one continuing it. ``python-docx`` finds a row's cells
+    and the row above only where they sit directly in their parent. A cell
+    continuing a merge that starts in a deleted row stands for itself."""
+    rows = [_Row(row) for row in _shown(table, _TR_TAG)]
     merge_start: dict[Any, Any] = {}
-    given: list[tuple[Any, list[Any]]] = []
-    for index, (row, cells) in enumerate(rows):
-        row_cells: list[Any] = []
+    deleted: set[Any] = set()
+    given: list[list[tuple[Any, int]]] = []
+    for index, row in enumerate(rows):
+        row_cells: list[tuple[Any, int]] = []
         offset = 0
         summed = 0
-        for position, cell in enumerate(cells):
+        for position, cell in enumerate(row.cells):
             start = cell
             if cell.vMerge == "continue":
                 if index == 0:
                     raise ValueError("no tr above topmost tr in w:tbl")
                 while summed < position:
-                    offset += cells[summed].grid_span
+                    offset += row.cells[summed].grid_span
                     summed += 1
-                above = _cell_at_grid_offset(*rows[index - 1], row.grid_before + offset)
-                start = merge_start[above]
+                above = rows[index - 1].cell_at_grid_offset(row.grid_before + offset)
+                if merge_start[above] not in deleted:
+                    start = merge_start[above]
             merge_start[cell] = start
-            row_cells.extend([start] * start.grid_span)
-        given.append((row, row_cells))
+            if row.is_deleted:
+                deleted.add(cell)
+            row_cells.append((start, start.grid_span))
+        if not row.is_deleted:
+            given.append(row_cells)
     return given
 
 
@@ -473,18 +530,22 @@ def _build_body(
             result.sections.append(SectionEntry(paragraph=index, section=breadcrumb))
 
     def handle_table(table: Any, path: list[int]) -> None:
-        rows = [
-            cells for row, cells in _rows_as_python_docx_gives_them(table) if not _is_deleted(row)
-        ]
         cell_texts: dict[Any, str] = {}
         rows_text = []
-        for row_cells in rows:
-            for cell in row_cells:
+        for row_cells in _rows_as_python_docx_gives_them(table):
+            for cell, _ in row_cells:
                 if cell not in cell_texts:
                     cell_texts[cell] = _cell_text(cell)
-            cells = [cell_texts[cell] for cell in row_cells]
-            if any(cell.strip() for cell in cells):
-                rows_text.append(table_row(cells))
+            if not any(cell_texts[cell].strip() for cell, _ in row_cells):
+                continue
+            width = sum(max(span, 0) for _, span in row_cells)
+            if width > MAX_PASSAGE_BYTES:
+                raise _TableRowTooWideError(
+                    f"a table row of {width} cells exceeds the {MAX_PASSAGE_BYTES}-byte passage cap"
+                )
+            rows_text.append(
+                table_row([cell_texts[cell] for cell, span in row_cells for _ in range(span)])
+            )
         if rows_text:
             index = commit("\n".join(rows_text))
             if index is not None and extract_tables:
@@ -512,7 +573,7 @@ def _build_body(
                 handle_table(nested, [*path, nested_index])
 
     table_counter = 0
-    for item in shown_children(body, _wrapped_content):
+    for item in _shown(body, _P_TAG, _TBL_TAG):
         if item.tag == _P_TAG:
             level = _heading_level(_DocxParagraph(item, document))
             text = _paragraph_text(item)
@@ -520,7 +581,7 @@ def _build_body(
                 handle_heading(text, level)
             else:
                 commit(text)
-        elif item.tag == _TBL_TAG:
+        else:
             table_counter += 1
             handle_table(item, [table_counter])
 
@@ -762,6 +823,8 @@ class DocxConnector:
                 heading_separator=self._heading_separator,
                 extract_tables=self._extract_tables,
             )
+        except _TableRowTooWideError as error:
+            return failure("content_too_large", str(error), raw_content_sha256)
         except Exception as error:  # noqa: BLE001 - python-docx raises a
             # grab-bag of zipfile/lxml/KeyError/ValueError for a malformed
             # package, none sharing a common base — every such failure is

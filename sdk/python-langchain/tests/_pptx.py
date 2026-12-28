@@ -328,6 +328,10 @@ def with_wrapped_in_alternate_content(
     return replace_part(raw, part, (xml[: match.start()] + wrapped + xml[match.end() :]).encode())
 
 
+def smartart_frame() -> str:
+    return _SMARTART_MARKER.decode()
+
+
 def with_smartart(raw: bytes, *, slide_number: int = 1) -> bytes:
     return _inject_marker(raw, _SMARTART_MARKER, slide_number=slide_number)
 

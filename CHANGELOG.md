@@ -176,8 +176,9 @@ Entries that change an on-disk format or a response shape say so.
   `unrecognized markup` in its `partial_extraction` diagnostic; a document
   that reads completely gets no new diagnostic. An equation is still
   neither read nor named. In Python, a column of more than about 990
-  vertically merged cells no longer makes the document `corrupt`. The
-  parser versions moved
+  vertically merged cells no longer makes the document `corrupt`, and a
+  table row whose cells span more grid columns than the passage cap has
+  bytes is `content_too_large` at once. The parser versions moved
   (`DocxConnector` to 1.6.0 in Python and 1.14.0 in TypeScript,
   `PptxConnector` to 1.9.0 and 1.15.0), so a checkpointed `.docx` or
   `.pptx` is read again (#1307).

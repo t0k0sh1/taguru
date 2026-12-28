@@ -45,12 +45,14 @@ export function shownAlternativeContent(alternateContent: XmlNode): XmlNode[] {
   return shown === null ? [] : childrenOf(shown);
 }
 
-/** Puts, everywhere below `root`, the nodes `contentOf(node, parentTag)`
+/** Puts, among the children of `root` and of every node below it that
+ * `isEntered` accepts by its tag, the nodes `contentOf(node, parentTag)`
  * gives in the place of each node it gives any for, wrappers among that
  * content included; `null` leaves the node where it is. */
 export function replaceWrappersByContent(
   root: XmlNode,
   contentOf: (node: XmlNode, parentTag: string) => XmlNode[] | null,
+  isEntered: (tag: string) => boolean = () => true,
 ): void {
   const parents: XmlNode[] = [root];
   while (parents.length > 0) {
@@ -68,7 +70,9 @@ export function replaceWrappersByContent(
       const inner = contentOf(node, parentTag);
       if (inner === null) {
         placed.push(node);
-        parents.push(node);
+        if (isEntered(tagOf(node) ?? "")) {
+          parents.push(node);
+        }
         continue;
       }
       replaced = true;

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import io
 import re
+import time
 import zipfile
 from pathlib import Path
 
@@ -1537,6 +1538,42 @@ def test_a_table_row_marked_deleted_is_not_read_and_one_marked_inserted_is(
     ]
 
 
+def _merged_cell(text: str, *, span: int | None = None, merge: str | None = None) -> str:
+    properties = "" if span is None else f'<w:gridSpan w:val="{span}"/>'
+    if merge is not None:
+        properties += "<w:vMerge/>" if merge == "continue" else f'<w:vMerge w:val="{merge}"/>'
+    return f"<w:tc><w:tcPr>{properties}</w:tcPr>{para(text)}</w:tc>"
+
+
+def test_properties_inside_a_wrapper_are_not_the_row_s_or_the_paragraph_s(
+    tmp_path: Path,
+) -> None:
+    deleted_mark = '<w:trPr><w:del w:id="1" w:author="a"/></w:trPr>'
+    heading_style = '<w:pPr><w:pStyle w:val="Heading1"/></w:pPr>'
+    body = table_from(
+        row_of(cell_of(para("kept")))
+        + f"<w:tr>{wrapped('ins', deleted_mark)}{cell_of(para('also kept'))}</w:tr>"
+    ) + para_of(wrapped("ins", heading_style) + runs("Not a heading"))
+    document = DocxConnector().read(str(_write(tmp_path, "doc.docx", docx_bytes(body))))
+
+    assert document.diagnostics == ()
+    assert document.text == "| kept |\n| also kept |\n\nNot a heading"
+    assert document.sections == ()
+    assert document.metadata.title is None
+
+
+def test_a_cell_merged_into_a_deleted_row_reads_as_itself(tmp_path: Path) -> None:
+    body = table_from(
+        row_of(_merged_cell("deleted top", merge="restart"), marked="del")
+        + row_of(_merged_cell("below", merge="continue"))
+        + row_of(_merged_cell("", merge="continue"))
+    )
+    document = DocxConnector().read(str(_write(tmp_path, "doc.docx", docx_bytes(body))))
+
+    assert document.diagnostics == ()
+    assert document.text == "| below |\n| below |"
+
+
 def test_many_wrappers_deep_and_wide_are_each_read_once(tmp_path: Path) -> None:
     fields = "".join(
         wrapped("fldSimple", wrapped("ins", content_control(runs("x")))) for _ in range(10_000)
@@ -1559,13 +1596,6 @@ def test_many_wrappers_deep_and_wide_are_each_read_once(tmp_path: Path) -> None:
         "shown",
         *(f"block {number}" for number in range(1_000)),
     ]
-
-
-def _merged_cell(text: str, *, span: int | None = None, merge: str | None = None) -> str:
-    properties = "" if span is None else f'<w:gridSpan w:val="{span}"/>'
-    if merge is not None:
-        properties += "<w:vMerge/>" if merge == "continue" else f'<w:vMerge w:val="{merge}"/>'
-    return f"<w:tc><w:tcPr>{properties}</w:tcPr>{para(text)}</w:tc>"
 
 
 def _merged_table() -> str:
@@ -1630,3 +1660,58 @@ def test_a_long_vertical_merge_is_read(tmp_path: Path) -> None:
 
     assert document.diagnostics == ()
     assert document.text.split("\n") == ["| top |"] * 1_501
+
+
+def test_a_wide_row_of_vertically_merged_cells_is_read_in_one_pass(tmp_path: Path) -> None:
+    rows = row_of(_merged_cell("top", merge="restart") * 4_000) + row_of(
+        _merged_cell("", merge="continue") * 4_000
+    )
+    path = _write(tmp_path, "doc.docx", docx_bytes(table_from(rows)))
+    started = time.perf_counter()
+    document = DocxConnector().read(str(path))
+
+    assert time.perf_counter() - started < 10
+    assert document.diagnostics == ()
+    assert document.text.split("\n") == ["|" + " top |" * 4_000] * 2
+
+
+def test_a_grid_span_wider_than_any_text_may_be_is_refused_without_building_the_row(
+    tmp_path: Path,
+) -> None:
+    body = table_from(row_of(_merged_cell("wide", span=2_000_000_000)))
+    document = DocxConnector().read(str(_write(tmp_path, "doc.docx", docx_bytes(body))))
+
+    assert document.text == ""
+    assert [(d.code, d.message) for d in document.diagnostics] == [
+        (
+            "content_too_large",
+            f"a table row of 2000000000 cells exceeds the {MAX_PASSAGE_BYTES}-byte passage cap",
+        )
+    ]
+
+
+def test_elements_in_a_long_namespace_cost_nothing_by_its_length(tmp_path: Path) -> None:
+    body = para("Kept.") + "<q:b/>" * 20_000 + f"<q:w>{para('unread')}</q:w>" * 2_000
+    raw = docx_bytes(body)
+    with zipfile.ZipFile(io.BytesIO(raw)) as archive:
+        document_xml = archive.read("word/document.xml")
+    long_namespace = b'<w:document xmlns:q="urn:' + b"a" * 1_000_000 + b'" '
+    patched = document_xml.replace(b"<w:document ", long_namespace, 1)
+    assert patched != document_xml
+    buffer = io.BytesIO()
+    with (
+        zipfile.ZipFile(io.BytesIO(raw)) as source,
+        zipfile.ZipFile(buffer, "w", zipfile.ZIP_DEFLATED) as archive,
+    ):
+        for member in source.namelist():
+            data = patched if member == "word/document.xml" else source.read(member)
+            archive.writestr(member, data)
+    path = _write(tmp_path, "doc.docx", buffer.getvalue())
+    started = time.perf_counter()
+    document = DocxConnector().read(str(path))
+
+    assert time.perf_counter() - started < 10
+    assert document.text == "Kept."
+    assert [d.message for d in document.diagnostics] == [
+        "unrecognized markup content is present but not extracted by this connector"
+    ]

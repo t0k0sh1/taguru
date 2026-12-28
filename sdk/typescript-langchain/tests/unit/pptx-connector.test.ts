@@ -34,6 +34,7 @@ import {
   replacePart,
   saveBytes,
   setCoreTitle,
+  smartartFrame,
   textShape,
   withAlternateContentChart,
   withRelocatedPresentation,
@@ -1716,6 +1717,27 @@ describe("shapes inside mc:AlternateContent (issue #1307)", () => {
     expect(document.diagnostics).toEqual([]);
     expect(document.text).toBe("Body.\n\nShape.");
   });
+
+  test.each([
+    ["in the slide's shape tree", (group: string) => group, []],
+    [
+      "in a group the shape walk never enters",
+      (group: string) => `<p:extLst><p:ext uri="urn:example">${group}</p:ext></p:extLst>`,
+      [
+        "partial_extraction: SmartArt diagram content is present but not extracted by this connector",
+      ],
+    ],
+  ])(
+    "a marker is left out only in an alternative the walk does not show: %s",
+    async (_name, around, messages) => {
+      const group = groupOf(alternateContent([""], smartartFrame()), 9180);
+      const raw = withShapes(pptxBytes({ bodies: ["Body."] }), around(group));
+      const document = await new PptxConnector().read(await write("deck.pptx", raw));
+
+      expect(document.text).toBe("Body.");
+      expect(document.diagnostics.map((d) => `${d.code}: ${d.message}`)).toEqual(messages);
+    },
+  );
 
   test("many alternate contents, deep and wide, are each read once", async () => {
     let deep = textShape("Deep.", 9300);

@@ -220,16 +220,15 @@ const SHAPE_TAGS: ReadonlySet<string> = new Set([
   "p:contentPart",
 ]);
 
-const SHAPE_TREE_TAGS: ReadonlySet<string> = new Set(["p:spTree", "p:grpSp"]);
-
-function shownShapes(node: XmlNode, parentTag: string): XmlNode[] | null {
-  return SHAPE_TREE_TAGS.has(parentTag) && xmlTagName(node) === MC_ALTERNATE_CONTENT
-    ? shownAlternativeContent(node)
-    : null;
+function shownShapes(node: XmlNode): XmlNode[] | null {
+  return xmlTagName(node) === MC_ALTERNATE_CONTENT ? shownAlternativeContent(node) : null;
 }
 
-function showOneAlternativeOfEachShape(partNode: XmlNode): void {
-  replaceWrappersByContent(partNode, shownShapes);
+/** Replaces each `mc:AlternateContent` right in `shapeTree`, and in the
+ * groups the shape walk enters from it, by the shapes of its shown
+ * alternative. */
+function showOneAlternativeOfEachShape(shapeTree: XmlNode): void {
+  replaceWrappersByContent(shapeTree, shownShapes, (tag) => tag === "p:grpSp");
 }
 
 const TABLE_GRAPHIC_DATA_URI =
@@ -1042,10 +1041,12 @@ function buildSlide(
   if (!slideNode) {
     throw new Error(`${slidePartName} has no p:sld root element`);
   }
-  showOneAlternativeOfEachShape(slideNode);
-  countElements(slideRoot, MARKER_NAMES, result.markerCounts);
   const cSld = xmlFirstChildNamed(slideNode, "p:cSld");
   const spTree = cSld ? xmlFirstChildNamed(cSld, "p:spTree") : null;
+  if (spTree !== null) {
+    showOneAlternativeOfEachShape(spTree);
+  }
+  countElements(slideRoot, MARKER_NAMES, result.markerCounts);
 
   const bodyLocator: Locator = { kind: "slide", value: String(slideNumber) };
 
@@ -1245,15 +1246,15 @@ function buildSlide(
   try {
     const notesRoot = parseXmlPart(deps, notesBytes, notesTarget);
     const notesNode = notesRoot.find((node) => xmlTagName(node) === "p:notes");
-    if (notesNode) {
-      showOneAlternativeOfEachShape(notesNode);
-    }
     const notesCSld = notesNode
       ? xmlFirstChildNamed(notesNode, "p:cSld")
       : null;
     const notesSpTree = notesCSld
       ? xmlFirstChildNamed(notesCSld, "p:spTree")
       : null;
+    if (notesSpTree) {
+      showOneAlternativeOfEachShape(notesSpTree);
+    }
     const notesPlaceholder = notesSpTree
       ? findNotesPlaceholder(notesSpTree)
       : null;

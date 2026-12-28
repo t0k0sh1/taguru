@@ -621,6 +621,10 @@ export function withWrappedInAlternateContent(
   );
 }
 
+export function smartartFrame(): string {
+  return SMARTART_MARKER;
+}
+
 export function withSmartart(raw: Uint8Array, slideNumber = 1): Uint8Array {
   return injectMarker(raw, SMARTART_MARKER, slideNumber);
 }

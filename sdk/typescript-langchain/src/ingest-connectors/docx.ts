@@ -786,13 +786,17 @@ function wrappedContent(node: XmlNode, parentTag: string): XmlNode[] | null {
   if (tag === null || !WRAPPER_TAGS.has(tag) || !WHERE_WRAPPERS_ARE_READ_THROUGH.has(parentTag)) {
     return null;
   }
-  if (tag === "w:sdt") {
-    return xmlChildrenNamed(node, "w:sdtContent").flatMap(xmlChildren);
-  }
-  if (tag === MC_ALTERNATE_CONTENT) {
-    return shownAlternativeContent(node);
-  }
-  return xmlChildren(node);
+  const content =
+    tag === "w:sdt"
+      ? xmlChildrenNamed(node, "w:sdtContent").flatMap(xmlChildren)
+      : tag === MC_ALTERNATE_CONTENT
+        ? shownAlternativeContent(node)
+        : xmlChildren(node);
+  const read = CHILDREN_THE_WALK_READS.get(parentTag) ?? NOTHING;
+  return content.filter((child) => {
+    const childTag = xmlTagName(child) ?? "";
+    return read.has(childTag) || WRAPPER_TAGS.has(childTag);
+  });
 }
 
 function holdsTextTheWalkDoesNotRead(body: XmlNode): boolean {
@@ -806,11 +810,10 @@ function holdsTextTheWalkDoesNotRead(body: XmlNode): boolean {
       if (tag === null || NOT_IN_THE_FINAL_DOCUMENT_OR_NAMED_BY_A_MARKER.has(tag)) {
         continue;
       }
-      if (tag === "w:t") {
-        if (!readChildren.has(tag) && xmlTextOf(child) !== "") {
-          return true;
-        }
-      } else if (xmlChildren(child).length === 0) {
+      if (tag === "w:t" && !readChildren.has(tag) && xmlTextOf(child) !== "") {
+        return true;
+      }
+      if (xmlChildren(child).length === 0) {
         continue;
       } else if (!readsThroughWrappers || !WRAPPER_TAGS.has(tag)) {
         pending.push([child, readChildren.has(tag) ? tag : null]);

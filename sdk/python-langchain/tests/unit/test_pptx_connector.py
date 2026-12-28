@@ -1787,6 +1787,31 @@ def test_alternate_content_outside_a_shape_tree_is_left_as_it_is(tmp_path: Path)
     assert document.text == "Body.\n\nShape."
 
 
+@pytest.mark.parametrize(
+    ("around", "messages"),
+    [
+        pytest.param("{}", [], id="in the slide's shape tree"),
+        pytest.param(
+            '<p:extLst><p:ext uri="urn:example">{}</p:ext></p:extLst>',
+            [
+                "partial_extraction: SmartArt diagram content is present but not extracted by this "
+                "connector"
+            ],
+            id="in a group the shape walk never enters",
+        ),
+    ],
+)
+def test_a_marker_is_left_out_only_in_an_alternative_the_walk_does_not_show(
+    tmp_path: Path, around: str, messages: list[str]
+) -> None:
+    group = _pptx.group_of(_pptx.alternate_content("", fallback=_pptx.smartart_frame()), 9180)
+    raw = _pptx.with_shapes(_pptx.pptx_bytes(bodies=["Body."]), around.format(group))
+    document = PptxConnector().read(str(_write(tmp_path, "deck.pptx", raw)))
+
+    assert document.text == "Body."
+    assert [f"{d.code}: {d.message}" for d in document.diagnostics] == messages
+
+
 def test_many_alternate_contents_deep_and_wide_are_each_read_once(tmp_path: Path) -> None:
     deep = _pptx.text_shape("Deep.", 9300)
     for level in range(60):

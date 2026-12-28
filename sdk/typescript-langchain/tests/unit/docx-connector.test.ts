@@ -1496,6 +1496,34 @@ describe("text inside wrappers (issue #1307)", () => {
     ]);
   });
 
+  test("properties inside a wrapper are not the row's or the paragraph's", async () => {
+    const deletedMark = '<w:trPr><w:del w:id="1" w:author="a"/></w:trPr>';
+    const headingStyle = '<w:pPr><w:pStyle w:val="Heading1"/></w:pPr>';
+    const body =
+      tableFrom(
+        rowOf(cellOf(para("kept"))) +
+          `<w:tr>${wrapped("ins", deletedMark)}${cellOf(para("also kept"))}</w:tr>`,
+      ) + paraOf(wrapped("ins", headingStyle) + runs("Not a heading"));
+    const document = await new DocxConnector().read(await write("doc.docx", docxBytes(body)));
+
+    expect(document.diagnostics).toEqual([]);
+    expect(document.text).toBe("| kept |\n| also kept |\n\nNot a heading");
+    expect(document.sections).toEqual([]);
+    expect(document.metadata.title).toBeNull();
+  });
+
+  test("a cell merged into a deleted row reads as itself", async () => {
+    const merged = (text: string, merge: string): string =>
+      `<w:tc><w:tcPr><w:vMerge${merge}/></w:tcPr>${para(text)}</w:tc>`;
+    const body = tableFrom(
+      rowOf(merged("deleted top", ' w:val="restart"'), "del") + rowOf(merged("below", "")),
+    );
+    const document = await new DocxConnector().read(await write("doc.docx", docxBytes(body)));
+
+    expect(document.diagnostics).toEqual([]);
+    expect(document.text).toBe("| below |");
+  });
+
   test("many wrappers, deep and wide, are each read once", async () => {
     const fields = wrapped("fldSimple", wrapped("ins", contentControl(runs("x")))).repeat(10_000);
     const deep =
