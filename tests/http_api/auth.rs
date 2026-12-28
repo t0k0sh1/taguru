@@ -302,6 +302,97 @@ fn oauth_grants_survive_failovers_onto_empty_directories() {
     }
 }
 
+const BROWSER_ACCEPT: &str = "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8";
+
+fn submit_consent_as_a_browser(
+    server: &Server,
+    redirect_uri: &str,
+    key: &str,
+    challenge_method: &str,
+) -> (ureq::http::Response<ureq::Body>, String) {
+    let (status, registered) = server.call(
+        "POST",
+        "/oauth/register",
+        Some(json!({"client_name": "claude", "redirect_uris": [redirect_uri]})),
+    );
+    assert_eq!(status, 201, "{registered}");
+    let form = url::form_urlencoded::Serializer::new(String::new())
+        .append_pair("response_type", "code")
+        .append_pair("client_id", registered["client_id"].as_str().unwrap())
+        .append_pair("redirect_uri", redirect_uri)
+        .append_pair("state", "s&t")
+        .append_pair(
+            "code_challenge",
+            "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM",
+        )
+        .append_pair("code_challenge_method", challenge_method)
+        .append_pair("key", key)
+        .finish();
+    let mut response = no_redirect_agent()
+        .post(&format!("{}/oauth/authorize", server.base))
+        .header("Content-Type", "application/x-www-form-urlencoded")
+        .header("Accept", BROWSER_ACCEPT)
+        .send(form)
+        .expect("the consent form must answer");
+    let page = response.body_mut().read_to_string().unwrap();
+    (response, page)
+}
+
+#[test]
+fn a_browser_leaves_the_consent_form_without_a_redirect_its_policy_would_block() {
+    let server = Server::start_with_env(
+        "oauth-browser-consent",
+        &[
+            ("TAGURU_API_TOKENS", "laptop:tok-op"),
+            ("TAGURU_PUBLIC_URL", "http://taguru.test"),
+        ],
+    );
+
+    for (redirect_uri, shown) in [
+        (
+            "https://claude.ai/api/mcp/auth_callback",
+            "https://claude.ai/api/mcp/auth_callback?",
+        ),
+        ("http://[::1]:7777/cb", "http://[::1]:7777/cb?"),
+        (
+            "https://app.example/cb?a=\"><script>x</script>;form-action *,'",
+            "https://app.example/cb?a=&quot;&gt;&lt;script&gt;x&lt;/script&gt;;form-action *,&#39;&amp;",
+        ),
+    ] {
+        for (key, method, answer) in [
+            ("tok-op", "S256", "code="),
+            ("tok-op", "plain", "error=invalid_request&amp;"),
+        ] {
+            let (response, page) = submit_consent_as_a_browser(&server, redirect_uri, key, method);
+            assert_eq!(response.status(), 200, "{page}");
+            assert_eq!(header_text(&response, "location"), "");
+            assert_eq!(header_text(&response, "cache-control"), "no-store");
+            assert_eq!(header_text(&response, "referrer-policy"), "no-referrer");
+            assert_eq!(
+                header_text(&response, "content-security-policy"),
+                "default-src 'none'; style-src 'unsafe-inline'; form-action 'self'; \
+                 frame-ancestors 'none'; base-uri 'none'"
+            );
+            let refresh = format!("<meta http-equiv=\"refresh\" content=\"0;url={shown}{answer}");
+            let link = format!("<a href=\"{shown}{answer}");
+            assert!(page.contains(&refresh), "{page}");
+            assert!(page.contains(&link), "{page}");
+            assert_eq!(page.matches("&amp;state=s%26t\">").count(), 2, "{page}");
+            assert!(!page.contains("<script"), "{page}");
+        }
+    }
+
+    let (response, page) = submit_consent_as_a_browser(
+        &server,
+        "https://claude.ai/api/mcp/auth_callback",
+        "wrong",
+        "S256",
+    );
+    assert_eq!(response.status(), 200);
+    assert!(page.contains("not accepted"), "{page}");
+    assert!(!page.contains("http-equiv"), "{page}");
+}
+
 /// `state` is opaque client data (RFC 6749 §4.1.2) that must round-trip
 /// verbatim — but it is attacker-controlled, and the authorize endpoint
 /// splices it straight into the redirect's query string. A `state` of

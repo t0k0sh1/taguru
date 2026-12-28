@@ -9,6 +9,16 @@ Entries that change an on-disk format or a response shape say so.
 
 ### Fixed
 
+- Approving a remote MCP client on the OAuth consent page now returns the
+  browser to the client. Chrome and Safari's engine apply the page's
+  `form-action 'self'` to the redirect that follows the form, so they
+  cancelled it: a code was issued but the client never received it, and
+  the connection could not be completed. A browser now gets a short page
+  that takes it to the client's registered address, which also works for
+  an IPv6 loopback address and for a callback that redirects to another
+  site or app. The page's `Content-Security-Policy` is unchanged. A caller
+  whose `Accept` header does not name `text/html` still gets the `303`
+  (#1284).
 - One file that cannot ship no longer stops replication for every
   `context`. A corrupt line in one log, an unreadable local file or one
   object the store always refuses ended each shipping cycle, so the
