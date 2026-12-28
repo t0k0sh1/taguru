@@ -76,35 +76,6 @@ exclude_re = [
     # for every possible input; only the warn log (uncaptured by any
     # test here) would differ.
     "replace < with <= in ReplicateConfig::from_values",
-    # `Shipper::ship_lane`'s TWO identical `vanished_mid_cycle` call
-    # sites (issue #618), in order: the lane's own metadata, its read.
-    # The "false" arm is line-anchored since the guard expression is
-    # byte-identical at both and the first one's must stay tested.
-    # The first site's "false" arm (a genuine NotFound reaching this
-    # guard IS the vanished-mid-cycle case) is real-tested — see
-    # a_lane_deleted_between_the_scan_and_its_own_turn_ships_nothing_not_an_error,
-    # which races an earlier `scan.changed` upload to delete the lane
-    # file before the lanes loop reaches it. Excluded here:
-    # - first site, "true": distinguishing this needs a LOCAL fs error
-    #   at this exact point that is NOT NotFound (permission denied,
-    #   ELOOP, ...) — this suite has no fault-injection wrapper for
-    #   `std::fs` calls (only for the `ObjectStore` trait), and the
-    #   two portable ways to fake one — chmod-ing the containing
-    #   directory, or a self-referential symlink — either break the
-    #   SAME pausing mechanism that site's own test relies on (chmod blocks
-    #   every other file under it, including the upload being paused
-    #   on) or are platform-fragile.
-    # - second site: no `.await` exists between `ship_lane`'s own
-    #   entry and reaching it (metadata → sig check → read, all
-    #   synchronous) — unlike the first, nothing
-    #   running on this cooperative single-threaded executor can ever
-    #   land between two back-to-back non-yielding `std::fs` calls
-    #   within the SAME `ship_lane` invocation.
-    # A real concurrent unlink/permission change at the OS level could
-    # still hit any of these windows in production; no test here can
-    # pin that.
-    "replace match guard vanished_mid_cycle\\(&error\\) with true in Shipper::ship_lane", # matches 2
-    "ship/shipper\\.rs:743:31: replace match guard vanished_mid_cycle\\(&error\\) with false in Shipper::ship_lane",
     # `PassageStore::store`'s and `bounded_text`'s 4 GiB text-length
     # guards (issue #708): `>`, `>=`, and `==` all disagree only at
     # exactly `u32::MAX` bytes — allocating a ~4 GiB string to pin

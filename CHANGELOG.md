@@ -9,6 +9,24 @@ Entries that change an on-disk format or a response shape say so.
 
 ### Fixed
 
+- One file that cannot ship no longer stops replication for every
+  `context`. A corrupt line in one log, an unreadable local file or one
+  object the store always refuses ended each shipping cycle, so the
+  bucket's manifest and the writer's heartbeat went stale and, once the
+  heartbeat had aged out, another writer could take the bucket over
+  without `--take-over`. Every other `context` now keeps shipping, and
+  the affected one stays in the bucket as it last shipped whole. The log
+  names each file. Unreadable or corrupt local files and failed fence
+  checks now count in `taguru_replication_errors_total`, records that
+  cannot ship show in the lag metrics, and
+  `taguru_replication_last_success_timestamp_seconds` advances only when
+  a cycle held nothing back. A read replica cannot tell such a `context`
+  from an idle one, so check these metrics on the writer before a
+  promotion. Files that cannot be inspected are no longer taken for
+  deleted and dropped from the bucket. Still open: a new generation does
+  not become restorable while a file it has never shipped cannot ship
+  (derived search indexes excepted), so after a restart with such a file
+  the older generation remains the newest restorable one (#1298).
 - A writer that boots on an empty directory from the bucket, for example
   after a failover, now accepts the OAuth clients the former writer had
   connected. It read `oauth.json` before the bucket's copy had landed, so
