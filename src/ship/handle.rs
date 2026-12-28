@@ -56,7 +56,6 @@ pub(crate) fn spawn(
     hydration: Option<Arc<crate::hydrate::Hydrator>>,
     take_over: bool,
     claimed: Option<u64>,
-    started_empty: bool,
 ) -> ShipperHandle {
     let ReplicateConfig { url, interval } = replicate;
     let (stop, mut stopped) = tokio::sync::watch::channel(false);
@@ -76,7 +75,7 @@ pub(crate) fn spawn(
             if let Some(shipper) = already_claimed {
                 break shipper;
             }
-            match Shipper::claim_after_boot(
+            match Shipper::claim(
                 Arc::clone(&store),
                 root.clone(),
                 url.clone(),
@@ -85,7 +84,6 @@ pub(crate) fn spawn(
                 state.clone(),
                 hydration.clone(),
                 take_over,
-                started_empty,
             )
             .await
             {

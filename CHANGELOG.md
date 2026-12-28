@@ -577,14 +577,17 @@ Entries that change an on-disk format or a response shape say so.
   background. What the former writer shipped in between, a first baseline
   included, was missing from the new writer and from every later failover
   and `taguru restore`. Such a boot now claims the bucket before it
-  serves, which stops the former writer's shipping, and hydrates again if
-  the bucket moved in the meantime. If the bucket cannot be claimed at
-  boot, the server still starts and retries, but if another writer has
-  shipped by then it reports `replication FENCED` instead of replacing
-  that writer's data. The next start hydrates such a directory again; one
-  that started empty needs `--take-over`, because its own data would
-  replace that writer's. A writer's data directory that another process
-  has locked is now refused before any file in it changes (#1388).
+  serves, and hydrates again if the bucket moved up to that claim. The
+  claim keeps the former writer from starting another shipping cycle; one
+  it had already begun can still publish afterwards, and that part is not
+  taken over. If the bucket cannot be claimed at boot, an empty directory
+  now refuses to start, and a hydrated one still starts and retries. If
+  another writer has shipped by then, it reports `replication FENCED`
+  instead of replacing that writer's data, and the next start needs
+  `--take-over` to give up the changes it accepted. A writer's data
+  directory that another process has locked is now refused before any file
+  in it changes. On-disk format: the optional field `before_serving`
+  inside `pending_claim` in `.taguru.replication` (#1388).
 - One file that cannot ship no longer stops replication for every
   `context`. A corrupt line in one log, an unreadable local file or one
   object the store always refuses ended each shipping cycle, so the

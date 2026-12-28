@@ -73,6 +73,10 @@ pub(crate) struct PendingClaim {
     pub(crate) url: String,
     pub(crate) id: String,
     pub(crate) first_bid: u64,
+    /// The bid was made by a boot that had not served yet, so no write
+    /// was accepted under it. Absent: the server was already serving.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub(crate) before_serving: bool,
 }
 
 impl ReplicationRecord {
@@ -111,6 +115,20 @@ impl ReplicationRecord {
         let hydrated_once = self.hydrated_from.is_some();
         let never_claimed = self.claimed_generation.is_none();
         hydrated_once || never_claimed
+    }
+
+    pub(crate) fn bids_before_serving(&self, url: &str) -> bool {
+        self.pending_claim
+            .as_ref()
+            .is_some_and(|pending| pending.url == url && pending.before_serving)
+    }
+
+    pub(crate) fn has_served_unclaimed(&self, url: &str) -> bool {
+        self.url == url
+            && self
+                .pending_claim
+                .as_ref()
+                .is_some_and(|pending| pending.url == url && !pending.before_serving)
     }
 
     pub(crate) fn names_landed_hydration(&self, generation: u64, manifest: &Manifest) -> bool {

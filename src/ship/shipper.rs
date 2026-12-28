@@ -161,8 +161,10 @@ pub(crate) struct Shipper {
 }
 
 impl Shipper {
-    /// [`Self::claim_after_boot`] for a directory that held data at boot.
-    #[cfg(test)]
+    /// Claims the next generation and returns a shipper whose first
+    /// cycle will run the baseline sync. Everything before the claim
+    /// succeeds is refusal-shaped: a bucket that cannot even take the
+    /// fence write is a bucket that cannot take data.
     #[allow(clippy::too_many_arguments)]
     pub(crate) async fn claim(
         store: Arc<dyn ObjectStore>,
@@ -173,30 +175,6 @@ impl Shipper {
         state: AppState,
         hydration: Option<Arc<crate::hydrate::Hydrator>>,
         take_over: bool,
-    ) -> Result<Self, ShipError> {
-        Self::claim_after_boot(
-            store, root, url, data_dir, progress, state, hydration, take_over, false,
-        )
-        .await
-    }
-
-    /// Claims the next generation and returns a shipper whose first
-    /// cycle will run the baseline sync. Everything before the claim
-    /// succeeds is refusal-shaped: a bucket that cannot even take the
-    /// fence write is a bucket that cannot take data.
-    /// `started_empty`: the boot found nothing in the directory, so a
-    /// generation another writer completed since is refused, not contested.
-    #[allow(clippy::too_many_arguments)]
-    pub(crate) async fn claim_after_boot(
-        store: Arc<dyn ObjectStore>,
-        root: StorePath,
-        url: String,
-        data_dir: PathBuf,
-        progress: Arc<ShipProgress>,
-        state: AppState,
-        hydration: Option<Arc<crate::hydrate::Hydrator>>,
-        take_over: bool,
-        started_empty: bool,
     ) -> Result<Self, ShipError> {
         let on_disk = match read_replication_record(&data_dir) {
             Ok(record) => Some(record.unwrap_or_else(ReplicationRecord::of_no_bucket)),
@@ -210,26 +188,14 @@ impl Shipper {
             .await?
             .map_or(0, |f| f.generation);
         let record = match on_disk {
-            Some(record) => match landed_claim(&store, &root, &url, &record, newest).await? {
-                Some(claimed) => {
-                    let unseen = newest_unseen_generation(
-                        &store,
-                        &root,
-                        &url,
-                        &record,
-                        claimed,
-                        started_empty,
-                    )
-                    .await?;
-                    if let Some(newer_generation) = unseen {
-                        if started_empty {
-                            record_superseded_start(&data_dir, &url)?;
-                        }
-                        return Err(ShipError::Fenced { newer_generation });
-                    }
-                    Some(record.with_claim(&url, claimed))
+            Some(record) => match own_claim(&store, &root, &url, &record, newest).await? {
+                OwnClaim::NotMade => Some(record),
+                OwnClaim::Holds(claimed) => Some(claimed),
+                OwnClaim::LeftUnverified { unseen, .. } => {
+                    return Err(ShipError::Fenced {
+                        newer_generation: unseen,
+                    });
                 }
-                None => Some(record),
             },
             None => None,
         };
@@ -246,21 +212,11 @@ impl Shipper {
         refuse_if_superseded(newest)?;
         let refuse_if_unseen =
             async |record: &ReplicationRecord, claim| match newest_unseen_generation(
-                &store,
-                &root,
-                &url,
-                record,
-                claim,
-                started_empty,
+                &store, &root, &url, record, claim,
             )
             .await?
             {
-                Some(newer_generation) => {
-                    if started_empty {
-                        record_superseded_start(&data_dir, &url)?;
-                    }
-                    Err(ShipError::Fenced { newer_generation })
-                }
+                Some(newer_generation) => Err(ShipError::Fenced { newer_generation }),
                 None => Ok(()),
             };
         if let Some(record) = &record {
@@ -273,6 +229,7 @@ impl Shipper {
             &data_dir,
             record.as_ref(),
             newest,
+            false,
             refuse_if_superseded,
         )
         .await?;
@@ -284,13 +241,12 @@ impl Shipper {
                     generation,
                     unseen_generation = newer_generation,
                     "this server claimed the bucket just after another writer shipped, so \
-                     neither ships now; restart this server. A directory hydrated from the bucket \
-                     then continues from it, which can drop local changes the bucket lacks; one \
-                     that started empty needs --take-over",
+                     neither ships now; to continue from the bucket, restart this server with \
+                     --take-over, which can drop local changes the bucket lacks",
                 );
             }
             verified?;
-            record_claim(&data_dir, record, &url, generation);
+            write_replication_record(&data_dir, &record.with_claim(&url, generation))?;
         }
         Ok(Self::of_claimed_generation(
             generation, store, root, data_dir, progress, state, hydration,
@@ -1345,6 +1301,7 @@ pub(crate) async fn landed_claim(
     Ok(None)
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(crate) async fn claim_next_generation(
     store: &Arc<dyn ObjectStore>,
     root: &StorePath,
@@ -1352,16 +1309,22 @@ pub(crate) async fn claim_next_generation(
     data_dir: &FsPath,
     record: Option<&ReplicationRecord>,
     newest: u64,
+    before_serving: bool,
     admit_past: impl Fn(u64) -> Result<(), ShipError>,
 ) -> Result<u64, ShipError> {
     let mut generation = newest + 1;
     let pending = record
         .and_then(|record| record.pending_claim.clone())
         .filter(|pending| pending.url == url)
+        .map(|pending| PendingClaim {
+            before_serving,
+            ..pending
+        })
         .unwrap_or_else(|| PendingClaim {
             url: url.to_string(),
             id: uuid::Uuid::new_v4().to_string(),
             first_bid: generation,
+            before_serving,
         });
     if let Some(record) = record {
         write_replication_record(
@@ -1417,47 +1380,54 @@ pub(crate) async fn claim_next_generation(
     Ok(generation)
 }
 
-pub(crate) fn record_claim(
-    data_dir: &FsPath,
-    record: &ReplicationRecord,
+/// What the claim a [`ReplicationRecord`] still lists as pending came to.
+pub(crate) enum OwnClaim {
+    /// No generation in the bucket carries it.
+    NotMade,
+    /// It landed, and the directory knows every generation below it. The
+    /// record says so.
+    Holds(ReplicationRecord),
+    /// It landed as `claimed`, but another writer had completed `unseen`,
+    /// which this directory neither made nor hydrated.
+    LeftUnverified { claimed: u64, unseen: u64 },
+}
+
+pub(crate) async fn own_claim(
+    store: &Arc<dyn ObjectStore>,
+    root: &StorePath,
     url: &str,
-    generation: u64,
-) {
-    if let Err(error) = write_replication_record(data_dir, &record.with_claim(url, generation)) {
-        tracing::warn!(%error, "could not persist {REPLICATION_RECORD}");
-    }
+    record: &ReplicationRecord,
+    newest: u64,
+) -> io::Result<OwnClaim> {
+    let Some(claimed) = landed_claim(store, root, url, record, newest).await? else {
+        return Ok(OwnClaim::NotMade);
+    };
+    let unseen = newest_unseen_generation(store, root, url, record, claimed).await?;
+    Ok(match unseen {
+        Some(unseen) => OwnClaim::LeftUnverified { claimed, unseen },
+        None => OwnClaim::Holds(record.with_claim(url, claimed)),
+    })
 }
 
-fn record_superseded_start(data_dir: &FsPath, url: &str) -> io::Result<()> {
-    write_replication_record(
-        data_dir,
-        &ReplicationRecord {
-            url: url.to_string(),
-            claimed_generation: Some(0),
-            ..ReplicationRecord::of_no_bucket()
-        },
-    )
-}
-
+/// The newest generation below `claim` that is complete although this
+/// directory neither made nor hydrated it. A directory that is a truth of
+/// its own contests the bucket instead of following it: `None`.
 pub(crate) async fn newest_unseen_generation(
     store: &Arc<dyn ObjectStore>,
     root: &StorePath,
     url: &str,
     record: &ReplicationRecord,
     claim: u64,
-    started_empty: bool,
 ) -> io::Result<Option<u64>> {
-    let never_hydrated = match record.url == url {
-        true => record.claimed_generation.is_some() && record.hydrated_from.is_none(),
-        false => !started_empty,
-    };
-    if never_hydrated {
+    let of_this_bucket = record.url == url;
+    let follows_the_bucket = of_this_bucket && record.marks_bucket_cache();
+    if !follows_the_bucket && !record.bids_before_serving(url) {
         return Ok(None);
     }
     let Some(newest) = newest_complete_generation_up_to(store, root, claim).await? else {
         return Ok(None);
     };
-    if record.url != url {
+    if !of_this_bucket {
         return Ok((newest != claim).then_some(newest));
     }
     let made_it = newest == claim || record.claimed_generation >= Some(newest);
