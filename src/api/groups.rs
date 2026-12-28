@@ -8,6 +8,7 @@ use serde::{Deserialize, Serialize};
 
 use taguru::deadline::{Deadline, DeadlineExceeded};
 
+use crate::groups::BeyondGrant;
 use crate::metrics::ErrorKind;
 use crate::registry::{AppState, CreateGroupError, GroupView, RenameGroupError, UpdateGroupError};
 
@@ -255,8 +256,9 @@ pub(super) fn scoped_member_contexts<C: FromIterator<String>>(
 
 /// The gate for a context-scoped key on any operation whose `context` ids
 /// ride the body or the stored record rather than the path — `group` writes
-/// (through [`scoped_group_refusal`], at membership granularity, the
-/// import gate's pre-apply judgement) and the cross-`context` searches:
+/// (the ids they send here, the `groups` they involve under the write's
+/// own lock by [`AppState::group_write_within`]; the import gate's
+/// pre-apply judgement) and the cross-`context` searches:
 /// one involved `context` beyond the grant refuses the request whole.
 /// Checked BEFORE existence on purpose: existence-first would answer
 /// 404 for an id the grant excludes and 403 for a live one, handing
@@ -296,43 +298,30 @@ pub(super) fn scope_refusal<'s, 'r>(
         .into_iter()
         .any(|context| !grant.allows_context(context))
     {
-        format!(
-            "key '{}' has no grant on every context a group this request involves reaches \
-             (members beyond the grant stay unnamed, as GET /groups shows them); nothing was \
-             applied",
-            key_name(key),
-        )
+        format!("{}; nothing was applied", beyond_grant_text(key))
     } else {
         return None;
     };
     Some(error(ErrorCode::Forbidden, message, started_at))
 }
 
-/// The gate every `group` write runs, wrapped around
-/// [`scope_refusal`]: resolves what the operation involves — the
-/// transitive `context` closure of the addressed `group` (by id, when
-/// the operation addresses one) and those of the `named` child
-/// `groups` (all `reached`, never echoed), plus the `direct` `context`
-/// ids the request carries (`sent`) — and refuses if any of it sits
-/// beyond the grant. A key with no grant passes immediately, without
-/// paying for the closure read.
-fn scoped_group_refusal<'r, 'd>(
-    state: &AppState,
-    grant: &Option<axum::Extension<crate::auth::KeyGrant>>,
+pub(super) fn beyond_grant_text(key: &Option<axum::Extension<crate::auth::AuthKey>>) -> String {
+    format!(
+        "key '{}' has no grant on every context a group this request involves reaches \
+         (members beyond the grant stay unnamed, as GET /groups shows them)",
+        key_name(key),
+    )
+}
+
+fn beyond_grant_refusal(
     key: &Option<axum::Extension<crate::auth::AuthKey>>,
-    addressed: Option<&str>,
-    named: impl IntoIterator<Item = &'r str>,
-    direct: impl IntoIterator<Item = &'d String>,
     started_at: Instant,
-) -> Option<Response> {
-    if grant.is_none() {
-        return None;
-    }
-    let mut reached = state.group_context_closures(named);
-    if let Some(id) = addressed {
-        reached.extend(state.group_context_closure_of(id));
-    }
-    scope_refusal(grant, key, direct, &reached, started_at)
+) -> Response {
+    error(
+        ErrorCode::Forbidden,
+        format!("{}; nothing was applied", beyond_grant_text(key)),
+        started_at,
+    )
 }
 
 /// The `group` directory: every `group`'s name, description, member
@@ -489,16 +478,11 @@ pub async fn create_group(
     if let Some(refusal) = invalid_group_ids("group_ids", &request.group_ids, started_at) {
         return refusal;
     }
-    // A context-scoped key is judged against everything the new group would
-    // address: the listed contexts plus every context reachable
-    // through the listed children.
-    if let Some(refusal) = scoped_group_refusal(
-        &state,
+    if let Some(refusal) = scope_refusal(
         &grant,
         &key,
-        None,
-        request.group_ids.iter().map(String::as_str),
         &request.context_ids,
+        std::iter::empty(),
         started_at,
     ) {
         return refusal;
@@ -509,15 +493,22 @@ pub async fn create_group(
     // Writes the group file (fsync + rename) like every other mutating
     // endpoint; keep it off the async worker.
     let requested_id = request.id;
-    match tokio::task::block_in_place(|| {
-        state.create_group(
+    let written = tokio::task::block_in_place(|| {
+        let children = request.group_ids.iter().map(String::as_str);
+        let groups = state.group_write_within(grant.as_deref(), children)?;
+        Ok(groups.create(
             requested_id.as_deref(),
             &name,
             request.description,
             request.context_ids.into_iter().collect(),
             request.group_ids.into_iter().collect(),
-        )
-    }) {
+        ))
+    });
+    let created = match written {
+        Ok(created) => created,
+        Err(BeyondGrant) => return beyond_grant_refusal(&key, started_at),
+    };
+    match created {
         // The create already committed; the row's fingerprint must not
         // turn it into an apparent failure (`update_group`'s reasoning).
         Ok(view) => match tokio::task::block_in_place(|| {
@@ -673,24 +664,14 @@ pub async fn update_group(
             return refusal;
         }
     }
-    // A context-scoped key is judged against every context this update touches:
-    // the group's transitive members plus everything the request
-    // carries — context ids directly, group ids through their own
-    // closures.
-    if let Some(refusal) = scoped_group_refusal(
-        &state,
+    if let Some(refusal) = scope_refusal(
         &grant,
         &key,
-        Some(&id),
-        request
-            .add_group_ids
-            .iter()
-            .chain(&request.remove_group_ids)
-            .map(String::as_str),
         request
             .add_context_ids
             .iter()
             .chain(&request.remove_context_ids),
+        std::iter::empty(),
         started_at,
     ) {
         return refusal;
@@ -700,16 +681,28 @@ pub async fn update_group(
     }
     // Writes the group file (fsync + rename); keep it off the async
     // worker.
-    match tokio::task::block_in_place(|| {
-        state.update_group(
+    let written = tokio::task::block_in_place(|| {
+        let involved = request
+            .add_group_ids
+            .iter()
+            .chain(&request.remove_group_ids)
+            .chain([&id])
+            .map(String::as_str);
+        let groups = state.group_write_within(grant.as_deref(), involved)?;
+        Ok(groups.update(
             &id,
             request.description,
             request.add_context_ids.into_iter().collect(),
             request.remove_context_ids.into_iter().collect(),
             request.add_group_ids.into_iter().collect(),
             request.remove_group_ids.into_iter().collect(),
-        )
-    }) {
+        ))
+    });
+    let updated = match written {
+        Ok(updated) => updated,
+        Err(BeyondGrant) => return beyond_grant_refusal(&key, started_at),
+    };
+    match updated {
         Ok(view) => {
             // The write above already committed (fsync + rename) — a
             // deadline expiring from here on must not turn a durable
@@ -767,24 +760,19 @@ pub async fn delete_group(
     axum::Extension(deadline): axum::Extension<Deadline>,
 ) -> Response {
     let started_at = Instant::now();
-    // Deleting the bundling touches every member's grant — nested
-    // members included: judged like any other group write.
-    if let Some(refusal) = scoped_group_refusal(
-        &state,
-        &grant,
-        &key,
-        Some(&id),
-        std::iter::empty(),
-        std::iter::empty(),
-        started_at,
-    ) {
-        return refusal;
-    }
     if deadline.expired() {
         return deadline_exceeded(started_at);
     }
     // Unlinks the group file; keep it off the async worker.
-    match tokio::task::block_in_place(|| state.delete_group(&id)) {
+    let written = tokio::task::block_in_place(|| {
+        let groups = state.group_write_within(grant.as_deref(), [id.as_str()])?;
+        Ok(groups.delete(&id))
+    });
+    let removed = match written {
+        Ok(removed) => removed,
+        Err(BeyondGrant) => return beyond_grant_refusal(&key, started_at),
+    };
+    match removed {
         None => group_not_found(&id, started_at),
         Some((name, outcome)) => {
             // Destructive, so it leaves a `taguru::audit` line like
@@ -842,25 +830,20 @@ pub async fn rename_group(
     ) {
         return refusal;
     }
-    // Renaming the bundling touches every member's grant — nested
-    // members included — exactly like deleting it.
-    if let Some(refusal) = scoped_group_refusal(
-        &state,
-        &grant,
-        &key,
-        Some(&id),
-        std::iter::empty(),
-        std::iter::empty(),
-        started_at,
-    ) {
-        return refusal;
-    }
     if deadline.expired() {
         return deadline_exceeded(started_at);
     }
     // Writes the group file (fsync + rename); keep it off the async
     // worker.
-    match tokio::task::block_in_place(|| state.rename_group(&id, &request.to)) {
+    let written = tokio::task::block_in_place(|| {
+        let groups = state.group_write_within(grant.as_deref(), [id.as_str()])?;
+        Ok(groups.rename(&id, &request.to))
+    });
+    let renamed = match written {
+        Ok(renamed) => renamed,
+        Err(BeyondGrant) => return beyond_grant_refusal(&key, started_at),
+    };
+    match renamed {
         Ok(from) => {
             tracing::info!(
                 target: "taguru::audit",
@@ -1076,7 +1059,7 @@ mod tests {
     /// learn the out-of-grant member's id — the one `GET /groups` filters
     /// from its view — while an id the caller itself sent is still named
     /// back as given.
-    #[tokio::test]
+    #[tokio::test(flavor = "multi_thread")]
     async fn a_closure_reached_refusal_names_no_member_beyond_the_grant() {
         let state = scratch_state("scope-closure-leak");
         let sake = state.create("sake", ContextMeta::default()).unwrap();

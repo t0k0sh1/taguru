@@ -30,6 +30,16 @@ Entries that change an on-disk format or a response shape say so.
   `taguru router` dropped such a floor instead of forwarding it. The
   value is now clamped to [0, 1] when the request is read, before it
   reaches the cache or a shard (#1289).
+- A context-scoped key can no longer change a `group` that came to reach a
+  `context` outside its grant while the request ran. `POST /import` judged
+  its `group` records once, before the first source, and wrote them after
+  the last one, so a member another key added in between was removed and
+  the import answered 200. The records are now judged again under the lock
+  that writes them. The import then answers 403 `forbidden`, applies no
+  `group` record and leaves the added member in place; the sources and
+  schema records before it stay, and `integrity` and `durable_batches` say
+  so. Creating, updating, renaming and deleting a `group` had the same gap
+  for a much shorter time and are now judged under that lock too (#1288).
 
 ### Fixed
 

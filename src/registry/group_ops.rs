@@ -4,9 +4,11 @@ use std::fs;
 use std::io;
 use std::path::Path;
 
+use parking_lot::RwLockWriteGuard;
 use taguru::deadline::Deadline;
 
-use crate::groups::{self, GroupRecord, GroupTable, StoredGroup};
+use crate::auth::KeyGrant;
+use crate::groups::{self, BeyondGrant, GroupRecord, GroupTable, StoredGroup};
 
 use super::{
     AppState, CreateGroupError, GroupRestoreOutcome, GroupView, RenameGroupError,
@@ -17,7 +19,130 @@ use super::{
 // the one an operation is about (#995) and every child or search target
 // it lists (#996) — takes its id. Names are labels and may repeat
 // (ADR 0050), so nothing here resolves one.
+
+/// The `groups` table under its write lock, held for one write. Under a
+/// scoped key it exists only once the grant was found to cover what the
+/// write involves, so no other write can come between that judgement
+/// and this one's (#1288).
+pub struct GroupWrite<'a> {
+    state: &'a AppState,
+    groups: RwLockWriteGuard<'a, GroupTable>,
+}
+
 impl AppState {
+    fn group_write(&self) -> GroupWrite<'_> {
+        GroupWrite {
+            state: self,
+            groups: self.0.groups.write(),
+        }
+    }
+
+    /// The write lock on `groups` for a write that involves the `groups`
+    /// with these ids, once `grant` covers every `context` reachable
+    /// from them. An unknown id contributes nothing (the write itself
+    /// refuses it), and no `grant` covers everything.
+    pub fn group_write_within<'r>(
+        &self,
+        grant: Option<&KeyGrant>,
+        involved: impl IntoIterator<Item = &'r str>,
+    ) -> Result<GroupWrite<'_>, BeyondGrant> {
+        self.group_write().within(grant, |groups| {
+            groups::context_closure(groups.records(), involved)
+        })
+    }
+
+    /// [`Self::group_write_within`] for [`GroupWrite::restore`]: judges
+    /// what [`Self::group_restore_involves`] answers for `records`.
+    pub fn group_restore_within(
+        &self,
+        grant: Option<&KeyGrant>,
+        records: &[StoredGroup],
+    ) -> Result<GroupWrite<'_>, BeyondGrant> {
+        self.group_write()
+            .within(grant, |groups| restore_closure(groups, records))
+    }
+
+    #[cfg(test)]
+    pub fn create_group(
+        &self,
+        id: Option<&str>,
+        name: &str,
+        description: String,
+        context_ids: BTreeSet<String>,
+        children: BTreeSet<String>,
+    ) -> Result<GroupView, CreateGroupError> {
+        self.group_write()
+            .create(id, name, description, context_ids, children)
+    }
+
+    #[cfg(test)]
+    pub fn update_group(
+        &self,
+        id: &str,
+        description: Option<String>,
+        add_context_ids: BTreeSet<String>,
+        remove_context_ids: BTreeSet<String>,
+        add_group_ids: BTreeSet<String>,
+        remove_group_ids: BTreeSet<String>,
+    ) -> Result<GroupView, UpdateGroupError> {
+        self.group_write().update(
+            id,
+            description,
+            add_context_ids,
+            remove_context_ids,
+            add_group_ids,
+            remove_group_ids,
+        )
+    }
+
+    #[cfg(test)]
+    pub fn delete_group(&self, id: &str) -> Option<(String, io::Result<()>)> {
+        self.group_write().delete(id)
+    }
+
+    #[cfg(test)]
+    pub fn rename_group(&self, id: &str, to: &str) -> Result<String, RenameGroupError> {
+        self.group_write().rename(id, to)
+    }
+
+    /// [`GroupWrite::restore`] for a caller no grant limits.
+    pub fn restore_groups(
+        &self,
+        records: &[StoredGroup],
+        deadline: Deadline,
+    ) -> Result<Vec<(StoredGroup, GroupRestoreOutcome)>, RestoreGroupsError> {
+        self.group_write().restore(records, deadline)
+    }
+
+    /// Every `context` a scoped key must hold to restore `records`: the
+    /// closures of the restored `groups` over the STANDING map (what the
+    /// replace would release) unioned with their closures over the
+    /// prospective one (what it would address), where children may be
+    /// ids the set itself brings. The import gate judges `group` records
+    /// with this before anything applies, and
+    /// [`Self::group_restore_within`] judges them again when they are
+    /// written.
+    pub fn group_restore_involves(&self, records: &[StoredGroup]) -> BTreeSet<String> {
+        restore_closure(&self.0.groups.read(), records)
+    }
+}
+
+impl GroupWrite<'_> {
+    fn within(
+        self,
+        grant: Option<&KeyGrant>,
+        involved: impl FnOnce(&GroupTable) -> BTreeSet<String>,
+    ) -> Result<Self, BeyondGrant> {
+        if let Some(grant) = grant
+            && !involved(&self.groups)
+                .iter()
+                .all(|context| grant.allows_context(context))
+        {
+            return Err(BeyondGrant);
+        }
+        Ok(self)
+    }
+
     /// Registers a `group` under a freshly minted id and persists it
     /// immediately — the create twin for `groups`, without a
     /// reservation set: the one fsync happens under the `groups` lock,
@@ -38,8 +163,8 @@ impl AppState {
     /// stands answers that `group` when the standing record is exactly
     /// the one asked for — a retried create converges instead of
     /// failing — and [`CreateGroupError::IdTaken`] when it differs.
-    pub fn create_group(
-        &self,
+    pub fn create(
+        mut self,
         id: Option<&str>,
         name: &str,
         description: String,
@@ -49,14 +174,14 @@ impl AppState {
         if name.is_empty() {
             return Err(CreateGroupError::InvalidName);
         }
-        let mut groups = self.0.groups.write();
+        let groups = &mut *self.groups;
         // Unreachable through HTTP while the request-list cap equals
         // [`groups::MAX_GROUP_MEMBERS`] (a create can't say more names
         // than a group may hold), but the invariant belongs to the
         // registry, not to whoever happens to call it.
         check_member_caps(&context_ids, &children).map_err(CreateGroupError::OverCap)?;
         {
-            let registry = self.0.registry.read();
+            let registry = self.state.0.registry.read();
             if let Some(missing) =
                 first_missing(&context_ids, |context| registry.contains_id(context))
             {
@@ -85,8 +210,8 @@ impl AppState {
         // half-done.
         groups.insert(requested);
         commit_group_mutation(
-            &self.0.data_dir,
-            &mut groups,
+            &self.state.0.data_dir,
+            groups,
             &id,
             |groups| {
                 groups.remove(&id);
@@ -109,8 +234,8 @@ impl AppState {
     /// A child to ADD must be a standing `group`; a child to REMOVE that
     /// this `group` does not bundle is an idempotent no-op — the
     /// `context` rule, one namespace over.
-    pub fn update_group(
-        &self,
+    pub fn update(
+        mut self,
         id: &str,
         description: Option<String>,
         add_context_ids: BTreeSet<String>,
@@ -118,7 +243,7 @@ impl AppState {
         add_group_ids: BTreeSet<String>,
         remove_group_ids: BTreeSet<String>,
     ) -> Result<GroupView, UpdateGroupError> {
-        let mut groups = self.0.groups.write();
+        let groups = &mut *self.groups;
         if groups.get(id).is_none() {
             return Err(UpdateGroupError::NotFound);
         }
@@ -159,7 +284,7 @@ impl AppState {
             }
         }
         if !add_context_ids.is_empty() {
-            let registry = self.0.registry.read();
+            let registry = self.state.0.registry.read();
             if let Some(missing) =
                 first_missing(&add_context_ids, |context| registry.contains_id(context))
             {
@@ -186,8 +311,8 @@ impl AppState {
             record.description = description;
         }
         commit_group_mutation(
-            &self.0.data_dir,
-            &mut groups,
+            &self.state.0.data_dir,
+            groups,
             &id,
             |groups| {
                 *groups.get_mut(&id).expect("looked up above") = previous;
@@ -199,7 +324,7 @@ impl AppState {
     }
 
     /// Restores a set of `group` records — import's create-or-replace
-    /// twin of [`Self::create_group`]/[`Self::update_group`]: each
+    /// twin of [`Self::create`]/[`Self::update`]: each
     /// record replaces its whole row (name, description and both member
     /// sets) under its own id, creating the `group` when no `group`
     /// holds that id (#996 — records carry their id, so a restore lands
@@ -228,12 +353,12 @@ impl AppState {
     /// A record equal to the standing row skips its write, so
     /// re-importing a stream converges to a no-op instead of a
     /// directory-wide fsync storm.
-    pub fn restore_groups(
-        &self,
+    pub fn restore(
+        mut self,
         records: &[StoredGroup],
         deadline: Deadline,
     ) -> Result<Vec<(StoredGroup, GroupRestoreOutcome)>, RestoreGroupsError> {
-        let mut groups = self.0.groups.write();
+        let groups = &mut *self.groups;
         let mut incoming: BTreeSet<&str> = BTreeSet::new();
         for record in records {
             if record.name.is_empty() {
@@ -252,7 +377,7 @@ impl AppState {
         {
             // Lock order: `groups` before `registry`, as documented on
             // the field.
-            let registry = self.0.registry.read();
+            let registry = self.state.0.registry.read();
             for record in records {
                 if let Some(missing) =
                     first_missing(&record.context_ids, |context| registry.contains_id(context))
@@ -389,7 +514,7 @@ impl AppState {
                     }
                 }
             };
-            if let Err(error) = groups::write_group(&self.0.data_dir, record) {
+            if let Err(error) = groups::write_group(&self.state.0.data_dir, record) {
                 // A rename that landed before its directory fsync
                 // failed has published the record: its `.group` file
                 // re-registers at the next boot whatever this call
@@ -413,25 +538,6 @@ impl AppState {
         Ok(outcomes)
     }
 
-    /// Every `context` a scoped key must hold to restore `records`: the
-    /// closures of the restored `groups` over the STANDING map (what the
-    /// replace would release) unioned with their closures over the
-    /// prospective one (what it would address). The import gate judges
-    /// `group` records with this — [`Self::group_context_closures`]'
-    /// twin for the restore path, where children may be ids the set
-    /// itself brings.
-    pub fn group_restore_involves(&self, records: &[StoredGroup]) -> BTreeSet<String> {
-        let groups = self.0.groups.read();
-        let roots: Vec<&str> = records.iter().map(|record| record.id.as_str()).collect();
-        let mut involved = groups::context_closure(groups.records(), roots.iter().copied());
-        let mut prospective = groups.records().clone();
-        for record in records {
-            prospective.insert(record.id.clone(), record.clone());
-        }
-        involved.extend(groups::context_closure(&prospective, roots.iter().copied()));
-        involved
-    }
-
     /// Removes a `group` — the bundling only, never the member `contexts`
     /// nor the child `groups`. Parents bundling the `group` are swept
     /// inside the same critical section, so no reader ever observes a
@@ -444,19 +550,19 @@ impl AppState {
     ///
     /// `None` when no `group` has `id`; otherwise the removed `group`'s
     /// name (for the audit line) and whether its file went with it.
-    pub fn delete_group(&self, id: &str) -> Option<(String, io::Result<()>)> {
-        let mut groups = self.0.groups.write();
+    pub fn delete(mut self, id: &str) -> Option<(String, io::Result<()>)> {
+        let groups = &mut *self.groups;
         let removed = groups.remove(id)?;
         // Nesting must not outlive the child — the same sweep a
         // deleted context gets, on the child field, under the write
         // lock already held (best effort past the removal; boot
         // reconciliation heals a sweep that could not persist).
-        sweep_membership(&self.0.data_dir, &mut groups, id, |record| {
+        sweep_membership(&self.state.0.data_dir, groups, id, |record| {
             &mut record.group_ids
         });
         Some((
             removed.name,
-            groups::remove_group_file(&self.0.data_dir, id),
+            groups::remove_group_file(&self.state.0.data_dir, id),
         ))
     }
 
@@ -470,11 +576,11 @@ impl AppState {
     ///
     /// The destination may be another `group`'s name — names are labels
     /// (ADR 0050). Answers the name the `group` had, for the audit line.
-    pub fn rename_group(&self, id: &str, to: &str) -> Result<String, RenameGroupError> {
+    pub fn rename(mut self, id: &str, to: &str) -> Result<String, RenameGroupError> {
         if to.is_empty() {
             return Err(RenameGroupError::InvalidName);
         }
-        let mut groups = self.0.groups.write();
+        let groups = &mut *self.groups;
         let Some(standing) = groups.get(id) else {
             return Err(RenameGroupError::NotFound);
         };
@@ -487,7 +593,7 @@ impl AppState {
         }
         let mut record = standing.clone();
         record.name = to.to_string();
-        if let Err(error) = groups::write_group(&self.0.data_dir, &record) {
+        if let Err(error) = groups::write_group(&self.state.0.data_dir, &record) {
             // Published but undurable: the file holds the new name, and
             // so must memory.
             if crate::storage::is_published_unsynced(&error) {
@@ -498,7 +604,9 @@ impl AppState {
         groups.insert(record);
         Ok(from)
     }
+}
 
+impl AppState {
     /// One `group` by id.
     pub fn group(&self, id: &str) -> Option<GroupView> {
         let groups = self.0.groups.read();
@@ -535,9 +643,8 @@ impl AppState {
 
     /// Union of every `context` reachable from the `groups` with these
     /// ids — direct members plus everything nested children bundle,
-    /// transitively. The scoped write gate judges a `group` by what it
-    /// ADDRESSES, so this is its view; an unknown id contributes nothing
-    /// (the write itself refuses it).
+    /// transitively. An unknown id contributes nothing.
+    #[cfg(test)]
     pub fn group_context_closures<'a>(
         &self,
         ids: impl IntoIterator<Item = &'a str>,
@@ -545,16 +652,15 @@ impl AppState {
         groups::context_closure(self.0.groups.read().records(), ids)
     }
 
-    /// [`Self::group_context_closures`] for exactly one `group`, by id —
+    /// Union of every `context` reachable from exactly one `group`, by id —
     /// what a directory row's fingerprint covers, so two `groups` that
     /// share a name still fingerprint apart.
     pub fn group_context_closure_of(&self, id: &str) -> BTreeSet<String> {
         groups::context_closure(self.0.groups.read().records(), [id])
     }
 
-    /// [`Self::group_context_closures`] with existence semantics: the
-    /// first id no `group` holds comes back as the error instead of
-    /// contributing nothing. The
+    /// Union of every `context` reachable from the `groups` with these
+    /// ids; the first id no `group` holds comes back as the error. The
     /// cross-`context` searches resolve their `groups` targets here — a
     /// caller who NAMES a `group` deserves a `no_group` refusal, not a
     /// silently empty search — checked and walked under one lock
@@ -610,6 +716,17 @@ impl AppState {
     }
 }
 
+fn restore_closure(groups: &GroupTable, records: &[StoredGroup]) -> BTreeSet<String> {
+    let roots: Vec<&str> = records.iter().map(|record| record.id.as_str()).collect();
+    let mut involved = groups::context_closure(groups.records(), roots.iter().copied());
+    let mut prospective = groups.records().clone();
+    for record in records {
+        prospective.insert(record.id.clone(), record.clone());
+    }
+    involved.extend(groups::context_closure(&prospective, roots.iter().copied()));
+    involved
+}
+
 /// `record` as a [`GroupView`]: its id, its name, and its membership.
 fn group_view(record: &StoredGroup) -> GroupView {
     GroupView {
@@ -636,7 +753,7 @@ fn first_missing<'a>(
 /// The per-set membership cap, judged wherever a WHOLE record is
 /// stated at once (create, restore): the first over-cap set's label
 /// comes back for the refusal. A delta update judges its prospective
-/// result instead — see `update_group`.
+/// result instead — see [`GroupWrite::update`].
 fn check_member_caps(
     contexts: &BTreeSet<String>,
     children: &BTreeSet<String>,
@@ -649,8 +766,8 @@ fn check_member_caps(
     Ok(())
 }
 
-/// The shared validate→persist→rollback tail of [`AppState::create_group`]
-/// and [`AppState::update_group`]: validates the nesting the
+/// The shared validate→persist→rollback tail of [`GroupWrite::create`]
+/// and [`GroupWrite::update`]: validates the nesting the
 /// already-mutated table implies, then persists `id`'s record —
 /// unwinding the mutation through `rollback` on either refusal, so
 /// nothing escapes the caller's write lock half-done. A nesting refusal
@@ -658,7 +775,7 @@ fn check_member_caps(
 /// remove the very `group` it blames). The two callers differ only in
 /// what "previous" means (create removes the fresh entry, update
 /// restores the cloned record) and in their error enums.
-/// `restore_groups` does not share this shape: it validates its whole
+/// [`GroupWrite::restore`] does not share this shape: it validates its whole
 /// prospective SET before the first write.
 ///
 /// The one persist failure that does NOT unwind: a rename that landed
@@ -2746,6 +2863,69 @@ mod tests {
             }]),
             BTreeSet::from([beer.clone()])
         );
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_scoped_group_write_is_judged_under_the_lock_it_writes_with() {
+        let dir = scratch_dir("groups-judged-under-lock");
+        let state = AppState::boot(dir.clone(), 1 << 20, None).unwrap();
+        state.create("sake", ContextMeta::default()).unwrap();
+        state.create("beer", ContextMeta::default()).unwrap();
+        let (sake, beer) = (state.id_of("sake"), state.id_of("beer"));
+        let group = |name: &str, members: &[&String], children: &[&String]| {
+            state
+                .create_group(
+                    None,
+                    name,
+                    String::new(),
+                    members.iter().copied().cloned().collect(),
+                    children.iter().copied().cloned().collect(),
+                )
+                .unwrap()
+                .id
+        };
+        let ours = group("ours", &[&sake], &[]);
+        let theirs = group("theirs", &[&beer], &[]);
+        let nested = group("nested", &[&sake], &[&theirs]);
+        let grant = KeyGrant {
+            role: crate::auth::Role::Admin,
+            contexts: Some(std::sync::Arc::new([sake.clone()].into())),
+        };
+        let record = |id: &String, children: &[&String]| StoredGroup {
+            context_ids: BTreeSet::from([sake.clone()]),
+            group_ids: children.iter().copied().cloned().collect(),
+            ..StoredGroup::empty(id, "ours")
+        };
+
+        for beyond in [&theirs, &nested] {
+            assert!(
+                state
+                    .group_write_within(Some(&grant), [ours.as_str(), beyond.as_str()])
+                    .is_err()
+            );
+            assert!(
+                state
+                    .group_restore_within(Some(&grant), &[record(beyond, &[])])
+                    .is_err()
+            );
+            assert!(
+                state
+                    .group_restore_within(Some(&grant), &[record(&ours, &[beyond])])
+                    .is_err()
+            );
+            assert!(state.group_write_within(None, [beyond.as_str()]).is_ok());
+        }
+
+        let held = "no other write may come between the judgement and this one";
+        let judged = state.group_write_within(Some(&grant), [ours.as_str()]);
+        assert!(judged.is_ok());
+        assert!(state.0.groups.try_write().is_none(), "{held}");
+        drop(judged);
+        let judged = state.group_restore_within(Some(&grant), &[record(&ours, &[])]);
+        assert!(judged.is_ok());
+        assert!(state.0.groups.try_write().is_none(), "{held}");
+        drop(judged);
         let _ = fs::remove_dir_all(dir);
     }
 
