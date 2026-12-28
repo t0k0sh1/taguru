@@ -1473,7 +1473,9 @@ async fn a_claim_carries_hydrated_from_forward_only_for_the_same_bucket_url() {
         &ReplicationRecord {
             url: "mem://test".to_string(),
             claimed_generation: None,
+            claims_since: None,
             hydrated_from: Some(5),
+            hydrated_manifest: ManifestFile::of(b"as hydrated").sha256,
         },
     )
     .unwrap();
@@ -1490,6 +1492,10 @@ async fn a_claim_carries_hydrated_from_forward_only_for_the_same_bucket_url() {
         Some(5),
         "a claim against the SAME bucket must carry the prior hydrated_from forward"
     );
+    assert_eq!(
+        record.hydrated_manifest,
+        ManifestFile::of(b"as hydrated").sha256
+    );
     let _ = std::fs::remove_dir_all(&dir);
 
     // The other half of the `record.url == url` filter: a directory
@@ -1503,7 +1509,9 @@ async fn a_claim_carries_hydrated_from_forward_only_for_the_same_bucket_url() {
         &ReplicationRecord {
             url: "mem://a-different-bucket".to_string(),
             claimed_generation: None,
+            claims_since: None,
             hydrated_from: Some(5),
+            hydrated_manifest: ManifestFile::of(b"as hydrated").sha256,
         },
     )
     .unwrap();
@@ -1515,7 +1523,39 @@ async fn a_claim_carries_hydrated_from_forward_only_for_the_same_bucket_url() {
         "a claim against a DIFFERENT bucket than the existing record names must not \
          inherit its hydrated_from"
     );
+    assert_eq!(other_record.hydrated_manifest, None);
     let _ = std::fs::remove_dir_all(&other_dir);
+}
+
+#[tokio::test]
+async fn a_claim_remembers_since_when_no_other_writer_claimed_in_between() {
+    let dir = scratch_dir("claims-since");
+    let state = state_for(&dir);
+    let progress = Arc::new(ShipProgress::new(crate::registry::DEFAULT_WAL_MAX_BYTES));
+    let store = Arc::new(InMemory::new());
+    let claims_since = async || {
+        claimed(&store, &dir, &state, &progress).await;
+        let record = read_replication_record(&dir).unwrap().unwrap();
+        (record.claimed_generation, record.claims_since)
+    };
+
+    assert_eq!(claims_since().await, (Some(1), Some(1)));
+    assert_eq!(claims_since().await, (Some(2), Some(1)));
+
+    let mut from_before_the_field = read_replication_record(&dir).unwrap().unwrap();
+    from_before_the_field.claims_since = None;
+    write_replication_record(&dir, &from_before_the_field).unwrap();
+    assert_eq!(claims_since().await, (Some(3), Some(2)));
+
+    (store.as_ref() as &dyn ObjectStore)
+        .put(
+            &fence_key(&StorePath::default(), 4),
+            PutPayload::from_static(b"{}"),
+        )
+        .await
+        .unwrap();
+    assert_eq!(claims_since().await, (Some(5), Some(5)));
+    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[tokio::test]
@@ -1527,7 +1567,9 @@ async fn a_writer_overtaken_while_claiming_is_fenced_unless_told_to_take_over() 
             &ReplicationRecord {
                 url: "mem://test".to_string(),
                 claimed_generation: Some(1),
+                claims_since: None,
                 hydrated_from: None,
+                hydrated_manifest: None,
             },
         )
         .unwrap();
@@ -1594,7 +1636,9 @@ fn only_a_never_hydrated_writer_with_an_older_claim_is_superseded() {
         let record = ReplicationRecord {
             url: "mem://test".to_string(),
             claimed_generation,
+            claims_since: None,
             hydrated_from,
+            hydrated_manifest: None,
         };
         assert_eq!(record.is_superseded_writer(2), superseded, "{record:?}");
     }

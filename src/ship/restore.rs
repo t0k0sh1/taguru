@@ -445,6 +445,14 @@ pub(crate) async fn newest_complete_generation(
     store: &dyn ObjectStore,
     root: &StorePath,
 ) -> io::Result<u64> {
+    newest_complete_generation_below(store, root, u64::MAX).await
+}
+
+pub(crate) async fn newest_complete_generation_below(
+    store: &dyn ObjectStore,
+    root: &StorePath,
+    bound: u64,
+) -> io::Result<u64> {
     let fence_prefix = root.clone().join(FENCE_PREFIX);
     let mut generations = Vec::new();
     let mut listing = store.list(Some(&fence_prefix));
@@ -464,7 +472,7 @@ pub(crate) async fn newest_complete_generation(
         ));
     }
     generations.sort_unstable_by(|a, b| b.cmp(a));
-    for generation in generations {
+    for generation in generations.into_iter().filter(|&newest| newest < bound) {
         let marker = gen_root(root, generation).join(COMPLETE_MARKER);
         match store.head(&marker).await {
             Ok(_) => return Ok(generation),

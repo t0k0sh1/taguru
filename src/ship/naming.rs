@@ -50,6 +50,8 @@ pub(crate) struct ReplicationRecord {
     /// The generation this directory's writer last claimed; `None`
     /// between a hydration creating the directory and its first claim.
     pub(crate) claimed_generation: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) claims_since: Option<u64>,
     /// Present iff the directory began life as a materialization of
     /// the bucket — from this generation. A directory carrying this is
     /// a CACHE of the bucket lineage: any boot that cannot prove it is
@@ -57,6 +59,8 @@ pub(crate) struct ReplicationRecord {
     /// the bucket instead of trusting them (see `crate::hydrate`).
     #[serde(default)]
     pub(crate) hydrated_from: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) hydrated_manifest: Option<ContentDigest>,
 }
 
 impl ReplicationRecord {
@@ -134,6 +138,13 @@ pub(crate) struct Manifest {
     /// Log lanes: name → the newest series and its concatenated
     /// extent (every segment in order, as one byte string).
     pub(crate) lanes: BTreeMap<String, ManifestLane>,
+}
+
+impl Manifest {
+    pub(crate) fn digest(&self) -> ContentDigest {
+        let bytes = serde_json::to_vec(self).expect("no unserializable field");
+        ContentDigest(crate::sha256::sha256(&bytes))
+    }
 }
 
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -291,7 +302,7 @@ pub(super) enum EntryKind {
 /// restart safe to restore from (uploaded BEFORE the new series — see
 /// the module doc). The passage suffix is checked first because both
 /// lanes end in `.wal.jsonl`.
-pub(super) fn parent_snapshot_of(lane_name: &str) -> Option<String> {
+pub(crate) fn parent_snapshot_of(lane_name: &str) -> Option<String> {
     if let Some(stem) = lane_name.strip_suffix(".passages.wal.jsonl") {
         return Some(format!("{stem}.passages.bin"));
     }

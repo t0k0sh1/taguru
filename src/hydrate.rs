@@ -57,9 +57,9 @@
 //! What a takeover costs is stated here once, honestly: the deposed
 //! writer's un-shipped tail (its shipping lag, plus anything a dead
 //! bucket kept it from shipping) exists only on its own volume. A
-//! successor hydrating elsewhere serves the lineage WITHOUT that tail;
-//! reusing the very same volume in cache mode keeps a tail whose
-//! shipped prefix still matches, and discards one that diverged.
+//! successor hydrating elsewhere serves the lineage WITHOUT that tail.
+//! Should the old writer's directory boot again, a tail that no longer
+//! continues the lineage is moved to [`SET_ASIDE_LOGS`], not replayed.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::io;
@@ -212,7 +212,7 @@ pub(crate) async fn prepare(
 
     // From here the directory IS a cache of the lineage: create it if
     // this is its very first boot, then record cache mode durably
-    // before touching anything else, so a crash mid-hydration resumes
+    // before hydrating anything, so a crash mid-hydration resumes
     // as cache mode (re-verify everything) instead of booting a
     // half-materialized directory as truth. The directory's own entry
     // in ITS parent needs the same durability: every file this
@@ -221,6 +221,18 @@ pub(crate) async fn prepare(
     // after can still drop its directory entry wholesale.
     std::fs::create_dir_all(data_dir)?;
     crate::storage::fsync_parent_dir(data_dir)?;
+    let hydrated_manifest = Some(manifest.digest());
+    let hydrator = Arc::new(Hydrator::new(
+        Arc::clone(store),
+        generation,
+        generation_root,
+        data_dir.to_path_buf(),
+        manifest,
+        LanePolicy::KeepAckedTail,
+    ));
+    hydrator
+        .settle_local_tails(&LastShipment::by(store, root, record.as_ref()))
+        .await?;
     // Written in TWO phases, exactly like `prepare_replica` below: a
     // degraded `serve --replica` boot trusts `hydrated_from.is_some()`
     // as proof this directory finished a verified hydration against
@@ -236,18 +248,12 @@ pub(crate) async fn prepare(
         &ship::ReplicationRecord {
             url: url.to_string(),
             claimed_generation: None,
+            claims_since: None,
             hydrated_from: record.as_ref().and_then(|record| record.hydrated_from),
+            hydrated_manifest: record.as_ref().and_then(|record| record.hydrated_manifest),
         },
     )?;
 
-    let hydrator = Arc::new(Hydrator::new(
-        Arc::clone(store),
-        generation,
-        generation_root,
-        data_dir.to_path_buf(),
-        manifest,
-        LanePolicy::KeepAckedTail,
-    ));
     let report = hydrator.hydrate_shared().await?;
     mark_hydrating_durably(data_dir, &hydrator.context_stems())?;
     ship::write_replication_record(
@@ -255,7 +261,9 @@ pub(crate) async fn prepare(
         &ship::ReplicationRecord {
             url: url.to_string(),
             claimed_generation: None,
+            claims_since: None,
             hydrated_from: Some(generation),
+            hydrated_manifest,
         },
     )?;
     tracing::info!(
@@ -268,6 +276,96 @@ pub(crate) async fn prepare(
          hydrate on preload, first touch, or the background fill",
     );
     Ok(Some(hydrator))
+}
+
+fn if_readable<T>(outcome: io::Result<T>) -> io::Result<Option<T>> {
+    match outcome {
+        Ok(value) => Ok(Some(value)),
+        Err(error) if is_unreadable(&error) => Ok(None),
+        Err(error) => Err(error),
+    }
+}
+
+fn is_unreadable(error: &io::Error) -> bool {
+    matches!(
+        error.kind(),
+        io::ErrorKind::InvalidData | io::ErrorKind::NotFound
+    )
+}
+
+struct Shipment {
+    root: StorePath,
+    manifest: Manifest,
+}
+
+struct LastShipment<'a> {
+    store: &'a Arc<dyn ObjectStore>,
+    root: &'a StorePath,
+    record: Option<&'a ship::ReplicationRecord>,
+    found: tokio::sync::OnceCell<Option<Shipment>>,
+}
+
+impl<'a> LastShipment<'a> {
+    fn by(
+        store: &'a Arc<dyn ObjectStore>,
+        root: &'a StorePath,
+        record: Option<&'a ship::ReplicationRecord>,
+    ) -> Self {
+        Self {
+            store,
+            root,
+            record,
+            found: tokio::sync::OnceCell::new(),
+        }
+    }
+
+    async fn get(&self) -> io::Result<Option<&Shipment>> {
+        let found = self.found.get_or_try_init(|| self.find()).await?;
+        Ok(found.as_ref())
+    }
+
+    async fn find(&self) -> io::Result<Option<Shipment>> {
+        let Some(record) = self.record else {
+            return Ok(None);
+        };
+        if let Some(claimed) = record.claimed_generation
+            && let Some(shipment) = self.shipped_since(record.claims_since, claimed).await?
+        {
+            return Ok(Some(shipment));
+        }
+        let Some(hydrated_from) = record.hydrated_from else {
+            return Ok(None);
+        };
+        let shipment = self.shipment(hydrated_from).await?;
+        Ok(
+            shipment
+                .filter(|shipment| record.hydrated_manifest == Some(shipment.manifest.digest())),
+        )
+    }
+
+    async fn shipped_since(
+        &self,
+        first_claimed: Option<u64>,
+        claimed: u64,
+    ) -> io::Result<Option<Shipment>> {
+        if let Some(shipment) = self.shipment(claimed).await? {
+            return Ok(Some(shipment));
+        }
+        let earlier =
+            ship::newest_complete_generation_below(self.store.as_ref(), self.root, claimed);
+        match (if_readable(earlier.await)?, first_claimed) {
+            (Some(earlier), Some(first)) if earlier >= first => self.shipment(earlier).await,
+            _ => Ok(None),
+        }
+    }
+
+    async fn shipment(&self, generation: u64) -> io::Result<Option<Shipment>> {
+        let root = ship::gen_root(self.root, generation);
+        let manifest = if_readable(ship::read_manifest(self.store.as_ref(), &root).await)?;
+        Ok(manifest
+            .flatten()
+            .map(|manifest| Shipment { root, manifest }))
+    }
 }
 
 fn contest_from_local_disk(
@@ -350,6 +448,9 @@ async fn resume_hydration(
         );
         clear_hydrating_durably(data_dir, stem)?;
     }
+    hydrator
+        .settle_local_tails(&LastShipment::by(store, root, None))
+        .await?;
     for stem in &pending {
         hydrator.catch_up_owed_family(stem).await?;
     }
@@ -370,8 +471,89 @@ fn mark_hydrating_durably(data_dir: &FsPath, stems: &[String]) -> io::Result<()>
 }
 
 fn sidecar_extent(data_dir: &FsPath, stem: &str) -> Option<ManifestFile> {
-    let bytes = std::fs::read(meta_path(data_dir, stem)).ok()?;
-    Some(ManifestFile::of(&bytes))
+    local_extent(&meta_path(data_dir, stem)).ok().flatten()
+}
+
+fn local_extent(path: &FsPath) -> io::Result<Option<ManifestFile>> {
+    match std::fs::read(path) {
+        Ok(bytes) => Ok(Some(ManifestFile::of(&bytes))),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(error),
+    }
+}
+
+fn snapshot_watermark(name: &str, bytes: &[u8]) -> Option<u64> {
+    if name.ends_with(".passages.bin") {
+        crate::passages::snapshot_watermark(bytes)
+    } else {
+        taguru::context::Context::from_bytes(bytes)
+            .ok()
+            .map(|context| context.applied_seq())
+    }
+}
+
+fn log_continues_from(log: &[u8], watermark: u64) -> bool {
+    let newline_restored = [log, b"\n"].concat();
+    let as_replay_reads_it = match log.ends_with(b"\n") {
+        true => log,
+        false => &newline_restored,
+    };
+    crate::wal::shippable_records(as_replay_reads_it)
+        .or_else(|_| crate::wal::shippable_records(log))
+        .is_ok_and(|records| {
+            records
+                .first()
+                .is_none_or(|first| first.seq <= watermark + 1)
+        })
+}
+
+fn has_diverged(local: &[u8], shipped: &[u8]) -> bool {
+    !shipped.starts_with(local)
+}
+
+fn log_over(snapshot: &str) -> Option<String> {
+    let graph = snapshot
+        .strip_suffix(".ctx")
+        .map(|stem| format!("{stem}.wal.jsonl"));
+    let passages = snapshot
+        .strip_suffix(".passages.bin")
+        .map(|stem| format!("{stem}.passages.wal.jsonl"));
+    graph.or(passages)
+}
+
+fn is_same_snapshot(ours: Option<ManifestFile>, theirs: Option<ManifestFile>) -> bool {
+    match (ours, theirs) {
+        (Some(ours), Some(theirs)) => ours.is_same_content(&theirs),
+        (None, None) => true,
+        _ => false,
+    }
+}
+
+const SET_ASIDE_LOGS: &str = "set-aside-logs";
+
+fn set_log_aside(data_dir: &FsPath, name: &str) -> io::Result<()> {
+    let dir = data_dir.join(SET_ASIDE_LOGS);
+    std::fs::create_dir_all(&dir)?;
+    crate::storage::fsync_dir(data_dir)?;
+    let since_epoch = SystemTime::now()
+        .duration_since(SystemTime::UNIX_EPOCH)
+        .unwrap_or_default();
+    let mut stamp = since_epoch.as_millis();
+    let mut kept = dir.join(format!("{stamp}-{name}"));
+    while kept.try_exists()? {
+        stamp += 1;
+        kept = dir.join(format!("{stamp}-{name}"));
+    }
+    crate::storage::rename_persisted_file(data_dir.join(name), &kept)?;
+    crate::storage::fsync_dir(&dir)?;
+    crate::storage::fsync_dir(data_dir)?;
+    tracing::warn!(
+        log = %name,
+        kept = %kept.display(),
+        "the local log does not provably continue what the bucket holds; it is not \
+         replayed, and its un-shipped writes stay in the kept file until you delete it",
+    );
+    Ok(())
 }
 
 fn sidecar_is_as_landed(data_dir: &FsPath, stem: &str) -> bool {
@@ -551,7 +733,9 @@ pub(crate) async fn prepare_replica(
                 &ship::ReplicationRecord {
                     url: url.to_string(),
                     claimed_generation: None,
+                    claims_since: None,
                     hydrated_from: record.as_ref().and_then(|record| record.hydrated_from),
+                    hydrated_manifest: None,
                 },
             )?;
             return Ok(unprovisioned());
@@ -590,7 +774,9 @@ pub(crate) async fn prepare_replica(
         &ship::ReplicationRecord {
             url: url.to_string(),
             claimed_generation: None,
+            claims_since: None,
             hydrated_from: record.as_ref().and_then(|record| record.hydrated_from),
+            hydrated_manifest: record.as_ref().and_then(|record| record.hydrated_manifest),
         },
     )?;
 
@@ -608,7 +794,9 @@ pub(crate) async fn prepare_replica(
         &ship::ReplicationRecord {
             url: url.to_string(),
             claimed_generation: None,
+            claims_since: None,
             hydrated_from: Some(generation),
+            hydrated_manifest: None,
         },
     )?;
     tracing::info!(
@@ -701,7 +889,10 @@ fn essentially_empty(data_dir: &FsPath) -> io::Result<bool> {
             for entry in entries {
                 let entry = entry?;
                 let name = entry.file_name();
-                if name != ".taguru.lock" && name != ship::REPLICATION_RECORD {
+                if name != ".taguru.lock"
+                    && name != ship::REPLICATION_RECORD
+                    && name != SET_ASIDE_LOGS
+                {
                     return Ok(false);
                 }
             }
@@ -1264,6 +1455,160 @@ impl Hydrator {
         Ok(report)
     }
 
+    async fn settle_local_tails(&self, last: &LastShipment<'_>) -> io::Result<()> {
+        let (root, manifest) = {
+            let inner = self.inner.lock();
+            let target = inner
+                .target
+                .as_ref()
+                .expect("a writer's hydrator is provisioned at construction");
+            (target.root.clone(), target.manifest.clone())
+        };
+        for stem in self.context_stems() {
+            for lane in crate::registry::context_files(&stem) {
+                if manifest.lanes.get(&lane).is_some_and(|lane| lane.len == 0)
+                    && local_extent(&self.data_dir.join(&lane))?.is_some_and(|log| log.len > 0)
+                    && !self.keeps_tail(&root, &manifest, &lane, last).await?
+                {
+                    set_log_aside(&self.data_dir, &lane)?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    async fn keeps_tail(
+        &self,
+        root: &StorePath,
+        manifest: &Manifest,
+        lane: &str,
+        last: &LastShipment<'_>,
+    ) -> io::Result<bool> {
+        let snapshot =
+            ship::parent_snapshot_of(lane).expect("lane names always carry a wal suffix");
+        let mut published = manifest.files.get(&snapshot).copied();
+        let mut round = 0usize;
+        loop {
+            let error = match self
+                .continues_lineage(root, &snapshot, published, lane, last)
+                .await
+            {
+                Err(error) if is_unreadable(&error) => error,
+                outcome => return outcome,
+            };
+            let refreshed = self
+                .refreshed_extent(root, &snapshot, round, error, |manifest| {
+                    let lane = manifest.lanes.get(lane)?;
+                    Some((lane.len, manifest.files.get(&snapshot).copied()))
+                })
+                .await;
+            match if_readable(refreshed)? {
+                Some(Some((0, moved))) => published = moved,
+                Some(None) => {}
+                Some(Some(_)) | None => return Ok(false),
+            }
+            round += 1;
+        }
+    }
+
+    async fn continues_lineage(
+        &self,
+        root: &StorePath,
+        snapshot: &str,
+        published: Option<ManifestFile>,
+        lane: &str,
+        last: &LastShipment<'_>,
+    ) -> io::Result<bool> {
+        let landed = self.data_dir.join(snapshot);
+        let lineage = self.identified(root, snapshot, published).await?;
+        if is_same_snapshot(local_extent(&landed)?, lineage) {
+            return Ok(true);
+        }
+        let Some(last) = last.get().await? else {
+            return Ok(false);
+        };
+        if last
+            .manifest
+            .lanes
+            .get(lane)
+            .is_none_or(|lane| lane.len > 0)
+        {
+            return Ok(false);
+        }
+        let then = last.manifest.files.get(snapshot).copied();
+        let then = if_readable(self.identified(&last.root, snapshot, then).await)?;
+        if !then.is_some_and(|then| is_same_snapshot(then, lineage)) {
+            return Ok(false);
+        }
+        let (bytes, watermark) = match lineage {
+            Some(expect) => {
+                let bytes = self.published_bytes(root, snapshot, expect).await?;
+                let Some(watermark) = snapshot_watermark(snapshot, &bytes) else {
+                    return Ok(false);
+                };
+                (Some(bytes), watermark)
+            }
+            None => (None, 0),
+        };
+        let log = std::fs::read(self.data_dir.join(lane))?;
+        if !log_continues_from(&log, watermark) {
+            return Ok(false);
+        }
+        match bytes {
+            Some(bytes) => ship::write_restored_file(&self.data_dir, snapshot, &bytes)?,
+            None => {
+                crate::storage::remove_persisted_file(&landed)?;
+                crate::storage::fsync_parent_dir(&landed)?;
+            }
+        }
+        Ok(true)
+    }
+
+    fn release_log_over(&self, snapshot: &str, replacement: &[u8]) -> io::Result<()> {
+        let Some(log) = log_over(snapshot) else {
+            return Ok(());
+        };
+        let shipped_empty = self.inner.lock().target.as_ref().is_some_and(|target| {
+            let lane = target.manifest.lanes.get(&log);
+            lane.is_some_and(|lane| lane.len == 0)
+        });
+        let judged = shipped_empty && matches!(self.lane_policy, LanePolicy::KeepAckedTail);
+        if judged
+            && local_extent(&self.data_dir.join(&log))?.is_some_and(|log| log.len > 0)
+            && !std::fs::read(self.data_dir.join(snapshot)).is_ok_and(|local| local == replacement)
+        {
+            set_log_aside(&self.data_dir, &log)?;
+        }
+        Ok(())
+    }
+
+    async fn identified(
+        &self,
+        root: &StorePath,
+        name: &str,
+        published: Option<ManifestFile>,
+    ) -> io::Result<Option<ManifestFile>> {
+        match published {
+            Some(extent) if !extent.identifies_content() => {
+                let bytes = self.published_bytes(root, name, extent).await?;
+                Ok(Some(ManifestFile::of(&bytes)))
+            }
+            settled => Ok(settled),
+        }
+    }
+
+    async fn published_bytes(
+        &self,
+        root: &StorePath,
+        name: &str,
+        expect: ManifestFile,
+    ) -> io::Result<Vec<u8>> {
+        let key = root.clone().join("files").join(name);
+        let bytes = ship::fetch(self.store.as_ref(), &key).await?;
+        ship::verify_file_bytes(name, &bytes, expect)?;
+        Ok(bytes)
+    }
+
     async fn catch_up_owed_family(&self, stem: &str) -> io::Result<()> {
         let (root, sig) = {
             let inner = self.inner.lock();
@@ -1390,6 +1735,7 @@ impl Hydrator {
             .await;
             match attempt {
                 Ok((bytes, object)) => {
+                    self.release_log_over(name, &bytes)?;
                     ship::write_restored_file(&self.data_dir, name, &bytes)?;
                     // Post-write stat, not the pre-fetch one above: the
                     // atomic rename just gave this file a new mtime/ino.
@@ -1487,9 +1833,9 @@ impl Hydrator {
     /// (acknowledged records this very directory appended beyond the
     /// shipped stream — a crash before they shipped — recovered by
     /// WAL replay as ever), a replica truncates it to the shipped
-    /// extent. A diverged or shorter file is refetched whole, and any
-    /// diverged local tail is discarded — that is the takeover's
-    /// stated cost.
+    /// extent. A diverged or shorter file is refetched whole; a
+    /// writer-side cache first moves a diverged one to
+    /// [`SET_ASIDE_LOGS`], because its tail exists nowhere else.
     async fn fetch_lane_if_stale(
         &self,
         root: &StorePath,
@@ -1512,7 +1858,7 @@ impl Hydrator {
         let mut lane = lane;
         let mut round = 0usize;
         loop {
-            match std::fs::read(&path) {
+            let local = match std::fs::read(&path) {
                 Ok(local) => {
                     let shipped = lane.len as usize;
                     if local.len() >= shipped
@@ -1560,14 +1906,14 @@ impl Hydrator {
                     } else if !local.is_empty() {
                         tracing::warn!(
                             lane = %name,
-                            "local log diverged from the bucket lineage; refetching — any \
-                             un-shipped local tail is discarded",
+                            "local log diverged from the bucket lineage; refetching",
                         );
                     }
+                    local
                 }
-                Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+                Err(error) if error.kind() == io::ErrorKind::NotFound => Vec::new(),
                 Err(error) => return Err(error),
-            }
+            };
             // Fetch + record verification as one attempt: a lane
             // replaced under the reader (the writer's flush resets the
             // series) can surface as a missing segment, an extent
@@ -1589,6 +1935,11 @@ impl Hydrator {
             .await;
             match attempt {
                 Ok(assembled) => {
+                    if matches!(self.lane_policy, LanePolicy::KeepAckedTail)
+                        && has_diverged(&local, &assembled)
+                    {
+                        set_log_aside(&self.data_dir, name)?;
+                    }
                     crate::storage::write_atomic(&path, &assembled)?;
                     // Post-write stat, not the pre-read one above: the
                     // atomic rename just gave this file a new mtime/ino.
@@ -3838,7 +4189,9 @@ mod tests {
                 &ship::ReplicationRecord {
                     url: url.clone(),
                     claimed_generation,
+                    claims_since: None,
                     hydrated_from,
+                    hydrated_manifest: None,
                 },
             )
             .unwrap();
@@ -3939,7 +4292,9 @@ mod tests {
             &ship::ReplicationRecord {
                 url: url.clone(),
                 claimed_generation: Some(2),
+                claims_since: None,
                 hydrated_from: Some(1),
+                hydrated_manifest: None,
             },
         )
         .unwrap();
@@ -4017,7 +4372,11 @@ mod tests {
         }
     }
 
-    async fn prepared(bucket: &FsPath, target: &FsPath, tag: &str) -> Option<Arc<Hydrator>> {
+    async fn try_prepared(
+        bucket: &FsPath,
+        target: &FsPath,
+        tag: &str,
+    ) -> io::Result<Option<Arc<Hydrator>>> {
         prepare(
             &local_store(bucket),
             &StorePath::default(),
@@ -4026,7 +4385,10 @@ mod tests {
             false,
         )
         .await
-        .unwrap()
+    }
+
+    async fn prepared(bucket: &FsPath, target: &FsPath, tag: &str) -> Option<Arc<Hydrator>> {
+        try_prepared(bucket, target, tag).await.unwrap()
     }
 
     fn claim_generation(
@@ -4046,7 +4408,9 @@ mod tests {
             &ship::ReplicationRecord {
                 url: url_of(tag),
                 claimed_generation: Some(generation),
+                claims_since: None,
                 hydrated_from: from,
+                hydrated_manifest: None,
             },
         )
         .unwrap();
@@ -4499,7 +4863,9 @@ mod tests {
             &ship::ReplicationRecord {
                 url: url.clone(),
                 claimed_generation: None,
+                claims_since: None,
                 hydrated_from: Some(1),
+                hydrated_manifest: None,
             },
         )
         .unwrap();
@@ -4538,7 +4904,9 @@ mod tests {
             &ship::ReplicationRecord {
                 url: url.clone(),
                 claimed_generation: None,
+                claims_since: None,
                 hydrated_from: Some(1),
+                hydrated_manifest: None,
             },
         )
         .unwrap();
@@ -4554,6 +4922,616 @@ mod tests {
         );
 
         for dir in [bucket, target, diverged_target] {
+            let _ = std::fs::remove_dir_all(dir);
+        }
+    }
+
+    #[derive(Clone, Copy, Debug)]
+    enum Lane {
+        Graph,
+        Passages,
+    }
+
+    impl Lane {
+        fn log(self) -> String {
+            match self {
+                Lane::Graph => format!("{CTX_A}.wal.jsonl"),
+                Lane::Passages => format!("{CTX_A}.passages.wal.jsonl"),
+            }
+        }
+
+        fn snapshot(self) -> String {
+            match self {
+                Lane::Graph => format!("{CTX_A}.ctx"),
+                Lane::Passages => format!("{CTX_A}.passages.bin"),
+            }
+        }
+
+        fn snapshot_bytes(self, history: &str, watermark: u64) -> Vec<u8> {
+            match self {
+                Lane::Graph => {
+                    let mut context = taguru::context::Context::default();
+                    context.associate(history, "wrote", "it", 1.0).unwrap();
+                    context.set_applied_seq(watermark);
+                    context.to_bytes()
+                }
+                Lane::Passages => {
+                    let mut bytes = b"TAGURUS1".to_vec();
+                    bytes.extend_from_slice(&watermark.to_le_bytes());
+                    bytes.extend_from_slice(&1u32.to_le_bytes());
+                    for chunk in [history, "text"] {
+                        bytes.extend_from_slice(&(chunk.len() as u32).to_le_bytes());
+                        bytes.extend_from_slice(chunk.as_bytes());
+                    }
+                    bytes
+                }
+            }
+        }
+    }
+
+    type Snapshot = (&'static str, u64);
+    type Case = (
+        &'static str,
+        Option<Option<Snapshot>>,
+        Option<Snapshot>,
+        Option<Snapshot>,
+        u64,
+        bool,
+    );
+
+    fn lay_flushed_generation(
+        bucket: &FsPath,
+        generation: u64,
+        lane: Lane,
+        snapshot: Option<Snapshot>,
+    ) {
+        let root = bucket.join(format!("gen-{generation:020}"));
+        std::fs::create_dir_all(root.join("files")).unwrap();
+        std::fs::create_dir_all(bucket.join("fence")).unwrap();
+        std::fs::write(
+            bucket.join("fence").join(format!("{generation:020}")),
+            b"{}",
+        )
+        .unwrap();
+        let mut files = BTreeMap::from([
+            (
+                format!("{CTX_A}.ctx"),
+                Lane::Graph.snapshot_bytes("base", 1),
+            ),
+            (
+                format!("{CTX_A}.meta.json"),
+                meta_json(CTX_A, "ctx_a", "d").into_bytes(),
+            ),
+        ]);
+        if let Some((history, watermark)) = snapshot {
+            files.insert(lane.snapshot(), lane.snapshot_bytes(history, watermark));
+        }
+        for (name, bytes) in &files {
+            std::fs::write(root.join("files").join(name), bytes).unwrap();
+        }
+        let manifest = Manifest {
+            generation,
+            files: files
+                .keys()
+                .map(|name| {
+                    let extent = local_extent(&root.join("files").join(name)).unwrap();
+                    (name.clone(), extent.unwrap())
+                })
+                .collect(),
+            lanes: BTreeMap::from([(
+                lane.log(),
+                ManifestLane {
+                    series: 1,
+                    segments: 0,
+                    len: 0,
+                    crc: 0,
+                    seq: 0,
+                },
+            )]),
+        };
+        std::fs::write(
+            root.join("complete"),
+            serde_json::to_vec(&manifest).unwrap(),
+        )
+        .unwrap();
+        std::fs::write(root.join("retired"), b"").unwrap();
+    }
+
+    fn lay_former_writer(
+        bucket: &FsPath,
+        target: &FsPath,
+        tag: &str,
+        lane: Lane,
+        snapshot: Option<Snapshot>,
+        first_tail_seq: u64,
+    ) -> Vec<u8> {
+        if let Some((history, watermark)) = snapshot {
+            std::fs::write(
+                target.join(lane.snapshot()),
+                lane.snapshot_bytes(history, watermark),
+            )
+            .unwrap();
+        }
+        let log = target.join(lane.log());
+        wal::append_batch(&log, first_tail_seq, &[associate("t0"), associate("t1")]).unwrap();
+        claim_generation(1, bucket, target, tag, Some(0));
+        std::fs::read(&log).unwrap()
+    }
+
+    #[tokio::test]
+    async fn an_empty_shipped_log_keeps_only_a_tail_that_continues_the_lineage() {
+        let base = Some(("base", 3));
+        let ahead = Some(("ahead", 5));
+        let foreign = Some(("foreign", 4));
+        let cases: [Case; 11] = [
+            ("diverged", Some(base), foreign, base, 4, false),
+            (
+                "diverged-same-seq",
+                Some(base),
+                Some(("foreign", 3)),
+                base,
+                4,
+                false,
+            ),
+            ("same-snapshot", None, base, base, 4, true),
+            ("flushed-unshipped", Some(base), base, ahead, 4, true),
+            ("flushed-overlap", Some(base), base, ahead, 2, true),
+            ("flushed-gap", Some(base), base, ahead, 5, false),
+            ("flushed-diverged", Some(base), foreign, ahead, 4, false),
+            ("flushed-no-proof", None, base, ahead, 4, false),
+            ("never-snapshotted", None, None, None, 1, true),
+            ("first-snapshot", Some(None), None, ahead, 1, true),
+            ("first-snapshot-gap", Some(None), None, ahead, 2, false),
+        ];
+        for lane in [Lane::Graph, Lane::Passages] {
+            for (name, last_shipped_here, lineage, local, first_tail_seq, kept) in cases {
+                if matches!(lane, Lane::Graph) && lineage.is_none() {
+                    continue;
+                }
+                let tag = format!("tail-{lane:?}-{name}");
+                let bucket = scratch(&format!("{tag}-bucket"));
+                let target = scratch(&format!("{tag}-target"));
+                if let Some(snapshot) = last_shipped_here {
+                    lay_flushed_generation(&bucket, 1, lane, snapshot);
+                }
+                lay_flushed_generation(&bucket, 2, lane, lineage);
+                let tail = lay_former_writer(&bucket, &target, &tag, lane, local, first_tail_seq);
+
+                let hydrator = prepared(&bucket, &target, &tag).await.expect("hydrates");
+                drop(hydrator);
+                claim_generation(3, &bucket, &target, &tag, Some(2));
+                let hydrator = prepared(&bucket, &target, &tag).await.expect("resumes");
+                hydrator.ensure_context(CTX_A).unwrap();
+
+                assert_tail(&target, lane, &tail, kept, &tag);
+                assert_eq!(
+                    std::fs::read(target.join(lane.snapshot())).ok(),
+                    lineage.map(|(history, watermark)| lane.snapshot_bytes(history, watermark)),
+                    "{tag}: the snapshot is the lineage's"
+                );
+                for dir in [bucket, target] {
+                    let _ = std::fs::remove_dir_all(dir);
+                }
+            }
+        }
+    }
+
+    fn set_aside(target: &FsPath) -> Vec<(String, Vec<u8>)> {
+        let Ok(entries) = std::fs::read_dir(target.join(SET_ASIDE_LOGS)) else {
+            return Vec::new();
+        };
+        entries
+            .map(|entry| {
+                let path = entry.unwrap().path();
+                let name = path.file_name().unwrap().to_str().unwrap();
+                let (_, log) = name.split_once('-').unwrap();
+                (log.to_string(), std::fs::read(&path).unwrap())
+            })
+            .collect()
+    }
+
+    fn assert_tail(target: &FsPath, lane: Lane, tail: &[u8], kept: bool, case: &str) {
+        let log = std::fs::read(target.join(lane.log())).unwrap_or_default();
+        let (expected, aside) = match kept {
+            true => (tail.to_vec(), Vec::new()),
+            false => (Vec::new(), vec![(lane.log(), tail.to_vec())]),
+        };
+        assert_eq!(log, expected, "{case}: the log");
+        assert_eq!(set_aside(target), aside, "{case}: what was set aside");
+    }
+
+    fn edit_manifest(bucket: &FsPath, generation: u64, edit: impl FnOnce(&mut Manifest)) {
+        let complete = bucket
+            .join(format!("gen-{generation:020}"))
+            .join("complete");
+        let mut manifest = serde_json::from_slice(&std::fs::read(&complete).unwrap()).unwrap();
+        edit(&mut manifest);
+        std::fs::write(&complete, serde_json::to_vec(&manifest).unwrap()).unwrap();
+    }
+
+    fn published(bucket: &FsPath, generation: u64, name: &str) -> PathBuf {
+        bucket
+            .join(format!("gen-{generation:020}"))
+            .join("files")
+            .join(name)
+    }
+
+    #[tokio::test]
+    async fn a_successor_reaching_our_last_shipped_sequence_is_no_proof_it_holds_our_records() {
+        let tag = "tail-equal-watermark";
+        let bucket = scratch(&format!("{tag}-bucket"));
+        let target = scratch(&format!("{tag}-target"));
+        let base = Some(("base", 3));
+        lay_flushed_generation(&bucket, 1, Lane::Graph, base);
+        lay_flushed_generation(&bucket, 2, Lane::Graph, Some(("foreign", 5)));
+        lay_former_writer(&bucket, &target, tag, Lane::Graph, base, 4);
+        let log = target.join(Lane::Graph.log());
+        let shipped = std::fs::read(&log).unwrap();
+        edit_manifest(&bucket, 1, |manifest| {
+            let lane = manifest.lanes.get_mut(&Lane::Graph.log()).unwrap();
+            lane.len = shipped.len() as u64;
+            lane.crc = crate::crc32c::crc32c(&shipped);
+            lane.seq = 5;
+        });
+        wal::append_batch(&log, 6, &[associate("unshipped")]).unwrap();
+        let tail = std::fs::read(&log).unwrap();
+
+        prepared(&bucket, &target, tag).await.expect("hydrates");
+
+        assert_tail(&target, Lane::Graph, &tail, false, tag);
+        for dir in [bucket, target] {
+            let _ = std::fs::remove_dir_all(dir);
+        }
+    }
+
+    #[tokio::test]
+    async fn without_a_finished_baseline_only_our_own_or_the_hydrated_generation_vouches() {
+        for (case, claimed, claims_since, hydrated_from, moved_since, kept) in [
+            ("as-hydrated", Some(3), Some(3), Some(1), false, true),
+            (
+                "moved-since-hydration",
+                Some(3),
+                Some(3),
+                Some(1),
+                true,
+                false,
+            ),
+            ("never-claimed", None, None, Some(1), false, true),
+            ("never-claimed-moved", None, None, Some(1), true, false),
+            ("own-earlier-claim", Some(3), Some(1), Some(0), true, true),
+            (
+                "foreign-earlier-claim",
+                Some(3),
+                Some(2),
+                Some(0),
+                false,
+                false,
+            ),
+            (
+                "previous-version-record",
+                Some(3),
+                None,
+                Some(0),
+                false,
+                false,
+            ),
+        ] {
+            let tag = format!("tail-unfinished-{case}");
+            let bucket = scratch(&format!("{tag}-bucket"));
+            let target = scratch(&format!("{tag}-target"));
+            let base = Some(("base", 3));
+            lay_flushed_generation(&bucket, 1, Lane::Graph, base);
+            lay_flushed_generation(&bucket, 4, Lane::Graph, base);
+            let tail =
+                lay_former_writer(&bucket, &target, &tag, Lane::Graph, Some(("ahead", 5)), 4);
+            let complete = bucket.join(format!("gen-{:020}", 1)).join("complete");
+            let manifest: Manifest =
+                serde_json::from_slice(&std::fs::read(complete).unwrap()).unwrap();
+            claim_generation(3, &bucket, &target, &tag, None);
+            ship::write_replication_record(
+                &target,
+                &ship::ReplicationRecord {
+                    url: url_of(&tag),
+                    claimed_generation: claimed,
+                    claims_since,
+                    hydrated_from,
+                    hydrated_manifest: Some(manifest.digest()),
+                },
+            )
+            .unwrap();
+            if moved_since {
+                edit_manifest(&bucket, 1, |manifest| {
+                    let other = manifest.files.values().next().copied().unwrap();
+                    manifest.files.insert("oauth.json".to_string(), other);
+                });
+            }
+
+            prepared(&bucket, &target, &tag).await.expect("hydrates");
+
+            assert_tail(&target, Lane::Graph, &tail, kept, case);
+            for dir in [bucket, target] {
+                let _ = std::fs::remove_dir_all(dir);
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn a_snapshot_that_moves_after_the_judgement_sets_the_log_aside() {
+        for lane in [Lane::Graph, Lane::Passages] {
+            let tag = format!("tail-moved-later-{lane:?}");
+            let bucket = scratch(&format!("{tag}-bucket"));
+            let target = scratch(&format!("{tag}-target"));
+            let base = Some(("base", 3));
+            lay_flushed_generation(&bucket, 2, lane, base);
+            let tail = lay_former_writer(&bucket, &target, &tag, lane, base, 4);
+            let hydrator = prepared(&bucket, &target, &tag).await.expect("hydrates");
+            assert_tail(&target, lane, &tail, true, "judged");
+
+            lay_flushed_generation(&bucket, 2, lane, Some(("foreign", 4)));
+            std::fs::remove_file(target.join(lane.snapshot())).unwrap();
+            hydrator.ensure_context(CTX_A).unwrap();
+
+            assert_tail(&target, lane, &tail, false, &tag);
+            for dir in [bucket, target] {
+                let _ = std::fs::remove_dir_all(dir);
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn a_directory_holding_only_logs_set_aside_hydrates_like_an_empty_one() {
+        let (bucket, _writer) = shipped_bucket("only-set-aside", true).await;
+        let target = scratch("only-set-aside-target");
+        std::fs::write(target.join("a.wal.jsonl"), b"kept").unwrap();
+        set_log_aside(&target, "a.wal.jsonl").unwrap();
+
+        let hydrator = prepared(&bucket, &target, "only-set-aside").await;
+
+        assert!(hydrator.is_some(), "must not boot as an empty local truth");
+        let kept = vec![("a.wal.jsonl".to_string(), b"kept".to_vec())];
+        assert_eq!(set_aside(&target), kept);
+        for dir in [bucket, target] {
+            let _ = std::fs::remove_dir_all(dir);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_boot_that_fails_after_judging_the_tails_does_not_lose_them_on_the_retry() {
+        for (lineage, first_tail_seq) in [(Some(("base", 3)), 4), (None, 1)] {
+            let tag = format!("tail-retry-{first_tail_seq}");
+            let bucket = scratch(&format!("{tag}-bucket"));
+            let target = scratch(&format!("{tag}-target"));
+            lay_flushed_generation(&bucket, 1, Lane::Passages, lineage);
+            lay_flushed_generation(&bucket, 2, Lane::Passages, lineage);
+            let tail = lay_former_writer(
+                &bucket,
+                &target,
+                &tag,
+                Lane::Passages,
+                Some(("ahead", 5)),
+                first_tail_seq,
+            );
+            let sidecar = published(&bucket, 2, &format!("{CTX_A}.meta.json"));
+            let intact = std::fs::read(&sidecar).unwrap();
+            std::fs::write(&sidecar, b"rotten").unwrap();
+            try_prepared(&bucket, &target, &tag)
+                .await
+                .expect_err("a shared file cannot be verified");
+
+            std::fs::write(&sidecar, intact).unwrap();
+            prepared(&bucket, &target, &tag).await.expect("hydrates");
+
+            assert_tail(&target, Lane::Passages, &tail, true, &tag);
+            for dir in [bucket, target] {
+                let _ = std::fs::remove_dir_all(dir);
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn a_rotten_snapshot_sets_its_tail_aside_and_does_not_stop_the_boot() {
+        let tag = "tail-rotten-snapshot";
+        let bucket = scratch(&format!("{tag}-bucket"));
+        let target = scratch(&format!("{tag}-target"));
+        lay_flushed_generation(&bucket, 1, Lane::Graph, Some(("base", 3)));
+        lay_flushed_generation(&bucket, 2, Lane::Graph, Some(("base", 3)));
+        let tail = lay_former_writer(&bucket, &target, tag, Lane::Graph, Some(("ahead", 5)), 4);
+        let snapshot = published(&bucket, 2, &Lane::Graph.snapshot());
+        std::fs::write(snapshot, b"rotten").unwrap();
+
+        let hydrator = prepared(&bucket, &target, tag).await.expect("hydrates");
+
+        assert_tail(&target, Lane::Graph, &tail, false, tag);
+        hydrator
+            .ensure_context(CTX_A)
+            .expect_err("only this context is unavailable");
+        for dir in [bucket, target] {
+            let _ = std::fs::remove_dir_all(dir);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_snapshot_that_mismatches_during_the_judgement_is_read_again() {
+        for (case, settles_on, log_restarted, kept) in [
+            ("unchanged-after-all", ("base", 3), false, true),
+            ("replaced", ("foreign", 4), false, false),
+            ("log-restarted", ("base", 3), true, false),
+        ] {
+            let tag = format!("tail-reread-{case}");
+            let bucket = scratch(&format!("{tag}-bucket"));
+            let target = scratch(&format!("{tag}-target"));
+            let base = Some(("base", 3));
+            lay_flushed_generation(&bucket, 1, Lane::Graph, base);
+            lay_flushed_generation(&bucket, 2, Lane::Graph, base);
+            let tail =
+                lay_former_writer(&bucket, &target, &tag, Lane::Graph, Some(("ahead", 5)), 4);
+            let snapshot = Lane::Graph.snapshot();
+            std::fs::write(published(&bucket, 2, &snapshot), b"mismatch").unwrap();
+            let other_writer = {
+                let bucket = bucket.clone();
+                tokio::spawn(async move {
+                    tokio::time::sleep(FETCH_REFRESH_PAUSE / 3).await;
+                    let bytes = Lane::Graph.snapshot_bytes(settles_on.0, settles_on.1);
+                    std::fs::write(published(&bucket, 2, &snapshot), &bytes).unwrap();
+                    edit_manifest(&bucket, 2, |manifest| {
+                        manifest.files.insert(snapshot, ManifestFile::of(&bytes));
+                        if log_restarted {
+                            let lane = manifest.lanes.get_mut(&Lane::Graph.log()).unwrap();
+                            lane.len = 1;
+                        }
+                    });
+                })
+            };
+
+            let hydrator = try_prepared(&bucket, &target, &tag).await;
+
+            other_writer.await.unwrap();
+            hydrator.unwrap().expect("hydrates");
+            assert_tail(&target, Lane::Graph, &tail, kept, case);
+            for dir in [bucket, target] {
+                let _ = std::fs::remove_dir_all(dir);
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn a_former_generation_is_read_only_to_judge_a_tail_and_only_an_outage_refuses() {
+        use std::os::unix::fs::PermissionsExt;
+        let tag = "tail-former-generation";
+        let bucket = scratch(&format!("{tag}-bucket"));
+        let target = scratch(&format!("{tag}-target"));
+        let no_tail = scratch(&format!("{tag}-no-tail"));
+        lay_flushed_generation(&bucket, 1, Lane::Graph, Some(("base", 3)));
+        lay_flushed_generation(&bucket, 2, Lane::Graph, Some(("base", 3)));
+        let ahead = Some(("ahead", 5));
+        let tail = lay_former_writer(&bucket, &target, tag, Lane::Graph, ahead, 4);
+        lay_former_writer(&bucket, &no_tail, tag, Lane::Graph, ahead, 4);
+        std::fs::write(no_tail.join(Lane::Graph.log()), b"").unwrap();
+        let manifest = bucket.join(format!("gen-{:020}", 1)).join("complete");
+        std::fs::write(&manifest, b"not a manifest").unwrap();
+
+        std::fs::set_permissions(&manifest, std::fs::Permissions::from_mode(0o000)).unwrap();
+        prepared(&bucket, &no_tail, tag).await.expect("hydrates");
+        let unreachable = std::fs::read(&manifest).is_err();
+        if unreachable {
+            try_prepared(&bucket, &target, tag)
+                .await
+                .expect_err("an outage is not proof the tail diverged");
+            assert_tail(&target, Lane::Graph, &tail, true, "outage");
+        }
+        std::fs::set_permissions(&manifest, std::fs::Permissions::from_mode(0o644)).unwrap();
+
+        prepared(&bucket, &target, tag).await.expect("hydrates");
+        assert_tail(&target, Lane::Graph, &tail, false, "unreadable manifest");
+        for dir in [bucket, target, no_tail] {
+            let _ = std::fs::remove_dir_all(dir);
+        }
+    }
+
+    #[test]
+    fn a_log_continues_a_snapshot_only_when_its_first_record_replays_without_a_gap() {
+        let dir = scratch("log-continues");
+        let log = dir.join("log");
+        wal::append_batch(&log, 6, &[associate("a"), associate("b")]).unwrap();
+        let whole = std::fs::read(&log).unwrap();
+        let first = whole.split_inclusive(|&byte| byte == b'\n').next().unwrap();
+        let unterminated = &first[..first.len() - 1];
+        let torn = &first[..first.len() - 2];
+        let corrupt = [b"{}\n", first].concat();
+        for (case, bytes, watermark, continues) in [
+            ("adjacent", whole.as_slice(), 5, true),
+            ("gap", &whole, 4, false),
+            ("unterminated, adjacent", unterminated, 5, true),
+            ("unterminated, gap", unterminated, 4, false),
+            ("only a torn record", torn, 0, true),
+            ("torn after a record", &[first, torn].concat(), 4, false),
+            ("corrupt", &corrupt, 9, false),
+        ] {
+            assert_eq!(log_continues_from(bytes, watermark), continues, "{case}");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn a_diverged_log_is_set_aside_before_the_shipped_one_replaces_it() {
+        for (case, local, aside) in [
+            ("diverged", Some("elsewhere"), true),
+            ("behind", None, false),
+        ] {
+            let tag = format!("tail-replaced-{case}");
+            let (bucket, _writer) = shipped_bucket(&tag, true).await;
+            let target = scratch(&format!("{tag}-target"));
+            let log = target.join(Lane::Graph.log());
+            match local {
+                Some(object) => drop(wal::append_batch(&log, 1, &[associate(object)]).unwrap()),
+                None => std::fs::write(&log, b"").unwrap(),
+            }
+            let local = std::fs::read(&log).unwrap();
+            claim_generation(0, &bucket, &target, &tag, Some(0));
+
+            let hydrator = prepared(&bucket, &target, &tag).await.expect("hydrates");
+            hydrator.ensure_context(CTX_A).unwrap();
+
+            assert_ne!(std::fs::read(&log).unwrap(), local, "{case}");
+            let expected = match aside {
+                true => vec![(Lane::Graph.log(), local)],
+                false => Vec::new(),
+            };
+            assert_eq!(set_aside(&target), expected, "{case}");
+            for dir in [bucket, target] {
+                let _ = std::fs::remove_dir_all(dir);
+            }
+        }
+    }
+
+    #[test]
+    fn logs_set_aside_in_the_same_instant_do_not_replace_each_other() {
+        let dir = scratch("set-aside-twice");
+        for round in 0..20u8 {
+            std::fs::write(dir.join("a.wal.jsonl"), [round]).unwrap();
+            set_log_aside(&dir, "a.wal.jsonl").unwrap();
+        }
+        let mut kept: Vec<_> = set_aside(&dir).into_iter().map(|(_, log)| log[0]).collect();
+        kept.sort_unstable();
+        assert_eq!(kept, (0..20).collect::<Vec<u8>>());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn a_tail_outlives_a_local_snapshot_that_cannot_be_read() {
+        let tag = "tail-unreadable-snapshot";
+        let bucket = scratch(&format!("{tag}-bucket"));
+        let target = scratch(&format!("{tag}-target"));
+        lay_flushed_generation(&bucket, 2, Lane::Graph, Some(("base", 3)));
+        let tail = lay_former_writer(&bucket, &target, tag, Lane::Graph, None, 4);
+        std::fs::create_dir(target.join(Lane::Graph.snapshot())).unwrap();
+
+        try_prepared(&bucket, &target, tag)
+            .await
+            .expect_err("an unreadable snapshot is not proof the tail diverged");
+
+        assert_eq!(std::fs::read(target.join(Lane::Graph.log())).unwrap(), tail);
+        for dir in [bucket, target] {
+            let _ = std::fs::remove_dir_all(dir);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_resumed_hydration_drops_a_tail_its_moved_generation_left_behind() {
+        let tag = "tail-resume-moved";
+        let bucket = scratch(&format!("{tag}-bucket"));
+        let target = scratch(&format!("{tag}-target"));
+        lay_flushed_generation(&bucket, 2, Lane::Graph, Some(("base", 3)));
+        lay_former_writer(&bucket, &target, tag, Lane::Graph, Some(("base", 3)), 4);
+        prepared(&bucket, &target, tag).await.expect("hydrates");
+        claim_generation(3, &bucket, &target, tag, Some(2));
+        lay_flushed_generation(&bucket, 2, Lane::Graph, Some(("foreign", 4)));
+
+        let hydrator = prepared(&bucket, &target, tag).await.expect("resumes");
+        hydrator.ensure_context(CTX_A).unwrap();
+
+        assert_eq!(std::fs::read(target.join(Lane::Graph.log())).unwrap(), b"");
+        for dir in [bucket, target] {
             let _ = std::fs::remove_dir_all(dir);
         }
     }
@@ -4632,7 +5610,9 @@ mod tests {
             &ship::ReplicationRecord {
                 url: url.clone(),
                 claimed_generation: None,
+                claims_since: None,
                 hydrated_from: Some(1),
+                hydrated_manifest: None,
             },
         )
         .unwrap();
@@ -4677,7 +5657,9 @@ mod tests {
             &ship::ReplicationRecord {
                 url: url.clone(),
                 claimed_generation: None,
+                claims_since: None,
                 hydrated_from: Some(1),
+                hydrated_manifest: None,
             },
         )
         .unwrap();
@@ -4725,7 +5707,9 @@ mod tests {
             &ship::ReplicationRecord {
                 url: url_of("gone"),
                 claimed_generation: None,
+                claims_since: None,
                 hydrated_from: Some(1),
+                hydrated_manifest: None,
             },
         )
         .unwrap();
@@ -4755,7 +5739,9 @@ mod tests {
             &ship::ReplicationRecord {
                 url: url_of("gone"),
                 claimed_generation: None,
+                claims_since: None,
                 hydrated_from: None,
+                hydrated_manifest: None,
             },
         )
         .unwrap();
