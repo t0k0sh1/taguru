@@ -306,6 +306,24 @@ impl Api {
             .map_err(ApiFailure::into_message)
     }
 
+    pub(crate) fn confirms_context_is_gone(&self, id: &str) -> Result<bool, String> {
+        let url = self.url(&["contexts", id])?;
+        let response = self.bearer(self.agent.get(&url)).call();
+        let hidden_by_grant = response
+            .as_ref()
+            .is_ok_and(|response| response.status() == 403);
+        if hidden_by_grant {
+            return Ok(false);
+        }
+        match finish(response, &url) {
+            Ok(_) => Ok(false),
+            Err(ApiFailure::NotFound { code, .. }) if code.as_deref() == Some("no_context") => {
+                Ok(true)
+            }
+            Err(failure) => Err(failure.into_message()),
+        }
+    }
+
     /// Message-only view of [`Api::post_envelope`], for callers that
     /// don't tell 404 apart from any other failure.
     pub(crate) fn post(&self, segments: &[&str], body: &Value) -> Result<Value, String> {
@@ -1606,6 +1624,30 @@ mod tests {
             .expect("0.1.0 differs from this build's own version");
         assert!(line.contains("0.1.0"), "{line}");
         assert!(line.contains(&base), "{line}");
+    }
+
+    #[test]
+    fn only_a_missing_context_is_confirmed_gone() {
+        let ask = |status_line: &str, body: serde_json::Value| {
+            Api::new(respond_once(status_line, body)).confirms_context_is_gone("some-id")
+        };
+        assert_eq!(
+            ask("HTTP/1.1 404 Not Found", json!({"code": "no_context"})),
+            Ok(true)
+        );
+        assert_eq!(
+            ask("HTTP/1.1 403 Forbidden", json!({"code": "forbidden"})),
+            Ok(false)
+        );
+        assert_eq!(ask("HTTP/1.1 200 OK", json!({"result": {}})), Ok(false));
+        assert!(ask("HTTP/1.1 404 Not Found", json!({"error": "no such page"})).is_err());
+        assert!(
+            ask(
+                "HTTP/1.1 503 Service Unavailable",
+                json!({"code": "overloaded"})
+            )
+            .is_err()
+        );
     }
 
     #[test]

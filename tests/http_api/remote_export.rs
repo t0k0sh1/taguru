@@ -17,7 +17,7 @@ use std::path::Path;
 
 use serde_json::json;
 
-use crate::support::{Server, batch_dir, group_body, run_cli, run_import};
+use crate::support::{Server, batch_dir, fixed_id, group_body, run_cli, run_import};
 
 /// A well-formed id no context carries — subset args are ids (#964),
 /// so "unknown context" means an unresolvable id, not an unknown name.
@@ -439,6 +439,108 @@ fn a_full_remote_export_removes_stale_stream_files() {
     let _ = std::fs::remove_dir_all(&out);
 }
 
+#[test]
+fn a_full_export_with_a_scoped_key_keeps_the_backups_the_key_cannot_see() {
+    let out = crate::support::common::scratch_dir("remote-export-scoped");
+    let grants = format!(
+        r#"{{"bot": {{"role": "admin", "contexts": ["{}", "{}"]}}}}"#,
+        fixed_id("sake"),
+        fixed_id("wine")
+    );
+    let server = Server::start_with_env(
+        "remote-export-scoped",
+        &[
+            ("TAGURU_API_TOKENS", "adm:atok,bot:btok"),
+            ("TAGURU_KEY_GRANTS", grants.as_str()),
+        ],
+    );
+    let stream: String = ["sake", "beer", "wine"]
+        .map(|name| {
+            format!(
+                "{{\"type\": \"source\", \"context_id\": \"{}\", \"id\": \"a.md\", \
+                 \"create\": {{\"name\": \"{name}\", \"description\": \"d\"}}}}\n",
+                fixed_id(name)
+            )
+        })
+        .concat();
+    let seed = batch_dir("remote-export-scoped-seed");
+    let file = seed.join("seed.jsonl");
+    std::fs::write(&file, stream).expect("fixture must be writable");
+    let (code, stdout, stderr) = run_cli(
+        &["import", "--url", &server.base, file.to_str().unwrap()],
+        &[("TAGURU_API_TOKEN", "atok")],
+    );
+    assert_eq!(code, 0, "stdout: {stdout}\nstderr: {stderr}");
+    let export = |token: &str| {
+        run_cli(
+            &[
+                "export",
+                "--url",
+                &server.base,
+                "--out",
+                out.to_str().unwrap(),
+            ],
+            &[("TAGURU_API_TOKEN", token)],
+        )
+    };
+
+    let (code, stdout, stderr) = export("atok");
+    assert_eq!(code, 0, "stdout: {stdout}\nstderr: {stderr}");
+    let beer = std::fs::read(out.join("beer.jsonl")).expect("the unscoped key exports beer");
+    std::fs::write(out.join("unnamed.jsonl"), b"{}").expect("stale file must be writable");
+    std::fs::write(out.join("named.jsonl"), br#"{"context_id": "beer"}"#)
+        .expect("stale file must be writable");
+    let (status, body) = server.call_with_token(
+        "POST",
+        &format!("/contexts/{}/rename", fixed_id("sake")),
+        Some(json!({"to": "nihonshu"})),
+        Some("atok"),
+    );
+    assert_eq!(status, 200, "{body}");
+    let (status, body) = server.call_with_token(
+        "DELETE",
+        &format!("/contexts/{}", fixed_id("wine")),
+        None,
+        Some("atok"),
+    );
+    assert_eq!(status, 200, "{body}");
+
+    let (code, stdout, stderr) = export("btok");
+    assert_eq!(code, 0, "stdout: {stdout}\nstderr: {stderr}");
+    let contents = dir_contents(&out);
+    assert_eq!(contents.get("beer.jsonl"), Some(&beer), "{stdout}");
+    assert_eq!(
+        contents.keys().collect::<Vec<_>>(),
+        [
+            "beer.jsonl",
+            "named.jsonl",
+            "nihonshu.jsonl",
+            "unnamed.jsonl"
+        ],
+        "{stdout}"
+    );
+    assert!(stdout.contains("beer.jsonl: kept"), "{stdout}");
+    assert!(stdout.contains("wine.jsonl: removed"), "{stdout}");
+
+    let (status, body) = server.call_with_token(
+        "DELETE",
+        &format!("/contexts/{}", fixed_id("beer")),
+        None,
+        Some("atok"),
+    );
+    assert_eq!(status, 200, "{body}");
+    let (code, stdout, stderr) = export("atok");
+    assert_eq!(code, 0, "stdout: {stdout}\nstderr: {stderr}");
+    assert_eq!(
+        dir_contents(&out).keys().collect::<Vec<_>>(),
+        ["nihonshu.jsonl"],
+        "{stdout}"
+    );
+
+    let _ = std::fs::remove_dir_all(&out);
+    let _ = std::fs::remove_dir_all(&seed);
+}
+
 /// Issue #751: a well-formed response naming a DIFFERENT context or
 /// group than the one requested is refused, and nothing lands on
 /// disk. Import applies each batch/record to its EMBEDDED name,
@@ -780,6 +882,11 @@ fn per_item_failures_count_and_the_rest_still_lands() {
             (
                 "HTTP/1.1 200 OK",
                 r#"{"type": "group", "id":"00000000-0000-4000-9000-00000000000b","name":"h","description":"x","context_ids":[]}"#.to_string(),
+            ),
+            // GET /contexts/{gone.jsonl's id}: deleted at the source.
+            (
+                "HTTP/1.1 404 Not Found",
+                r#"{"status":"error","code":"no_context","error":"no such context"}"#.to_string(),
             ),
         ];
         for (status_line, body) in responses {
