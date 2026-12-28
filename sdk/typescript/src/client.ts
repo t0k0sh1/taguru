@@ -482,7 +482,8 @@ export class Taguru {
    * Poll `live` then `health` until both pass or `timeout` elapses. Both
    * options are seconds. A `timeout` of zero or less probes once and
    * `Infinity` waits without limit; `interval` is the pause between probes,
-   * cut to the time left, so the last probe starts no later than `timeout`.
+   * cut to the time left, so the last probe starts once `timeout` has
+   * elapsed.
    * A NaN `timeout` and a negative or NaN `interval` throw `RangeError`;
    * an option that is neither a number nor `undefined` or `null` throws
    * `TypeError`.

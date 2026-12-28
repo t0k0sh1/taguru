@@ -410,8 +410,8 @@ class Taguru:
 
         Both arguments are seconds. A ``timeout`` of zero or less probes
         once and ``inf`` waits without limit; ``interval`` is the pause
-        between probes, cut to the time left, so the last probe starts no
-        later than ``timeout``. A NaN ``timeout`` and a negative or NaN
+        between probes, cut to the time left, so the last probe starts once
+        ``timeout`` has elapsed. A NaN ``timeout`` and a negative or NaN
         ``interval`` raise ``ValueError``.
         """
         check_wait_options(timeout, interval)

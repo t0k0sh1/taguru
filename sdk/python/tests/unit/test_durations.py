@@ -190,8 +190,6 @@ async def test_wait_until_ready_sleeps_the_interval_async(
 
 
 class _Clock:
-    """Stands in for ``time`` in a client module: a sleep moves the clock."""
-
     def __init__(self) -> None:
         self.now = 1000.0
         self.slept: list[float] = []
