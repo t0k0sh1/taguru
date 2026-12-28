@@ -16,17 +16,23 @@ from taguru_langchain._extract import MAX_PASSAGE_BYTES, split_paragraphs  # noq
 from taguru_langchain.ingest_connectors import DocxConnector  # noqa: E402
 
 from .._docx import (  # noqa: E402
+    anchor_link,
     comment_reference_para,
+    complex_field_link,
     corrupt_docx,
     docx_bytes,
     encrypted_docx,
     endnote_reference_para,
+    external_link,
     footnote_reference_para,
     forged_size_zip_bomb_docx,
     heading,
     outline_heading,
     para,
+    para_of,
+    runs,
     table,
+    table_of,
     table_with_nested_cell,
     table_with_nested_cells,
     textbox_para,
@@ -361,6 +367,85 @@ def test_parser_version_moved_when_unread_content_began_to_be_found_by_namespace
     another prefix (issue #1122). A checkpoint recorded under either must
     not skip re-reading the file."""
     assert DocxConnector().parser_version == "1.5.0"
+
+
+@pytest.mark.parametrize(
+    ("body", "text"),
+    [
+        pytest.param(
+            para_of(runs("Read ") + external_link("the handbook") + runs(" first.")),
+            "Read the handbook first.",
+            id="an external link between plain runs",
+        ),
+        pytest.param(
+            para_of(runs("Jump to ") + anchor_link("chapter two") + runs(".")),
+            "Jump to chapter two.",
+            id="a link to a bookmark between plain runs",
+        ),
+        pytest.param(
+            para_of(external_link("multi", "-run ", "link") + runs(" tail")),
+            "multi-run link tail",
+            id="a link of several runs",
+        ),
+        pytest.param(
+            para_of(
+                runs("a ") + external_link("one") + runs(" b ") + anchor_link("two") + runs(" c")
+            ),
+            "a one b two c",
+            id="two links among plain runs",
+        ),
+        pytest.param(
+            para("Before.") + para_of(external_link("Only a link")) + para("After."),
+            "Before.\n\nOnly a link\n\nAfter.",
+            id="a paragraph that is only a link",
+        ),
+        pytest.param(
+            para_of(runs("See ") + complex_field_link("the field link") + runs(" too.")),
+            "See the field link too.",
+            id="a link written as a complex field",
+        ),
+    ],
+)
+def test_a_hyperlink_gives_its_visible_text_in_place(tmp_path: Path, body: str, text: str) -> None:
+    path = _write(tmp_path, "doc.docx", docx_bytes(body))
+    document = DocxConnector().read(str(path))
+
+    assert document.diagnostics == ()
+    assert document.text == text
+
+
+def test_a_link_in_a_table_cell_and_in_a_nested_tables_cell_is_part_of_the_cell(
+    tmp_path: Path,
+) -> None:
+    nested = table_of([[para_of(anchor_link("inner link"))]])
+    body = table_of(
+        [
+            [para_of(runs("Guide")), para_of(runs("see ") + external_link("the page"))],
+            [para_of(runs("Nested")), nested + para_of("")],
+        ]
+    )
+    path = _write(tmp_path, "doc.docx", docx_bytes(body))
+    document = DocxConnector().read(str(path))
+
+    assert document.diagnostics == ()
+    assert document.text == "| Guide | see the page |\n| Nested | |\n\n| inner link |"
+    assert [(entry.paragraph, entry.locator) for entry in document.locators] == [
+        (0, Locator(kind="table", value="1")),
+        (1, Locator(kind="table", value="1.1")),
+    ]
+
+
+def test_a_heading_that_is_a_link_names_its_section_and_the_document(tmp_path: Path) -> None:
+    body = para_of(external_link("Linked ", "Heading"), style="Heading1") + para("Body.")
+    path = _write(tmp_path, "doc.docx", docx_bytes(body))
+    document = DocxConnector().read(str(path))
+
+    assert document.diagnostics == ()
+    assert document.text == "Linked Heading\n\nBody."
+    assert [(entry.paragraph, entry.section) for entry in document.sections] == [
+        (0, "Linked Heading")
+    ]
+    assert document.metadata.title == "Linked Heading"
 
 
 def _relocation_deck() -> bytes:

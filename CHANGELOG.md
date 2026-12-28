@@ -105,6 +105,16 @@ Entries that change an on-disk format or a response shape say so.
 
 ### Fixed
 
+- The TypeScript `DocxConnector` now reads the text of hyperlinks. It took
+  a paragraph's text from its plain runs only, so the visible text of
+  every link was missing from the paragraph, the table cell or the
+  heading around it, and a paragraph or heading that was only a link was
+  missing altogether, without a diagnostic.
+  The Python connector read them. Both now give the link's visible text
+  where it stands; the link's target is not part of the text, as before
+  in Python. The TypeScript connector's parser version moved to 1.13.0,
+  so a checkpointed `.docx` is read again by the TypeScript connector;
+  Python's output and parser version are unchanged (#1305).
 - Community detection now ends on every graph. On some small, ordinary
   graphs whose weights are not exact in binary, such as 0.8 or 0.9, a
   concept tied between two communities moved back and forth for ever:

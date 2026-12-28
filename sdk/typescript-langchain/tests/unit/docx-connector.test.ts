@@ -11,17 +11,23 @@ import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
 import { MAX_PASSAGE_BYTES, splitParagraphs } from "../../src/extract.js";
 import { DocxConnector } from "../../src/ingest-connectors/docx.js";
 import {
+  anchorLink,
   commentReferencePara,
+  complexFieldLink,
   corruptDocx,
   docxBytes,
   encryptedDocx,
   endnoteReferencePara,
+  externalLink,
   footnoteReferencePara,
   heading,
   outlineHeading,
   para,
+  paraOf,
   realWordStyles,
+  runs,
   table,
+  tableOf,
   tableWithNestedCell,
   tableWithNestedCells,
   textboxPara,
@@ -908,7 +914,85 @@ test("the parser version moved when character references began to be decoded", (
   // (issue #1141); 1.8.0 decodes numeric character references and refuses
   // the references XML forbids (issue #1152). A checkpoint recorded under
   // any of them must not skip re-reading the file.
-  expect(new DocxConnector().parserVersion).toBe("1.12.0");
+  expect(new DocxConnector().parserVersion).toBe("1.13.0");
+});
+
+describe("hyperlinks (issue #1305)", () => {
+  test.each([
+    [
+      "an external link between plain runs",
+      paraOf(runs("Read ") + externalLink("the handbook") + runs(" first.")),
+      "Read the handbook first.",
+    ],
+    [
+      "a link to a bookmark between plain runs",
+      paraOf(runs("Jump to ") + anchorLink("chapter two") + runs(".")),
+      "Jump to chapter two.",
+    ],
+    [
+      "a link of several runs",
+      paraOf(externalLink("multi", "-run ", "link") + runs(" tail")),
+      "multi-run link tail",
+    ],
+    [
+      "two links among plain runs",
+      paraOf(
+        runs("a ") + externalLink("one") + runs(" b ") + anchorLink("two") + runs(" c"),
+      ),
+      "a one b two c",
+    ],
+    [
+      "a paragraph that is only a link",
+      para("Before.") + paraOf(externalLink("Only a link")) + para("After."),
+      "Before.\n\nOnly a link\n\nAfter.",
+    ],
+    [
+      "a link written as a complex field",
+      paraOf(runs("See ") + complexFieldLink("the field link") + runs(" too.")),
+      "See the field link too.",
+    ],
+  ])("%s gives its visible text in place", async (_name, body, text) => {
+    const path = await write("doc.docx", docxBytes(body));
+    const document = await new DocxConnector().read(path);
+
+    expect(document.diagnostics).toEqual([]);
+    expect(document.text).toBe(text);
+  });
+
+  test("a link in a table cell and in a nested table's cell is part of the cell", async () => {
+    const nested = tableOf([[paraOf(anchorLink("inner link"))]]);
+    const body = tableOf([
+      [paraOf(runs("Guide")), paraOf(runs("see ") + externalLink("the page"))],
+      [paraOf(runs("Nested")), nested + paraOf("")],
+    ]);
+    const path = await write("doc.docx", docxBytes(body));
+    const document = await new DocxConnector().read(path);
+
+    expect(document.diagnostics).toEqual([]);
+    expect(document.text).toBe(
+      "| Guide | see the page |\n| Nested | |\n\n| inner link |",
+    );
+    expect(
+      document.locators.map((entry) => [entry.paragraph, entry.locator]),
+    ).toEqual([
+      [0, { kind: "table", value: "1" }],
+      [1, { kind: "table", value: "1.1" }],
+    ]);
+  });
+
+  test("a heading that is a link names its section and the document", async () => {
+    const body =
+      paraOf(externalLink("Linked ", "Heading"), { style: "Heading1" }) + para("Body.");
+    const path = await write("doc.docx", docxBytes(body));
+    const document = await new DocxConnector().read(path);
+
+    expect(document.diagnostics).toEqual([]);
+    expect(document.text).toBe("Linked Heading\n\nBody.");
+    expect(
+      document.sections.map((entry) => [entry.paragraph, entry.section]),
+    ).toEqual([[0, "Linked Heading"]]);
+    expect(document.metadata.title).toBe("Linked Heading");
+  });
 });
 
 describe("parts off the usual paths (issue #1125)", () => {
