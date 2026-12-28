@@ -798,6 +798,17 @@ fn per_item_failures_count_and_the_rest_still_lands() {
     let base = format!("http://{addr}");
 
     let out = crate::support::common::scratch_dir("remote-export-per-item");
+    std::fs::create_dir_all(&out).expect("out dir must be creatable");
+    for (file, id) in [
+        (
+            "before-rename.jsonl",
+            "cef2e28b-43f0-4b6c-8201-abab0785399f",
+        ),
+        ("gone.jsonl", "e13aa81d-4ce5-4637-818f-e3b241d28629"),
+    ] {
+        let header = format!("{{\"type\": \"source\", \"context_id\": \"{id}\"}}\n");
+        std::fs::write(out.join(file), header).expect("previous stream must be writable");
+    }
     let (code, stdout, stderr) = run_cli(
         &["export", "--url", &base, "--out", out.to_str().unwrap()],
         &[],
@@ -817,6 +828,8 @@ fn per_item_failures_count_and_the_rest_still_lands() {
     );
     let contents = dir_contents(&out);
     assert!(!contents.contains_key("sake.jsonl"), "{contents:?}");
+    assert!(contents.contains_key("before-rename.jsonl"), "{contents:?}");
+    assert!(!contents.contains_key("gone.jsonl"), "{contents:?}");
     assert!(
         contents.contains_key("00000000-0000-4000-9000-00000000000b.group.jsonl"),
         "the survivor must land: {contents:?}"
