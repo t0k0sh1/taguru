@@ -2813,7 +2813,7 @@ async fn a_claim_leaves_a_record_it_cannot_read_untouched() {
 /// is what the caller actually sees.
 async fn shipper_with_undrained_hydration(tag: &str) -> (Arc<InMemory>, PathBuf, Shipper) {
     // A separate, already-shipped bucket to hydrate FROM: a real
-    // claimed generation with one context family, so `prepare_replica`
+    // claimed generation with one context family, so `prepare`
     // returns a hydrator whose stems start `Pending` (undrained) and
     // stay that way — nothing here ever calls `ensure_context`.
     let source_dir = scratch_dir(&format!("{tag}-source"));
@@ -2825,14 +2825,16 @@ async fn shipper_with_undrained_hydration(tag: &str) -> (Arc<InMemory>, PathBuf,
     source_shipper.cycle().await.unwrap();
 
     let target_dir = scratch_dir(&format!("{tag}-target"));
-    let hydrator = crate::hydrate::prepare_replica(
+    let hydrator = crate::hydrate::prepare(
         &(store.clone() as Arc<dyn ObjectStore>),
         &StorePath::default(),
         "mem://test",
         &target_dir,
+        true,
     )
     .await
-    .expect("hydrates");
+    .expect("hydrates")
+    .expect("an empty directory hydrates");
     assert!(
         !hydrator.drained(),
         "a freshly prepared hydrator with a real family must start undrained"
@@ -2913,13 +2915,15 @@ async fn a_family_landing_after_the_scan_waits_for_the_next_cycle_to_complete_th
     source_shipper.cycle().await.unwrap();
 
     let target_dir = scratch_dir("late-family-target");
-    let hydrator = crate::hydrate::prepare_replica(
+    let hydrator = crate::hydrate::prepare(
         &(store.clone() as Arc<dyn ObjectStore>),
         &StorePath::default(),
         "mem://test",
         &target_dir,
+        true,
     )
     .await
+    .unwrap()
     .unwrap();
     let mut shipper = Shipper::claim(
         store.clone() as Arc<dyn ObjectStore>,

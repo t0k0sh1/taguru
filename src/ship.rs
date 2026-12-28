@@ -163,7 +163,8 @@ mod restore;
 mod shipper;
 
 pub(crate) use config::{ReplicateConfig, open_store};
-use error::{ShipError, store_error};
+pub(crate) use error::ShipError;
+use error::store_error;
 pub(crate) use handle::spawn;
 use naming::{
     COMPLETE_MARKER, EntryKind, FENCE_PREFIX, FenceBody, HEARTBEAT_INTERVAL, SchemaPair, classify,
@@ -181,7 +182,10 @@ pub(crate) use restore::{
     fetch, fetch_lane, newest_complete_generation, newest_complete_generation_below, read_manifest,
     run, verify_file_bytes, write_restored_file,
 };
-pub(crate) use shipper::{FenceInfo, Shipper, fence_holder, landed_claim, newest_fence};
+pub(crate) use shipper::{
+    FenceInfo, Shipper, claim_next_generation, fence_holder, landed_claim,
+    newest_complete_generation_up_to, newest_fence, newest_unseen_generation, record_claim,
+};
 // Re-exported only for the sibling test module below (`use super::*` in
 // ship/tests.rs) — not reachable from outside `#[cfg(test)]` builds.
 #[cfg(test)]

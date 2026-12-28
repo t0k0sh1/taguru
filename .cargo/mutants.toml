@@ -137,7 +137,7 @@ exclude_re = [
     # No black-box test — return value or otherwise — can distinguish
     # the two arms.
     "replace == with != in PassageVectorStore::load_checked",
-    # `prepare`'s takeover-liveness guard (issue #708):
+    # `prepare_judged_by`'s takeover-liveness guard (issue #708):
     # `live < ship::TAKEOVER_GRACE` (TAKEOVER_GRACE = 300s) is computed
     # from `SystemTime::now().duration_since(at)` with no clock
     # injection — the only input the `<`/`<=` mutants disagree on is
@@ -145,7 +145,7 @@ exclude_re = [
     # unit test to either sleep 300 real seconds or control the wall
     # clock, neither of which this suite does anywhere else. No
     # black-box test can deterministically hit that single instant.
-    "hydrate\\.rs:.*: replace < with <= in prepare$",
+    "hydrate\\.rs:.*: replace < with <= in prepare_judged_by$",
     # `evaluate::truncate_message`'s char-boundary back-off loop: `end`
     # is a `usize` and `is_char_boundary(0)` is always true, so the loop
     # stops at 0 whether its guard reads `end > 0` or `end >= 0` — no

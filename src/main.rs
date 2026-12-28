@@ -420,10 +420,10 @@ async fn serve(
             }
         );
     }
-    let hydrator = match &replicate {
+    let (hydrator, claimed) = match &replicate {
         Some((replicate, store, root)) if replica_mode => {
             match hydrate::prepare_replica(store, root, &replicate.url, &config.data_dir).await {
-                Ok(hydrator) => Some(hydrator),
+                Ok(hydrator) => (Some(hydrator), None),
                 Err(error) => {
                     tracing::error!(%error, "refusing to start");
                     std::process::exit(1);
@@ -431,15 +431,23 @@ async fn serve(
             }
         }
         Some((replicate, store, root)) => {
-            match hydrate::prepare(store, root, &replicate.url, &config.data_dir, take_over).await {
-                Ok(hydrator) => hydrator,
+            match hydrate::prepare_and_claim(
+                store,
+                root,
+                &replicate.url,
+                &config.data_dir,
+                take_over,
+            )
+            .await
+            {
+                Ok(prepared) => prepared,
                 Err(error) => {
                     tracing::error!(%error, "refusing to start");
                     std::process::exit(1);
                 }
             }
         }
-        None => None,
+        None => (None, None),
     };
     let replica_info = replica_mode.then(|| {
         Arc::new(replica::ReplicaInfo::new(
@@ -531,6 +539,7 @@ async fn serve(
                 state.clone(),
                 hydrator.clone(),
                 take_over,
+                claimed,
             ))
         }
         _ => None,

@@ -571,6 +571,18 @@ Entries that change an on-disk format or a response shape say so.
   site or app. The page's `Content-Security-Policy` is unchanged. A caller
   whose `Accept` header does not name `text/html` still gets the `303`
   (#1284).
+- A writer that boots from the bucket no longer drops writes another
+  writer shipped while it was starting. It chose the bucket's newest
+  complete generation, and claimed the bucket only later, in the
+  background. What the former writer shipped in between, a first baseline
+  included, was missing from the new writer and from every later failover
+  and `taguru restore`. Such a boot now claims the bucket before it
+  serves, which stops the former writer's shipping, and hydrates again if
+  the bucket moved in the meantime. If the bucket cannot be claimed at
+  boot, the server still starts and retries, but once another writer has
+  shipped it reports `replication FENCED` instead of replacing that
+  writer's data; the next start hydrates again. A directory that another
+  process has locked is now refused before it claims the bucket (#1388).
 - One file that cannot ship no longer stops replication for every
   `context`. A corrupt line in one log, an unreadable local file or one
   object the store always refuses ended each shipping cycle, so the

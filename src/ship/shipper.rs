@@ -189,7 +189,14 @@ impl Shipper {
             .map_or(0, |f| f.generation);
         let record = match on_disk {
             Some(record) => match landed_claim(&store, &root, &url, &record, newest).await? {
-                Some(claimed) => Some(record.with_claim(&url, claimed)),
+                Some(claimed) => {
+                    let unseen =
+                        newest_unseen_generation(&store, &root, &url, &record, claimed).await?;
+                    if let Some(newer_generation) = unseen {
+                        return Err(ShipError::Fenced { newer_generation });
+                    }
+                    Some(record.with_claim(&url, claimed))
+                }
                 None => Some(record),
             },
             None => None,
@@ -205,72 +212,47 @@ impl Shipper {
             _ => Ok(()),
         };
         refuse_if_superseded(newest)?;
-        let claim_id = uuid::Uuid::new_v4().to_string();
-        if let Some(record) = &record {
-            write_replication_record(
-                &data_dir,
-                &ReplicationRecord {
-                    pending_claim: Some(PendingClaim {
-                        url: url.clone(),
-                        id: claim_id.clone(),
-                        first_bid: newest + 1,
-                    }),
-                    ..record.clone()
-                },
-            )?;
-        }
-        let mut generation = newest + 1;
-        loop {
-            let body = FenceBody {
-                generation,
-                holder: format!(
-                    "{}#{}",
-                    std::env::var("HOSTNAME").unwrap_or_else(|_| "unknown-host".into()),
-                    std::process::id()
-                ),
-                claimed_at_epoch_secs: SystemTime::now()
-                    .duration_since(SystemTime::UNIX_EPOCH)
-                    .map(|d| d.as_secs())
-                    .unwrap_or(0),
-                claim_id: Some(claim_id.clone()),
-            };
-            let payload =
-                PutPayload::from(serde_json::to_vec(&body).expect("no unserializable field"));
-            let create = PutOptions::from(PutMode::Create);
-            match store
-                .put_opts(&fence_key(&root, generation), payload, create)
-                .await
+        let refuse_if_unseen =
+            async |record: &ReplicationRecord, claim| match newest_unseen_generation(
+                &store, &root, &url, record, claim,
+            )
+            .await?
             {
-                Ok(_) => break,
-                // Two claimants racing one generation: the loser's
-                // create fails the condition and it bids one higher —
-                // the loop converges because every retry is caused by
-                // someone else's SUCCESSFUL claim. A create the store
-                // client retried after a lost response meets its own
-                // object instead: that claim is won.
-                Err(object_store::Error::AlreadyExists { .. }) => {
-                    if fence_claim_id(&store, &root, generation).await?.as_ref() == Some(&claim_id)
-                    {
-                        break;
-                    }
-                    refuse_if_superseded(generation)?;
-                    generation += 1;
-                }
-                Err(error) => return Err(store_error("claiming the replication fence", error)),
-            }
+                Some(newer_generation) => Err(ShipError::Fenced { newer_generation }),
+                None => Ok(()),
+            };
+        if let Some(record) = &record {
+            refuse_if_unseen(record, newest + 1).await?;
         }
-        tracing::info!(
-            target: "taguru::audit",
-            generation,
-            "replication generation claimed",
-        );
-        if let Some(record) = record
-            && let Err(error) =
-                write_replication_record(&data_dir, &record.with_claim(&url, generation))
-        {
-            tracing::warn!(%error, "could not persist {REPLICATION_RECORD}");
+        let generation = claim_next_generation(
+            &store,
+            &root,
+            &url,
+            &data_dir,
+            record.as_ref(),
+            newest,
+            refuse_if_superseded,
+        )
+        .await?;
+        if let Some(record) = &record {
+            refuse_if_unseen(record, generation).await?;
+            record_claim(&data_dir, record, &url, generation);
         }
-        Ok(Self {
+        Ok(Self::of_claimed_generation(
+            generation, store, root, data_dir, progress, state, hydration,
+        ))
+    }
+
+    pub(super) fn of_claimed_generation(
+        generation: u64,
+        store: Arc<dyn ObjectStore>,
+        root: StorePath,
+        data_dir: PathBuf,
+        progress: Arc<ShipProgress>,
+        state: AppState,
+        hydration: Option<Arc<crate::hydrate::Hydrator>>,
+    ) -> Self {
+        Self {
             store,
             root,
             generation,
@@ -294,7 +276,7 @@ impl Shipper {
             held_back: Vec::new(),
             manifest_withheld_since: None,
             pair_patience: PAIR_PATIENCE,
-        })
+        }
     }
 
     /// Whether a newer claimant has taken the bucket. One GET per
@@ -1277,12 +1259,133 @@ pub(crate) async fn landed_claim(
     let Some(pending) = record.pending_claim.as_ref().filter(|it| it.url == url) else {
         return Ok(None);
     };
-    for generation in pending.first_bid..=newest_generation {
+    for generation in (pending.first_bid..=newest_generation).rev() {
         if fence_claim_id(store, root, generation).await?.as_ref() == Some(&pending.id) {
             return Ok(Some(generation));
         }
     }
     Ok(None)
+}
+
+pub(crate) async fn claim_next_generation(
+    store: &Arc<dyn ObjectStore>,
+    root: &StorePath,
+    url: &str,
+    data_dir: &FsPath,
+    record: Option<&ReplicationRecord>,
+    newest: u64,
+    admit_past: impl Fn(u64) -> Result<(), ShipError>,
+) -> Result<u64, ShipError> {
+    let mut generation = newest + 1;
+    let pending = record
+        .and_then(|record| record.pending_claim.clone())
+        .filter(|pending| pending.url == url)
+        .unwrap_or_else(|| PendingClaim {
+            url: url.to_string(),
+            id: uuid::Uuid::new_v4().to_string(),
+            first_bid: generation,
+        });
+    if let Some(record) = record {
+        write_replication_record(
+            data_dir,
+            &ReplicationRecord {
+                pending_claim: Some(pending.clone()),
+                ..record.clone()
+            },
+        )?;
+    }
+    loop {
+        let body = FenceBody {
+            generation,
+            holder: format!(
+                "{}#{}",
+                std::env::var("HOSTNAME").unwrap_or_else(|_| "unknown-host".into()),
+                std::process::id()
+            ),
+            claimed_at_epoch_secs: SystemTime::now()
+                .duration_since(SystemTime::UNIX_EPOCH)
+                .map(|d| d.as_secs())
+                .unwrap_or(0),
+            claim_id: Some(pending.id.clone()),
+        };
+        let payload = PutPayload::from(serde_json::to_vec(&body).expect("no unserializable field"));
+        let create = PutOptions::from(PutMode::Create);
+        match store
+            .put_opts(&fence_key(root, generation), payload, create)
+            .await
+        {
+            Ok(_) => break,
+            // Two claimants racing one generation: the loser's
+            // create fails the condition and it bids one higher —
+            // the loop converges because every retry is caused by
+            // someone else's SUCCESSFUL claim. A create the store
+            // client retried after a lost response meets its own
+            // object instead: that claim is won.
+            Err(object_store::Error::AlreadyExists { .. }) => {
+                if fence_claim_id(store, root, generation).await?.as_ref() == Some(&pending.id) {
+                    break;
+                }
+                admit_past(generation)?;
+                generation += 1;
+            }
+            Err(error) => return Err(store_error("claiming the replication fence", error)),
+        }
+    }
+    tracing::info!(
+        target: "taguru::audit",
+        generation,
+        "replication generation claimed",
+    );
+    Ok(generation)
+}
+
+pub(crate) fn record_claim(
+    data_dir: &FsPath,
+    record: &ReplicationRecord,
+    url: &str,
+    generation: u64,
+) {
+    if let Err(error) = write_replication_record(data_dir, &record.with_claim(url, generation)) {
+        tracing::warn!(%error, "could not persist {REPLICATION_RECORD}");
+    }
+}
+
+pub(crate) async fn newest_unseen_generation(
+    store: &Arc<dyn ObjectStore>,
+    root: &StorePath,
+    url: &str,
+    record: &ReplicationRecord,
+    claim: u64,
+) -> io::Result<Option<u64>> {
+    let never_hydrated = record.claimed_generation.is_some() && record.hydrated_from.is_none();
+    if record.url != url || never_hydrated {
+        return Ok(None);
+    }
+    let Some(newest) = newest_complete_generation_up_to(store, root, claim).await? else {
+        return Ok(None);
+    };
+    let seen = match record.claimed_generation {
+        _ if newest == claim => true,
+        Some(claimed) => newest <= claimed,
+        None if !record.hydration_landed => false,
+        None if record.hydrated_from > Some(newest) => true,
+        None => read_manifest(store.as_ref(), &gen_root(root, newest))
+            .await?
+            .is_some_and(|manifest| record.names_landed_hydration(newest, &manifest)),
+    };
+    Ok((!seen).then_some(newest))
+}
+
+pub(crate) async fn newest_complete_generation_up_to(
+    store: &Arc<dyn ObjectStore>,
+    root: &StorePath,
+    last: u64,
+) -> io::Result<Option<u64>> {
+    match newest_complete_generation_below(store.as_ref(), root, last + 1).await {
+        Ok(generation) => Ok(Some(generation)),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(error),
+    }
 }
 
 async fn fence_claim_id(
