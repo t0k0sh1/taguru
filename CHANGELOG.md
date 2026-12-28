@@ -110,6 +110,14 @@ Entries that change an on-disk format or a response shape say so.
   damaged `context` does not keep the others from being restorable. A
   generation that a lost writer already left in this state is not
   repaired (#1278).
+- Passages stored while a shipping cycle runs no longer go missing from
+  the bucket's newest generation. When nothing of a passage log had
+  shipped since its last compaction, and it was compacted and written to
+  again during the cycle, the bucket received the new records without the
+  snapshot that holds the ones before them. If the writer was lost before
+  its next cycle, `taguru restore` succeeded but the passages in between
+  were gone, without a word. The snapshot now ships first. A generation
+  that a lost writer already left in this state is not repaired (#1279).
 - Renaming or patching a `context` that a bucket boot has not fetched
   yet is no longer undone on disk when its files arrive (#1291).
 - `langchain-taguru` (Python and TypeScript): an object-storage sync whose

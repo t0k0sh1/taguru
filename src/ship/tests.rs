@@ -984,6 +984,107 @@ async fn a_rewritten_prefix_diverges_the_lane_and_restarts_its_series() {
     let _ = std::fs::remove_dir_all(&restored_dir);
 }
 
+const PASSAGE_LOG: &str = "ctx_a.passages.wal.jsonl";
+const PASSAGE_SNAPSHOT: &str = "ctx_a.passages.bin";
+
+struct PassageWriter {
+    dir: PathBuf,
+    out_tag: String,
+    bucket: Arc<InMemory>,
+    shipper: Shipper,
+    passages: crate::passages::PassageStore,
+}
+
+impl PassageWriter {
+    async fn with_compacted_passage_shipped(tag: &str) -> Self {
+        let dir = scratch_dir(tag);
+        let passages = Self::load(&dir);
+        store_passage(&passages, "first");
+        passages.compact().unwrap();
+        let bucket = Arc::new(InMemory::new());
+        let progress = Arc::new(ShipProgress::new(crate::registry::DEFAULT_WAL_MAX_BYTES));
+        let mut shipper = claimed(&bucket, &dir, &state_for(&dir), &progress).await;
+        shipper.cycle().await.unwrap();
+        Self {
+            out_tag: format!("{tag}-out"),
+            dir,
+            bucket,
+            shipper,
+            passages,
+        }
+    }
+
+    fn load(dir: &FsPath) -> crate::passages::PassageStore {
+        let legacy = dir.join("ctx_a.sources.json");
+        let log = dir.join(PASSAGE_LOG);
+        crate::passages::PassageStore::load(dir.join(PASSAGE_SNAPSHOT), &legacy, log, 0, true)
+            .unwrap()
+            .0
+    }
+
+    async fn restored_sources(&self) -> Vec<String> {
+        let out = scratch_dir(&self.out_tag);
+        restore_into(self.bucket.as_ref(), &StorePath::default(), &out)
+            .await
+            .unwrap();
+        let sources = Self::load(&out).source_ids();
+        let _ = std::fs::remove_dir_all(&out);
+        sources
+    }
+}
+
+impl Drop for PassageWriter {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.dir);
+    }
+}
+
+fn store_passage(passages: &crate::passages::PassageStore, source: &str) {
+    let submission = crate::passages::PassageSubmission::plain("text");
+    passages
+        .store(BTreeMap::from([(source.to_string(), submission)]))
+        .unwrap();
+}
+
+#[tokio::test]
+async fn a_log_compacted_during_a_cycle_ships_behind_the_snapshot_that_covers_it() {
+    let mut writer = PassageWriter::with_compacted_passage_shipped("compacted-mid-cycle").await;
+    let scan = writer.shipper.scan().unwrap();
+    store_passage(&writer.passages, "second");
+    writer.passages.compact().unwrap();
+    store_passage(&writer.passages, "third");
+    writer.shipper.ship_scan(scan).await.unwrap();
+    assert_eq!(
+        writer.restored_sources().await,
+        ["first", "second", "third"]
+    );
+}
+
+#[tokio::test]
+async fn a_log_whose_snapshot_was_deleted_during_a_cycle_waits_for_the_next_one() {
+    let mut writer = PassageWriter::with_compacted_passage_shipped("snapshot-deleted").await;
+    let scan = writer.shipper.scan().unwrap();
+    store_passage(&writer.passages, "second");
+    std::fs::remove_file(writer.dir.join(PASSAGE_SNAPSHOT)).unwrap();
+    writer.shipper.ship_scan(scan).await.unwrap();
+    assert_eq!(writer.restored_sources().await, ["first"]);
+
+    writer.shipper.cycle().await.unwrap();
+    assert_eq!(writer.restored_sources().await, ["second"]);
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn a_log_whose_snapshot_cannot_be_inspected_fails_the_cycle() {
+    let mut writer = PassageWriter::with_compacted_passage_shipped("snapshot-unreadable").await;
+    store_passage(&writer.passages, "second");
+    let snapshot = writer.dir.join(PASSAGE_SNAPSHOT);
+    std::fs::remove_file(&snapshot).unwrap();
+    std::os::unix::fs::symlink(&snapshot, &snapshot).unwrap();
+    writer.shipper.cycle().await.unwrap_err();
+    assert_eq!(writer.restored_sources().await, ["first"]);
+}
+
 #[tokio::test]
 async fn a_newer_claim_fences_the_shipper_on_its_next_dirty_cycle() {
     let dir = scratch_dir("fence");
