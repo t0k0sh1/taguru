@@ -305,6 +305,7 @@ struct RationedWriter {
     writes_left: Arc<Mutex<usize>>,
     refused: Refusals,
     state: AppState,
+    progress: Arc<ShipProgress>,
     shipper: Shipper,
 }
 
@@ -334,6 +335,7 @@ impl RationedWriter {
             writes_left,
             refused,
             state,
+            progress,
             shipper,
         }
     }
@@ -730,10 +732,23 @@ async fn a_log_shipped_behind_an_unreadable_file_still_shows_as_lag() {
     replace_with_directory(&sources);
     writer.shipper.ship_scan(scan).await.unwrap_err();
     assert_eq!(writer.metric(&graph_lag("ctx_a")), 1);
+    assert!(!writer.progress.allows_reset(&log, 2, 0));
+
+    wal::reset(&log).unwrap();
+    for _ in 0..2 {
+        let mut scan = writer.shipper.scan().unwrap();
+        scan.changed.push("ctx_a.sources.json".to_string());
+        writer.shipper.ship_scan(scan).await.unwrap_err();
+        assert_eq!(writer.metric(&graph_lag("ctx_a")), 1);
+    }
 
     std::fs::remove_dir(&sources).unwrap();
     writer.cycle_with(usize::MAX).await.unwrap();
     assert_eq!(writer.metric(&graph_lag("ctx_a")), 0);
+
+    wal::append_batch(&log, 3, &[associate("third")]).unwrap();
+    writer.cycle_with(usize::MAX).await.unwrap();
+    assert!(writer.progress.allows_reset(&log, 3, 0));
 }
 
 #[tokio::test]
@@ -848,6 +863,20 @@ async fn a_restarted_log_that_cannot_ship_keeps_its_new_snapshot_out_of_the_mani
     writer.cycle_with(usize::MAX).await.unwrap();
     assert_eq!(writer.restored().await, contents(&writer.dir));
     assert_eq!(count_objects(&writer.bucket, "/files/ctx_a.ctx/").await, 1);
+}
+
+#[tokio::test]
+async fn a_log_deleted_before_its_retry_keeps_its_new_snapshot_out_of_the_manifest() {
+    let mut writer = RationedWriter::with_two_shipped_contexts("deleted-before-retry").await;
+    let before = contents(&writer.dir);
+    writer.flush_a();
+    writer.refused.set(&["ctx_a.wal"]);
+    writer.cycle_with(usize::MAX).await.unwrap_err();
+    writer.refused.set(&[]);
+    let scan = writer.shipper.scan().unwrap();
+    std::fs::remove_file(writer.dir.join("ctx_a.wal.jsonl")).unwrap();
+    writer.shipper.ship_scan(scan).await.unwrap();
+    assert_eq!(writer.restored().await, before);
 }
 
 #[tokio::test]

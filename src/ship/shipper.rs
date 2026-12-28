@@ -78,6 +78,12 @@ impl Cycle {
     }
 }
 
+struct HeldLane {
+    since: Instant,
+    published_seq: u64,
+    newest_seq: u64,
+}
+
 struct LocalFile {
     sig: FileSig,
     bytes: Vec<u8>,
@@ -148,7 +154,7 @@ pub(crate) struct Shipper {
     manifest: Option<Manifest>,
     manifest_landed: bool,
     refused: VecDeque<String>,
-    behind_since: BTreeMap<String, Instant>,
+    held_lanes: BTreeMap<String, HeldLane>,
     held_back: Vec<SchemaPair>,
     manifest_withheld_since: Option<Instant>,
     pub(super) pair_patience: Duration,
@@ -284,7 +290,7 @@ impl Shipper {
             manifest: None,
             manifest_landed: false,
             refused: VecDeque::new(),
-            behind_since: BTreeMap::new(),
+            held_lanes: BTreeMap::new(),
             held_back: Vec::new(),
             manifest_withheld_since: None,
             pair_patience: PAIR_PATIENCE,
@@ -487,7 +493,8 @@ impl Shipper {
         };
         let is_local = matches!(error, ShipError::Local(_));
         let published_pair_stands_in = matches!(&unit, Unit::Pair(pair)
-            if self.manifest.as_ref().is_some_and(|it| it.files.contains_key(&pair.sidecar)));
+            if self.files.contains_key(&pair.sidecar)
+                && self.manifest.as_ref().is_some_and(|it| it.files.contains_key(&pair.sidecar)));
         if !(is_local && published_pair_stands_in) {
             cycle.hold(&unit);
         }
@@ -511,33 +518,37 @@ impl Shipper {
             let Ok(bytes) = std::fs::read(self.data_dir.join(name)) else {
                 continue;
             };
-            let behind = self.records_missing_from_the_manifest(name, &bytes);
-            if behind > 0 {
-                let since = *self
-                    .behind_since
-                    .entry(name.clone())
-                    .or_insert_with(Instant::now);
-                note_lane_metric(&self.state, name, behind, Some(since));
-            }
+            let published_seq = self.published_seq(name, &bytes);
+            let newest_seq = newest_seq(&bytes).unwrap_or(0);
+            let held = self.held_lanes.entry(name.clone()).or_insert(HeldLane {
+                since: Instant::now(),
+                published_seq,
+                newest_seq,
+            });
+            held.published_seq = held.published_seq.min(published_seq);
+            held.newest_seq = held.newest_seq.max(newest_seq);
+            let behind = held.newest_seq.saturating_sub(held.published_seq);
+            let since = (behind > 0).then_some(held.since);
+            note_lane_metric(&self.state, name, behind, since);
         }
     }
 
-    fn records_missing_from_the_manifest(&self, name: &str, log: &[u8]) -> u64 {
+    fn published_seq(&self, name: &str, log: &[u8]) -> u64 {
+        let before_the_log = seqs_of_complete_lines(log)
+            .next()
+            .map(|oldest| oldest.saturating_sub(1));
         let published = self.manifest.as_ref().and_then(|it| it.lanes.get(name));
-        let continued = published.filter(|lane| lane.seq > 0 && lane.is_prefix_of(log));
-        let covered = match continued {
-            Some(lane) => lane.seq,
-            None => seqs_of_complete_lines(log)
-                .next()
-                .map_or(0, |oldest| oldest.saturating_sub(1)),
-        };
-        newest_seq(log).unwrap_or(0).saturating_sub(covered)
+        match published.filter(|lane| lane.seq > 0) {
+            Some(lane) if lane.is_prefix_of(log) => lane.seq,
+            Some(lane) => before_the_log.map_or(lane.seq, |seq| seq.min(lane.seq)),
+            None => before_the_log.unwrap_or(0),
+        }
     }
 
     fn forget_lag_of_settled_lanes(&mut self, scan: &Scan, cycle: &Cycle) {
         let kept = cycle.stems_kept_as_published();
         let lanes = &self.lanes;
-        self.behind_since.retain(|name, _| {
+        self.held_lanes.retain(|name, _| {
             let present = scan.lanes.contains(name);
             if !present && !lanes.contains_key(name) {
                 forget_lane_metric(&self.state, name);
@@ -574,6 +585,7 @@ impl Shipper {
             );
         }
         self.held_back.clone_from(&cycle.held_back);
+        self.release_shipped_logs(cycle);
         // The manifest (`complete`) follows every batch of uploads
         // so it always describes the bucket's current state — but
         // never before a lazy hydration has drained (the field doc
@@ -608,6 +620,16 @@ impl Shipper {
             );
         }
         Ok(())
+    }
+
+    fn release_shipped_logs(&self, cycle: &Cycle) {
+        let kept_as_published = cycle.stems_kept_as_published();
+        for (name, lane) in &self.lanes {
+            if lane.shipped_seq > 0 && !kept_as_published.contains(family_stem(name)) {
+                self.progress
+                    .note_shipped(&self.data_dir.join(name), lane.shipped_seq);
+            }
+        }
     }
 
     fn manifest_keeping(&self, stems_kept_as_published: &BTreeSet<&str>) -> Manifest {
@@ -952,8 +974,6 @@ impl Shipper {
         let path = self.data_dir.join(name);
         let stat = match std::fs::metadata(&path) {
             Ok(metadata) => metadata,
-            // Vanished mid-cycle: the next scan retires it.
-            Err(error) if vanished_mid_cycle(&error) => return Ok(false),
             Err(error) => return Err(ShipError::Local(error)),
         };
         let sig = FileSig::of(&stat);
@@ -987,9 +1007,6 @@ impl Shipper {
         } else {
             let bytes = match std::fs::read(&path) {
                 Ok(bytes) => bytes,
-                // Vanished between the stat above and this read: the
-                // next scan retires it.
-                Err(error) if vanished_mid_cycle(&error) => return Ok(false),
                 Err(error) => return Err(ShipError::Local(error)),
             };
 
@@ -1043,7 +1060,6 @@ impl Shipper {
                             crate::crc32c::crc32c(&bytes[..lane.shipped_offset as usize]);
                         lane.shipped_seq = last_seq;
                         lane.next_seg += 1;
-                        self.progress.note_shipped(&path, last_seq);
                         self.manifest_dirty = true;
                         true
                     }
@@ -1083,7 +1099,7 @@ impl Shipper {
                 if shipped_sig.is_some() {
                     let context_was_recreated = self.data_dir.join(&image).exists();
                     if !context_was_recreated {
-                        return Ok(false);
+                        return Err(ShipError::Local(error));
                     }
                     self.retire(&parent);
                 }
@@ -1120,18 +1136,9 @@ impl Shipper {
     }
 }
 
-/// Whether a local fs error on a lane file mid-cycle means "this name
-/// vanished between the directory scan that found it and this call"
-/// (ship as if nothing changed; the next scan retires it) vs. any
-/// other local error (propagate). Pulled into its own function so its
-/// mutation targets at its call sites can each be
-/// judged on their own reachability — a real filesystem race between
-/// the scan and one of these calls cannot be pinned deterministically
-/// in a test, but a genuine `NotFound` reaching this comparison IS
-/// (see `a_lane_deleted_between_the_scan_and_its_own_turn_ships_nothing_not_an_error`,
-/// which races an earlier `scan.changed` upload to delete a lane file
-/// before the lanes loop reaches its turn) — see `.cargo/mutants.toml`
-/// for which of the call sites remain excluded, and why.
+/// Whether a local fs error means that the name vanished after the
+/// directory scan found it (the next scan retires it), vs. any other
+/// local error.
 fn vanished_mid_cycle(error: &io::Error) -> bool {
     error.kind() == io::ErrorKind::NotFound
 }
@@ -1197,7 +1204,7 @@ fn forget_lane_metric(state: &AppState, name: &str) {
 #[derive(Default)]
 pub(super) struct Scan {
     hydration_drained: bool,
-    changed: Vec<String>,
+    pub(super) changed: Vec<String>,
     vanished: Vec<String>,
     lanes: Vec<String>,
 }
