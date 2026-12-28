@@ -747,7 +747,7 @@ impl Metrics {
                 &mut out,
                 "taguru_replica_manifest_timestamp_seconds",
                 "gauge",
-                "Store-clock mtime of the newest complete manifest at the last poll; time() minus this, plus the poll interval, bounds staleness.",
+                "Store-clock mtime of the newest complete manifest at the last poll; time() minus this, plus the poll interval, bounds staleness, except for a context the writer reports it cannot ship.",
                 self.replica_manifest_epoch.load(Ordering::Relaxed),
             );
             push_value(

@@ -15,34 +15,36 @@ enum OwedDelete {
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
 enum Unit {
+    Heartbeat,
     File(String),
     Pair(SchemaPair),
     Lane(String),
+    RebuildableFile(String),
 }
 
 impl Unit {
-    fn name(&self) -> &str {
-        match self {
-            Self::File(name) | Self::Lane(name) => name,
-            Self::Pair(pair) => &pair.sidecar,
+    fn of_changed(name: &str) -> Self {
+        match SchemaPair::containing(name) {
+            Some(pair) => Self::Pair(pair),
+            None if is_rebuildable(name) => Self::RebuildableFile(name.to_string()),
+            None => Self::File(name.to_string()),
         }
     }
 
-    fn stem(&self) -> &str {
-        family_stem(self.name())
+    fn context_stem(&self) -> Option<&str> {
+        match self {
+            Self::File(name) | Self::Lane(name) => Some(family_stem(name)),
+            Self::Pair(pair) => Some(family_stem(&pair.sidecar)),
+            Self::Heartbeat | Self::RebuildableFile(_) => None,
+        }
     }
-}
 
-struct LaneFailure {
-    error: ShipError,
-    shipped_part_still_holds: bool,
-}
-
-impl From<ShipError> for LaneFailure {
-    fn from(error: ShipError) -> Self {
-        Self {
-            error,
-            shipped_part_still_holds: false,
+    fn retried_with(&self) -> &str {
+        match self {
+            Self::Heartbeat => HEARTBEAT_MARKER,
+            Self::RebuildableFile(name) => name,
+            Self::File(name) | Self::Lane(name) => family_stem(name),
+            Self::Pair(pair) => family_stem(&pair.sidecar),
         }
     }
 }
@@ -50,7 +52,7 @@ impl From<ShipError> for LaneFailure {
 #[derive(Default)]
 struct Cycle {
     shipped: bool,
-    untried: VecDeque<Unit>,
+    untried: VecDeque<Vec<Unit>>,
     held_stems: BTreeSet<String>,
     held_back: Vec<SchemaPair>,
     failure: Option<ShipError>,
@@ -64,9 +66,15 @@ impl Cycle {
         });
     }
 
+    fn hold(&mut self, unit: &Unit) {
+        self.held_stems
+            .extend(unit.context_stem().map(str::to_string));
+    }
+
     fn stems_kept_as_published(&self) -> BTreeSet<&str> {
         let held = self.held_stems.iter().map(String::as_str);
-        held.chain(self.untried.iter().map(Unit::stem)).collect()
+        let untried = self.untried.iter().flatten();
+        held.chain(untried.filter_map(Unit::context_stem)).collect()
     }
 }
 
@@ -125,7 +133,7 @@ pub(crate) struct Shipper {
     /// from, which really does hold everything.
     hydration: Option<Arc<crate::hydrate::Hydrator>>,
     baseline_complete: bool,
-    last_heartbeat: Option<Instant>,
+    pub(super) last_heartbeat: Option<Instant>,
     /// Set the instant `self.files`/`self.lanes` changes underneath
     /// the manifest (`complete`) — a file/lane ships, or a name
     /// retires — and cleared only once `put_manifest` actually lands.
@@ -137,10 +145,10 @@ pub(crate) struct Shipper {
     /// since retired, or a segment it never learned about) until an unrelated write came along to re-trip
     /// `shipped`.
     manifest_dirty: bool,
-    manifest: Manifest,
+    manifest: Option<Manifest>,
     manifest_landed: bool,
-    refused: VecDeque<Unit>,
-    never_shipped_lanes: BTreeMap<String, LaneState>,
+    refused: VecDeque<String>,
+    behind_since: BTreeMap<String, Instant>,
     held_back: Vec<SchemaPair>,
     manifest_withheld_since: Option<Instant>,
     pub(super) pair_patience: Duration,
@@ -273,10 +281,10 @@ impl Shipper {
             baseline_complete: false,
             last_heartbeat: None,
             manifest_dirty: false,
-            manifest: Manifest::default(),
+            manifest: None,
             manifest_landed: false,
             refused: VecDeque::new(),
-            never_shipped_lanes: BTreeMap::new(),
+            behind_since: BTreeMap::new(),
             held_back: Vec::new(),
             manifest_withheld_since: None,
             pair_patience: PAIR_PATIENCE,
@@ -357,8 +365,10 @@ impl Shipper {
             .run_cycle(scan, dirty, heartbeat_due, &mut cycle)
             .await
             .err();
-        if let Some(error) = stopped {
-            cycle.record_failure(error);
+        self.note_lag_of_held_contexts(scan, &cycle);
+        match stopped {
+            Some(error) => cycle.record_failure(error),
+            None => self.forget_lag_of_settled_lanes(scan, &cycle),
         }
         if let Some(error) = cycle.failure {
             return Err(if self.baseline_complete {
@@ -384,82 +394,89 @@ impl Shipper {
         heartbeat_due: bool,
         cycle: &mut Cycle,
     ) -> Result<(), ShipError> {
-        if dirty {
-            let mut units = self.retire_vanished(scan, cycle);
-            self.refused.retain(|unit| units.remove(unit));
-            cycle.untried.clone_from(&self.refused);
-            for unit in units {
-                self.ship_unit(unit, cycle).await?;
-            }
-            self.publish(scan, cycle).await?;
-        }
+        let mut units = BTreeSet::new();
         if heartbeat_due {
-            self.put(
-                &gen_root(&self.root, self.generation).join(HEARTBEAT_MARKER),
-                Vec::new(),
-            )
-            .await?;
-            self.last_heartbeat = Some(Instant::now());
+            units.insert(Unit::Heartbeat);
         }
-        if !cycle.untried.is_empty() {
-            while let Some(unit) = cycle.untried.pop_front() {
-                self.refused.pop_front();
-                if let Err(error) = self.ship_unit(unit, cycle).await {
-                    cycle.record_failure(error);
-                    break;
-                }
-            }
+        if dirty {
+            self.retire_vanished(scan, cycle);
+            let vanished_pairs = scan
+                .vanished
+                .iter()
+                .filter_map(|it| SchemaPair::containing(it));
+            units.extend(vanished_pairs.map(Unit::Pair));
+            units.extend(scan.changed.iter().map(|name| Unit::of_changed(name)));
+            units.extend(scan.lanes.iter().cloned().map(Unit::Lane));
+        }
+        for unit in self.defer_refused(units, cycle) {
+            self.ship_unit(unit, cycle).await?;
+        }
+        if dirty {
             self.publish(scan, cycle).await?;
         }
-        Ok(())
+        if cycle.untried.is_empty() {
+            return Ok(());
+        }
+        self.retry_refused(cycle).await;
+        self.publish(scan, cycle).await
     }
 
-    fn retire_vanished(&mut self, scan: &Scan, cycle: &mut Cycle) -> BTreeSet<Unit> {
-        self.never_shipped_lanes.retain(|name, _| {
-            let present = scan.lanes.contains(name);
-            if !present {
-                forget_lane_metric(&self.state, name);
+    fn defer_refused(&mut self, units: BTreeSet<Unit>, cycle: &mut Cycle) -> Vec<Unit> {
+        let mut deferred: BTreeMap<String, Vec<Unit>> = self
+            .refused
+            .iter()
+            .map(|key| (key.clone(), Vec::new()))
+            .collect();
+        let mut fresh = Vec::new();
+        for unit in units {
+            match deferred.get_mut(unit.retried_with()) {
+                Some(group) => group.push(unit),
+                None => fresh.push(unit),
             }
-            present
-        });
-        let mut units = BTreeSet::new();
-        for name in &scan.vanished {
-            if let Some(pair) = SchemaPair::containing(name) {
-                units.insert(Unit::Pair(pair));
-                continue;
-            }
-            self.retire(name);
-            cycle.shipped = true;
         }
-        units.extend(scan.changed.iter().map(|name| {
-            SchemaPair::containing(name).map_or_else(|| Unit::File(name.clone()), Unit::Pair)
-        }));
-        units.extend(scan.lanes.iter().cloned().map(Unit::Lane));
-        units
+        self.refused.retain(|key| !deferred[key].is_empty());
+        cycle.untried = self
+            .refused
+            .iter()
+            .filter_map(|key| deferred.remove(key))
+            .collect();
+        fresh
+    }
+
+    async fn retry_refused(&mut self, cycle: &mut Cycle) {
+        while let Some(group) = cycle.untried.pop_front() {
+            self.refused.pop_front();
+            for unit in group {
+                if let Err(error) = self.ship_unit(unit, cycle).await {
+                    cycle.record_failure(error);
+                    return;
+                }
+            }
+        }
+    }
+
+    fn retire_vanished(&mut self, scan: &Scan, cycle: &mut Cycle) {
+        for name in &scan.vanished {
+            if SchemaPair::containing(name).is_none() {
+                self.retire(name);
+                cycle.shipped = true;
+            }
+        }
     }
 
     async fn ship_unit(&mut self, unit: Unit, cycle: &mut Cycle) -> Result<(), ShipError> {
-        let (outcome, bucket_copy_still_holds) = match &unit {
-            Unit::File(name) => (
-                self.ship_published(name).await,
-                self.files.contains_key(name) || is_rebuildable(name),
-            ),
-            Unit::Pair(pair) => {
-                let already_shipped = self.files.contains_key(&pair.sidecar);
-                let outcome = self.ship_schema_pair(pair).await.inspect(|&shipped| {
-                    if !shipped {
-                        cycle.held_back.push(pair.clone());
-                    }
-                });
-                (outcome, already_shipped)
-            }
-            Unit::Lane(name) => match self.ship_lane(name).await {
-                Ok(shipped) => (Ok(shipped), true),
-                Err(failure) => (
-                    Err(failure.error.about(name)),
-                    failure.shipped_part_still_holds,
-                ),
-            },
+        let outcome = match &unit {
+            Unit::Heartbeat => self.beat().await.map(|()| false),
+            Unit::File(name) | Unit::RebuildableFile(name) => self.ship_published(name).await,
+            Unit::Pair(pair) => self.ship_schema_pair(pair).await.inspect(|&shipped| {
+                if !shipped {
+                    cycle.held_back.push(pair.clone());
+                }
+            }),
+            Unit::Lane(name) => self
+                .ship_lane(name)
+                .await
+                .map_err(|error| error.about(name)),
         };
         let error = match outcome {
             Ok(shipped) => {
@@ -468,24 +485,72 @@ impl Shipper {
             }
             Err(error) => error,
         };
-        if !bucket_copy_still_holds {
-            cycle.held_stems.insert(unit.stem().to_string());
+        let is_local = matches!(error, ShipError::Local(_));
+        let published_pair_stands_in = matches!(&unit, Unit::Pair(pair)
+            if self.manifest.as_ref().is_some_and(|it| it.files.contains_key(&pair.sidecar)));
+        if !(is_local && published_pair_stands_in) {
+            cycle.hold(&unit);
         }
-        match error {
-            ShipError::Local(error) if vanished_mid_cycle(&error) => {
-                cycle.held_stems.insert(unit.stem().to_string());
-                Ok(())
+        if !is_local {
+            self.refused.push_back(unit.retried_with().to_string());
+            return Err(error);
+        }
+        let vanished = matches!(&error, ShipError::Local(error) if vanished_mid_cycle(error));
+        if !vanished {
+            self.state.metrics().record_replication_error();
+            cycle.record_failure(error);
+        }
+        Ok(())
+    }
+
+    fn note_lag_of_held_contexts(&mut self, scan: &Scan, cycle: &Cycle) {
+        for name in &scan.lanes {
+            if !cycle.held_stems.contains(family_stem(name)) {
+                continue;
             }
-            ShipError::Local(_) => {
-                self.state.metrics().record_replication_error();
-                cycle.record_failure(error);
-                Ok(())
-            }
-            error => {
-                self.refused.push_back(unit);
-                Err(error)
+            let Ok(bytes) = std::fs::read(self.data_dir.join(name)) else {
+                continue;
+            };
+            let behind = self.records_missing_from_the_manifest(name, &bytes);
+            if behind > 0 {
+                let since = *self
+                    .behind_since
+                    .entry(name.clone())
+                    .or_insert_with(Instant::now);
+                note_lane_metric(&self.state, name, behind, Some(since));
             }
         }
+    }
+
+    fn records_missing_from_the_manifest(&self, name: &str, log: &[u8]) -> u64 {
+        let published = self.manifest.as_ref().and_then(|it| it.lanes.get(name));
+        let continued = published.filter(|lane| lane.seq > 0 && lane.is_prefix_of(log));
+        let covered = match continued {
+            Some(lane) => lane.seq,
+            None => seqs_of_complete_lines(log)
+                .next()
+                .map_or(0, |oldest| oldest.saturating_sub(1)),
+        };
+        newest_seq(log).unwrap_or(0).saturating_sub(covered)
+    }
+
+    fn forget_lag_of_settled_lanes(&mut self, scan: &Scan, cycle: &Cycle) {
+        let kept = cycle.stems_kept_as_published();
+        let lanes = &self.lanes;
+        self.behind_since.retain(|name, _| {
+            let present = scan.lanes.contains(name);
+            if !present && !lanes.contains_key(name) {
+                forget_lane_metric(&self.state, name);
+            }
+            present && kept.contains(family_stem(name))
+        });
+    }
+
+    async fn beat(&mut self) -> Result<(), ShipError> {
+        let key = gen_root(&self.root, self.generation).join(HEARTBEAT_MARKER);
+        self.put(&key, Vec::new()).await?;
+        self.last_heartbeat = Some(Instant::now());
+        Ok(())
     }
 
     async fn publish(&mut self, scan: &Scan, cycle: &mut Cycle) -> Result<(), ShipError> {
@@ -523,12 +588,12 @@ impl Shipper {
             return Ok(());
         }
         let kept_as_published = cycle.stems_kept_as_published();
-        if !self.baseline_complete && !kept_as_published.is_empty() {
+        if self.manifest.is_none() && !kept_as_published.is_empty() {
             return Ok(());
         }
         let nothing_kept = kept_as_published.is_empty();
         let manifest = self.manifest_keeping(&kept_as_published);
-        if !self.manifest_landed || manifest != self.manifest {
+        if !self.manifest_landed || self.manifest.as_ref() != Some(&manifest) {
             self.put_manifest(manifest).await?;
             cycle.shipped = true;
         }
@@ -563,17 +628,26 @@ impl Shipper {
                 },
             )
         });
-        let published_files = self.manifest.files.clone().into_iter();
-        let published_lanes = self.manifest.lanes.clone().into_iter();
+        let published = self.manifest.clone().unwrap_or_default();
         Manifest {
             generation: self.generation,
             files: shipped_files
                 .filter(|(name, _)| !is_kept(name))
-                .chain(published_files.filter(|(name, _)| is_kept(name)))
+                .chain(
+                    published
+                        .files
+                        .into_iter()
+                        .filter(|(name, _)| is_kept(name)),
+                )
                 .collect(),
             lanes: shipped_lanes
                 .filter(|(name, _)| !is_kept(name))
-                .chain(published_lanes.filter(|(name, _)| is_kept(name)))
+                .chain(
+                    published
+                        .lanes
+                        .into_iter()
+                        .filter(|(name, _)| is_kept(name)),
+                )
                 .collect(),
         }
     }
@@ -586,7 +660,7 @@ impl Shipper {
         let named = NamedObjects::of(&manifest, &generation_root);
         self.maybe_named.extend(named.clone());
         let bytes = serde_json::to_vec(&manifest).expect("no unserializable field");
-        self.manifest = manifest;
+        self.manifest = Some(manifest);
         self.manifest_landed = false;
         self.put(&generation_root.join(COMPLETE_MARKER), bytes)
             .await?;
@@ -874,13 +948,13 @@ impl Shipper {
     /// segment PUT succeeds: a failed upload re-reads and re-ships the
     /// same bytes next cycle under the same segment name — idempotent,
     /// since the name encodes the position.
-    async fn ship_lane(&mut self, name: &str) -> Result<bool, LaneFailure> {
+    async fn ship_lane(&mut self, name: &str) -> Result<bool, ShipError> {
         let path = self.data_dir.join(name);
         let stat = match std::fs::metadata(&path) {
             Ok(metadata) => metadata,
             // Vanished mid-cycle: the next scan retires it.
             Err(error) if vanished_mid_cycle(&error) => return Ok(false),
-            Err(error) => return Err(ShipError::Local(error).into()),
+            Err(error) => return Err(ShipError::Local(error)),
         };
         let sig = FileSig::of(&stat);
         let mut lane = self
@@ -916,16 +990,13 @@ impl Shipper {
                 // Vanished between the stat above and this read: the
                 // next scan retires it.
                 Err(error) if vanished_mid_cycle(&error) => return Ok(false),
-                Err(error) => return Err(ShipError::Local(error).into()),
+                Err(error) => return Err(ShipError::Local(error)),
             };
 
             // Is the shipped prefix still literally the file's prefix?
             let prefix_intact = bytes.len() as u64 >= lane.shipped_offset
                 && crate::crc32c::crc32c(&bytes[..lane.shipped_offset as usize])
                     == lane.shipped_crc;
-
-            let shipped_part_still_holds = prefix_intact && self.lanes.contains_key(name);
-            self.note_unshipped_records(name, &bytes);
 
             let starts_a_series = lane.shipped_offset == 0 || !prefix_intact;
             if starts_a_series && !self.ship_parent_snapshot(name).await? {
@@ -953,10 +1024,7 @@ impl Shipper {
                         // every restore. Leave the lane where it is and
                         // surface the error; the server's own next load of
                         // this context hits the same wall.
-                        LaneFailure {
-                            error: ShipError::Local(error),
-                            shipped_part_still_holds,
-                        }
+                        ShipError::Local(error)
                     })?;
                     if records.is_empty() {
                         false
@@ -968,10 +1036,7 @@ impl Shipper {
                             if error.may_have_landed() {
                                 self.owe_unrecorded_lane_delete(name, lane.series);
                             }
-                            return Err(LaneFailure {
-                                error,
-                                shipped_part_still_holds,
-                            });
+                            return Err(error);
                         }
                         lane.shipped_offset += complete_end as u64;
                         lane.shipped_crc =
@@ -993,23 +1058,10 @@ impl Shipper {
         // Lag bookkeeping, shipped or not: how far the local log's
         // newest record is beyond the shipped one, and for how long.
         update_pending_since(&mut lane);
-        note_lane_metric(&self.state, name, &lane);
-        self.never_shipped_lanes.remove(name);
+        let behind = lane.local_seq.saturating_sub(lane.shipped_seq);
+        note_lane_metric(&self.state, name, behind, lane.pending_since);
         self.lanes.insert(name.to_string(), lane);
         Ok(shipped)
-    }
-
-    fn note_unshipped_records(&mut self, name: &str, bytes: &[u8]) {
-        let lane = match self.lanes.get_mut(name) {
-            Some(lane) => lane,
-            None => self
-                .never_shipped_lanes
-                .entry(name.to_string())
-                .or_insert_with(|| LaneState::fresh(0)),
-        };
-        lane.local_seq = newest_seq(bytes).unwrap_or(lane.shipped_seq);
-        update_pending_since(lane);
-        note_lane_metric(&self.state, name, lane);
     }
 
     async fn ship_parent_snapshot(&mut self, lane_name: &str) -> Result<bool, ShipError> {
@@ -1091,23 +1143,31 @@ fn vanished_mid_cycle(error: &io::Error) -> bool {
 /// so `ship::tests` can pin it directly with byte inputs instead of
 /// only through a full `ship_lane` cycle.
 pub(super) fn newest_seq(bytes: &[u8]) -> Option<u64> {
+    seqs_of_complete_lines(bytes).next_back()
+}
+
+fn seqs_of_complete_lines(bytes: &[u8]) -> impl DoubleEndedIterator<Item = u64> {
     #[derive(serde::Deserialize)]
     struct SeqOnly {
         seq: u64,
     }
-    let mut segments: Vec<&[u8]> = bytes.split(|&b| b == b'\n').collect();
-    segments.pop();
-    segments
-        .iter()
-        .rev()
-        .find_map(|line| serde_json::from_slice::<SeqOnly>(line).ok().map(|r| r.seq))
+    let end = bytes.iter().rposition(|&b| b == b'\n').unwrap_or(0);
+    bytes[..end]
+        .split(|&b| b == b'\n')
+        .filter_map(|line| serde_json::from_slice::<SeqOnly>(line).ok())
+        .map(|record| record.seq)
 }
 
 /// Whether a lane's local log has grown past what shipped, and for how
 /// long. `pub(super)` (not private) so `ship::tests` can pin the
 /// `local_seq == shipped_seq` boundary directly on a `LaneState`,
-/// rather than only through a full `ship_lane` cycle: `>` vs `>=`
-/// disagree exactly there.
+/// rather than only through a full `ship_lane` cycle where the two
+/// are, by construction, never observed to diverge (see `newest_seq`'s
+/// call site in `ship_lane`: both values come from the SAME read of
+/// `bytes`, and every error path out of that read discards this
+/// call's `lane` mutations before they would ever be compared) — this
+/// function's own boundary still needs pinning on its own terms, since
+/// `>` vs `>=` disagree exactly there.
 pub(super) fn update_pending_since(lane: &mut LaneState) {
     if lane.local_seq > lane.shipped_seq {
         lane.pending_since.get_or_insert_with(Instant::now);
@@ -1116,19 +1176,12 @@ pub(super) fn update_pending_since(lane: &mut LaneState) {
     }
 }
 
-fn note_lane_metric(state: &AppState, name: &str, lane: &LaneState) {
-    let age_secs = lane
-        .pending_since
-        .map(|since| since.elapsed().as_secs())
-        .unwrap_or(0);
+fn note_lane_metric(state: &AppState, name: &str, behind: u64, since: Option<Instant>) {
+    let age_secs = since.map_or(0, |since| since.elapsed().as_secs());
     let (context, lane_kind) = lane_metric_labels(state, name);
-    state.metrics().note_replication_lane(
-        lane_stem(name),
-        &context,
-        lane_kind,
-        lane.local_seq.saturating_sub(lane.shipped_seq),
-        age_secs,
-    );
+    state
+        .metrics()
+        .note_replication_lane(lane_stem(name), &context, lane_kind, behind, age_secs);
 }
 
 fn forget_lane_metric(state: &AppState, name: &str) {

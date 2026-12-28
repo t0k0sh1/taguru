@@ -297,6 +297,15 @@ pub(crate) struct ManifestLane {
     pub(crate) seq: u64,
 }
 
+impl ManifestLane {
+    pub(super) fn is_prefix_of(&self, log: &[u8]) -> bool {
+        usize::try_from(self.len)
+            .ok()
+            .and_then(|len| log.get(..len))
+            .is_some_and(|prefix| crate::crc32c::crc32c(prefix) == self.crc)
+    }
+}
+
 /// Fixed-width decimal so lexicographic object listing IS numeric
 /// ordering — restore sorts names, never parses to sort.
 pub(crate) fn fence_key(root: &StorePath, generation: u64) -> StorePath {
