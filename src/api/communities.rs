@@ -254,6 +254,7 @@ pub struct SearchCommunitiesRequest {
     pub limit: Option<usize>,
     /// One-call override of the artifact's semantic-lane floor — the
     /// same knob `search_passages` takes, applied to the same search.
+    #[serde(default, deserialize_with = "super::deserialize_unit_floor")]
     pub semantic_floor: Option<f32>,
     /// The artifact `context`'s id; omitted means the default artifact
     /// of the path's `context` ([`derived_context_id_of`]). For

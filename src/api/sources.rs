@@ -412,6 +412,7 @@ pub struct SearchPassagesRequest {
     /// [0, 1]. Floors only the semantic lane: cosine is the one scale
     /// with absolute meaning here (the fused score is rank arithmetic,
     /// and raw BM25 is corpus-local).
+    #[serde(default, deserialize_with = "super::deserialize_unit_floor")]
     pub semantic_floor: Option<f32>,
     /// Pre-lane source filter (#167): only sources carrying at least
     /// one of these tags may answer. Empty constrains nothing.
@@ -1047,10 +1048,7 @@ pub async fn search_passages(
         taguru.filter.total = tracing::field::Empty,
     );
     let _entered = span.enter();
-    // Minted before the search — see `retrieval_key`. The raw
-    // `semantic_floor` goes in unclamped: two spellings of one
-    // effective floor just occupy two entries, which is only a hit-rate
-    // cost, never a correctness one.
+    // Minted before the search — see `retrieval_key`.
     let key = state.retrieval_key(
         RetrievalCacheOp::SearchPassages,
         std::slice::from_ref(&id),
@@ -1689,6 +1687,7 @@ pub struct CrossSearchPassagesRequest {
     /// default. Clamped to [0, 1]. One value for all targets: cosine
     /// shares a scale across `contexts` (unlike BM25 and the fused
     /// number, which is why the merge interleaves by rank).
+    #[serde(default, deserialize_with = "super::deserialize_unit_floor")]
     pub semantic_floor: Option<f32>,
     /// Pre-lane source filter (#167), one value for all targets —
     /// same shape and semantics as the single-`context` search's.

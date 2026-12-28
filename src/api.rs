@@ -1836,6 +1836,13 @@ pub(crate) fn clamp_page(value: Option<usize>, default: usize, ceiling: usize) -
     clamp(value, default, ceiling).max(1)
 }
 
+fn deserialize_unit_floor<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<f32>, D::Error> {
+    let floor = Option::<f64>::deserialize(deserializer)?;
+    Ok(floor.map(|floor| floor.clamp(0.0, 1.0) as f32))
+}
+
 /// A bounded set of matches. `total` is the full match count before the
 /// limit was applied, so a client can see that it is looking at a
 /// truncated view and narrow the query (or raise the limit).
