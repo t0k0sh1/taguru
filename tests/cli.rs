@@ -2853,11 +2853,11 @@ fn exported_context_names(out: &std::path::Path) -> Vec<String> {
 }
 
 #[test]
-fn a_full_export_keeps_every_context_whose_name_differs_only_in_case() {
+fn a_full_export_into_the_same_directory_never_loses_a_renamed_context() {
     let dir = common::scratch_dir("cli-export-case");
     std::fs::create_dir_all(&dir).expect("scratch dir must be creatable");
     let out = dir.join("out");
-    let export_contexts = |data: &str, contexts: &[(&str, &str)]| {
+    let export_contexts = |data: &str, contexts: &[(&str, &str)], exit_code: i32| {
         let seed = dir.join(format!("{data}.jsonl"));
         let stream: String = contexts
             .iter()
@@ -2870,9 +2870,12 @@ fn a_full_export_keeps_every_context_whose_name_differs_only_in_case() {
             })
             .collect();
         std::fs::write(&seed, stream).expect("fixture must be writable");
-        for args in [
-            ["import", seed.to_str().unwrap()].as_slice(),
-            ["export", "--out", out.to_str().unwrap()].as_slice(),
+        for (args, exit_code) in [
+            (["import", seed.to_str().unwrap()].as_slice(), 0),
+            (
+                ["export", "--out", out.to_str().unwrap()].as_slice(),
+                exit_code,
+            ),
         ] {
             let output = Command::new(env!("CARGO_BIN_EXE_taguru"))
                 .args(args)
@@ -2881,18 +2884,25 @@ fn a_full_export_keeps_every_context_whose_name_differs_only_in_case() {
                 .env_remove("TAGURU_EMBED_URL")
                 .output()
                 .expect("binary must run");
-            assert_eq!(output.status.code(), Some(0), "{output:?}");
+            assert_eq!(output.status.code(), Some(exit_code), "{output:?}");
         }
     };
     let first = "cef2e28b-43f0-4b6c-8201-abab0785399f";
     let second = "cba06b57-36fa-467e-94b0-7b561eae9439";
 
-    export_contexts("before-rename", &[(first, "live")]);
-    export_contexts("after-rename", &[(first, "Live")]);
+    export_contexts("before-rename", &[(first, "live")], 0);
+    export_contexts("after-rename", &[(first, "Live")], 0);
     assert_eq!(exported_context_names(&out), ["Live"]);
 
-    export_contexts("twins", &[(first, "Live"), (second, "live")]);
+    export_contexts("twins", &[(first, "Live"), (second, "live")], 0);
     assert_eq!(exported_context_names(&out), ["Live", "live"]);
+
+    std::fs::remove_dir_all(&out).unwrap();
+    export_contexts("before-failure", &[(first, "old")], 0);
+    std::fs::create_dir(out.join("new.jsonl")).unwrap();
+    export_contexts("failure", &[(first, "new")], 1);
+    std::fs::remove_dir(out.join("new.jsonl")).unwrap();
+    assert_eq!(exported_context_names(&out), ["old"]);
 
     let _ = std::fs::remove_dir_all(&dir);
 }

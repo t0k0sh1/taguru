@@ -18,7 +18,9 @@ Entries that change an on-disk format or a response shape say so.
   such a filesystem `contexts` whose names differ only in case are
   written as `{name}.{id}.jsonl`, like `contexts` that share a name. File
   names on case-sensitive filesystems do not change. If an earlier version
-  wrote the directory, export into it again (#1280).
+  wrote the directory, export into it again. A full export in which a
+  `context` fails also no longer removes the stream an earlier run left for
+  that `context` under a former name (#1280).
 - A former writer that comes back after another writer took over no
   longer replays its own unshipped writes on top of the other writer's
   data. Once a flush had emptied a shipped log, any local log passed for
