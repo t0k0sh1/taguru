@@ -100,9 +100,15 @@ fn serve_refuses_to_boot() {
 
 #[test]
 fn a_config_path_is_used_instead_of_dropped() {
-    let run = taguru(&["serve"], &[("TAGURU_CONFIG", b"/no-such-dir/\xff.env")]);
-    assert_eq!(run.code, Some(2), "{}", run.stderr);
-    assert!(run.stderr.contains("cannot read config"), "{}", run.stderr);
+    for args in [&["serve"][..], &["router"], &["restore", "--out", "unused"]] {
+        let run = taguru(args, &[("TAGURU_CONFIG", b"/no-such-dir/\xff.env")]);
+        assert_eq!(run.code, Some(2), "{args:?}: {}", run.stderr);
+        assert!(
+            run.stderr.contains("cannot read config"),
+            "{args:?}: {}",
+            run.stderr
+        );
+    }
 }
 
 #[test]

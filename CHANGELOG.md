@@ -23,9 +23,8 @@ Entries that change an on-disk format or a response shape say so.
   sent the key to `127.0.0.1:8248`. With such a `TAGURU_EMBED_API_KEY` or
   `TAGURU_RERANK_API_KEY` the server starts with that provider off and a
   warning. `TAGURU_EXTRACT_REDACT` is refused instead of leaving redaction
-  off, and `TAGURU_EXTRACT_REDACT_RULES` and, in every command but
-  `restore`, `TAGURU_CONFIG` now accept a path that is not valid UTF-8
-  (#1286).
+  off, and `TAGURU_CONFIG` and `TAGURU_EXTRACT_REDACT_RULES` now accept a
+  path that is not valid UTF-8 (#1286).
 - A full `taguru export --url` with a key whose grant lists `contexts` no
   longer deletes the backups of `contexts` outside that grant. It took
   every `context` missing from its listing for deleted, removed the file
