@@ -520,8 +520,8 @@ impl Context {
 }
 
 /// One Louvain level: greedy modularity moves until a sweep moves no
-/// node, ends in a state an earlier sweep ended in, or was the
-/// `max_sweeps`th, then the component split. Returns each node's
+/// node, the level is found back in a state it was in before, or
+/// `max_sweeps` sweeps ran, then the component split. Returns each node's
 /// community (dense, renumbered by first member) and the community
 /// count.
 fn one_level(

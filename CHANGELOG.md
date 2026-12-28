@@ -68,8 +68,8 @@ Entries that change an on-disk format or a response shape say so.
   `taguru communities` could not process the `context`, and writes to it
   waited meanwhile. Such a graph now answers 200 with one of the tied
   partitions, the same one on every run; their modularity differs only
-  by rounding. A level stops when a sweep ends in a state an earlier
-  sweep ended in, and after 1024 sweeps at the latest. An analysis that
+  by rounding. A level stops soon after it returns to a state it was in
+  before, and after 1024 sweeps at the latest. An analysis that
   ended before gives the same communities, ids and fingerprints as
   before, so stored community artifacts stay current and the algorithm
   stamp stays `louvain-cc/1`; only an analysis that needed more than
