@@ -30,7 +30,7 @@ fn report_fenced(state: &AppState, generation: Option<u64>, newer_generation: u6
         "replication FENCED: a newer writer claimed the bucket — shipping stopped for good; \
          this server keeps serving its local data. Restarting with --take-over contests the \
          claim (make sure only one writer should exist), unless this directory was ever \
-         hydrated from the bucket: then it drops local changes the bucket lacks",
+         hydrated from the bucket: then it can drop local changes the bucket lacks",
     );
 }
 

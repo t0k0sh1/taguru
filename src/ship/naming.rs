@@ -54,13 +54,16 @@ pub(crate) struct ReplicationRecord {
     pub(crate) claims_since: Option<u64>,
     /// Present iff the directory began life as a materialization of
     /// the bucket — from this generation. A directory carrying this is
-    /// a CACHE of the bucket lineage: any boot that cannot prove it is
-    /// the lineage's own newest writer re-verifies local files against
-    /// the bucket instead of trusting them (see `crate::hydrate`).
+    /// a CACHE of the bucket lineage: any boot that can prove neither
+    /// that it is the lineage's own newest writer nor that the lineage
+    /// is unchanged since re-verifies local files against the bucket
+    /// instead of trusting them (see `crate::hydrate`).
     #[serde(default)]
     pub(crate) hydrated_from: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) hydrated_manifest: Option<ContentDigest>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub(crate) hydration_landed: bool,
 }
 
 impl ReplicationRecord {
@@ -68,6 +71,12 @@ impl ReplicationRecord {
         let hydrated_once = self.hydrated_from.is_some();
         let never_claimed = self.claimed_generation.is_none();
         hydrated_once || never_claimed
+    }
+
+    pub(crate) fn names_landed_hydration(&self, generation: u64, manifest: &Manifest) -> bool {
+        self.hydration_landed
+            && self.hydrated_from == Some(generation)
+            && self.hydrated_manifest == Some(manifest.digest())
     }
 
     pub(crate) fn is_superseded_writer(&self, newest_generation: u64) -> bool {
@@ -121,6 +130,19 @@ pub(crate) fn write_replication_record(
         &data_dir.join(REPLICATION_RECORD),
         &serde_json::to_vec(record).expect("no unserializable field"),
     )
+}
+
+pub(crate) fn forget_landed_hydration(data_dir: &FsPath) -> io::Result<()> {
+    match read_replication_record(data_dir)? {
+        Some(record) if record.hydration_landed => write_replication_record(
+            data_dir,
+            &ReplicationRecord {
+                hydration_landed: false,
+                ..record
+            },
+        ),
+        _ => Ok(()),
+    }
 }
 
 /// What `gen-{N}/complete` holds since issue #128: the exact shipped

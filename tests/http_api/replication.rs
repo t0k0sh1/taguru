@@ -1006,6 +1006,90 @@ fn a_restart_during_lazy_hydration_keeps_every_context_and_every_accepted_write(
     }
 }
 
+#[cfg(unix)]
+#[test]
+fn a_restart_before_the_first_claim_keeps_every_accepted_write() {
+    use std::os::unix::fs::PermissionsExt as _;
+    let bucket = scratch("unclaimed-bucket");
+    let url = bucket_url(&bucket);
+    let env = [
+        ("TAGURU_REPLICATE_URL", url.as_str()),
+        ("TAGURU_REPLICATE_INTERVAL_MS", "100"),
+    ];
+    let complete = |generation: u64| {
+        bucket
+            .join(format!("gen-{generation:020}"))
+            .join("complete")
+            .exists()
+    };
+    let associate = |server: &Server, id: &str, object: &str| {
+        server.ok(
+            "POST",
+            &format!("/contexts/{id}/associations"),
+            Some(json!([{"subject": "s", "label": "l", "object": object, "weight": 1.0}])),
+        );
+    };
+
+    let source = Server::start_with_env("repl-unclaimed-source", &env);
+    for name in ["kept", "old-name", "doomed"] {
+        source.ok("POST", "/contexts", Some(json!({"name": name})));
+        associate(&source, &source.cx(name), "first");
+    }
+    wait_for("the source baseline", || complete(1));
+    let source_dir = source.stop_gracefully();
+
+    let fence = bucket.join("fence");
+    std::fs::set_permissions(&fence, std::fs::Permissions::from_mode(0o555)).unwrap();
+    let unclaimed = Server::start_with_env("repl-unclaimed-target", &env);
+    let kept = unclaimed.cx("kept");
+    associate(&unclaimed, &kept, "second");
+    unclaimed.ok("POST", "/contexts", Some(json!({"name": "created"})));
+    unclaimed.ok(
+        "DELETE",
+        &format!("/contexts/{}", unclaimed.cx("doomed")),
+        None,
+    );
+    unclaimed.ok(
+        "POST",
+        &format!("/contexts/{}/rename", unclaimed.cx("old-name")),
+        Some(json!({"to": "renamed"})),
+    );
+    let target_dir = unclaimed.stop_hard();
+    std::fs::set_permissions(&fence, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    let assert_everything = |server: &Server| {
+        assert_eq!(context_names(server), ["created", "kept", "renamed"]);
+        let found = server.ok(
+            "POST",
+            &format!("/contexts/{kept}/query"),
+            Some(json!({"subject": "s"})),
+        );
+        assert_eq!(found["total"], json!(2), "{found}");
+    };
+    let restarted = Server::start_on_with_env("repl-unclaimed-again", target_dir, &env);
+    assert_everything(&restarted);
+    wait_for("the generation claimed at last", || complete(2));
+    let target_dir = restarted.stop_gracefully();
+
+    let restored = scratch("unclaimed-restored");
+    let out = run_cli(
+        &["restore", &url, "--out", &restored.display().to_string()],
+        &[],
+    );
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let recovered = Server::start_on_with_env("repl-unclaimed-restored", restored, &[]);
+    assert_everything(&recovered);
+    let restored = recovered.stop_gracefully();
+
+    for dir in [bucket, source_dir, target_dir, restored] {
+        let _ = std::fs::remove_dir_all(dir);
+    }
+}
+
 #[test]
 fn deposing_a_live_writer_needs_stated_intent_but_a_retired_one_does_not() {
     let bucket = scratch("intent-bucket");

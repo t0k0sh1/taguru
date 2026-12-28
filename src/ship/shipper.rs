@@ -158,7 +158,7 @@ impl Shipper {
         // proves "the bucket's newest writer was me" by comparing this
         // number against the newest fence — the warm-restart shortcut,
         // and the reason a plain restart never trips the takeover
-        // guard. Best-effort: without it the next boot just re-verifies
+        // guard. Best-effort: without it the next boot may re-verify
         // (cache mode) or asks for explicit intent (a recent foreign
         // generation).
         let recorded = read_replication_record(&data_dir).and_then(|existing| {
@@ -175,7 +175,10 @@ impl Shipper {
                     claimed_generation: Some(generation),
                     claims_since: Some(claims_since),
                     hydrated_from: existing.as_ref().and_then(|record| record.hydrated_from),
-                    hydrated_manifest: existing.and_then(|record| record.hydrated_manifest),
+                    hydrated_manifest: existing
+                        .as_ref()
+                        .and_then(|record| record.hydrated_manifest),
+                    hydration_landed: existing.is_some_and(|record| record.hydration_landed),
                 },
             )
         });

@@ -126,6 +126,18 @@ Entries that change an on-disk format or a response shape say so.
   its next cycle, `taguru restore` succeeded but the passages in between
   were gone, without a word. The snapshot now ships first. A generation
   that a lost writer already left in this state is not repaired (#1279).
+- A writer that booted from the bucket and restarts before it could claim
+  it, for example because the bucket can be read but not written, no
+  longer discards what it accepted in the meantime. The restart
+  re-verified the directory against the bucket: new `contexts` were
+  deleted, renamed and deleted ones came back as they were. Local data is
+  now kept as long as the bucket's newest complete generation is still
+  exactly the one the directory hydrated from. If another writer has
+  changed it since, the directory is re-verified as before. One case
+  remains: if every `context` and `group` was deleted before the restart,
+  the directory counts as empty and hydrates again. A directory hydrated
+  by an earlier version is re-verified once more on its first restart.
+  The local `.taguru.replication` file gains one optional field (#1379).
 - Renaming or patching a `context` that a bucket boot has not fetched
   yet is no longer undone on disk when its files arrive (#1291).
 - `langchain-taguru` (Python and TypeScript): an object-storage sync whose

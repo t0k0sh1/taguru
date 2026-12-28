@@ -437,6 +437,7 @@ impl Tailer {
                 "the bucket lineage moved to a new generation; re-verifying the cache \
                  against it"
             );
+            ship::forget_landed_hydration(&self.data_dir)?;
         }
 
         let report = self
@@ -552,6 +553,7 @@ impl Tailer {
                     claims_since: None,
                     hydrated_from: Some(generation),
                     hydrated_manifest: None,
+                    hydration_landed: false,
                 },
             )?;
         }
@@ -1649,6 +1651,53 @@ mod tests {
             "the torn lane is refetched whole"
         );
 
+        for dir in [bucket, writer, target] {
+            let _ = std::fs::remove_dir_all(dir);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_poll_that_fails_midway_leaves_no_proof_that_the_directory_is_a_writers_own() {
+        use std::os::unix::fs::PermissionsExt;
+        let tag = "unproven";
+        let (bucket, writer) = two_segment_bucket(tag).await;
+        let url = url_of(tag);
+        let store = local_store(&bucket);
+        let target = scratch("unproven-target");
+        let root = StorePath::default();
+        let written = crate::hydrate::prepare(&store, &root, &url, &target, false)
+            .await
+            .unwrap()
+            .expect("hydrates");
+        written.ensure_context(CTX_A).unwrap();
+        let sidecar = format!("{CTX_A}.meta.json");
+        std::fs::write(target.join(&sidecar), b"patched").unwrap();
+
+        let aside = bucket.with_extension("aside");
+        std::fs::rename(&bucket, &aside).unwrap();
+        std::fs::write(&bucket, b"unreachable").unwrap();
+        let set_mode = |mode| {
+            std::fs::set_permissions(&target, std::fs::Permissions::from_mode(mode)).unwrap();
+        };
+        set_mode(0o555);
+        let hydrator = crate::hydrate::prepare_replica(&store, &root, &url, &target)
+            .await
+            .expect("a cache boots degraded, even on a volume it cannot write");
+        set_mode(0o755);
+        std::fs::remove_file(&bucket).unwrap();
+        std::fs::rename(&aside, &bucket).unwrap();
+        let object = published_path(&bucket, 1, &sidecar);
+        let hidden = object.with_extension("hidden");
+        std::fs::rename(&object, &hidden).unwrap();
+        let state = AppState::boot(scratch("unproven-state"), usize::MAX, None).unwrap();
+        let mut tailer = tailer_for(&bucket, url.clone(), target.clone(), state, hydrator);
+        tailer.poll_once().await.unwrap_err();
+        std::fs::rename(&hidden, &object).unwrap();
+
+        crate::hydrate::prepare(&store, &root, &url, &target, false)
+            .await
+            .unwrap()
+            .expect("a half-converted directory is verified against the bucket");
         for dir in [bucket, writer, target] {
             let _ = std::fs::remove_dir_all(dir);
         }
