@@ -112,8 +112,8 @@ pub(crate) async fn prepare(
 pub(crate) struct Prepared {
     pub(crate) hydrator: Option<Arc<Hydrator>>,
     pub(crate) claimed: Option<u64>,
-    /// The generation this boot claimed for a directory without writes of
-    /// its own: nothing is lost with it if the boot fails after all.
+    /// The generation this boot claimed, if the directory holds nothing
+    /// the bucket lacks: no write is lost with it if the boot fails.
     pub(crate) retire_on_failure: Option<u64>,
     pub(crate) dir_lock: std::fs::File,
 }
@@ -169,6 +169,7 @@ pub(crate) async fn prepare_and_claim(
         return Err(served_beside_another_writer(unseen));
     }
     let before_serving = !holds_writes_of_its_own;
+    let shipped_everything = before_serving || stopped_cleanly(store, root, url, &record).await;
     let claim = claim_before_serving(store, root, url, data_dir, before_serving);
     let claim = match tokio::time::timeout(BOOT_CLAIM_PATIENCE, claim).await {
         Ok(claim) => claim,
@@ -188,7 +189,7 @@ pub(crate) async fn prepare_and_claim(
             )));
         }
     };
-    prepared.retire_on_failure = before_serving.then_some(generation);
+    prepared.retire_on_failure = shipped_everything.then_some(generation);
     let settled = hydrate_all_below(
         store,
         root,
@@ -210,6 +211,19 @@ pub(crate) async fn prepare_and_claim(
         }
     }
     Ok(prepared)
+}
+
+async fn stopped_cleanly(
+    store: &Arc<dyn ObjectStore>,
+    root: &StorePath,
+    url: &str,
+    record: &ship::ReplicationRecord,
+) -> bool {
+    let Some(claimed) = record.claimed_generation else {
+        return false;
+    };
+    let retired = ship::gen_root(root, claimed).join(ship::RETIRED_MARKER);
+    !record.has_served_unclaimed(url) && matches!(head_modified(store, &retired).await, Ok(Some(_)))
 }
 
 async fn shipped_since(
@@ -5832,6 +5846,58 @@ mod tests {
         .unwrap();
 
         assert_eq!(unseen, Some(3));
+        for dir in [bucket, writer, target] {
+            let _ = std::fs::remove_dir_all(dir);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_failed_restart_is_retired_only_after_a_clean_stop() {
+        let tag = "retire-on-failure";
+        let (bucket, writer) = shipped_bucket(tag, true).await;
+        let store = local_store(&bucket);
+        let target = scratch(&format!("{tag}-target"));
+        prepared(&bucket, &target, tag).await.unwrap();
+        claim_as_recorded(2, &bucket, &target, tag);
+        let root = StorePath::default();
+        for (stopped_cleanly, claimed) in [(false, 3), (true, 4)] {
+            if stopped_cleanly {
+                ship::retire_generation(&store, &root, 3).await;
+            }
+            let boot = prepare_and_claim(&store, &root, &url_of(tag), &target, false).await;
+            let boot = boot.unwrap();
+            assert_eq!(boot.claimed, Some(claimed));
+            assert_eq!(boot.retire_on_failure, stopped_cleanly.then_some(claimed));
+        }
+        for dir in [bucket, writer, target] {
+            let _ = std::fs::remove_dir_all(dir);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_bid_kept_from_before_a_rollback_still_finds_its_claim() {
+        let tag = "rolled-back-bid";
+        let (bucket, writer) = shipped_bucket(tag, true).await;
+        let target = scratch(&format!("{tag}-target"));
+        let kept = ship::ReplicationRecord {
+            pending_claim: Some(ship::PendingClaim {
+                url: url_of(tag),
+                id: "kept".to_string(),
+                first_bid: 8,
+                before_serving: true,
+            }),
+            ..ship::ReplicationRecord::of_no_bucket()
+        };
+        ship::write_replication_record(&target, &kept).unwrap();
+        let (store, root, url) = (local_store(&bucket), StorePath::default(), url_of(tag));
+
+        let claimed = claim_before_serving(&store, &root, &url, &target, true)
+            .await
+            .unwrap();
+        let record = recorded(&target);
+        let landed = ship::landed_claim(&store, &root, &url, &record, claimed);
+
+        assert_eq!(landed.await.unwrap(), Some(2));
         for dir in [bucket, writer, target] {
             let _ = std::fs::remove_dir_all(dir);
         }

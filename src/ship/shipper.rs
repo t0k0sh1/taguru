@@ -1317,6 +1317,7 @@ pub(crate) async fn claim_next_generation(
         .and_then(|record| record.pending_claim.clone())
         .filter(|pending| pending.url == url)
         .map(|pending| PendingClaim {
+            first_bid: pending.first_bid.min(generation),
             before_serving,
             ..pending
         })
