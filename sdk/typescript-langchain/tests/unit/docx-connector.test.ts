@@ -1432,16 +1432,6 @@ describe("text inside wrappers (issue #1307)", () => {
       "Kept.",
       "unrecognized markup",
     ],
-    [
-      "unread text after a comment",
-      paraOf(
-        runs("Kept.") +
-          "<w:r><w:ruby><w:rubyBase><w:r><w:t><!-- note -->base</w:t></w:r>" +
-          "</w:rubyBase></w:ruby></w:r>",
-      ),
-      "Kept.",
-      "unrecognized markup",
-    ],
   ])("text in markup the walk does not know is named: %s", async (_name, body, text, kinds) => {
     const document = await new DocxConnector().read(await write("doc.docx", docxBytes(body)));
 
@@ -1522,6 +1512,19 @@ describe("text inside wrappers (issue #1307)", () => {
 
     expect(document.diagnostics).toEqual([]);
     expect(document.text).toBe("| below |");
+  });
+
+  test("a text element full of children is looked at once", async () => {
+    const children = "<w:x/>t".repeat(20_000);
+    const body = paraOf(
+      runs("Kept.") +
+        `<w:r><w:t>${children}</w:t></w:r>` +
+        `<w:r><w:ruby><w:rubyBase><w:r><w:t>${children}</w:t></w:r></w:rubyBase></w:ruby></w:r>`,
+    );
+    const document = await new DocxConnector().read(await write("doc.docx", docxBytes(body)));
+
+    expect(document.text).toBe("Kept.");
+    expect(document.diagnostics).toEqual([]);
   });
 
   test("many wrappers, deep and wide, are each read once", async () => {

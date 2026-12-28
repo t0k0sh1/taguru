@@ -1685,6 +1685,12 @@ def test_a_malformed_chart_part_loaded_as_a_plain_part_makes_the_deck_corrupt(
             id="ink, as PowerPoint writes it",
         ),
         pytest.param(
+            '<p:contentPart xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/'
+            'relationships" r:id="rId99"/>' + _pptx.text_shape("After.", 9191),
+            "Body.\n\nAfter.",
+            id="ink right in the shape tree",
+        ),
+        pytest.param(
             _pptx.group_of(
                 _pptx.text_shape("First in the group.", 9111)
                 + _pptx.alternate_content(
@@ -1820,6 +1826,20 @@ def test_a_marker_is_left_out_only_in_an_alternative_the_walk_does_not_show(
 
     assert document.text == "Body."
     assert [f"{d.code}: {d.message}" for d in document.diagnostics] == messages
+
+
+def test_a_marker_in_alternate_content_but_in_no_alternative_is_named(tmp_path: Path) -> None:
+    outside = _pptx.alternate_content(_pptx.text_shape("Shown.", 9185)).replace(
+        "</mc:AlternateContent>", _pptx.smartart_frame() + "</mc:AlternateContent>"
+    )
+    raw = _pptx.with_shapes(_pptx.pptx_bytes(bodies=["Body."]), outside)
+    document = PptxConnector().read(str(_write(tmp_path, "deck.pptx", raw)))
+
+    assert document.text == "Body.\n\nShown."
+    assert [f"{d.code}: {d.message}" for d in document.diagnostics] == [
+        "partial_extraction: SmartArt diagram content is present but not extracted by this "
+        "connector"
+    ]
 
 
 def test_many_alternate_contents_deep_and_wide_are_each_read_once(tmp_path: Path) -> None:

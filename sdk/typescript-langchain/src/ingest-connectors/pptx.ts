@@ -117,6 +117,7 @@ import { resolveReferences } from "./xml-references.js";
 import { xmlText } from "./xml-text.js";
 import {
   MC_ALTERNATE_CONTENT,
+  MC_ALTERNATIVE_TAGS,
   replaceWrappersByContent,
   shownAlternativeContent,
 } from "./xml-wrappers.js";
@@ -220,15 +221,28 @@ const SHAPE_TAGS: ReadonlySet<string> = new Set([
   "p:contentPart",
 ]);
 
-function shownShapes(node: XmlNode): XmlNode[] | null {
-  return xmlTagName(node) === MC_ALTERNATE_CONTENT ? shownAlternativeContent(node) : null;
-}
-
 /** Replaces each `mc:AlternateContent` right in `shapeTree`, and in the
  * groups the shape walk enters from it, by the shapes of its shown
- * alternative. */
-function showOneAlternativeOfEachShape(shapeTree: XmlNode): void {
-  replaceWrappersByContent(shapeTree, shownShapes, (tag) => tag === "p:grpSp");
+ * alternative, and returns what such an element held outside any
+ * alternative: it is not shown, but its markers still count. */
+function showOneAlternativeOfEachShape(shapeTree: XmlNode): XmlNode[] {
+  const outsideAnyAlternative: XmlNode[] = [];
+  replaceWrappersByContent(
+    shapeTree,
+    (node) => {
+      if (xmlTagName(node) !== MC_ALTERNATE_CONTENT) {
+        return null;
+      }
+      for (const child of xmlChildren(node)) {
+        if (!MC_ALTERNATIVE_TAGS.has(xmlTagName(child) ?? "")) {
+          outsideAnyAlternative.push(child);
+        }
+      }
+      return shownAlternativeContent(node);
+    },
+    (tag) => tag === "p:grpSp",
+  );
+  return outsideAnyAlternative;
 }
 
 const TABLE_GRAPHIC_DATA_URI =
@@ -1043,10 +1057,9 @@ function buildSlide(
   }
   const cSld = xmlFirstChildNamed(slideNode, "p:cSld");
   const spTree = cSld ? xmlFirstChildNamed(cSld, "p:spTree") : null;
-  if (spTree !== null) {
-    showOneAlternativeOfEachShape(spTree);
-  }
+  const outsideAnyAlternative = spTree !== null ? showOneAlternativeOfEachShape(spTree) : [];
   countElements(slideRoot, MARKER_NAMES, result.markerCounts);
+  countElements(outsideAnyAlternative, MARKER_NAMES, result.markerCounts);
 
   const bodyLocator: Locator = { kind: "slide", value: String(slideNumber) };
 

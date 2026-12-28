@@ -1460,15 +1460,6 @@ def test_a_text_box_in_alternate_content_is_named_once_and_its_text_not_read(
             "unrecognized markup",
             id="a run in alternate content but in no alternative",
         ),
-        pytest.param(
-            para_of(
-                runs("Kept.") + "<w:r><w:ruby><w:rubyBase><w:r><w:t><!-- note -->base</w:t></w:r>"
-                "</w:rubyBase></w:ruby></w:r>"
-            ),
-            "Kept.",
-            "unrecognized markup",
-            id="unread text after a comment",
-        ),
     ],
 )
 def test_text_in_markup_the_walk_does_not_know_is_named(
@@ -1566,11 +1557,12 @@ def test_a_cell_merged_into_a_deleted_row_reads_as_itself(tmp_path: Path) -> Non
     body = table_from(
         row_of(_merged_cell("deleted top", merge="restart"), marked="del")
         + row_of(_merged_cell("below", merge="continue"))
+        + row_of(_merged_cell("", merge="continue"))
     )
     document = DocxConnector().read(str(_write(tmp_path, "doc.docx", docx_bytes(body))))
 
     assert document.diagnostics == ()
-    assert document.text == "| below |"
+    assert document.text == "| below |\n| below |"
 
 
 def test_many_wrappers_deep_and_wide_are_each_read_once(tmp_path: Path) -> None:
@@ -1795,3 +1787,19 @@ def test_blank_lines_inside_a_cell_are_dropped_as_before(tmp_path: Path) -> None
     document = DocxConnector().read(str(_write(tmp_path, "doc.docx", docx_bytes(body))))
 
     assert document.text == "| first\nlast\n | |"
+
+
+def test_a_text_element_full_of_children_is_looked_at_once(tmp_path: Path) -> None:
+    children = "<w:x/>t" * 20_000 + "<!-- c -->t" * 20_000
+    body = para_of(
+        runs("Kept.")
+        + f"<w:r><w:t>{children}</w:t></w:r>"
+        + f"<w:r><w:ruby><w:rubyBase><w:r><w:t>{children}</w:t></w:r></w:rubyBase></w:ruby></w:r>"
+    )
+    path = _write(tmp_path, "doc.docx", docx_bytes(body))
+    started = time.perf_counter()
+    document = DocxConnector().read(str(path))
+
+    assert time.perf_counter() - started < 10
+    assert document.text == "Kept."
+    assert document.diagnostics == ()

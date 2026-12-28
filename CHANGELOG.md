@@ -178,8 +178,9 @@ Entries that change an on-disk format or a response shape say so.
   neither read nor named. In Python, a column of more than about 990
   vertically merged cells no longer makes the document `corrupt`, a
   `.docx` whose table text alone is over the passage cap is
-  `content_too_large` before that text is built, and a slide that holds ink
-  (`p:contentPart`) reads like in TypeScript where it was `corrupt`. The
+  `content_too_large` before that text is built, and a slide with a
+  `p:contentPart` (ink) right in its shape tree reads, as in TypeScript,
+  where it was `corrupt`; one in the notes no longer hides them. The
   parser versions moved
   (`DocxConnector` to 1.6.0 in Python and 1.14.0 in TypeScript,
   `PptxConnector` to 1.9.0 and 1.15.0), so a checkpointed `.docx` or

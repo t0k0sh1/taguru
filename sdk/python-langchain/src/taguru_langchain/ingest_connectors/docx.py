@@ -100,11 +100,9 @@ try:
     from docx.opc.part import XmlPart as _DocxXmlPart
     from docx.opc.pkgreader import PackageReader as _DocxPackageReader
     from docx.text.paragraph import Paragraph as _DocxParagraph
-    from lxml import etree as _etree  # type: ignore[import-untyped]
 except ImportError as _python_docx_import_error:  # pragma: no cover - exercised only
     # without python-docx installed
     _DocxDocument = None  # type: ignore[assignment]
-    _etree = None
     _DocxXmlPart = None  # type: ignore[assignment, misc]
     _DocxPartFactory = None  # type: ignore[assignment, misc]
     _DocxPackageReader = None  # type: ignore[assignment, misc]
@@ -274,24 +272,11 @@ def _shown(parent: Any, *tags: str) -> Iterator[Any]:
     return shown_children(parent, tags, _WRAPPER_TAGS, _holders_of_content)
 
 
-_HAS_TEXT_BEFORE_ITS_FIRST_ELEMENT: Any = (
-    None
-    if _etree is None
-    else _etree.XPath(
-        "boolean(text()[not(preceding-sibling::*)"
-        " and not(preceding-sibling::processing-instruction())])"
-    )
-)
-
-
 def _holds_text(text_element: Any) -> bool:
-    """Whether a ``w:t`` holds text before its first child that is not a
-    comment; the TypeScript twin's parser drops comments. Asked inside
-    lxml: looking at a child from Python costs the length of a namespace
-    the file chose."""
-    if text_element.text:
-        return True
-    return bool(len(text_element)) and bool(_HAS_TEXT_BEFORE_ITS_FIRST_ELEMENT(text_element))
+    """Whether a ``w:t`` holds text before its first child, which is all
+    ``python-docx`` reads of it. Its children are not looked at: that costs
+    the length of a namespace the file chose, or more than one pass."""
+    return bool(text_element.text)
 
 
 def _texts_that_could_be_read(root: Any) -> int:

@@ -1629,6 +1629,13 @@ describe("shapes inside mc:AlternateContent (issue #1307)", () => {
       "Body.\n\nAfter.",
     ],
     [
+      "ink right in the shape tree",
+      '<p:contentPart xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/' +
+        'relationships" r:id="rId99"/>' +
+        textShape("After.", 9191),
+      "Body.\n\nAfter.",
+    ],
+    [
       "inside a group",
       groupOf(
         textShape("First in the group.", 9111) +
@@ -1749,6 +1756,20 @@ describe("shapes inside mc:AlternateContent (issue #1307)", () => {
       expect(document.diagnostics.map((d) => `${d.code}: ${d.message}`)).toEqual(messages);
     },
   );
+
+  test("a marker in alternate content but in no alternative is named", async () => {
+    const outside = alternateContent([textShape("Shown.", 9185)]).replace(
+      "</mc:AlternateContent>",
+      `${smartartFrame()}</mc:AlternateContent>`,
+    );
+    const raw = withShapes(pptxBytes({ bodies: ["Body."] }), outside);
+    const document = await new PptxConnector().read(await write("deck.pptx", raw));
+
+    expect(document.text).toBe("Body.\n\nShown.");
+    expect(document.diagnostics.map((d) => `${d.code}: ${d.message}`)).toEqual([
+      "partial_extraction: SmartArt diagram content is present but not extracted by this connector",
+    ]);
+  });
 
   test("many alternate contents, deep and wide, are each read once", async () => {
     let deep = textShape("Deep.", 9300);

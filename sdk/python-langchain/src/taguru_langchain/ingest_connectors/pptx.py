@@ -80,7 +80,6 @@ from __future__ import annotations
 import hashlib
 import io
 import xml.etree.ElementTree as ET
-from collections import Counter
 from collections.abc import Callable, Iterable, Iterator
 from pathlib import Path
 from typing import Any, Final
@@ -128,7 +127,12 @@ from ._structure import (
     table_row,
     xml_text,
 )
-from ._wrappers import MC_ALTERNATE_CONTENT, shown_alternative, shown_children
+from ._wrappers import (
+    MC_ALTERNATE_CONTENT,
+    MC_ALTERNATIVE_TAGS,
+    shown_alternative,
+    shown_children,
+)
 from .document import (
     MAX_SECTION_BYTES,
     ConnectorDocument,
@@ -238,19 +242,20 @@ def _shown_shape_elements(shape_tree: Any) -> Iterator[Any]:
     )
 
 
-def _markers_in_alternatives_not_shown(shape_tree: Any, tags: Iterable[str]) -> Counter[str]:
-    found: Counter[str] = Counter()
+def _markers_in_alternatives_not_shown(shape_tree: Any, tags: Iterable[str]) -> list[str]:
+    found: list[str] = []
     pending = [shape_tree]
     while pending:
         for child in pending.pop().iterchildren(_GROUP_TAG, MC_ALTERNATE_CONTENT):
             if child.tag == _GROUP_TAG:
                 pending.append(child)
                 continue
-            found.update(element.tag for element in child.iter(*tags))
             shown = shown_alternative(child)
-            if shown is not None:
-                found.subtract(element.tag for element in shown.iter(*tags))
-                pending.append(shown)
+            for alternative in child.iterchildren(*MC_ALTERNATIVE_TAGS):
+                if alternative is shown:
+                    pending.append(alternative)
+                else:
+                    found.extend(element.tag for element in alternative.iter(*tags))
     return found
 
 
@@ -625,9 +630,8 @@ def _marker_message(
     for slide in presentation.slides:
         for element in slide.element.iter(*tags):
             counts[tags[element.tag]] += 1
-        not_shown = _markers_in_alternatives_not_shown(slide.element.spTree, tags)
-        for tag, count in not_shown.items():
-            counts[tags[tag]] -= count
+        for tag in _markers_in_alternatives_not_shown(slide.element.spTree, tags):
+            counts[tags[tag]] -= 1
     # With chart extraction on, `chart` is named only when the slides hold
     # more chart references than the walked chart frames do: a reference
     # inside `mc:AlternateContent` below a frame's `a:graphicData`, which the
