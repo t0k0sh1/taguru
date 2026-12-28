@@ -8,7 +8,7 @@ use serde::{Deserialize, Serialize};
 
 use taguru::deadline::{Deadline, DeadlineExceeded};
 
-use crate::groups::BeyondGrant;
+use crate::groups::GroupWriteRefusal;
 use crate::metrics::ErrorKind;
 use crate::registry::{AppState, CreateGroupError, GroupView, RenameGroupError, UpdateGroupError};
 
@@ -313,15 +313,19 @@ pub(super) fn beyond_grant_text(key: &Option<axum::Extension<crate::auth::AuthKe
     )
 }
 
-fn beyond_grant_refusal(
+fn group_write_refusal(
+    refusal: GroupWriteRefusal,
     key: &Option<axum::Extension<crate::auth::AuthKey>>,
     started_at: Instant,
 ) -> Response {
-    error(
-        ErrorCode::Forbidden,
-        format!("{}; nothing was applied", beyond_grant_text(key)),
-        started_at,
-    )
+    match refusal {
+        GroupWriteRefusal::BeyondGrant => error(
+            ErrorCode::Forbidden,
+            format!("{}; nothing was applied", beyond_grant_text(key)),
+            started_at,
+        ),
+        GroupWriteRefusal::DeadlineExceeded => deadline_exceeded(started_at),
+    }
 }
 
 /// The `group` directory: every `group`'s name, description, member
@@ -495,7 +499,7 @@ pub async fn create_group(
     let requested_id = request.id;
     let written = tokio::task::block_in_place(|| {
         let children = request.group_ids.iter().map(String::as_str);
-        let groups = state.group_write_within(grant.as_deref(), children)?;
+        let groups = state.group_write_within(grant.as_deref(), children, deadline)?;
         Ok(groups.create(
             requested_id.as_deref(),
             &name,
@@ -506,7 +510,7 @@ pub async fn create_group(
     });
     let created = match written {
         Ok(created) => created,
-        Err(BeyondGrant) => return beyond_grant_refusal(&key, started_at),
+        Err(refusal) => return group_write_refusal(refusal, &key, started_at),
     };
     match created {
         // The create already committed; the row's fingerprint must not
@@ -688,7 +692,7 @@ pub async fn update_group(
             .chain(&request.remove_group_ids)
             .chain([&id])
             .map(String::as_str);
-        let groups = state.group_write_within(grant.as_deref(), involved)?;
+        let groups = state.group_write_within(grant.as_deref(), involved, deadline)?;
         Ok(groups.update(
             &id,
             request.description,
@@ -700,7 +704,7 @@ pub async fn update_group(
     });
     let updated = match written {
         Ok(updated) => updated,
-        Err(BeyondGrant) => return beyond_grant_refusal(&key, started_at),
+        Err(refusal) => return group_write_refusal(refusal, &key, started_at),
     };
     match updated {
         Ok(view) => {
@@ -765,12 +769,12 @@ pub async fn delete_group(
     }
     // Unlinks the group file; keep it off the async worker.
     let written = tokio::task::block_in_place(|| {
-        let groups = state.group_write_within(grant.as_deref(), [id.as_str()])?;
+        let groups = state.group_write_within(grant.as_deref(), [id.as_str()], deadline)?;
         Ok(groups.delete(&id))
     });
     let removed = match written {
         Ok(removed) => removed,
-        Err(BeyondGrant) => return beyond_grant_refusal(&key, started_at),
+        Err(refusal) => return group_write_refusal(refusal, &key, started_at),
     };
     match removed {
         None => group_not_found(&id, started_at),
@@ -836,12 +840,12 @@ pub async fn rename_group(
     // Writes the group file (fsync + rename); keep it off the async
     // worker.
     let written = tokio::task::block_in_place(|| {
-        let groups = state.group_write_within(grant.as_deref(), [id.as_str()])?;
+        let groups = state.group_write_within(grant.as_deref(), [id.as_str()], deadline)?;
         Ok(groups.rename(&id, &request.to))
     });
     let renamed = match written {
         Ok(renamed) => renamed,
-        Err(BeyondGrant) => return beyond_grant_refusal(&key, started_at),
+        Err(refusal) => return group_write_refusal(refusal, &key, started_at),
     };
     match renamed {
         Ok(from) => {
@@ -916,6 +920,33 @@ mod tests {
         std::thread::sleep(Duration::from_millis(1));
         assert!(deadline.expired(), "a zero budget must read as expired");
         deadline
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_group_write_that_waited_past_its_deadline_for_the_lock_applies_nothing() {
+        let state = scratch_state("waited-past-deadline");
+        one_context_group(&state, "kura", "sake");
+        let group = state.group_named("kura").unwrap().id;
+
+        let held = state
+            .group_write_within(None, [], Deadline::unbounded())
+            .unwrap();
+        let deadline = Deadline::after(Duration::from_millis(300));
+        let delete = tokio::spawn(delete_group(
+            State(state.clone()),
+            GroupIdPath(group.clone()),
+            None,
+            None,
+            axum::Extension(deadline),
+        ));
+        while !deadline.expired() {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        drop(held);
+
+        let response = delete.await.unwrap();
+        assert_eq!(response.status(), axum::http::StatusCode::REQUEST_TIMEOUT);
+        assert!(state.group(&group).is_some());
     }
 
     /// Regression for #318: a deadline spent before `group_fingerprint`

@@ -8,7 +8,7 @@ use parking_lot::RwLockWriteGuard;
 use taguru::deadline::Deadline;
 
 use crate::auth::KeyGrant;
-use crate::groups::{self, BeyondGrant, GroupRecord, GroupTable, StoredGroup};
+use crate::groups::{self, BeyondGrant, GroupRecord, GroupTable, GroupWriteRefusal, StoredGroup};
 
 use super::{
     AppState, CreateGroupError, GroupRestoreOutcome, GroupView, RenameGroupError,
@@ -40,15 +40,24 @@ impl AppState {
     /// The write lock on `groups` for a write that involves the `groups`
     /// with these ids, once `grant` covers every `context` reachable
     /// from them. An unknown id contributes nothing (the write itself
-    /// refuses it), and no `grant` covers everything.
+    /// refuses it), and no `grant` covers everything. `deadline` is judged
+    /// with the lock held, so a write that waited past it applies nothing.
     pub fn group_write_within<'r>(
         &self,
         grant: Option<&KeyGrant>,
         involved: impl IntoIterator<Item = &'r str>,
-    ) -> Result<GroupWrite<'_>, BeyondGrant> {
-        self.group_write().within(grant, |groups| {
-            groups::context_closure(groups.records(), involved)
-        })
+        deadline: Deadline,
+    ) -> Result<GroupWrite<'_>, GroupWriteRefusal> {
+        let judged = self
+            .group_write()
+            .within(grant, |groups| {
+                groups::context_closure(groups.records(), involved)
+            })
+            .map_err(|BeyondGrant| GroupWriteRefusal::BeyondGrant)?;
+        if deadline.expired() {
+            return Err(GroupWriteRefusal::DeadlineExceeded);
+        }
+        Ok(judged)
     }
 
     /// [`Self::group_write_within`] for [`GroupWrite::restore`]: judges
@@ -134,6 +143,7 @@ impl GroupWrite<'_> {
         involved: impl FnOnce(&GroupTable) -> BTreeSet<String>,
     ) -> Result<Self, BeyondGrant> {
         if let Some(grant) = grant
+            && grant.contexts.is_some()
             && !involved(&self.groups)
                 .iter()
                 .all(|context| grant.allows_context(context))
@@ -2901,7 +2911,11 @@ mod tests {
         for beyond in [&theirs, &nested] {
             assert!(
                 state
-                    .group_write_within(Some(&grant), [ours.as_str(), beyond.as_str()])
+                    .group_write_within(
+                        Some(&grant),
+                        [ours.as_str(), beyond.as_str()],
+                        Deadline::unbounded()
+                    )
                     .is_err()
             );
             assert!(
@@ -2914,11 +2928,25 @@ mod tests {
                     .group_restore_within(Some(&grant), &[record(&ours, &[beyond])])
                     .is_err()
             );
-            assert!(state.group_write_within(None, [beyond.as_str()]).is_ok());
+            let unrestricted = KeyGrant::default();
+            assert!(
+                state
+                    .group_write_within(
+                        Some(&unrestricted),
+                        [beyond.as_str()],
+                        Deadline::unbounded()
+                    )
+                    .is_ok()
+            );
+            assert!(
+                state
+                    .group_write_within(None, [beyond.as_str()], Deadline::unbounded())
+                    .is_ok()
+            );
         }
 
         let held = "no other write may come between the judgement and this one";
-        let judged = state.group_write_within(Some(&grant), [ours.as_str()]);
+        let judged = state.group_write_within(Some(&grant), [ours.as_str()], Deadline::unbounded());
         assert!(judged.is_ok());
         assert!(state.0.groups.try_write().is_none(), "{held}");
         drop(judged);

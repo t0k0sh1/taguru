@@ -39,7 +39,10 @@ Entries that change an on-disk format or a response shape say so.
   `group` record and leaves the added member in place; the sources and
   schema records before it stay, and `integrity` and `durable_batches` say
   so. Creating, updating, renaming and deleting a `group` had the same gap
-  for a much shorter time and are now judged under that lock too (#1288).
+  for a much shorter time and are now judged under that lock too. Behind
+  `taguru router` each shard judges the members it holds, so a member
+  added during the request stays, but shards written before the refusing
+  one keep their part of the write (#1288).
 
 ### Fixed
 

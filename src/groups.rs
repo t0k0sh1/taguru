@@ -430,6 +430,13 @@ pub(crate) fn trim_membership(groups: &mut BTreeMap<String, StoredGroup>, cap: u
 #[derive(Debug)]
 pub struct BeyondGrant;
 
+/// Why a `group` write was refused before it changed anything.
+#[derive(Debug)]
+pub enum GroupWriteRefusal {
+    BeyondGrant,
+    DeadlineExceeded,
+}
+
 /// Every `context` reachable from the given roots — direct members plus
 /// everything nested children bundle, transitively. The scoped write
 /// gate judges a `group` by this closure: a grant must cover what the
