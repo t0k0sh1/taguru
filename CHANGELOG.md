@@ -46,6 +46,12 @@ Entries that change an on-disk format or a response shape say so.
 
 ### Fixed
 
+- A `context`'s description, pin, `dice_floor` or `semantic_floor` changed
+  while a flush was writing that `context`'s image is no longer lost at the
+  next restart. The flush wrote the settings file from the values it had
+  read before the change, so the server answered with the new value while
+  the disk went back to the old one until the next write of that file
+  (#1290).
 - Approving a remote MCP client on the OAuth consent page now returns the
   browser to the client. Chrome and Safari's engine apply the page's
   `form-action 'self'` to the redirect that follows the form, so they
