@@ -245,9 +245,6 @@ impl Shipper {
                      --take-over, which can drop local changes the bucket lacks",
                 );
             }
-            if matches!(verified, Err(ShipError::Fenced { .. })) {
-                retire_generation(&store, &root, generation).await;
-            }
             verified?;
             write_replication_record(&data_dir, &record.with_claim(&url, generation))?;
         }
@@ -1433,7 +1430,10 @@ pub(crate) async fn newest_unseen_generation(
     if !of_this_bucket {
         return Ok((newest != claim).then_some(newest));
     }
-    let made_it = newest == claim || record.claimed_generation >= Some(newest);
+    let claimed_since = record
+        .claimed_generation
+        .is_some_and(|claimed| (newest..claim).contains(&claimed));
+    let made_it = newest == claim || claimed_since;
     let hydrated_a_newer_one = record.hydration_landed && record.hydrated_from > Some(newest);
     let seen = made_it
         || hydrated_a_newer_one

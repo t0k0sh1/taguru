@@ -584,7 +584,8 @@ Entries that change an on-disk format or a response shape say so.
   now refuses to start, and a hydrated one still starts and retries. If
   another writer has shipped by then, it reports `replication FENCED`
   instead of replacing that writer's data, and the next start needs
-  `--take-over` to give up the changes it accepted. A writer's data
+  `--take-over` to give up the changes it accepted. `--replica` refuses a
+  directory that served in this state instead of deleting them. A writer's data
   directory that another process has locked is now refused before any file
   in it changes. On-disk format: the optional field `before_serving`
   inside `pending_claim` in `.taguru.replication` (#1388).

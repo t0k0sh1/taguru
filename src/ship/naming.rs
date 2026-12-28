@@ -127,6 +127,10 @@ impl ReplicationRecord {
         self.hydrated_from.is_some() && (self.hydration_landed || self.claimed_generation.is_some())
     }
 
+    pub(crate) fn may_hold_unshipped_writes(&self, url: &str) -> bool {
+        self.has_served_unclaimed(url) || self.claimed_generation.is_some()
+    }
+
     pub(crate) fn has_served_unclaimed(&self, url: &str) -> bool {
         self.url == url
             && self

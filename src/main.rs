@@ -420,10 +420,10 @@ async fn serve(
             }
         );
     }
-    let (hydrator, claimed, dir_lock) = match &replicate {
+    let (hydrator, claimed, retire_on_failure, dir_lock) = match &replicate {
         Some((replicate, store, root)) if replica_mode => {
             match hydrate::prepare_replica(store, root, &replicate.url, &config.data_dir).await {
-                Ok(hydrator) => (Some(hydrator), None, None),
+                Ok(hydrator) => (Some(hydrator), None, None, None),
                 Err(error) => {
                     tracing::error!(%error, "refusing to start");
                     std::process::exit(1);
@@ -440,14 +440,19 @@ async fn serve(
             )
             .await
             {
-                Ok(prepared) => (prepared.hydrator, prepared.claimed, Some(prepared.dir_lock)),
+                Ok(prepared) => (
+                    prepared.hydrator,
+                    prepared.claimed,
+                    prepared.retire_on_failure,
+                    Some(prepared.dir_lock),
+                ),
                 Err(error) => {
                     tracing::error!(%error, "refusing to start");
                     std::process::exit(1);
                 }
             }
         }
-        None => (None, None, None),
+        None => (None, None, None, None),
     };
     let boot_heartbeat = match (claimed, &replicate) {
         (Some(generation), Some((_, store, root))) => Some(ship::beat_until_aborted(
@@ -478,7 +483,7 @@ async fn serve(
         // A held lock or an unreadable directory is an operator
         // problem, not a bug: one line, no backtrace.
         Err(error) => {
-            if let (Some(generation), Some((_, store, root))) = (claimed, &replicate) {
+            if let (Some(generation), Some((_, store, root))) = (retire_on_failure, &replicate) {
                 ship::retire_generation(store, root, generation).await;
             }
             tracing::error!(%error, "data directory is not usable");
@@ -728,7 +733,7 @@ async fn serve(
                 "cannot bind — is the port already in use, or the address not local? \
                  Set TAGURU_ADDR to change where the server listens"
             );
-            if let (Some(generation), Some((_, store, root))) = (claimed, &replicate) {
+            if let (Some(generation), Some((_, store, root))) = (retire_on_failure, &replicate) {
                 ship::retire_generation(store, root, generation).await;
             }
             std::process::exit(1);
