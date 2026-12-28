@@ -45,7 +45,17 @@
 //!   local log and the shipped series have diverged, so the lane's
 //!   PARENT SNAPSHOT (`.ctx` for the graph lane, `.passages.bin` for
 //!   the passage lane) is uploaded FIRST, then a fresh series starts
-//!   with the file's current contents.
+//!   with the file's current contents;
+//! - nothing shipped in the current series yet: an empty prefix matches
+//!   any log, so the parent snapshot is uploaded FIRST here as well,
+//!   and the series starts with the file's current contents.
+//!
+//! A lane that starts a series waits for the next scan while its
+//! `context` is only half known: the image landed after this scan, or
+//! the image and a shipped parent snapshot are both gone from disk,
+//! which means a deletion is under way. When only the passage snapshot
+//! is gone, the `context` was deleted and re-created, and the old
+//! snapshot is retired before the new log ships.
 //!
 //! Restore concatenates only the newest series of each lane, so the
 //! parent-snapshot-first order guarantees the snapshot's watermark

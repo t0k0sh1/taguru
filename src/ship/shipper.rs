@@ -736,37 +736,11 @@ impl Shipper {
                 && crate::crc32c::crc32c(&bytes[..lane.shipped_offset as usize])
                     == lane.shipped_crc;
 
+            let starts_a_series = lane.shipped_offset == 0 || !prefix_intact;
+            if starts_a_series && !self.ship_parent_snapshot(name).await? {
+                return Ok(false);
+            }
             if !prefix_intact {
-                // Divergence: reset, rollback, or delete + re-create. The
-                // parent snapshot covers everything the divergence
-                // discarded, and it must be IN THE BUCKET before the new
-                // series exists there, or a restore in the window between
-                // the two could see a series whose first record is beyond
-                // the restored snapshot's watermark.
-                let parent =
-                    parent_snapshot_of(name).expect("lane names always carry a wal suffix");
-                let parent_path = self.data_dir.join(&parent);
-                match std::fs::metadata(&parent_path) {
-                    Ok(metadata) => {
-                        // Skip the upload when this cycle (or an earlier
-                        // one) already shipped exactly this version — the
-                        // common case, since the reset that diverged the
-                        // lane follows the very flush that published it.
-                        if self.files.get(&parent).map(|file| file.sig)
-                            != Some(FileSig::of(&metadata))
-                        {
-                            self.ship_published(&parent).await?;
-                        }
-                    }
-                    Err(error) if vanished_mid_cycle(&error) => {
-                        // No local snapshot (a re-created context that has
-                        // not flushed yet): the REMOTE snapshot, if any, is
-                        // the old incarnation's and its watermark would
-                        // swallow the new lane's low seqs on restore.
-                        self.retire(&parent);
-                    }
-                    Err(error) => return Err(ShipError::Io(error)),
-                }
                 lane = LaneState::fresh(lane.series + 1);
                 // The series bump alone makes the manifest stale even
                 // if this cycle ends up shipping no new segment below
@@ -841,6 +815,35 @@ impl Shipper {
         Ok(shipped)
     }
 
+    async fn ship_parent_snapshot(&mut self, lane_name: &str) -> Result<bool, ShipError> {
+        let parent = parent_snapshot_of(lane_name).expect("lane names always carry a wal suffix");
+        let image = format!("{}.ctx", lane_stem(lane_name));
+        let family_landed_after_the_scan =
+            !self.files.contains_key(&image) && self.data_dir.join(&image).exists();
+        if family_landed_after_the_scan {
+            return Ok(false);
+        }
+        let shipped_sig = self.files.get(&parent).map(|file| file.sig);
+        match std::fs::metadata(self.data_dir.join(&parent)) {
+            Ok(metadata) => {
+                if shipped_sig != Some(FileSig::of(&metadata)) {
+                    self.ship_published(&parent).await?;
+                }
+            }
+            Err(error) if vanished_mid_cycle(&error) => {
+                if shipped_sig.is_some() {
+                    let context_was_recreated = self.data_dir.join(&image).exists();
+                    if !context_was_recreated {
+                        return Ok(false);
+                    }
+                    self.retire(&parent);
+                }
+            }
+            Err(error) => return Err(ShipError::Io(error)),
+        }
+        Ok(true)
+    }
+
     async fn put(&self, key: &StorePath, bytes: Vec<u8>) -> Result<(), ShipError> {
         match self.store.put(key, PutPayload::from(bytes)).await {
             Ok(_) => {
@@ -872,7 +875,7 @@ impl Shipper {
 /// vanished between the directory scan that found it and this call"
 /// (ship as if nothing changed; the next scan retires it) vs. any
 /// other local error (propagate). Pulled into its own function so its
-/// mutation targets at `ship_lane`'s three call sites can each be
+/// mutation targets at its three call sites can each be
 /// judged on their own reachability — a real filesystem race between
 /// the scan and one of these calls cannot be pinned deterministically
 /// in a test, but a genuine `NotFound` reaching this comparison IS
