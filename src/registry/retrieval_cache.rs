@@ -95,6 +95,7 @@ pub(crate) struct TargetFingerprint {
     /// The annotation revision, for the one op whose response carries
     /// annotations (passage search); 0 for the rest.
     pub annotations: u64,
+    pub passage_index: u64,
 }
 
 /// The whole key: operation, the resolved target list in effective
@@ -317,6 +318,11 @@ impl AppState {
                     } else {
                         0
                     },
+                    passage_index: entry
+                        .passages
+                        .lock()
+                        .as_ref()
+                        .map_or(0, |store| store.index_stamp()),
                 })
             })
             .collect::<Option<Box<[_]>>>()?;
@@ -371,6 +377,7 @@ mod tests {
                 identity: 1,
                 lanes: [0, 0],
                 annotations: 0,
+                passage_index: 0,
             }]),
             params: params.to_string(),
         }

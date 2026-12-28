@@ -59,6 +59,15 @@ Entries that change an on-disk format or a response shape say so.
 
 ### Fixed
 
+- A passage search no longer keeps missing a source that was stored
+  while another store to the same `context` was running. The cached page
+  of a search that ran between the two stores could be served until the
+  next passage or settings write or an eviction, also to the client that
+  had stored the source, and a retraction that overlapped a store could
+  leave a cached page with too few hits in the same way. The cache key,
+  which the cross-`context` search and the community search share, now
+  changes each time the search index takes in a store or a retraction. No response shape or status code changes, and the
+  `revision` counters in `GET /contexts` count as before (#1293).
 - A `context`'s description, pin, `dice_floor` or `semantic_floor` changed
   while a flush was writing that `context`'s image is no longer lost at the
   next restart. The flush wrote the settings file from the values it had

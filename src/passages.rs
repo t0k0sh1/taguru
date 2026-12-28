@@ -25,6 +25,7 @@ use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 // parking_lot, not std::sync: a panic while a lock is held must not
 // poison it and brick this context's passage reads and writes for the
@@ -684,7 +685,10 @@ pub(crate) struct PassageStore {
     /// the last snapshot — a big `context` near its natural trigger is
     /// never refused.
     max_log_bytes: u64,
+    index_stamp: AtomicU64,
 }
+
+static NEXT_INDEX_STAMP: AtomicU64 = AtomicU64::new(1);
 
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct PassagesDiskBytes {
@@ -862,6 +866,7 @@ impl PassageStore {
                 log_path,
                 legacy_path: legacy_path.to_path_buf(),
                 max_log_bytes: max_log_bytes as u64,
+                index_stamp: AtomicU64::new(0),
             },
             torn,
             unchecked,
@@ -1347,6 +1352,17 @@ impl PassageStore {
     /// into the snapshot, so a reload always resumes the numbering.
     pub(crate) fn watermark(&self) -> u64 {
         self.inner.read().next_seq - 1
+    }
+
+    pub(crate) fn index_stamp(&self) -> u64 {
+        self.index_stamp.load(Ordering::Relaxed)
+    }
+
+    pub(crate) fn stamp_index_change(&self) {
+        self.index_stamp.store(
+            NEXT_INDEX_STAMP.fetch_add(1, Ordering::Relaxed),
+            Ordering::Relaxed,
+        );
     }
 
     pub(crate) fn get(&self, source: &str) -> Option<Arc<PassageRecord>> {

@@ -818,6 +818,7 @@ mod tests {
                 identity: 1,
                 lanes: [0, 0],
                 annotations: 0,
+                passage_index: 0,
             }]),
             params: "p".to_string(),
         };
