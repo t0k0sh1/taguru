@@ -73,8 +73,6 @@ describe("sanitizeParagraphText", () => {
   });
 });
 
-
-
 /**
  * Overwrite the uncompressed-size field of every local file header
  * (offset 22 past `PK\x03\x04`) and central-directory entry (offset 24
@@ -186,7 +184,6 @@ describe("checkXmlDepth", () => {
   });
 });
 
-
 const CAP = 1 << 20;
 const END_RECORD = 0x06054b50;
 const ZIP64_LOCATOR = 0x07064b50;
@@ -262,7 +259,7 @@ describe("unzipWithinCap finds members through the central directory (#1306)", (
       { name: "a.xml", data: bytes("last") },
     ]);
     const members = unzipWithinCap(archive, CAP);
-    expect(Object.keys(members)).toEqual(["a.xml", "b.xml"]);
+    expect(Object.keys(members)).toEqual(["b.xml", "a.xml"]);
     expect(textOf(members)["a.xml"]).toBe("last");
   });
 

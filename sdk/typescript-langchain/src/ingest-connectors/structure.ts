@@ -419,8 +419,9 @@ function nextHeaderOrDirectoryOffset(
 /**
  * The members of the zip package `raw`, by name, as the Python twins'
  * `zipfile` finds them: listed by the central directory (the last entry
- * wins a repeated name), never by scanning for local headers, so bytes
- * inside a member are never taken for a member. Directories are left out.
+ * wins a repeated name and takes its place in the key order), never by
+ * scanning for local headers, so bytes inside a member are never taken
+ * for a member. Directories are left out.
  *
  * Throws {@link DecompressedSizeExceededError} once the members inflate to
  * more than `cap` bytes in total, measured by inflating each one and never
@@ -467,6 +468,7 @@ export function unzipWithinCap(raw: Uint8Array, cap: number): Record<string, Uin
       throw new Error(`${quoted} does not match its CRC-32`);
     }
     if (!entry.name.endsWith("/")) {
+      delete members[entry.name];
       members[entry.name] = content;
     }
   }

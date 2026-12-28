@@ -664,7 +664,7 @@ describe("missing OOXML dependencies", () => {
 
 test("a real zip bomb is refused content_too_large by measured inflation (issue #737)", async () => {
   // ~256 MiB of zeros deflates to well under the 64 MiB raw-file gate,
-  // so only the bounded streaming inflation (unzipWithinCap, capped at
+  // so only the bounded inflation (unzipWithinCap, capped at
   // MAX_DECOMPRESSED_BYTES = 256 MiB) can catch it — this drives the
   // real wiring end to end with an actual bomb, not a mocked unzip.
   const { zipSync } = await import("fflate");

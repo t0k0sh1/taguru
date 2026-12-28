@@ -153,3 +153,31 @@ def test_a_package_is_corrupt_with(
 ) -> None:
     damaged = zip_bytes(damage(members_of(package.outer())))
     assert package.read(tmp_path, damaged) == ("", ["corrupt"])
+
+
+def test_an_xlsx_package_is_read_from_the_last_of_the_members_whose_names_differ_only_in_case(
+    tmp_path: Path,
+) -> None:
+    strings = "xl/sharedStrings.xml"
+
+    def strings_of(text: str) -> Member:
+        return next(member for member in members_of(_xlsx_bytes(text)) if member.name == strings)
+
+    archive = zip_bytes(
+        [
+            *(
+                member
+                for member in members_of(_xlsx_bytes("LISTED LAST"))
+                if member.name != strings
+            ),
+            strings_of("LISTED FIRST"),
+            dataclasses.replace(strings_of("LISTED SECOND"), name=strings.upper()),
+            strings_of("LISTED LAST"),
+        ]
+    )
+    path = tmp_path / "book.xlsx"
+    path.write_bytes(archive)
+    document = XlsxConnector().read(str(path))
+    assert list(document.diagnostics) == []
+    assert "LISTED LAST" in document.text
+    assert "LISTED SECOND" not in document.text

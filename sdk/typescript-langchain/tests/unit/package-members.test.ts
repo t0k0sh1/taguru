@@ -132,3 +132,33 @@ describe.each(FORMATS)("a $format package", ({ format, build, connector, embedde
     expect(await read(zipBytes(damage(membersOf(outer))))).toEqual({ text: "", codes: ["corrupt"] });
   });
 });
+
+describe("an xlsx package whose member names differ only in case", () => {
+  let dir: string;
+
+  beforeEach(() => {
+    dir = mkdtempSync(join(tmpdir(), "taguru-package-members-"));
+  });
+
+  afterEach(() => {
+    rmSync(dir, { recursive: true, force: true });
+  });
+
+  it("is read from the member the directory lists last", async () => {
+    const strings = "xl/sharedStrings.xml";
+    const stringsOf = (text: string): Member =>
+      membersOf(xlsxBytes(text)).find((member) => member.name === strings)!;
+    const archive = zipBytes([
+      ...membersOf(xlsxBytes("LISTED LAST")).filter((member) => member.name !== strings),
+      stringsOf("LISTED FIRST"),
+      { ...stringsOf("LISTED SECOND"), name: strings.toUpperCase() },
+      stringsOf("LISTED LAST"),
+    ]);
+    const path = join(dir, "book.xlsx");
+    writeFileSync(path, archive);
+    const document = await new XlsxConnector().read(path);
+    expect(document.diagnostics).toEqual([]);
+    expect(document.text).toContain("LISTED LAST");
+    expect(document.text).not.toContain("LISTED SECOND");
+  });
+});
