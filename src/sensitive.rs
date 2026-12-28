@@ -174,14 +174,14 @@ const CREDENTIAL_ASSIGNMENT: &str = concat!(
         ( [a-z0-9_.-]+ : [\t\x20]+ (?: " (?: [^"\\\n] | \\. )+ "? | ' (?: [^'\\\n] | \\. )+ '? | [^\s"',;]+ ) )
       | \s*
         (?:
-            (?: bearer | basic | - | \| | !![a-z]+ | \[ ) [\t\x20]+
+            (?: bearer | basic | - | \| | !![a-z]+ ) [\t\x20]+
           | \( [\t\r\x20]* \n \s*
           | \\ \r? \n \s*
           | \{ \s* ["']? (?: value | default ) ["']? \s* [=:]+ >? \s*
         )?
         (?:
-            " ( (?: [^"\\\n] | \\. | "" )+ ) "?
-          | ' ( (?: [^'\\\n] | \\. | '' )+ ) '?
+            " ( (?: [^"\\\n] | \\. | \\\n | "" )+ ) "?
+          | ' ( (?: [^'\\\n] | \\. | \\\n | '' )+ ) '?
           | ( ` [^`\n]+ `? )
           | “ ( [^”\n]+ )
           | ‘ ( [^’\n]+ )
@@ -189,6 +189,7 @@ const CREDENTIAL_ASSIGNMENT: &str = concat!(
           | 『 ( [^』\n]+ )
           | \\" ( (?: [^"\\\n] | \\[^"\\\n] | \\\\ (?: \\. | [^"\\\n] ) )+ ) (?: \\" )?
           | \[ \s* ( (?: " (?: [^"\\\n] | \\. )+ " | ' (?: [^'\\\n] | \\. )+ ' ) (?: \s* , \s* (?: " (?: [^"\\\n] | \\. )+ " | ' (?: [^'\\\n] | \\. )+ ' ) )* )
+          | \[ \s+ ( [^\s"'`,;\[\]{}]+ )
           | \{ \s* ( " (?: [^"\\\n] | \\. )+ " | ' (?: [^'\\\n] | \\. )+ ' ) \s* \}
           | [|>] [0-9+-]{0,2} [\t\r\x20]* \n [\t\x20]* ( [^\n]+ )
           | (
@@ -196,12 +197,15 @@ const CREDENTIAL_ASSIGNMENT: &str = concat!(
                 (?: " (?: [^"\\\n] | \\. )+ "? | ' (?: [^'\\\n] | \\. )+ '? )
             )
           | (
-                [^\s"',;=«] [^\s",;=«\[]* (?: \[ [^\]\n]{0,64} \] )?
-                (?: \x20 [^\s",;=«]+ ){0,2} [\t\x20]+ = [\t\x20]*
+                [^\s"',;=«$?0-9] [^\s",;=«\[]* (?: \[ [^\]\n]{0,64} \] )?
                 (?:
-                    (?: [bfru$@]{1,2} \#{0,3} | [^\s"',;«]* \( )? (?: " (?: [^"\\\n] | \\. )+ "? | ' (?: [^'\\\n] | \\. )+ '? )
-                  | ` [^`\n]+ `?
-                  | [^\s"',;«]+
+                    (?: \x20 [^\s",;=«]+ ){0,2} [\t\x20]+ = [\t\x20]*
+                    (?:
+                        (?: [bfru$@]{1,2} \#{0,3} | [^\s"',;«]* \( )?
+                        (?: " (?: [^"\\\n] | \\. )+ "? | ' (?: [^'\\\n] | \\. )+ '? )
+                      | ` [^`\n]+ `?
+                    )
+                  | [\t\x20]+ = [\t\x20]* [^\s"',;«=]+
                 )
             )
           | \\+ " ( [^"\n]+ )
@@ -215,10 +219,13 @@ static TRAILING_CREDENTIAL_KEY: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(concat!(
         r"(?i)[a-z0-9_]*",
         credential_keyword!(),
-        r#"[\\"'`*]*\]?\s*[=:]+>?$"#
+        r#"[\\"'`*]*\]?\s*(?<separator>[=:]+>?\s*)?$"#
     ))
     .expect("valid credential key pattern")
 });
+
+static LEADING_SEPARATOR: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r#"^[\\"'`*]*\]?\s*[=:]"#).expect("valid separator pattern"));
 
 /// The built-ins, in ADR 0038 §3.1's order — the tie-break order
 /// [`scan`] applies between candidates starting at the same offset
@@ -639,11 +646,20 @@ pub(crate) fn scan(text: &str, rules: &RuleSet) -> Vec<Match> {
                 };
                 let (value, owned_until) = if rule.value_only {
                     let value = captures.iter().flatten().last().unwrap_or(whole);
-                    if captures.name("quoted_key").is_some() && is_json_syntax(value.as_str()) {
+                    let rest = &paragraph[whole.end()..];
+                    if is_only_brackets(value.as_str())
+                        && (captures.name("quoted_key").is_some()
+                            || rest.trim_start().starts_with("«redacted "))
+                    {
                         continue;
                     }
-                    if let Some(key) = TRAILING_CREDENTIAL_KEY.find(value.as_str()) {
-                        resume = value.start() + key.start();
+                    if captures.name("quoted_key").is_some() && is_json_literal(value.as_str()) {
+                        continue;
+                    }
+                    if let Some(key) = TRAILING_CREDENTIAL_KEY.captures(value.as_str())
+                        && (key.name("separator").is_some() || LEADING_SEPARATOR.is_match(rest))
+                    {
+                        resume = value.start() + key.get(0).map_or(0, |key| key.start());
                     }
                     (value, Some(whole.end()))
                 } else {
@@ -857,12 +873,15 @@ fn distinguishing_prefix(digests: &[&str]) -> usize {
     full
 }
 
-fn is_json_syntax(value: &str) -> bool {
+fn is_only_brackets(value: &str) -> bool {
     value.chars().all(|c| "{}[]()\\".contains(c))
-        || matches!(
-            value.trim_end_matches(['}', ']']),
-            "null" | "true" | "false"
-        )
+}
+
+fn is_json_literal(value: &str) -> bool {
+    matches!(
+        value.trim_end_matches(['}', ']']),
+        "null" | "true" | "false"
+    )
 }
 
 fn digit_groups(run: &str) -> Vec<Range<usize>> {
@@ -1747,6 +1766,46 @@ mod tests {
         assert_masked(
             &RuleSet::builtin(Groups::parse(Some("secrets")).unwrap()),
             &[
+                (
+                    "password = \"\\\nhunter2\"",
+                    "password = \"<credential_assignment>\"",
+                ),
+                (
+                    "password = { \"hunter2\" }",
+                    "password = { <credential_assignment> }",
+                ),
+                (
+                    "api_key = [\n  \"hunter2\",\n  \"abc def\"\n]",
+                    "api_key = [\n  <credential_assignment>\n]",
+                ),
+                (
+                    "password: [\n  hunter2\n]",
+                    "password: [\n  <credential_assignment>\n]",
+                ),
+                (
+                    "secret:\n  - password : hunter2",
+                    "secret:\n  - <credential_assignment> : <credential_assignment>",
+                ),
+                (
+                    "\"secret\": {token : \"hunter2\"}",
+                    "\"secret\": <credential_assignment> : \"<credential_assignment>\"}",
+                ),
+                (
+                    "| Token: | password : hunter2 |",
+                    "| Token: | <credential_assignment> : <credential_assignment> |",
+                ),
+                (
+                    "password: str = secret = \"hunter2\"",
+                    "password: <credential_assignment> = \"<credential_assignment>\"",
+                ),
+                (
+                    "WHERE token = $1 AND expires_at = now()",
+                    "WHERE token = <credential_assignment> AND expires_at = now()",
+                ),
+                (
+                    "password: hunter2 and user = bob",
+                    "password: <credential_assignment> and user = bob",
+                ),
                 (
                     "secret:\n  password: hunter2\n  name: x",
                     "secret:\n  password: <credential_assignment>\n  name: x",
