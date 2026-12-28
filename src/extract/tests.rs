@@ -3380,6 +3380,77 @@ fn chunks_split_at_paragraph_boundaries_and_survive_multibyte_walls() {
     assert!(chunk("   \n\n  ", 100).is_empty());
 }
 
+#[derive(serde::Deserialize)]
+struct ChunkBoundaryCase {
+    name: String,
+    text: String,
+    cap: usize,
+    labeled: String,
+    chunks: Vec<String>,
+}
+
+#[test]
+fn the_shared_chunk_boundary_cases_label_and_chunk_as_written() {
+    let path = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/tests/fixtures/chunking/boundaries.json"
+    );
+    let cases: Vec<ChunkBoundaryCase> =
+        serde_json::from_str(&fs::read_to_string(path).unwrap()).unwrap();
+    assert!(cases.len() >= 22, "the fixture file lost its cases");
+    for case in cases {
+        let labeled = labeled_segment(&case.text, case.cap);
+        assert_eq!(labeled, case.labeled, "{}", case.name);
+        assert_eq!(chunk(&labeled, case.cap), case.chunks, "{}", case.name);
+        let planned: Vec<String> = chunk_plan_with_cap(&case.text, case.cap)
+            .into_iter()
+            .map(|descriptor| descriptor.text)
+            .collect();
+        assert_eq!(planned, case.chunks, "{}", case.name);
+    }
+}
+
+#[test]
+fn a_table_row_ending_exactly_at_the_chunk_cap_plans_labeled_chunks() {
+    let header = "| name | val |\n| --- | --- |\n";
+    let row = format!("| {} | 1 |", "x".repeat(471));
+    assert_eq!("[0] ".len() + header.len() + row.len(), 512);
+    let text = format!("{header}{row}\n| second | row |\n| third | row |\n");
+
+    let plan = chunk_plan_with_cap(&text, 512);
+
+    let texts: Vec<&str> = plan
+        .iter()
+        .map(|descriptor| descriptor.text.as_str())
+        .collect();
+    assert_eq!(
+        texts,
+        vec![
+            format!("[0] {header}{row}"),
+            format!("[0] {header}| second | row |\n| third | row |"),
+        ]
+    );
+    assert!(
+        plan.iter()
+            .all(|descriptor| (descriptor.paragraph_first, descriptor.paragraph_last) == (0, 0))
+    );
+}
+
+#[test]
+fn split_labeled_piece_starts_the_next_piece_after_a_row_ending_exactly_at_the_cap() {
+    let piece = format!(
+        "[3] | k | v |\n| {} |\n| b | 2 |\n| c | 3 |",
+        "x".repeat(22)
+    );
+    assert_eq!(
+        split_labeled_piece(&piece, 40),
+        vec![
+            format!("[3] | k | v |\n| {} |", "x".repeat(22)),
+            "[3] | k | v |\n| b | 2 |\n| c | 3 |".to_string(),
+        ]
+    );
+}
+
 /// `chunk_plan` is a read of [`chunk`]'s and [`labeled_segment`]'s
 /// own output (issue #262, ADR 0003 §7), never a second
 /// implementation of their packing rule — every chunk it plans must
@@ -4143,10 +4214,8 @@ fn split_labeled_piece_repeats_a_tables_header_on_every_piece() {
 }
 
 #[test]
-fn the_prompt_version_is_the_table_segment_revision() {
-    // #1190 (ADR 0066): the table rule is stated only for a segment
-    // that holds a table.
-    assert_eq!(PROMPT_VERSION, 11);
+fn the_prompt_version_is_the_line_end_cut_revision() {
+    assert_eq!(PROMPT_VERSION, 12);
 }
 
 #[test]

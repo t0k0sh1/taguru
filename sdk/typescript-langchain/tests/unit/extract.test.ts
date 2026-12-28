@@ -267,15 +267,48 @@ describe("chunking and paragraph split", () => {
   });
 });
 
+describe("the shared chunk boundary cases", () => {
+  interface BoundaryCase {
+    name: string;
+    text: string;
+    cap: number;
+    labeled: string;
+    chunks: string[];
+  }
+  const cases = JSON.parse(
+    readFileSync(
+      join(
+        dirname(fileURLToPath(import.meta.url)),
+        "../../../../tests/fixtures/chunking/boundaries.json",
+      ),
+      "utf-8",
+    ),
+  ) as BoundaryCase[];
+
+  it("the fixture file keeps its cases", () => {
+    expect(cases.length).toBeGreaterThanOrEqual(22);
+  });
+
+  it.each(cases.map((testCase) => [testCase.name, testCase] as const))(
+    "%s labels and chunks as written",
+    (_name, testCase) => {
+      const labeled = labeledDocument(testCase.text, testCase.cap);
+      expect(labeled).toBe(testCase.labeled);
+      expect(chunk(labeled, testCase.cap)).toEqual(testCase.chunks);
+    },
+  );
+});
+
 describe("the producer parity contract", () => {
-  // PROMPT_VERSION equals src/extract.rs's (11: #1190's table rule only
-  // with a table; 10: #1147's table cell rule;
+  // PROMPT_VERSION equals src/extract.rs's (12: #1300's cut at a line's
+  // end; 11: #1190's table rule only with a table; 10: #1147's table cell
+  // rule;
   // 9: #1114's repeated table header; 8: #851's chunk context ->
   // chunk briefing, extract.rs only; 7: #851/#1057's part -> chunk rename;
   // 6: #851/#904's document -> segment rename; 5: #812's citation rule; 4:
   // #852's ground rules) and the wording that earned each bump is present.
   it("tracks extract.rs's PROMPT_VERSION and the wording behind it", () => {
-    expect(PROMPT_VERSION).toBe(11);
+    expect(PROMPT_VERSION).toBe(12);
     // The file-format revision (src/format.rs FORMAT_VERSION): pinned as a
     // literal so a drift from the Rust side is a visible edit here.
     expect(FORMAT_VERSION).toBe("2026-11-13");

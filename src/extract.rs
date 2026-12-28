@@ -567,7 +567,13 @@ Contract and discipline: docs/extract.html.
 /// that holds a table. A segment without one reads a prompt without it,
 /// so an answer cached under 10 is not reused.
 ///
-pub(crate) const PROMPT_VERSION: u32 = 11;
+/// 12 (#1300): a paragraph cut where a line ends exactly at the room a
+/// piece has opens its next piece with the next line, not with the line
+/// break — under 11 that break left a table's remaining rows without
+/// their `[N]` label and header in the SDKs. The chunks the model reads
+/// changed, so an answer cached under 11 is not reused.
+///
+pub(crate) const PROMPT_VERSION: u32 = 12;
 
 /// #851: extract variables renamed so `context` names only the Taguru
 /// `context`, as `(retired, current)` — refused at startup if set.

@@ -51,12 +51,14 @@ from ._unicode_tables import ALPHABETIC_RANGES, ALPHANUMERIC_RANGES, LOWERCASE
 # ADR 0060): a table cut into pieces repeats its header on each
 # (labeled_document). 10 (#1147, ADR 0060 §2.7): the discipline gains the
 # table rule and its one-row worked example. 11 (#1190, ADR 0066): the
-# table rule is stated only for a segment that holds a table. A schema
+# table rule is stated only for a segment that holds a table. 12 (#1300):
+# a paragraph cut where a line ends exactly at a piece's room opens its
+# next piece with the next line, not with the line break. A schema
 # DOCUMENT's own content changing without a prompt
 # revision is instead covered by the checkpoint's schema digest
 # (checkpoints.py) — the same division --fact-budget (a computation input)
 # and PROMPT_VERSION (the prompt's wording) already draw.
-PROMPT_VERSION = 11
+PROMPT_VERSION = 12
 # The file-format revision every record this module writes is stamped
 # with (taguru ADR 0042; src/format.rs FORMAT_VERSION): a date, in the
 # record's ``version`` column beside its ``type``.
@@ -336,11 +338,22 @@ def _split_oversized(paragraph: str, cap: int) -> list[str]:
         cut = newline + 1 if newline != -1 else len(window)
         if cut == 0:
             cut = 1
-        pieces.append(rest[:cut])
+        piece = rest[:cut]
+        pieces.append(piece)
         rest = rest[cut:]
+        if not piece.endswith("\n"):
+            rest = _without_leading_line_break(rest)
     if rest:
         pieces.append(rest)
     return pieces
+
+
+def _without_leading_line_break(text: str) -> str:
+    if text.startswith("\r\n"):
+        return text[2:]
+    if text.startswith("\n"):
+        return text[1:]
+    return text
 
 
 # -- corrective-turn replay (mirrors extract.rs corrective_assistant_turn) -------

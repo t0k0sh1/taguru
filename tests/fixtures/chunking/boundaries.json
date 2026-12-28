@@ -1,0 +1,231 @@
+[
+  {
+    "name": "a_row_one_byte_under_the_room_keeps_its_line_break_inside",
+    "text": "| k | v |\n| xxxxxxxxxxxxxxxxxxxxx |\n| b | 2 |\n| c | 3 |",
+    "cap": 40,
+    "labeled": "[0] | k | v |\n| xxxxxxxxxxxxxxxxxxxxx |\n\n[0] | k | v |\n| b | 2 |\n| c | 3 |",
+    "chunks": [
+      "[0] | k | v |\n| xxxxxxxxxxxxxxxxxxxxx |",
+      "[0] | k | v |\n| b | 2 |\n| c | 3 |"
+    ]
+  },
+  {
+    "name": "a_row_ending_exactly_at_the_room_starts_the_next_piece_at_the_next_row",
+    "text": "| k | v |\n| xxxxxxxxxxxxxxxxxxxxxx |\n| b | 2 |\n| c | 3 |",
+    "cap": 40,
+    "labeled": "[0] | k | v |\n| xxxxxxxxxxxxxxxxxxxxxx |\n\n[0] | k | v |\n| b | 2 |\n| c | 3 |",
+    "chunks": [
+      "[0] | k | v |\n| xxxxxxxxxxxxxxxxxxxxxx |",
+      "[0] | k | v |\n| b | 2 |\n| c | 3 |"
+    ]
+  },
+  {
+    "name": "a_row_one_byte_over_the_room_is_cut_inside_the_row",
+    "text": "| k | v |\n| xxxxxxxxxxxxxxxxxxxxxxx |\n| b | 2 |\n| c | 3 |",
+    "cap": 40,
+    "labeled": "[0] | k | v |\n| xxxxxxxxxxxxxxxxxxxxxxx \n\n[0] | k | v |\n|\n| b | 2 |\n| c | 3 |",
+    "chunks": [
+      "[0] | k | v |\n| xxxxxxxxxxxxxxxxxxxxxxx ",
+      "[0] | k | v |\n|\n| b | 2 |\n| c | 3 |"
+    ]
+  },
+  {
+    "name": "a_row_twice_the_room_ends_on_the_second_cut",
+    "text": "| k | v |\n| xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx |\n| b | 2 |\n| c | 3 |",
+    "cap": 40,
+    "labeled": "[0] | k | v |\n| xxxxxxxxxxxxxxxxxxxxxxxx\n\n[0] | k | v |\nxxxxxxxxxxxxxxxxxxxxxxxx |\n\n[0] | k | v |\n| b | 2 |\n| c | 3 |",
+    "chunks": [
+      "[0] | k | v |\n| xxxxxxxxxxxxxxxxxxxxxxxx",
+      "[0] | k | v |\nxxxxxxxxxxxxxxxxxxxxxxxx |",
+      "[0] | k | v |\n| b | 2 |\n| c | 3 |"
+    ]
+  },
+  {
+    "name": "a_row_longer_than_the_cap_is_cut_at_bytes_under_the_header",
+    "text": "| k | v |\n| xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx |\n| b | 2 |",
+    "cap": 40,
+    "labeled": "[0] | k | v |\n| xxxxxxxxxxxxxxxxxxxxxxxx\n\n[0] | k | v |\nxxxxxxxxxxxxxxxxxxxxxxxxxx\n\n[0] | k | v |\nxxxxxxxxxxxxxxxx |\n\n[0] | k | v |\n| b | 2 |",
+    "chunks": [
+      "[0] | k | v |\n| xxxxxxxxxxxxxxxxxxxxxxxx",
+      "[0] | k | v |\nxxxxxxxxxxxxxxxxxxxxxxxxxx",
+      "[0] | k | v |\nxxxxxxxxxxxxxxxx |",
+      "[0] | k | v |\n| b | 2 |"
+    ]
+  },
+  {
+    "name": "a_markdown_table_row_ending_exactly_at_the_room",
+    "text": "| a | b |\n|---|---|\n| xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx |\n| b | 2 |\n| c | 3 |",
+    "cap": 60,
+    "labeled": "[0] | a | b |\n|---|---|\n| xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx |\n\n[0] | a | b |\n|---|---|\n| b | 2 |\n| c | 3 |",
+    "chunks": [
+      "[0] | a | b |\n|---|---|\n| xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx |",
+      "[0] | a | b |\n|---|---|\n| b | 2 |\n| c | 3 |"
+    ]
+  },
+  {
+    "name": "an_exact_row_followed_by_a_row_over_the_room",
+    "text": "| k | v |\n| xxxxxxxxxxxxxxxxxxxxxx |\n| yyyyyyyyyyyyyyyyyyyyyyyyyy |\n| c | 3 |",
+    "cap": 40,
+    "labeled": "[0] | k | v |\n| xxxxxxxxxxxxxxxxxxxxxx |\n\n[0] | k | v |\n| yyyyyyyyyyyyyyyyyyyyyyyy\n\n[0] | k | v |\nyy |\n| c | 3 |",
+    "chunks": [
+      "[0] | k | v |\n| xxxxxxxxxxxxxxxxxxxxxx |",
+      "[0] | k | v |\n| yyyyyyyyyyyyyyyyyyyyyyyy",
+      "[0] | k | v |\nyy |\n| c | 3 |"
+    ]
+  },
+  {
+    "name": "every_row_ending_exactly_at_the_room",
+    "text": "| k | v |\n| xxxxxxxxxxxxxxxxxxxxxx |\n| yyyyyyyyyyyyyyyyyyyyyy |\n| zzzzzzzzzzzzzzzzzzzzzz |",
+    "cap": 40,
+    "labeled": "[0] | k | v |\n| xxxxxxxxxxxxxxxxxxxxxx |\n\n[0] | k | v |\n| yyyyyyyyyyyyyyyyyyyyyy |\n\n[0] | k | v |\n| zzzzzzzzzzzzzzzzzzzzzz |",
+    "chunks": [
+      "[0] | k | v |\n| xxxxxxxxxxxxxxxxxxxxxx |",
+      "[0] | k | v |\n| yyyyyyyyyyyyyyyyyyyyyy |",
+      "[0] | k | v |\n| zzzzzzzzzzzzzzzzzzzzzz |"
+    ]
+  },
+  {
+    "name": "the_last_row_ending_exactly_at_the_room",
+    "text": "| k | v |\n| a | 1 |\n| b | 2 |\n| c | 3 |\n| xxxxxxxxxxxxxxxxxxxxxx |",
+    "cap": 40,
+    "labeled": "[0] | k | v |\n| a | 1 |\n| b | 2 |\n\n[0] | k | v |\n| c | 3 |\n\n[0] | k | v |\n| xxxxxxxxxxxxxxxxxxxxxx |",
+    "chunks": [
+      "[0] | k | v |\n| a | 1 |\n| b | 2 |",
+      "[0] | k | v |\n| c | 3 |",
+      "[0] | k | v |\n| xxxxxxxxxxxxxxxxxxxxxx |"
+    ]
+  },
+  {
+    "name": "the_last_row_ending_exactly_at_the_room_before_a_final_line_break",
+    "text": "| k | v |\n| a | 1 |\n| b | 2 |\n| c | 3 |\n| xxxxxxxxxxxxxxxxxxxxxx |\n",
+    "cap": 40,
+    "labeled": "[0] | k | v |\n| a | 1 |\n| b | 2 |\n\n[0] | k | v |\n| c | 3 |\n\n[0] | k | v |\n| xxxxxxxxxxxxxxxxxxxxxx |",
+    "chunks": [
+      "[0] | k | v |\n| a | 1 |\n| b | 2 |",
+      "[0] | k | v |\n| c | 3 |",
+      "[0] | k | v |\n| xxxxxxxxxxxxxxxxxxxxxx |"
+    ]
+  },
+  {
+    "name": "a_table_exactly_at_the_cap_is_one_piece",
+    "text": "| k | v |\n| xxxxxxxxxxxxxxxxxxxxxx |",
+    "cap": 40,
+    "labeled": "[0] | k | v |\n| xxxxxxxxxxxxxxxxxxxxxx |",
+    "chunks": [
+      "[0] | k | v |\n| xxxxxxxxxxxxxxxxxxxxxx |"
+    ]
+  },
+  {
+    "name": "a_table_one_byte_over_the_cap_is_cut",
+    "text": "| k | v |\n| xxxxxxxxxxxxxxxxxxxxxxx |",
+    "cap": 40,
+    "labeled": "[0] | k | v |\n| xxxxxxxxxxxxxxxxxxxxxxx \n\n[0] | k | v |\n|",
+    "chunks": [
+      "[0] | k | v |\n| xxxxxxxxxxxxxxxxxxxxxxx ",
+      "[0] | k | v |\n|"
+    ]
+  },
+  {
+    "name": "a_crlf_row_ending_exactly_at_the_room",
+    "text": "| k | v |\r\n| xxxxxxxxxxxxxxxxxxxxx |\r\n| b | 2 |\r\n| c | 3 |",
+    "cap": 40,
+    "labeled": "[0] | k | v |\r\n| xxxxxxxxxxxxxxxxxxxxx |\n\n[0] | k | v |\r\n| b | 2 |\r\n| c | 3 |",
+    "chunks": [
+      "[0] | k | v |\r\n| xxxxxxxxxxxxxxxxxxxxx |",
+      "[0] | k | v |\r\n| b | 2 |\r\n| c | 3 |"
+    ]
+  },
+  {
+    "name": "a_crlf_row_cut_between_its_carriage_return_and_line_feed",
+    "text": "| k | v |\r\n| xxxxxxxxxxxxxxxxxxxx |\r\n| b | 2 |\r\n| c | 3 |",
+    "cap": 40,
+    "labeled": "[0] | k | v |\r\n| xxxxxxxxxxxxxxxxxxxx |\r\n\n[0] | k | v |\r\n| b | 2 |\r\n| c | 3 |",
+    "chunks": [
+      "[0] | k | v |\r\n| xxxxxxxxxxxxxxxxxxxx |\r",
+      "[0] | k | v |\r\n| b | 2 |\r\n| c | 3 |"
+    ]
+  },
+  {
+    "name": "a_multibyte_row_ending_exactly_at_the_room",
+    "text": "| k | v |\n| aあいうえおかき |\n| b | 2 |\n| c | 3 |",
+    "cap": 40,
+    "labeled": "[0] | k | v |\n| aあいうえおかき |\n\n[0] | k | v |\n| b | 2 |\n| c | 3 |",
+    "chunks": [
+      "[0] | k | v |\n| aあいうえおかき |",
+      "[0] | k | v |\n| b | 2 |\n| c | 3 |"
+    ]
+  },
+  {
+    "name": "a_multibyte_character_straddling_the_room",
+    "text": "| k | v |\n| aあいうえおかきく |\n| b | 2 |",
+    "cap": 40,
+    "labeled": "[0] | k | v |\n| aあいうえおかき\n\n[0] | k | v |\nく |\n| b | 2 |",
+    "chunks": [
+      "[0] | k | v |\n| aあいうえおかき",
+      "[0] | k | v |\nく |\n| b | 2 |"
+    ]
+  },
+  {
+    "name": "a_four_byte_character_straddling_the_room",
+    "text": "| k | v |\n| xxxxxxxxxxxxxxxxxxxxx😀 |\n| b | 2 |",
+    "cap": 40,
+    "labeled": "[0] | k | v |\n| xxxxxxxxxxxxxxxxxxxxx\n\n[0] | k | v |\n😀 |\n| b | 2 |",
+    "chunks": [
+      "[0] | k | v |\n| xxxxxxxxxxxxxxxxxxxxx",
+      "[0] | k | v |\n😀 |\n| b | 2 |"
+    ]
+  },
+  {
+    "name": "a_replacement_character_ending_exactly_at_the_room",
+    "text": "| k | v |\n| xxxxxxxxxxxxxxxxxxxxx� |\n| b | 2 |",
+    "cap": 40,
+    "labeled": "[0] | k | v |\n| xxxxxxxxxxxxxxxxxxxxx�\n\n[0] | k | v |\n |\n| b | 2 |",
+    "chunks": [
+      "[0] | k | v |\n| xxxxxxxxxxxxxxxxxxxxx�",
+      "[0] | k | v |\n |\n| b | 2 |"
+    ]
+  },
+  {
+    "name": "a_prose_line_ending_exactly_at_the_room",
+    "text": "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\nsecond line\nthird line",
+    "cap": 40,
+    "labeled": "[0] xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\n\n[0] second line\nthird line",
+    "chunks": [
+      "[0] xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx",
+      "[0] second line\nthird line"
+    ]
+  },
+  {
+    "name": "a_prose_line_twice_the_room",
+    "text": "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\nsecond line",
+    "cap": 40,
+    "labeled": "[0] xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\n\n[0] xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\n\n[0] second line",
+    "chunks": [
+      "[0] xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx",
+      "[0] xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx",
+      "[0] second line"
+    ]
+  },
+  {
+    "name": "a_crlf_prose_line_ending_exactly_at_the_room",
+    "text": "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\r\nsecond line",
+    "cap": 40,
+    "labeled": "[0] xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\n\n[0] second line",
+    "chunks": [
+      "[0] xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx",
+      "[0] second line"
+    ]
+  },
+  {
+    "name": "an_exact_row_in_the_second_paragraph",
+    "text": "intro\n\n| k | v |\n| xxxxxxxxxxxxxxxxxxxxxx |\n| b | 2 |\n| c | 3 |\n\noutro",
+    "cap": 40,
+    "labeled": "[0] intro\n\n[1] | k | v |\n| xxxxxxxxxxxxxxxxxxxxxx |\n\n[1] | k | v |\n| b | 2 |\n| c | 3 |\n\n[2] outro",
+    "chunks": [
+      "[0] intro",
+      "[1] | k | v |\n| xxxxxxxxxxxxxxxxxxxxxx |",
+      "[1] | k | v |\n| b | 2 |\n| c | 3 |",
+      "[2] outro"
+    ]
+  }
+]

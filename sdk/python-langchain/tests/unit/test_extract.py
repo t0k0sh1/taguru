@@ -287,6 +287,16 @@ def test_an_oversized_paragraph_repeats_its_number_on_every_continuation() -> No
     )
 
 
+def test_the_shared_chunk_boundary_cases_label_and_chunk_as_written() -> None:
+    path = repo_root() / "tests" / "fixtures" / "chunking" / "boundaries.json"
+    cases = json.loads(path.read_text(encoding="utf-8"))
+    assert len(cases) >= 22, "the fixture file lost its cases"
+    for case in cases:
+        labeled = labeled_document(case["text"], case["cap"])
+        assert labeled == case["labeled"], case["name"]
+        assert chunk(labeled, case["cap"]) == case["chunks"], case["name"]
+
+
 def test_parse_model_output_tolerates_fences_and_prose() -> None:
     payload = '{"associations": [{"subject": "a", "label": "b", "object": "c", "weight": 1.0}]}'
     assert len(parse_model_output(payload).associations) == 1
@@ -407,7 +417,8 @@ def test_render_batch_drops_sections_and_locators_without_a_passage() -> None:
 
 def test_the_prompt_version_and_wording_track_extract_rs() -> None:
     """The producer parity contract: PROMPT_VERSION equals src/extract.rs's
-    (11: #1190's table rule only with a table; 10: #1147's table cell rule;
+    (12: #1300's cut at a line's end; 11: #1190's table rule only with a
+    table; 10: #1147's table cell rule;
     9: #1114's repeated table header; 8: #851's chunk context -> chunk
     briefing, extract.rs only; 7:
     #851/#1057's part -> chunk rename; 6: #851/#904's document ->
@@ -416,7 +427,7 @@ def test_the_prompt_version_and_wording_track_extract_rs() -> None:
     the prompt — ports of extract.rs
     the_system_prompt_tells_the_model_to_cite_the_stating_paragraph_not_a_heading
     and the_system_prompt_grounds_extraction_in_the_text_and_allows_an_empty_answer."""
-    assert PROMPT_VERSION == 11
+    assert PROMPT_VERSION == 12
     # The file-format revision (src/format.rs FORMAT_VERSION): pinned as
     # a literal so a drift from the Rust side is a visible edit here.
     assert FORMAT_VERSION == "2026-11-13"
