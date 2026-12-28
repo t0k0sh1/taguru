@@ -75,11 +75,12 @@ usage: taguru export [--config FILE] [--url URL] --out DIR [ID...]
 
 Writes each context back out as a JSONL source stream —
 {out}/{name}.jsonl, its display name as a file stem ({name}.{id}.jsonl
-when several exported contexts share the name), the exact format
-`taguru import` and POST /import apply. A context's own schema (ADR
-0009 §13) rides inside that same stream as one schema record — no
-separate file — when the context has one installed and its mode is not
-\"off\". No ID arguments means every context, plus every group as
+when several exported contexts share the name, or when their names
+differ only in letter case and DIR's filesystem ignores case), the
+exact format `taguru import` and POST /import apply. A context's own
+schema (ADR 0009 §13) rides inside that same stream as one schema
+record — no separate file — when the context has one installed and its
+mode is not \"off\". No ID arguments means every context, plus every group as
 {out}/{id}.group.jsonl (one group record each, named by the group's
 id; import
 restores groups after every source and schema, so the files re-apply
@@ -961,7 +962,13 @@ fn run_local(out: &std::path::Path, names: Vec<String>) -> i32 {
         return 1;
     }
 
-    let file_names = context_file_names(&contexts);
+    let file_names = match context_file_names(&contexts, out) {
+        Ok(file_names) => file_names,
+        Err(error) => {
+            eprintln!("taguru: export: cannot write {}: {error}", out.display());
+            return 1;
+        }
+    };
     let total = if explicit { total } else { contexts.len() };
     for ((id, name), file_name) in contexts.iter().zip(&file_names) {
         match export_one(&state, id, name, file_name, out) {
@@ -1102,7 +1109,13 @@ fn run_remote(base: &str, out: &std::path::Path, names: Vec<String>) -> i32 {
         return 1;
     }
 
-    let file_names = context_file_names(&contexts);
+    let file_names = match context_file_names(&contexts, out) {
+        Ok(file_names) => file_names,
+        Err(error) => {
+            eprintln!("taguru: export: cannot write {}: {error}", out.display());
+            return 1;
+        }
+    };
     let total = if explicit { total } else { contexts.len() };
     for ((id, name), file_name) in contexts.iter().zip(&file_names) {
         match remote_export_one(&api, id, name, file_name, out) {
@@ -1161,25 +1174,51 @@ fn run_remote(base: &str, out: &std::path::Path, names: Vec<String>) -> i32 {
 
 /// The stream file each exported `context` writes: `{stem}.jsonl` of
 /// its display name — the layout every release wrote — except when
-/// several exported `contexts` share a name (names are not unique,
-/// issue #961 decision 1): each of those gets `{stem}.{id}.jsonl`
-/// instead, so one twin can never silently overwrite the other.
-fn context_file_names(contexts: &[(String, String)]) -> Vec<String> {
-    let mut counts: BTreeMap<&str, usize> = BTreeMap::new();
+/// several exported `contexts` would share that file (names are not
+/// unique, issue #961 decision 1, and `out` may ignore letter case):
+/// each of those gets `{stem}.{id}.jsonl` instead, so one twin can
+/// never silently overwrite the other.
+fn context_file_names(
+    contexts: &[(String, String)],
+    out: &std::path::Path,
+) -> std::io::Result<Vec<String>> {
+    let case_sensitive = disambiguated_file_names(contexts, str::to_owned);
+    let case_insensitive = disambiguated_file_names(contexts, str::to_ascii_lowercase);
+    if case_sensitive != case_insensitive && ignores_case(out)? {
+        Ok(case_insensitive)
+    } else {
+        Ok(case_sensitive)
+    }
+}
+
+fn disambiguated_file_names(
+    contexts: &[(String, String)],
+    collision_key: fn(&str) -> String,
+) -> Vec<String> {
+    let mut counts: BTreeMap<String, usize> = BTreeMap::new();
     for (_, name) in contexts {
-        *counts.entry(name.as_str()).or_default() += 1;
+        *counts.entry(collision_key(name)).or_default() += 1;
     }
     contexts
         .iter()
         .map(|(id, name)| {
             let stem = crate::registry::file_stem(name);
-            if counts[name.as_str()] > 1 {
+            if counts[&collision_key(name)] > 1 {
                 format!("{stem}.{id}.jsonl")
             } else {
                 format!("{stem}.jsonl")
             }
         })
         .collect()
+}
+
+fn ignores_case(dir: &std::path::Path) -> std::io::Result<bool> {
+    let probe = format!(".taguru-case-probe-{}", std::process::id());
+    let probe_path = dir.join(&probe);
+    fs::write(&probe_path, b"")?;
+    let found_in_other_case = dir.join(probe.to_ascii_uppercase()).try_exists();
+    fs::remove_file(&probe_path)?;
+    found_in_other_case
 }
 
 /// One `context`'s stream, fetched whole from `GET
@@ -1346,7 +1385,7 @@ fn group_file_name(id: &str) -> String {
 /// would otherwise leave its old file behind, and a later directory
 /// import (`taguru import DIR` expands every `*.jsonl`) would
 /// resurrect the deleted entity (issue #751). Removes every `*.jsonl`
-/// direct entry of `out` not named in `expected`, reporting each
+/// direct entry of `out` that no name in `expected` opens, reporting each
 /// removal as its own stdout line and each entry it could not remove
 /// (a directory, a permissions refusal) as a counted failure. Subset
 /// exports never call this: they write a slice, not the whole truth.
@@ -1363,13 +1402,23 @@ fn prune_stale_streams(out: &std::path::Path, expected: &BTreeSet<String>) -> us
                 return 1;
             }
         };
+    let listed: BTreeSet<_> = entries.iter().map(fs::DirEntry::file_name).collect();
+    let expected_under_other_case: BTreeSet<String> = expected
+        .iter()
+        .filter(|name| !listed.contains(std::ffi::OsStr::new(name.as_str())))
+        .filter(|name| out.join(name).symlink_metadata().is_ok())
+        .map(|name| name.to_ascii_lowercase())
+        .collect();
     let mut failures = 0usize;
     for entry in entries {
         let name = entry.file_name();
         // Everything export writes is ASCII (`file_stem` percent-encodes
         // the rest), so a non-UTF-8 name is never ours to touch.
         let Some(name) = name.to_str() else { continue };
-        if !name.ends_with(".jsonl") || expected.contains(name) {
+        if !name.ends_with(".jsonl")
+            || expected.contains(name)
+            || expected_under_other_case.contains(&name.to_ascii_lowercase())
+        {
             continue;
         }
         // No is_file() pre-filter: an unexpected DIRECTORY named
@@ -1599,13 +1648,64 @@ mod tests {
             ("id-3".to_string(), "plain".to_string()),
         ];
         assert_eq!(
-            context_file_names(&contexts),
+            disambiguated_file_names(&contexts, str::to_owned),
             vec![
                 "sake.id-1.jsonl".to_string(),
                 "sake.id-2.jsonl".to_string(),
                 "plain.jsonl".to_string(),
             ]
         );
+    }
+
+    fn filesystem_ignores_case(dir: &std::path::Path) -> bool {
+        fs::write(dir.join("lower"), b"").unwrap();
+        let ignores_case = fs::read(dir.join("LOWER")).is_ok();
+        fs::remove_file(dir.join("lower")).unwrap();
+        ignores_case
+    }
+
+    #[test]
+    fn contexts_differing_only_in_case_never_share_a_file() {
+        let dir = scratch_dir("export-case-twins");
+        fs::create_dir_all(&dir).unwrap();
+        let contexts = vec![
+            ("id-1".to_string(), "Live".to_string()),
+            ("id-2".to_string(), "live".to_string()),
+            ("id-3".to_string(), "Plain".to_string()),
+        ];
+        let expected = if filesystem_ignores_case(&dir) {
+            ["Live.id-1.jsonl", "live.id-2.jsonl", "Plain.jsonl"]
+        } else {
+            ["Live.jsonl", "live.jsonl", "Plain.jsonl"]
+        };
+
+        assert_eq!(context_file_names(&contexts, &dir).unwrap(), expected);
+        assert_eq!(fs::read_dir(&dir).unwrap().count(), 0);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn prune_keeps_the_expected_file_listed_under_another_case() {
+        let dir = scratch_dir("export-prune-case");
+        fs::create_dir_all(&dir).unwrap();
+        let expected: BTreeSet<String> = ["Live.jsonl".to_string()].into();
+
+        fs::write(dir.join("live.jsonl"), b"previous").unwrap();
+        assert_eq!(prune_stale_streams(&dir, &expected), 0);
+        assert_eq!(
+            dir.join("live.jsonl").exists(),
+            filesystem_ignores_case(&dir)
+        );
+
+        fs::write(dir.join("live.jsonl"), b"previous").unwrap();
+        crate::storage::write_atomic(&dir.join("Live.jsonl"), b"current").unwrap();
+        fs::write(dir.join("gone.jsonl"), b"stale").unwrap();
+        assert_eq!(prune_stale_streams(&dir, &expected), 0);
+        assert_eq!(fs::read(dir.join("Live.jsonl")).unwrap(), b"current");
+        assert_eq!(fs::read_dir(&dir).unwrap().count(), 1);
+
+        let _ = fs::remove_dir_all(&dir);
     }
 
     fn op(

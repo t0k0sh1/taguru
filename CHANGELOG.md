@@ -9,6 +9,16 @@ Entries that change an on-disk format or a response shape say so.
 
 ### Fixed
 
+- `taguru export` no longer loses backups when the output directory is on
+  a filesystem that ignores letter case (the macOS default). After a
+  `context` had been renamed from `live` to `Live`, a full export into the
+  same directory removed the file it had just written, and two `contexts`
+  named `Live` and `live` ended up in one file; both runs exited 0. The
+  renamed `context`'s file is now kept, under the old spelling, and on
+  such a filesystem `contexts` whose names differ only in case are
+  written as `{name}.{id}.jsonl`, like `contexts` that share a name. File
+  names on case-sensitive filesystems do not change. If an earlier version
+  wrote the directory, export into it again (#1280).
 - A former writer that comes back after another writer took over no
   longer replays its own unshipped writes on top of the other writer's
   data. Once a flush had emptied a shipped log, any local log passed for

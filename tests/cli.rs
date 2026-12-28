@@ -2838,6 +2838,65 @@ fn a_full_export_prunes_streams_for_deleted_contexts_and_groups() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+fn exported_context_names(out: &std::path::Path) -> Vec<String> {
+    let mut names: Vec<String> = std::fs::read_dir(out)
+        .expect("export dir must list")
+        .map(|entry| std::fs::read_to_string(entry.unwrap().path()).unwrap())
+        .map(|stream| {
+            let header: serde_json::Value =
+                serde_json::from_str(stream.lines().next().unwrap()).unwrap();
+            header["create"]["name"].as_str().unwrap().to_string()
+        })
+        .collect();
+    names.sort();
+    names
+}
+
+#[test]
+fn a_full_export_keeps_every_context_whose_name_differs_only_in_case() {
+    let dir = common::scratch_dir("cli-export-case");
+    std::fs::create_dir_all(&dir).expect("scratch dir must be creatable");
+    let out = dir.join("out");
+    let export_contexts = |data: &str, contexts: &[(&str, &str)]| {
+        let seed = dir.join(format!("{data}.jsonl"));
+        let stream: String = contexts
+            .iter()
+            .map(|(id, name)| {
+                format!(
+                    "{{\"type\": \"source\", \"context_id\": \"{id}\", \"id\": \"a.md\", \
+                     \"create\": {{\"name\": \"{name}\", \"description\": \"d\"}}}}\n\
+                     {{\"subject\": \"s\", \"label\": \"l\", \"object\": \"o\", \"weight\": 1.0}}\n"
+                )
+            })
+            .collect();
+        std::fs::write(&seed, stream).expect("fixture must be writable");
+        for args in [
+            ["import", seed.to_str().unwrap()].as_slice(),
+            ["export", "--out", out.to_str().unwrap()].as_slice(),
+        ] {
+            let output = Command::new(env!("CARGO_BIN_EXE_taguru"))
+                .args(args)
+                .env("TAGURU_DATA_DIR", dir.join(data))
+                .env_remove("TAGURU_CONFIG")
+                .env_remove("TAGURU_EMBED_URL")
+                .output()
+                .expect("binary must run");
+            assert_eq!(output.status.code(), Some(0), "{output:?}");
+        }
+    };
+    let first = "cef2e28b-43f0-4b6c-8201-abab0785399f";
+    let second = "cba06b57-36fa-467e-94b0-7b561eae9439";
+
+    export_contexts("before-rename", &[(first, "live")]);
+    export_contexts("after-rename", &[(first, "Live")]);
+    assert_eq!(exported_context_names(&out), ["Live"]);
+
+    export_contexts("twins", &[(first, "Live"), (second, "live")]);
+    assert_eq!(exported_context_names(&out), ["Live", "live"]);
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// An unknown context in an explicit `export` list is a per-item
 /// failure: the named survivors still land, the summary counts them,
 /// and the exit code is nonzero — the offline twin of
