@@ -369,8 +369,8 @@ TAGURU_EXTRACT_DIAGNOSTICS_RAW_BYTES  attach the model's raw answer text to
       (<code>{"password": "…"}</code>), a URL password without a user name
       (<code>redis://:…@host</code>), and a card number or 個人番号 next to other digit groups,
       and it masks a quoted value to its closing quote, or to the end of the line, instead of
-      only its first word. A secret that goes on after the line in which it starts is masked
-      only there, except for a private-key block.
+      only its first word. An unquoted value that goes on over several lines, such as a YAML
+      block, is masked only on its first line.
     </p>
     <p>
       Accounting is by rule and paragraph, never by content: one stderr line per segment

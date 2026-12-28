@@ -53,10 +53,9 @@ Entries that change an on-disk format or a response shape say so.
   to its closing quote or the end of the line; before,
   `password = "two words"` was counted as redacted while the second word
   stayed in the text. A token written as the user name of a URL is masked
-  too. The rule set is now `redact5`, so
-  the next `--redact` run extracts every document again. In a
-  `--redact-rules` file, write `(?-u:\b)` instead of `\b` where a value
-  can touch Japanese text (#1299).
+  too. The rule set is now `redact5`, so the next `--redact` run extracts
+  every document again. In a `--redact-rules` file, write `(?-u:\b)`
+  instead of `\b` where a value can touch Japanese text (#1299).
 
 ### Fixed
 

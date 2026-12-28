@@ -180,8 +180,8 @@ const CREDENTIAL_ASSIGNMENT: &str = concat!(
           | \{ \s* ["']? (?: value | default ) ["']? \s* [=:]+ >? \s*
         )?
         (?:
-            " ( (?: [^"\\\n] | \\. | \\\n | "" )+ ) "?
-          | ' ( (?: [^'\\\n] | \\. | \\\n | '' )+ ) '?
+            " ( (?: [^"\\\n] | \\\r?\n | \\. | "" )+ ) "?
+          | ' ( (?: [^'\\\n] | \\\r?\n | \\. | '' )+ ) '?
           | ( ` [^`\n]+ `? )
           | “ ( [^”\n]+ )
           | ‘ ( [^’\n]+ )
@@ -189,7 +189,7 @@ const CREDENTIAL_ASSIGNMENT: &str = concat!(
           | 『 ( [^』\n]+ )
           | \\" ( (?: [^"\\\n] | \\[^"\\\n] | \\\\ (?: \\. | [^"\\\n] ) )+ ) (?: \\" )?
           | \[ \s* ( (?: " (?: [^"\\\n] | \\. )+ " | ' (?: [^'\\\n] | \\. )+ ' ) (?: \s* , \s* (?: " (?: [^"\\\n] | \\. )+ " | ' (?: [^'\\\n] | \\. )+ ' ) )* )
-          | \[ \s+ ( [^\s"'`,;\[\]{}]+ )
+          | \[ \s+ ( [^\s"'`,;\[\]{}] [^\s"',;]* )
           | \{ \s* ( " (?: [^"\\\n] | \\. )+ " | ' (?: [^'\\\n] | \\. )+ ' ) \s* \}
           | [|>] [0-9+-]{0,2} [\t\r\x20]* \n [\t\x20]* ( [^\n]+ )
           | (
@@ -219,7 +219,7 @@ static TRAILING_CREDENTIAL_KEY: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(concat!(
         r"(?i)[a-z0-9_]*",
         credential_keyword!(),
-        r#"[\\"'`*]*\]?\s*(?<separator>[=:]+>?\s*)?$"#
+        r#"[\\"'`*]*\]?\s*(?<separator>[=:]+>?["'`]?\s*)?$"#
     ))
     .expect("valid credential key pattern")
 });
@@ -1767,6 +1767,10 @@ mod tests {
             &RuleSet::builtin(Groups::parse(Some("secrets")).unwrap()),
             &[
                 (
+                    "password = \"abc\\\r\nhunter2\"",
+                    "password = \"<credential_assignment>\"",
+                ),
+                (
                     "password = \"\\\nhunter2\"",
                     "password = \"<credential_assignment>\"",
                 ),
@@ -1801,6 +1805,14 @@ mod tests {
                 (
                     "WHERE token = $1 AND expires_at = now()",
                     "WHERE token = <credential_assignment> AND expires_at = now()",
+                ),
+                (
+                    "Token: `password:`hunter2",
+                    "Token: <credential_assignment><credential_assignment>",
+                ),
+                (
+                    "password: [ ab{cd ]",
+                    "password: [ <credential_assignment> ]",
                 ),
                 (
                     "password: hunter2 and user = bob",
