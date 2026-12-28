@@ -101,21 +101,49 @@ impl Shipper {
         hydration: Option<Arc<crate::hydrate::Hydrator>>,
         take_over: bool,
     ) -> Result<Self, ShipError> {
-        let contender = if take_over {
-            None
-        } else {
-            read_replication_record(&data_dir)?.filter(|record| record.url == url)
-        };
-        let refuse_if_superseded = |newer_generation| match &contender {
-            Some(record) if record.is_superseded_writer(newer_generation) => {
-                Err(ShipError::Fenced { newer_generation })
+        let on_disk = match read_replication_record(&data_dir) {
+            Ok(record) => Some(record.unwrap_or_else(ReplicationRecord::of_no_bucket)),
+            Err(error) if take_over => {
+                tracing::warn!(%error, "claiming without a usable {REPLICATION_RECORD}");
+                None
             }
-            _ => Ok(()),
+            Err(error) => return Err(error.into()),
         };
         let newest = newest_fence(&store, &root)
             .await?
             .map_or(0, |f| f.generation);
+        let record = match on_disk {
+            Some(record) => match landed_claim(&store, &root, &url, &record, newest).await? {
+                Some(claimed) => Some(record.with_claim(&url, claimed)),
+                None => Some(record),
+            },
+            None => None,
+        };
+        let refuse_if_superseded = |newer_generation| match &record {
+            Some(record)
+                if !take_over
+                    && record.url == url
+                    && record.is_superseded_writer(newer_generation) =>
+            {
+                Err(ShipError::Fenced { newer_generation })
+            }
+            _ => Ok(()),
+        };
         refuse_if_superseded(newest)?;
+        let claim_id = uuid::Uuid::new_v4().to_string();
+        if let Some(record) = &record {
+            write_replication_record(
+                &data_dir,
+                &ReplicationRecord {
+                    pending_claim: Some(PendingClaim {
+                        url: url.clone(),
+                        id: claim_id.clone(),
+                        first_bid: newest + 1,
+                    }),
+                    ..record.clone()
+                },
+            )?;
+        }
         let mut generation = newest + 1;
         loop {
             let body = FenceBody {
@@ -129,6 +157,7 @@ impl Shipper {
                     .duration_since(SystemTime::UNIX_EPOCH)
                     .map(|d| d.as_secs())
                     .unwrap_or(0),
+                claim_id: Some(claim_id.clone()),
             };
             let payload =
                 PutPayload::from(serde_json::to_vec(&body).expect("no unserializable field"));
@@ -141,8 +170,14 @@ impl Shipper {
                 // Two claimants racing one generation: the loser's
                 // create fails the condition and it bids one higher —
                 // the loop converges because every retry is caused by
-                // someone else's SUCCESSFUL claim.
+                // someone else's SUCCESSFUL claim. A create the store
+                // client retried after a lost response meets its own
+                // object instead: that claim is won.
                 Err(object_store::Error::AlreadyExists { .. }) => {
+                    if fence_claim_id(&store, &root, generation).await?.as_ref() == Some(&claim_id)
+                    {
+                        break;
+                    }
                     refuse_if_superseded(generation)?;
                     generation += 1;
                 }
@@ -154,35 +189,10 @@ impl Shipper {
             generation,
             "replication generation claimed",
         );
-        // Remember the claim locally: the next boot of THIS directory
-        // proves "the bucket's newest writer was me" by comparing this
-        // number against the newest fence — the warm-restart shortcut,
-        // and the reason a plain restart never trips the takeover
-        // guard. Best-effort: without it the next boot may re-verify
-        // (cache mode) or asks for explicit intent (a recent foreign
-        // generation).
-        let recorded = read_replication_record(&data_dir).and_then(|existing| {
-            let existing = existing.filter(|record| record.url == url);
-            let claims_since = existing
-                .as_ref()
-                .filter(|record| record.claimed_generation == Some(generation - 1))
-                .and_then(|record| record.claims_since.or(record.claimed_generation))
-                .unwrap_or(generation);
-            write_replication_record(
-                &data_dir,
-                &ReplicationRecord {
-                    url: url.clone(),
-                    claimed_generation: Some(generation),
-                    claims_since: Some(claims_since),
-                    hydrated_from: existing.as_ref().and_then(|record| record.hydrated_from),
-                    hydrated_manifest: existing
-                        .as_ref()
-                        .and_then(|record| record.hydrated_manifest),
-                    hydration_landed: existing.is_some_and(|record| record.hydration_landed),
-                },
-            )
-        });
-        if let Err(error) = recorded {
+        if let Some(record) = record
+            && let Err(error) =
+                write_replication_record(&data_dir, &record.with_claim(&url, generation))
+        {
             tracing::warn!(%error, "could not persist {REPLICATION_RECORD}");
         }
         Ok(Self {
@@ -991,6 +1001,38 @@ pub(crate) async fn fence_holder(
     serde_json::from_slice::<FenceBody>(&bytes)
         .ok()
         .map(|body| body.holder)
+}
+
+pub(crate) async fn landed_claim(
+    store: &Arc<dyn ObjectStore>,
+    root: &StorePath,
+    url: &str,
+    record: &ReplicationRecord,
+    newest_generation: u64,
+) -> io::Result<Option<u64>> {
+    let Some(pending) = record.pending_claim.as_ref().filter(|it| it.url == url) else {
+        return Ok(None);
+    };
+    for generation in pending.first_bid..=newest_generation {
+        if fence_claim_id(store, root, generation).await?.as_ref() == Some(&pending.id) {
+            return Ok(Some(generation));
+        }
+    }
+    Ok(None)
+}
+
+async fn fence_claim_id(
+    store: &Arc<dyn ObjectStore>,
+    root: &StorePath,
+    generation: u64,
+) -> io::Result<Option<String>> {
+    match fetch(store.as_ref(), &fence_key(root, generation)).await {
+        Ok(bytes) => Ok(serde_json::from_slice::<FenceBody>(&bytes)
+            .ok()
+            .and_then(|body| body.claim_id)),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(error),
+    }
 }
 
 async fn delete_series_before(

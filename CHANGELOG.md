@@ -25,6 +25,18 @@ Entries that change an on-disk format or a response shape say so.
   warning. `TAGURU_EXTRACT_REDACT` is refused instead of leaving redaction
   off, and `TAGURU_CONFIG` and `TAGURU_EXTRACT_REDACT_RULES` now accept a
   path that is not valid UTF-8 (#1286).
+- A writer killed while it was claiming the bucket no longer takes its own
+  claim for another writer's. A start claims the next generation in the
+  bucket and then records it in the data directory. If the process died in
+  between, or the record could not be written, the next start refused with
+  "a live writer may still own it" for up to 300 seconds, and could later
+  delete or roll back acknowledged writes the bucket did not hold. The
+  directory now records the claim before it makes it, and recognises it by
+  an id. A server that cannot write its data directory retries the claim
+  instead of making one it cannot record, so it does not replicate until
+  then. On-disk and bucket format: the optional fields `pending_claim` in
+  `.taguru.replication` and `claim_id` in the `fence/` objects; older
+  versions ignore both (#1377).
 - A full `taguru export --url` with a key whose grant lists `contexts` no
   longer deletes the backups of `contexts` outside that grant. It took
   every `context` missing from its listing for deleted, removed the file

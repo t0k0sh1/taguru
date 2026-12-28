@@ -1091,6 +1091,78 @@ fn a_restart_before_the_first_claim_keeps_every_accepted_write() {
 }
 
 #[test]
+fn a_crash_between_claiming_and_recording_the_claim_keeps_every_accepted_write() {
+    let bucket = scratch("unrecorded-bucket");
+    let url = bucket_url(&bucket);
+    let env = [
+        ("TAGURU_REPLICATE_URL", url.as_str()),
+        ("TAGURU_REPLICATE_INTERVAL_MS", "100"),
+    ];
+    let complete = |generation: u64| {
+        bucket
+            .join(format!("gen-{generation:020}"))
+            .join("complete")
+            .exists()
+    };
+    let read_json = |path: &Path| -> serde_json::Value {
+        std::fs::read(path)
+            .ok()
+            .and_then(|bytes| serde_json::from_slice(&bytes).ok())
+            .unwrap_or_default()
+    };
+    let associate = |server: &Server, id: &str, object: &str| {
+        server.ok(
+            "POST",
+            &format!("/contexts/{id}/associations"),
+            Some(json!([{"subject": "s", "label": "l", "object": object, "weight": 1.0}])),
+        );
+    };
+
+    let source = Server::start_with_env("repl-unrecorded-source", &env);
+    source.ok("POST", "/contexts", Some(json!({"name": "kept"})));
+    let kept = source.cx("kept");
+    associate(&source, &kept, "first");
+    wait_for("the source baseline", || complete(1));
+    let source_dir = source.stop_gracefully();
+
+    let writer = Server::start_with_env("repl-unrecorded-target", &env);
+    let record_path = writer.data_dir.join(".taguru.replication");
+    wait_for("the claim", || {
+        read_json(&record_path)["claimed_generation"] == json!(2)
+    });
+    wait_for("the claimed generation", || complete(2));
+    let away = bucket.with_extension("away");
+    std::fs::rename(&bucket, &away).unwrap();
+    associate(&writer, &kept, "second");
+    writer.ok("POST", "/contexts", Some(json!({"name": "created"})));
+    let target_dir = writer.stop_hard();
+    let _ = std::fs::remove_dir_all(&bucket);
+    std::fs::rename(&away, &bucket).unwrap();
+
+    let record_path = target_dir.join(".taguru.replication");
+    let mut record = read_json(&record_path);
+    let fence = read_json(&bucket.join("fence").join(format!("{:020}", 2)));
+    assert!(fence["claim_id"].is_string(), "{fence}");
+    record["claimed_generation"] = json!(null);
+    record["pending_claim"] = json!({"url": url, "id": fence["claim_id"], "first_bid": 2});
+    std::fs::write(&record_path, record.to_string()).unwrap();
+
+    let restarted = Server::start_on_with_env("repl-unrecorded-again", target_dir, &env);
+    assert_eq!(context_names(&restarted), ["created", "kept"]);
+    let found = restarted.ok(
+        "POST",
+        &format!("/contexts/{kept}/query"),
+        Some(json!({"subject": "s"})),
+    );
+    assert_eq!(found["total"], json!(2), "{found}");
+    let target_dir = restarted.stop_gracefully();
+
+    for dir in [bucket, source_dir, target_dir] {
+        let _ = std::fs::remove_dir_all(dir);
+    }
+}
+
+#[test]
 fn deposing_a_live_writer_needs_stated_intent_but_a_retired_one_does_not() {
     let bucket = scratch("intent-bucket");
     let first = Server::start_with_env(

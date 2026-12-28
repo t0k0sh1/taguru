@@ -104,6 +104,7 @@ struct FlakyStore {
     fail_puts_permanently: Arc<Mutex<bool>>,
     writes_left: Arc<Mutex<usize>>,
     puts_land_but_fail: Arc<Mutex<usize>>,
+    puts_sent_twice: Arc<Mutex<usize>>,
     undeletable: Option<&'static str>,
 }
 
@@ -116,6 +117,7 @@ impl FlakyStore {
             fail_puts_permanently: Arc::default(),
             writes_left: Arc::new(Mutex::new(usize::MAX)),
             puts_land_but_fail: Arc::default(),
+            puts_sent_twice: Arc::default(),
             undeletable: None,
         }
     }
@@ -170,6 +172,11 @@ impl ObjectStore for FlakyStore {
         }
         spend_failure(&self.fail_puts, "put")?;
         spend(&self.writes_left, "put")?;
+        if spend_failure(&self.puts_sent_twice, "put").is_err() {
+            self.inner
+                .put_opts(location, payload.clone(), opts.clone())
+                .await?;
+        }
         let landed = self.inner.put_opts(location, payload, opts).await?;
         spend_failure(&self.puts_land_but_fail, "put")?;
         Ok(landed)
@@ -2026,6 +2033,7 @@ async fn a_claim_carries_hydrated_from_forward_only_for_the_same_bucket_url() {
             hydrated_from: Some(5),
             hydrated_manifest: ManifestFile::of(b"as hydrated").sha256,
             hydration_landed: true,
+            pending_claim: None,
         },
     )
     .unwrap();
@@ -2064,6 +2072,7 @@ async fn a_claim_carries_hydrated_from_forward_only_for_the_same_bucket_url() {
             hydrated_from: Some(5),
             hydrated_manifest: ManifestFile::of(b"as hydrated").sha256,
             hydration_landed: true,
+            pending_claim: None,
         },
     )
     .unwrap();
@@ -2124,6 +2133,7 @@ async fn a_writer_overtaken_while_claiming_is_fenced_unless_told_to_take_over() 
                 hydrated_from: None,
                 hydrated_manifest: None,
                 hydration_landed: false,
+                pending_claim: None,
             },
         )
         .unwrap();
@@ -2194,8 +2204,151 @@ fn only_a_never_hydrated_writer_with_an_older_claim_is_superseded() {
             hydrated_from,
             hydrated_manifest: None,
             hydration_landed: false,
+            pending_claim: None,
         };
         assert_eq!(record.is_superseded_writer(2), superseded, "{record:?}");
+    }
+}
+
+async fn bid(
+    store: Arc<dyn ObjectStore>,
+    dir: &FsPath,
+    state: &AppState,
+) -> Result<Shipper, ShipError> {
+    Shipper::claim(
+        store,
+        StorePath::default(),
+        "mem://test".to_string(),
+        dir.to_path_buf(),
+        Arc::new(ShipProgress::new(crate::registry::DEFAULT_WAL_MAX_BYTES)),
+        state.clone(),
+        None,
+        false,
+    )
+    .await
+}
+
+fn losing_the_next_answer(bucket: &Arc<InMemory>) -> Arc<dyn ObjectStore> {
+    Arc::new(FlakyStore {
+        puts_land_but_fail: Arc::new(Mutex::new(1)),
+        ..FlakyStore::over(bucket)
+    })
+}
+
+#[tokio::test]
+async fn a_claim_whose_answer_was_lost_does_not_fence_its_own_writer() {
+    for overtaken in [false, true] {
+        let dir = scratch_dir("claim-answer-lost");
+        let state = state_for(&dir);
+        let bucket = Arc::new(InMemory::new());
+        let store = Arc::clone(&bucket) as Arc<dyn ObjectStore>;
+        bid(Arc::clone(&store), &dir, &state).await.unwrap();
+        assert!(matches!(
+            bid(losing_the_next_answer(&bucket), &dir, &state).await,
+            Err(ShipError::Io(_))
+        ));
+        if overtaken {
+            store
+                .put(
+                    &fence_key(&StorePath::default(), 3),
+                    PutPayload::from_static(b"{}"),
+                )
+                .await
+                .unwrap();
+        }
+
+        match bid(Arc::clone(&store), &dir, &state).await {
+            Ok(shipper) => {
+                assert!(!overtaken);
+                assert_eq!(shipper.generation, 3);
+                let record = read_replication_record(&dir).unwrap().unwrap();
+                assert_eq!(record.claimed_generation, Some(3));
+                assert_eq!(record.claims_since, Some(1));
+                assert_eq!(record.pending_claim, None);
+            }
+            Err(ShipError::Fenced { newer_generation }) => {
+                assert!(overtaken);
+                assert_eq!(newer_generation, 3);
+            }
+            Err(error) => panic!("{error}"),
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[tokio::test]
+async fn a_claim_the_store_client_sent_twice_is_won_once() {
+    let dir = scratch_dir("claim-sent-twice");
+    let state = state_for(&dir);
+    let bucket = Arc::new(InMemory::new());
+    let store = Arc::new(FlakyStore {
+        puts_sent_twice: Arc::new(Mutex::new(1)),
+        ..FlakyStore::over(&bucket)
+    });
+
+    assert_eq!(bid(store, &dir, &state).await.unwrap().generation, 1);
+    let newest = newest_fence(&(bucket as Arc<dyn ObjectStore>), &StorePath::default()).await;
+    assert_eq!(newest.unwrap().unwrap().generation, 1);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn a_directory_that_cannot_record_a_claim_makes_none() {
+    use std::os::unix::fs::PermissionsExt as _;
+    let dir = scratch_dir("claim-unrecordable");
+    let state = state_for(&dir);
+    let bucket = Arc::new(InMemory::new());
+    let store = Arc::clone(&bucket) as Arc<dyn ObjectStore>;
+
+    std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o555)).unwrap();
+    let refused = bid(Arc::clone(&store), &dir, &state).await;
+    std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+    assert!(matches!(refused, Err(ShipError::Io(_))));
+    assert!(object_names(&bucket).await.is_empty());
+
+    assert_eq!(bid(store, &dir, &state).await.unwrap().generation, 1);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn an_unfinished_claim_leaves_what_the_record_said_before_in_place() {
+    let elsewhere = ReplicationRecord {
+        url: "mem://a-different-bucket".to_string(),
+        claimed_generation: Some(4),
+        claims_since: Some(2),
+        hydrated_from: Some(1),
+        hydrated_manifest: ManifestFile::of(b"as hydrated").sha256,
+        hydration_landed: true,
+        pending_claim: None,
+    };
+    for before in [None, Some(elsewhere)] {
+        let dir = scratch_dir("claim-unfinished");
+        if let Some(record) = &before {
+            write_replication_record(&dir, record).unwrap();
+        }
+        let state = state_for(&dir);
+        let bucket = Arc::new(InMemory::new());
+        bid(losing_the_next_answer(&bucket), &dir, &state)
+            .await
+            .err()
+            .expect("the answer was lost");
+
+        let mut record = read_replication_record(&dir).unwrap().unwrap();
+        assert!(record.pending_claim.take().is_some());
+        let expected = before.unwrap_or_else(ReplicationRecord::of_no_bucket);
+        assert_eq!(
+            serde_json::to_value(&record).unwrap(),
+            serde_json::to_value(&expected).unwrap()
+        );
+
+        bid(bucket, &dir, &state).await.unwrap();
+        let record = read_replication_record(&dir).unwrap().unwrap();
+        assert_eq!(record.url, "mem://test");
+        assert_eq!(record.claimed_generation, Some(2));
+        assert_eq!(record.claims_since, Some(1));
+        assert_eq!(record.hydrated_from, None);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
 

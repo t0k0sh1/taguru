@@ -64,9 +64,49 @@ pub(crate) struct ReplicationRecord {
     pub(crate) hydrated_manifest: Option<ContentDigest>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub(crate) hydration_landed: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) pending_claim: Option<PendingClaim>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub(crate) struct PendingClaim {
+    pub(crate) url: String,
+    pub(crate) id: String,
+    pub(crate) first_bid: u64,
 }
 
 impl ReplicationRecord {
+    pub(crate) fn of_no_bucket() -> Self {
+        Self {
+            url: String::new(),
+            claimed_generation: None,
+            claims_since: None,
+            hydrated_from: None,
+            hydrated_manifest: None,
+            hydration_landed: false,
+            pending_claim: None,
+        }
+    }
+
+    pub(crate) fn with_claim(&self, url: &str, generation: u64) -> Self {
+        let known = if self.url == url {
+            self.clone()
+        } else {
+            Self::of_no_bucket()
+        };
+        let claims_since = known
+            .claimed_generation
+            .filter(|claimed| claimed + 1 == generation)
+            .map_or(generation, |claimed| known.claims_since.unwrap_or(claimed));
+        Self {
+            url: url.to_string(),
+            claimed_generation: Some(generation),
+            claims_since: Some(claims_since),
+            pending_claim: None,
+            ..known
+        }
+    }
+
     pub(crate) fn marks_bucket_cache(&self) -> bool {
         let hydrated_once = self.hydrated_from.is_some();
         let never_claimed = self.claimed_generation.is_none();
@@ -285,16 +325,20 @@ pub(crate) fn segment_name(series: u64, seg: u64) -> String {
 }
 
 /// What a fence object says. The claim is the object's existence — the
-/// body exists for operators (`who took the bucket from me?`) and as
-/// the future home of lease fields (a TTL), so automation could be
-/// layered on without changing the medium. Liveness already lives
-/// beside it as `gen-{N}/heartbeat`, feeding the takeover guard
-/// (`crate::hydrate`) — ergonomics, deliberately not lease semantics.
+/// body exists for operators (`who took the bucket from me?`), for a
+/// claimant whose local record does not name the claim yet (`claim_id`,
+/// matched against [`PendingClaim`]), and as the future home of lease
+/// fields (a TTL), so automation could be layered on without changing
+/// the medium. Liveness already lives beside it as `gen-{N}/heartbeat`,
+/// feeding the takeover guard (`crate::hydrate`) — ergonomics,
+/// deliberately not lease semantics.
 #[derive(serde::Serialize, serde::Deserialize)]
 pub(super) struct FenceBody {
     pub(super) generation: u64,
     pub(super) holder: String,
     pub(super) claimed_at_epoch_secs: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) claim_id: Option<String>,
 }
 
 /// The names a directory scan sorts every entry into. Only shapes the

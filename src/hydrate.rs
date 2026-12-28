@@ -98,25 +98,16 @@ pub(crate) async fn prepare(
     data_dir: &FsPath,
     take_over: bool,
 ) -> io::Result<Option<Arc<Hydrator>>> {
-    let record = ship::read_replication_record(data_dir)?.filter(|record| {
-        if record.url != url {
-            tracing::warn!(
-                recorded = %record.url,
-                configured = %url,
-                "the data directory's replication record names a different bucket; \
-                 treating this directory as new to the configured one"
-            );
-            return false;
-        }
-        true
-    });
+    let on_disk = ship::read_replication_record(data_dir)?;
+    let record = on_disk.clone().filter(|record| speaks_about(record, url));
     let cache_mode = record
         .as_ref()
         .is_some_and(ship::ReplicationRecord::marks_bucket_cache);
     let empty = essentially_empty(data_dir)?;
 
-    let fence = match ship::newest_fence(store, root).await {
-        Ok(fence) => fence,
+    let (fence, landed) = match newest_fence_and_own_claim(store, root, url, on_disk.as_ref()).await
+    {
+        Ok(found) => found,
         Err(error) => {
             // Unreachable bucket. A directory with its own truth boots
             // degraded (the shipper retries in the background, as
@@ -145,6 +136,7 @@ pub(crate) async fn prepare(
         // A virgin bucket: nothing to hydrate from, nothing to depose.
         return boot_from_local_disk(data_dir);
     };
+    let record = landed.or(record);
 
     if record.as_ref().and_then(|record| record.claimed_generation) == Some(fence.generation) {
         // The bucket's newest writer was this very directory: local
@@ -257,6 +249,7 @@ pub(crate) async fn prepare(
             hydrated_from: record.as_ref().and_then(|record| record.hydrated_from),
             hydrated_manifest: record.as_ref().and_then(|record| record.hydrated_manifest),
             hydration_landed: false,
+            pending_claim: None,
         },
     )?;
 
@@ -271,6 +264,7 @@ pub(crate) async fn prepare(
             hydrated_from: Some(generation),
             hydrated_manifest,
             hydration_landed: true,
+            pending_claim: None,
         },
     )?;
     tracing::info!(
@@ -283,6 +277,35 @@ pub(crate) async fn prepare(
          hydrate on preload, first touch, or the background fill",
     );
     Ok(Some(hydrator))
+}
+
+fn speaks_about(record: &ship::ReplicationRecord, url: &str) -> bool {
+    if record.url != url && !record.url.is_empty() {
+        tracing::warn!(
+            recorded = %record.url,
+            configured = %url,
+            "the data directory's replication record names a different bucket; \
+             treating this directory as new to the configured one"
+        );
+    }
+    record.url == url
+}
+
+async fn newest_fence_and_own_claim(
+    store: &Arc<dyn ObjectStore>,
+    root: &StorePath,
+    url: &str,
+    on_disk: Option<&ship::ReplicationRecord>,
+) -> io::Result<(Option<ship::FenceInfo>, Option<ship::ReplicationRecord>)> {
+    let fence = ship::newest_fence(store, root).await?;
+    let (Some(newest), Some(record)) = (fence, on_disk) else {
+        return Ok((fence, None));
+    };
+    let landed = ship::landed_claim(store, root, url, record, newest.generation).await?;
+    Ok((
+        fence,
+        landed.map(|generation| record.with_claim(url, generation)),
+    ))
 }
 
 fn if_readable<T>(outcome: io::Result<T>) -> io::Result<Option<T>> {
@@ -654,18 +677,8 @@ pub(crate) async fn prepare_replica(
     url: &str,
     data_dir: &FsPath,
 ) -> io::Result<Arc<Hydrator>> {
-    let record = ship::read_replication_record(data_dir)?.filter(|record| {
-        if record.url != url {
-            tracing::warn!(
-                recorded = %record.url,
-                configured = %url,
-                "the data directory's replication record names a different bucket; \
-                 treating this directory as new to the configured one"
-            );
-            return false;
-        }
-        true
-    });
+    let on_disk = ship::read_replication_record(data_dir)?;
+    let record = on_disk.clone().filter(|record| speaks_about(record, url));
     let empty = essentially_empty(data_dir)?;
     if !empty && record.is_none() {
         return Err(io::Error::other(
@@ -685,8 +698,9 @@ pub(crate) async fn prepare_replica(
         ))
     };
 
-    let fence = match ship::newest_fence(store, root).await {
-        Ok(fence) => fence,
+    let (fence, landed) = match newest_fence_and_own_claim(store, root, url, on_disk.as_ref()).await
+    {
+        Ok(found) => found,
         Err(error) => {
             // Degraded boot serves only a VERIFIED cache: a directory
             // whose record carries `hydrated_from` completed a shared
@@ -726,6 +740,7 @@ pub(crate) async fn prepare_replica(
         }
     };
 
+    let record = landed.or(record);
     if let Some(fence) = fence
         && record.as_ref().and_then(|record| record.claimed_generation) == Some(fence.generation)
     {
@@ -760,6 +775,7 @@ pub(crate) async fn prepare_replica(
                     hydrated_from: record.as_ref().and_then(|record| record.hydrated_from),
                     hydrated_manifest: None,
                     hydration_landed: false,
+                    pending_claim: None,
                 },
             )?;
             return Ok(unprovisioned());
@@ -802,6 +818,7 @@ pub(crate) async fn prepare_replica(
             hydrated_from: record.as_ref().and_then(|record| record.hydrated_from),
             hydrated_manifest: record.as_ref().and_then(|record| record.hydrated_manifest),
             hydration_landed: false,
+            pending_claim: None,
         },
     )?;
 
@@ -823,6 +840,7 @@ pub(crate) async fn prepare_replica(
             hydrated_from: Some(generation),
             hydrated_manifest: None,
             hydration_landed: false,
+            pending_claim: None,
         },
     )?;
     tracing::info!(
@@ -4243,6 +4261,7 @@ mod tests {
                     hydrated_from,
                     hydrated_manifest: None,
                     hydration_landed: false,
+                    pending_claim: None,
                 },
             )
             .unwrap();
@@ -4345,6 +4364,7 @@ mod tests {
                 hydrated_from: Some(1),
                 hydrated_manifest: None,
                 hydration_landed: false,
+                pending_claim: None,
             },
         )
         .unwrap();
@@ -4462,6 +4482,7 @@ mod tests {
                 hydrated_from: from,
                 hydrated_manifest: None,
                 hydration_landed: false,
+                pending_claim: None,
             },
         )
         .unwrap();
@@ -4537,6 +4558,114 @@ mod tests {
         assert_eq!(std::fs::read_to_string(&meta).unwrap(), renamed);
         assert_eq!(std::fs::read(&created).unwrap(), b"local only");
         assert_eq!(std::fs::read(&image).unwrap(), b"flushed since");
+        for dir in [bucket, target] {
+            let _ = std::fs::remove_dir_all(dir);
+        }
+    }
+
+    fn cut_off_claim(generation: u64, bucket: &FsPath, target: &FsPath, tag: &str) {
+        let id = format!("claim-of-{generation}");
+        std::fs::write(
+            bucket.join("fence").join(format!("{generation:020}")),
+            serde_json::to_vec(&serde_json::json!({
+                "generation": generation,
+                "holder": "host#1",
+                "claimed_at_epoch_secs": 0,
+                "claim_id": id,
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        let before = ship::read_replication_record(target)
+            .unwrap()
+            .unwrap_or_else(ship::ReplicationRecord::of_no_bucket);
+        ship::write_replication_record(
+            target,
+            &ship::ReplicationRecord {
+                pending_claim: Some(ship::PendingClaim {
+                    url: url_of(tag),
+                    id,
+                    first_bid: 2,
+                }),
+                ..before
+            },
+        )
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_claim_cut_off_before_it_was_recorded_keeps_local_work() {
+        for complete in [false, true] {
+            let tag = format!("cut-off-claim-{complete}");
+            let (bucket, writer) = shipped_bucket(&tag, true).await;
+            let target = scratch(&format!("{tag}-target"));
+            let hydrator = prepared(&bucket, &target, &tag).await.unwrap();
+            hydrator.ensure_context(CTX_A).unwrap();
+            if complete {
+                ship_generation_2(&bucket, &writer, &tag).await;
+            }
+            cut_off_claim(2, &bucket, &target, &tag);
+            let created = target.join("created-since.ctx");
+            std::fs::write(&created, b"local only").unwrap();
+
+            assert!(prepared(&bucket, &target, &tag).await.is_none());
+            assert_eq!(std::fs::read(&created).unwrap(), b"local only");
+
+            let error = prepare_replica(
+                &local_store(&bucket),
+                &StorePath::default(),
+                &url_of(&tag),
+                &target,
+            )
+            .await
+            .unwrap_err();
+            assert!(error.to_string().contains("newest writer"), "{error}");
+            assert!(created.exists());
+            for dir in [bucket, writer, target] {
+                let _ = std::fs::remove_dir_all(dir);
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn the_very_first_claim_cut_off_before_it_was_recorded_needs_no_take_over() {
+        let tag = "cut-off-first-claim";
+        let bucket = scratch(&format!("{tag}-bucket"));
+        std::fs::create_dir_all(bucket.join("fence")).unwrap();
+        let target = scratch(&format!("{tag}-target"));
+        let image = target.join(format!("{CTX_A}.ctx"));
+        std::fs::write(&image, b"local only").unwrap();
+        cut_off_claim(2, &bucket, &target, tag);
+
+        assert!(prepared(&bucket, &target, tag).await.is_none());
+        assert_eq!(std::fs::read(&image).unwrap(), b"local only");
+        for dir in [bucket, target] {
+            let _ = std::fs::remove_dir_all(dir);
+        }
+    }
+
+    #[tokio::test]
+    async fn an_unrecorded_claim_does_not_vouch_against_a_newer_writer() {
+        let tag = "cut-off-overtaken";
+        let (bucket, _writer) = shipped_bucket(tag, true).await;
+        let target = scratch(&format!("{tag}-target"));
+        prepared(&bucket, &target, tag).await.unwrap();
+        cut_off_claim(3, &bucket, &target, tag);
+        std::fs::write(bucket.join("fence").join(format!("{:020}", 4)), b"{}").unwrap();
+
+        let error = try_prepared(&bucket, &target, tag).await.unwrap_err();
+        assert!(error.to_string().contains("--take-over"), "{error}");
+        let on_disk = ship::read_replication_record(&target).unwrap();
+        let (newest, own) = newest_fence_and_own_claim(
+            &local_store(&bucket),
+            &StorePath::default(),
+            &url_of(tag),
+            on_disk.as_ref(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(newest.unwrap().generation, 4);
+        assert_eq!(own.unwrap().claimed_generation, Some(3));
         for dir in [bucket, target] {
             let _ = std::fs::remove_dir_all(dir);
         }
@@ -5104,6 +5233,7 @@ mod tests {
                 hydrated_from: Some(1),
                 hydrated_manifest: None,
                 hydration_landed: false,
+                pending_claim: None,
             },
         )
         .unwrap();
@@ -5146,6 +5276,7 @@ mod tests {
                 hydrated_from: Some(1),
                 hydrated_manifest: None,
                 hydration_landed: false,
+                pending_claim: None,
             },
         )
         .unwrap();
@@ -5506,6 +5637,7 @@ mod tests {
                     hydrated_from,
                     hydrated_manifest: Some(manifest.digest()),
                     hydration_landed: false,
+                    pending_claim: None,
                 },
             )
             .unwrap();
@@ -5888,6 +6020,7 @@ mod tests {
                 hydrated_from: Some(1),
                 hydrated_manifest: None,
                 hydration_landed: false,
+                pending_claim: None,
             },
         )
         .unwrap();
@@ -5936,6 +6069,7 @@ mod tests {
                 hydrated_from: Some(1),
                 hydrated_manifest: None,
                 hydration_landed: false,
+                pending_claim: None,
             },
         )
         .unwrap();
@@ -5987,6 +6121,7 @@ mod tests {
                 hydrated_from: Some(1),
                 hydrated_manifest: None,
                 hydration_landed: false,
+                pending_claim: None,
             },
         )
         .unwrap();
@@ -6020,6 +6155,7 @@ mod tests {
                 hydrated_from: None,
                 hydrated_manifest: None,
                 hydration_landed: false,
+                pending_claim: None,
             },
         )
         .unwrap();
