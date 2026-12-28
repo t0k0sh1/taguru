@@ -56,6 +56,8 @@ mod hydrate;
 mod ingest;
 #[path = "../limits.rs"]
 mod limits;
+#[path = "../log_text.rs"]
+mod log_text;
 // Narrow on purpose: `api.rs`'s /version facts quote the MCP protocol
 // constants, so `crate::mcp::SUPPORTED_PROTOCOL_VERSIONS` must resolve
 // — but including the full `mcp.rs` would drag the whole tool-routing

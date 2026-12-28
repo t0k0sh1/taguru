@@ -30,6 +30,7 @@ mod hydrate;
 mod ingest;
 mod inspect;
 mod limits;
+mod log_text;
 mod lookup;
 mod mcp;
 mod measure;
@@ -1524,7 +1525,8 @@ pub(crate) fn init_telemetry() -> Option<opentelemetry_sdk::trace::SdkTracerProv
             .with(stderr_layer.json().with_filter(filter))
             .init();
     } else {
-        registry.with(stderr_layer.with_filter(filter)).init();
+        let text_layer = stderr_layer.fmt_fields(log_text::SingleLineFields::default());
+        registry.with(text_layer.with_filter(filter)).init();
     }
 
     // Deferred from the RUST_LOG and TAGURU_LOG_FORMAT reads above:

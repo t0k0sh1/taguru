@@ -83,15 +83,14 @@ pub async fn track_http(
             route = %route,
             // `escape_debug`, not a bare Display: `context`/`group`
             // decode straight from the URL path (`path_param`
-            // percent-decodes), so a segment carrying an encoded
-            // control character (e.g. `%0A`) would otherwise land in
-            // the log line raw. A plain `?context` (Debug) would
-            // escape it too, but ALSO wraps the whole value in an
-            // extra pair of quotes under `TAGURU_LOG_FORMAT=json`,
-            // double-encoding what JSON already escapes on its own —
-            // `escape_debug` gets the same control-character escaping
-            // with no format-dependent quoting either layer has to
-            // undo.
+            // percent-decodes), so a segment can carry an encoded
+            // control character (e.g. `%0A`). A plain `?context`
+            // (Debug) would escape it too, but ALSO wraps the whole
+            // value in an extra pair of quotes under
+            // `TAGURU_LOG_FORMAT=json`, double-encoding what JSON
+            // already escapes on its own — `escape_debug` gets the
+            // same control-character escaping with no
+            // format-dependent quoting either layer has to undo.
             context = %context.escape_debug(),
             group = %group.escape_debug(),
             status,

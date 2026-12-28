@@ -63,9 +63,8 @@ pub(super) fn report(batch: &Batch, applied: &Applied) -> String {
 /// pure report.
 ///
 /// Installs the process-global subscriber and nothing else: the only
-/// effect a mutant could remove is log output, which no test captures
-/// (no tracing-capture dev-dependency), and installing it in a test
-/// would poison every later test's own `init`. The RUST_LOG parsing it
+/// effect a mutant could remove is log output, and installing it in a
+/// unit test would poison every later test's own `init`. The RUST_LOG parsing it
 /// delegates is tested in `crate::env::log_filter_from`.
 #[mutants::skip]
 pub(crate) fn init_logging() {
@@ -73,6 +72,7 @@ pub(crate) fn init_logging() {
     tracing_subscriber::fmt()
         .with_env_filter(filter)
         .with_writer(std::io::stderr)
+        .fmt_fields(crate::log_text::SingleLineFields::default())
         .init();
     // Deferred from the RUST_LOG read above: logging works only now.
     if let Some(warning) = unparseable_log_filter {
