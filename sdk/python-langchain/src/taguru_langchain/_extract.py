@@ -278,8 +278,8 @@ def labeled_document(text: str, cap: int) -> str:
         # piece to strip the label from).
         piece_cap = max(cap - _byte_len(label), 1)
         for piece in _split_oversized_with_header(paragraph, piece_cap):
-            # Pieces are cut just after a newline, so an interior
-            # piece ends in one; trim it, or joining blocks with "\n\n"
+            # A piece cut just after a newline ends in one; trim it,
+            # or joining blocks with "\n\n"
             # would blur the paragraph boundary into a triple break.
             blocks.append(f"{label}{piece.rstrip(chr(10))}")
     return "\n\n".join(blocks)

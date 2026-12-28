@@ -275,8 +275,8 @@ export function labeledDocument(text: string, cap: number): string {
     // the label from).
     const pieceCap = Math.max(cap - byteLen(label), 1);
     for (const piece of splitOversizedWithHeader(paragraph, pieceCap)) {
-      // Pieces are cut just after a newline, so an interior piece ends
-      // in one; trim it, or joining blocks with "\n\n" would blur the
+      // A piece cut just after a newline ends in one; trim it, or
+      // joining blocks with "\n\n" would blur the
       // paragraph boundary into a triple break.
       blocks.push(`${label}${piece.replace(/\n+$/, "")}`);
     }
