@@ -9,7 +9,7 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use axum::extract::{ConnectInfo, Form, Query, State};
-use axum::http::{HeaderValue, StatusCode, header};
+use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
 use axum::response::{Html, IntoResponse, Redirect, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
@@ -192,6 +192,10 @@ fn checked_redirect(
 /// Parameter problems AFTER the redirect target is verified go back to
 /// the client as OAuth error redirects, per spec.
 fn error_redirect(params: &AuthorizeParams, error: &str) -> Response {
+    Redirect::to(&error_target(params, error)).into_response()
+}
+
+fn error_target(params: &AuthorizeParams, error: &str) -> String {
     let mut target = format!(
         "{}{}error={error}",
         params.redirect_uri,
@@ -200,7 +204,41 @@ fn error_redirect(params: &AuthorizeParams, error: &str) -> Response {
     if !params.state.is_empty() {
         target.push_str(&format!("&state={}", encode_query_value(&params.state)));
     }
-    Redirect::to(&target).into_response()
+    target
+}
+
+/// Leaves the consent form for the client's verified redirect target.
+/// Browsers hold every redirect that follows a form submission to the
+/// form page's `form-action`, including the hops the client's callback
+/// makes itself, and a CSP source cannot name an IPv6 host. A page that
+/// navigates onward is a new navigation, so `form-action 'self'` stays
+/// (issue #1284). Callers that do not ask for HTML get the plain 303.
+fn leave_consent_form(headers: &HeaderMap, target: &str) -> Response {
+    if !asks_for_html(headers) {
+        return Redirect::to(target).into_response();
+    }
+    let mut response = hardened_html(
+        StatusCode::OK,
+        format!(
+            "<!doctype html><meta charset=\"utf-8\">\
+             <title>Taguru — returning to the client</title>\
+             <meta http-equiv=\"refresh\" content=\"0;url={target}\">\
+             <p><a href=\"{target}\">Continue to the client</a></p>",
+            target = escape_html(target),
+        ),
+    );
+    response
+        .headers_mut()
+        .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    response
+}
+
+fn asks_for_html(headers: &HeaderMap) -> bool {
+    headers
+        .get_all(header::ACCEPT)
+        .iter()
+        .filter_map(|accept| accept.to_str().ok())
+        .any(|accept| accept.to_ascii_lowercase().contains("text/html"))
 }
 
 /// `?` to open the query, or `&` to extend one the redirect URI already
@@ -263,6 +301,7 @@ async fn consent_page(
 async fn approve(
     State(state): State<OauthState>,
     PeerAddr(peer_addr): PeerAddr,
+    headers: HeaderMap,
     Form(params): Form<AuthorizeParams>,
 ) -> Response {
     let client = match checked_redirect(&state, &params) {
@@ -270,7 +309,7 @@ async fn approve(
         Err(refusal) => return *refusal,
     };
     if let Some(error) = params_error(&state, &params) {
-        return error_redirect(&params, error);
+        return leave_consent_form(&headers, &error_target(&params, error));
     }
     let Some(key) = state.keyring.load().authenticate(&params.key) else {
         // Same throttle the bearer gate applies to a wrong token: this
@@ -299,7 +338,7 @@ async fn approve(
         Ok(now) => now,
         // Fail closed: a broken clock must not mint a code whose
         // expiry cannot be trusted (RFC 6749 §4.1.2.1's catch-all).
-        Err(_) => return error_redirect(&params, "server_error"),
+        Err(_) => return leave_consent_form(&headers, &error_target(&params, "server_error")),
     };
     let code = state.oauth.issue_code(
         &client,
@@ -316,7 +355,7 @@ async fn approve(
     if !params.state.is_empty() {
         target.push_str(&format!("&state={}", encode_query_value(&params.state)));
     }
-    Redirect::to(&target).into_response()
+    leave_consent_form(&headers, &target)
 }
 
 /// Browser hardening for every credential-collecting or
@@ -628,6 +667,7 @@ mod tests {
         let first = approve(
             State(state.clone()),
             PeerAddr(None),
+            HeaderMap::new(),
             Form(authorize("nope-1")),
         )
         .await;
@@ -638,6 +678,7 @@ mod tests {
         let second = approve(
             State(state.clone()),
             PeerAddr(None),
+            HeaderMap::new(),
             Form(authorize("nope-2")),
         )
         .await;
@@ -650,6 +691,7 @@ mod tests {
         let ok = approve(
             State(state.clone()),
             PeerAddr(None),
+            HeaderMap::new(),
             Form(authorize("tg_correct")),
         )
         .await;
