@@ -110,9 +110,9 @@ Entries that change an on-disk format or a response shape say so.
   every link was missing from the paragraph, the table cell or the
   heading around it, and a paragraph or heading that was only a link was
   missing altogether, without a diagnostic.
-  The Python connector read them. Both now give the link's visible text
-  where it stands; the link's target is not part of the text, as before
-  in Python. The TypeScript connector's parser version moved to 1.13.0,
+  The Python connector read them. Both now give the visible text of a
+  link that is a direct part of its paragraph, where it stands; the
+  link's target is not part of the text, as before in Python. The TypeScript connector's parser version moved to 1.13.0,
   so a checkpointed `.docx` is read again by the TypeScript connector;
   Python's output and parser version are unchanged (#1305).
 - Community detection now ends on every graph. On some small, ordinary
