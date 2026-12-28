@@ -37,6 +37,21 @@ fn wait_for(what: &str, mut check: impl FnMut() -> bool) {
     panic!("timed out waiting for {what}");
 }
 
+fn published_object(bucket: &Path, generation: u64, name: &str) -> PathBuf {
+    let versions = bucket
+        .join(format!("gen-{generation:020}"))
+        .join("files")
+        .join(name);
+    let objects: Vec<_> = std::fs::read_dir(&versions)
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .collect();
+    let [object] = objects.as_slice() else {
+        panic!("{name}: expected exactly one object, got {objects:?}");
+    };
+    object.clone()
+}
+
 fn reports_fenced(server: &Server) -> bool {
     let (status, metrics) = server.call("GET", "/metrics", None);
     assert_eq!(status, 200);
@@ -327,10 +342,7 @@ fn a_restore_that_fails_partway_cleans_up_so_a_retry_succeeds() {
     // `BTreeMap` in name order): restore lands the image first, then
     // hits the tampered meta and fails — proving the cleanup runs
     // against a genuinely PARTIAL result, not an empty one.
-    let meta_key = bucket
-        .join("gen-00000000000000000001")
-        .join("files")
-        .join(format!("{sake_stem}.meta.json"));
+    let meta_key = published_object(&bucket, 1, &format!("{sake_stem}.meta.json"));
     let original = std::fs::read(&meta_key).unwrap();
     std::fs::write(&meta_key, b"not the bytes the manifest promised").unwrap();
 
@@ -939,10 +951,7 @@ fn a_restart_during_lazy_hydration_keeps_every_context_and_every_accepted_write(
     let held_back: Vec<(PathBuf, PathBuf)> = ["owed", "doomed"]
         .iter()
         .map(|name| {
-            let object = bucket
-                .join(format!("gen-{:020}", 1))
-                .join("files")
-                .join(format!("{}.ctx", ids[name]));
+            let object = published_object(&bucket, 1, &format!("{}.ctx", ids[name]));
             let aside = object.with_extension("aside");
             std::fs::rename(&object, &aside).unwrap();
             (object, aside)

@@ -297,7 +297,7 @@ pub(crate) async fn restore_into(
         ));
     }
     for (name, expect) in &manifest.files {
-        let key = generation_root.clone().join("files").join(name.as_str());
+        let key = expect.key(&generation_root, name);
         let bytes = fetch(store, &key).await?;
         verify_file_bytes(name, &bytes, *expect)?;
         write_restored_file(out, name, &bytes)?;
@@ -402,7 +402,7 @@ pub(crate) async fn fetch_lane(
     name: &str,
     lane: ManifestLane,
 ) -> io::Result<Vec<u8>> {
-    let lane_prefix = generation_root.clone().join("wal").join(name);
+    let lane_prefix = lane_prefix(generation_root, name);
     // `lane.len` comes from the bucket-held manifest, unverified until
     // the CRC check below — a tampered manifest declaring a huge `len`
     // must not be able to abort the restore via allocation failure

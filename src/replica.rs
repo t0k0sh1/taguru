@@ -563,6 +563,7 @@ impl Tailer {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::ship::test_support::published_path;
     use crate::ship::{ShipProgress, Shipper};
     use crate::wal::{self, WalOp};
     use std::path::Path as FsPath;
@@ -1315,10 +1316,7 @@ mod tests {
 
         // Tear the published meta object: the shared pass fails the
         // whole poll before any family is even attempted.
-        let meta_object = bucket
-            .join("gen-00000000000000000001")
-            .join("files")
-            .join(format!("{CTX_A}.meta.json"));
+        let meta_object = published_path(&bucket, 1, &format!("{CTX_A}.meta.json"));
         let torn = meta_object.with_extension("torn-aside");
         std::fs::rename(&meta_object, &torn).unwrap();
         tailer
@@ -1447,10 +1445,7 @@ mod tests {
         // Tear the new generation's published meta object: the shared
         // pass fails the whole poll before any per-family repopulation
         // runs.
-        let meta_object = bucket
-            .join("gen-00000000000000000002")
-            .join("files")
-            .join(format!("{CTX_A}.meta.json"));
+        let meta_object = published_path(&bucket, 2, &format!("{CTX_A}.meta.json"));
         std::fs::rename(&meta_object, meta_object.with_extension("torn-aside")).unwrap();
 
         tailer
@@ -1582,10 +1577,7 @@ mod tests {
         // fails on the FIRST attempt to switch — `retarget()` has
         // already committed the hydrator to generation 2 by the time
         // this error surfaces.
-        let meta_object = bucket
-            .join("gen-00000000000000000002")
-            .join("files")
-            .join(format!("{CTX_A}.meta.json"));
+        let meta_object = published_path(&bucket, 2, &format!("{CTX_A}.meta.json"));
         std::fs::rename(&meta_object, meta_object.with_extension("torn-aside")).unwrap();
         tailer
             .poll_once()

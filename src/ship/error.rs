@@ -35,6 +35,12 @@ impl std::fmt::Display for ShipError {
     }
 }
 
+impl ShipError {
+    pub(super) fn may_have_landed(&self) -> bool {
+        matches!(self, Self::Io(_))
+    }
+}
+
 impl From<io::Error> for ShipError {
     fn from(error: io::Error) -> Self {
         Self::Io(error)

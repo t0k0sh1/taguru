@@ -128,7 +128,8 @@ pub(crate) fn open_store(url: &str) -> io::Result<(Arc<dyn ObjectStore>, StorePa
             // the directory, so the store roots there and the in-store
             // prefix is empty.
             let local = object_store::local::LocalFileSystem::new_with_prefix(&dir)
-                .map_err(|error| io::Error::other(format!("{}: {error}", dir.display())))?;
+                .map_err(|error| io::Error::other(format!("{}: {error}", dir.display())))?
+                .with_fsync(true);
             return Ok((Arc::new(local), StorePath::default()));
         }
         ObjectStoreScheme::AmazonS3 => Arc::new(
