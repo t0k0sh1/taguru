@@ -553,6 +553,7 @@ impl Tailer {
                     claims_since: None,
                     hydrated_from: Some(generation),
                     hydrated_manifest: None,
+                    hydration_landed: false,
                 },
             )?;
         }
@@ -1657,6 +1658,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_poll_that_fails_midway_leaves_no_proof_that_the_directory_is_a_writers_own() {
+        use std::os::unix::fs::PermissionsExt;
         let tag = "unproven";
         let (bucket, writer) = two_segment_bucket(tag).await;
         let url = url_of(tag);
@@ -1674,9 +1676,14 @@ mod tests {
         let aside = bucket.with_extension("aside");
         std::fs::rename(&bucket, &aside).unwrap();
         std::fs::write(&bucket, b"unreachable").unwrap();
+        let set_mode = |mode| {
+            std::fs::set_permissions(&target, std::fs::Permissions::from_mode(mode)).unwrap();
+        };
+        set_mode(0o555);
         let hydrator = crate::hydrate::prepare_replica(&store, &root, &url, &target)
             .await
-            .expect("a cache boots degraded");
+            .expect("a cache boots degraded, even on a volume it cannot write");
+        set_mode(0o755);
         std::fs::remove_file(&bucket).unwrap();
         std::fs::rename(&aside, &bucket).unwrap();
         let object = published_path(&bucket, 1, &sidecar);

@@ -175,7 +175,10 @@ impl Shipper {
                     claimed_generation: Some(generation),
                     claims_since: Some(claims_since),
                     hydrated_from: existing.as_ref().and_then(|record| record.hydrated_from),
-                    hydrated_manifest: existing.and_then(|record| record.hydrated_manifest),
+                    hydrated_manifest: existing
+                        .as_ref()
+                        .and_then(|record| record.hydrated_manifest),
+                    hydration_landed: existing.is_some_and(|record| record.hydration_landed),
                 },
             )
         });

@@ -62,6 +62,8 @@ pub(crate) struct ReplicationRecord {
     pub(crate) hydrated_from: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) hydrated_manifest: Option<ContentDigest>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub(crate) hydration_landed: bool,
 }
 
 impl ReplicationRecord {
@@ -72,7 +74,9 @@ impl ReplicationRecord {
     }
 
     pub(crate) fn names_landed_hydration(&self, generation: u64, manifest: &Manifest) -> bool {
-        self.hydrated_from == Some(generation) && self.hydrated_manifest == Some(manifest.digest())
+        self.hydration_landed
+            && self.hydrated_from == Some(generation)
+            && self.hydrated_manifest == Some(manifest.digest())
     }
 
     pub(crate) fn is_superseded_writer(&self, newest_generation: u64) -> bool {
@@ -130,10 +134,10 @@ pub(crate) fn write_replication_record(
 
 pub(crate) fn forget_landed_hydration(data_dir: &FsPath) -> io::Result<()> {
     match read_replication_record(data_dir)? {
-        Some(record) if record.hydrated_manifest.is_some() => write_replication_record(
+        Some(record) if record.hydration_landed => write_replication_record(
             data_dir,
             &ReplicationRecord {
-                hydrated_manifest: None,
+                hydration_landed: false,
                 ..record
             },
         ),

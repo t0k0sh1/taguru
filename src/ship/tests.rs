@@ -2025,6 +2025,7 @@ async fn a_claim_carries_hydrated_from_forward_only_for_the_same_bucket_url() {
             claims_since: None,
             hydrated_from: Some(5),
             hydrated_manifest: ManifestFile::of(b"as hydrated").sha256,
+            hydration_landed: true,
         },
     )
     .unwrap();
@@ -2045,6 +2046,7 @@ async fn a_claim_carries_hydrated_from_forward_only_for_the_same_bucket_url() {
         record.hydrated_manifest,
         ManifestFile::of(b"as hydrated").sha256
     );
+    assert!(record.hydration_landed);
     let _ = std::fs::remove_dir_all(&dir);
 
     // The other half of the `record.url == url` filter: a directory
@@ -2061,6 +2063,7 @@ async fn a_claim_carries_hydrated_from_forward_only_for_the_same_bucket_url() {
             claims_since: None,
             hydrated_from: Some(5),
             hydrated_manifest: ManifestFile::of(b"as hydrated").sha256,
+            hydration_landed: true,
         },
     )
     .unwrap();
@@ -2073,6 +2076,7 @@ async fn a_claim_carries_hydrated_from_forward_only_for_the_same_bucket_url() {
          inherit its hydrated_from"
     );
     assert_eq!(other_record.hydrated_manifest, None);
+    assert!(!other_record.hydration_landed);
     let _ = std::fs::remove_dir_all(&other_dir);
 }
 
@@ -2119,6 +2123,7 @@ async fn a_writer_overtaken_while_claiming_is_fenced_unless_told_to_take_over() 
                 claims_since: None,
                 hydrated_from: None,
                 hydrated_manifest: None,
+                hydration_landed: false,
             },
         )
         .unwrap();
@@ -2188,6 +2193,7 @@ fn only_a_never_hydrated_writer_with_an_older_claim_is_superseded() {
             claims_since: None,
             hydrated_from,
             hydrated_manifest: None,
+            hydration_landed: false,
         };
         assert_eq!(record.is_superseded_writer(2), superseded, "{record:?}");
     }

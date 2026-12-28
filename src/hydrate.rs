@@ -234,6 +234,7 @@ pub(crate) async fn prepare(
         manifest,
         LanePolicy::KeepAckedTail,
     ));
+    ship::forget_landed_hydration(data_dir)?;
     hydrator
         .settle_local_tails(&LastShipment::by(store, root, record.as_ref()))
         .await?;
@@ -254,10 +255,8 @@ pub(crate) async fn prepare(
             claimed_generation: None,
             claims_since: None,
             hydrated_from: record.as_ref().and_then(|record| record.hydrated_from),
-            hydrated_manifest: record
-                .as_ref()
-                .filter(|_| !landed_here)
-                .and_then(|record| record.hydrated_manifest),
+            hydrated_manifest: record.as_ref().and_then(|record| record.hydrated_manifest),
+            hydration_landed: false,
         },
     )?;
 
@@ -271,6 +270,7 @@ pub(crate) async fn prepare(
             claims_since: None,
             hydrated_from: Some(generation),
             hydrated_manifest,
+            hydration_landed: true,
         },
     )?;
     tracing::info!(
@@ -709,6 +709,9 @@ pub(crate) async fn prepare_replica(
                     "replication bucket unreachable at boot; serving the cache's \
                      last watermark until the tailer reaches it"
                 );
+                if let Err(error) = ship::forget_landed_hydration(data_dir) {
+                    tracing::warn!(%error, "could not update {}", ship::REPLICATION_RECORD);
+                }
                 return Ok(unprovisioned());
             }
             return Err(io::Error::other(format!(
@@ -756,6 +759,7 @@ pub(crate) async fn prepare_replica(
                     claims_since: None,
                     hydrated_from: record.as_ref().and_then(|record| record.hydrated_from),
                     hydrated_manifest: None,
+                    hydration_landed: false,
                 },
             )?;
             return Ok(unprovisioned());
@@ -796,7 +800,8 @@ pub(crate) async fn prepare_replica(
             claimed_generation: None,
             claims_since: None,
             hydrated_from: record.as_ref().and_then(|record| record.hydrated_from),
-            hydrated_manifest: None,
+            hydrated_manifest: record.as_ref().and_then(|record| record.hydrated_manifest),
+            hydration_landed: false,
         },
     )?;
 
@@ -817,6 +822,7 @@ pub(crate) async fn prepare_replica(
             claims_since: None,
             hydrated_from: Some(generation),
             hydrated_manifest: None,
+            hydration_landed: false,
         },
     )?;
     tracing::info!(
@@ -927,7 +933,13 @@ fn holds_data_files(data_dir: &FsPath) -> io::Result<bool> {
     for entry in std::fs::read_dir(data_dir)? {
         let entry = entry?;
         let name = entry.file_name();
+        let staged = entry
+            .path()
+            .extension()
+            .and_then(|extension| extension.to_str())
+            .is_some_and(crate::storage::is_staging_extension);
         if entry.file_type()?.is_file()
+            && !staged
             && name != ".taguru.lock"
             && name != ship::REPLICATION_RECORD
         {
@@ -4230,6 +4242,7 @@ mod tests {
                     claims_since: None,
                     hydrated_from,
                     hydrated_manifest: None,
+                    hydration_landed: false,
                 },
             )
             .unwrap();
@@ -4331,6 +4344,7 @@ mod tests {
                 claims_since: None,
                 hydrated_from: Some(1),
                 hydrated_manifest: None,
+                hydration_landed: false,
             },
         )
         .unwrap();
@@ -4447,6 +4461,7 @@ mod tests {
                 claims_since: None,
                 hydrated_from: from,
                 hydrated_manifest: None,
+                hydration_landed: false,
             },
         )
         .unwrap();
@@ -4576,6 +4591,7 @@ mod tests {
             }
         }
         std::fs::write(target.join(".taguru.lock"), b"").unwrap();
+        std::fs::write(target.join(".taguru.tmp1-1"), b"").unwrap();
         std::fs::create_dir(target.join("lost+found")).unwrap();
 
         prepare(
@@ -4602,6 +4618,55 @@ mod tests {
             fails_on: published_key(bucket, 1, &format!("{CTX_A}.meta.json")),
             attempts: Arc::default(),
         })
+    }
+
+    #[tokio::test]
+    async fn a_cut_off_hydration_is_not_trusted_when_the_bucket_returns_to_the_former_manifest() {
+        let tag = "unclaimed-returned";
+        let (bucket, _writer) = shipped_bucket(tag, true).await;
+        let target = scratch("unclaimed-returned-target");
+        prepared(&bucket, &target, tag).await.unwrap();
+        std::fs::write(target.join(format!("{CTX_A}.meta.json")), b"patched").unwrap();
+        let complete = bucket.join(format!("gen-{:020}/complete", 1));
+        let former = std::fs::read(&complete).unwrap();
+        edit_manifest(&bucket, 1, |manifest| manifest.lanes.clear());
+        prepare(
+            &failing_sidecar(&bucket),
+            &StorePath::default(),
+            &url_of(tag),
+            &target,
+            false,
+        )
+        .await
+        .unwrap_err();
+        std::fs::write(&complete, former).unwrap();
+
+        let hydrator = prepared(&bucket, &target, tag).await.unwrap();
+        assert_eq!(hydrator.context_stems(), [CTX_A]);
+        for dir in [bucket, target] {
+            let _ = std::fs::remove_dir_all(dir);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_directory_that_served_as_a_replica_in_an_outage_is_verified_again() {
+        let tag = "unclaimed-degraded";
+        let (bucket, _writer) = shipped_bucket(tag, true).await;
+        let target = scratch("unclaimed-degraded-target");
+        prepared(&bucket, &target, tag).await.unwrap();
+        let changed = target.join("0.group");
+        let (unreachable, gone) = unreachable_store("unclaimed-degraded-gone");
+        prepare_replica(&unreachable, &StorePath::default(), &url_of(tag), &target)
+            .await
+            .expect("a cache boots degraded");
+        std::fs::write(&changed, b"reconciled by the replica").unwrap();
+
+        prepared(&bucket, &target, tag).await.unwrap();
+        assert!(!changed.exists());
+        let _ = std::fs::remove_file(&gone);
+        for dir in [bucket, target] {
+            let _ = std::fs::remove_dir_all(dir);
+        }
     }
 
     #[tokio::test]
@@ -5038,6 +5103,7 @@ mod tests {
                 claims_since: None,
                 hydrated_from: Some(1),
                 hydrated_manifest: None,
+                hydration_landed: false,
             },
         )
         .unwrap();
@@ -5079,6 +5145,7 @@ mod tests {
                 claims_since: None,
                 hydrated_from: Some(1),
                 hydrated_manifest: None,
+                hydration_landed: false,
             },
         )
         .unwrap();
@@ -5438,6 +5505,7 @@ mod tests {
                     claims_since,
                     hydrated_from,
                     hydrated_manifest: Some(manifest.digest()),
+                    hydration_landed: false,
                 },
             )
             .unwrap();
@@ -5819,6 +5887,7 @@ mod tests {
                 claims_since: None,
                 hydrated_from: Some(1),
                 hydrated_manifest: None,
+                hydration_landed: false,
             },
         )
         .unwrap();
@@ -5866,6 +5935,7 @@ mod tests {
                 claims_since: None,
                 hydrated_from: Some(1),
                 hydrated_manifest: None,
+                hydration_landed: false,
             },
         )
         .unwrap();
@@ -5916,6 +5986,7 @@ mod tests {
                 claims_since: None,
                 hydrated_from: Some(1),
                 hydrated_manifest: None,
+                hydration_landed: false,
             },
         )
         .unwrap();
@@ -5948,6 +6019,7 @@ mod tests {
                 claims_since: None,
                 hydrated_from: None,
                 hydrated_manifest: None,
+                hydration_landed: false,
             },
         )
         .unwrap();

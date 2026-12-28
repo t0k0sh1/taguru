@@ -136,8 +136,8 @@ Entries that change an on-disk format or a response shape say so.
   changed it since, the directory is re-verified as before. One case
   remains: if every `context` and `group` was deleted before the restart,
   the directory counts as empty and hydrates again. A directory hydrated
-  by an earlier version is re-verified once more on its first restart
-  (#1379).
+  by an earlier version is re-verified once more on its first restart.
+  The local `.taguru.replication` file gains one optional field (#1379).
 - Renaming or patching a `context` that a bucket boot has not fetched
   yet is no longer undone on disk when its files arrive (#1291).
 - `langchain-taguru` (Python and TypeScript): an object-storage sync whose
