@@ -59,6 +59,23 @@ Entries that change an on-disk format or a response shape say so.
 
 ### Fixed
 
+- Passage reads now count against `TAGURU_CACHE_BYTES`. A passage search,
+  its explanation, a cross-`context` or community search, a source lookup,
+  a citation and the other reads of stored passages loaded a `context`'s
+  passage text, search index and paragraph vectors without running the
+  eviction, so under search-only traffic resident memory grew with the
+  number of `contexts` searched (19.6 MB under a 4 MB budget after
+  searching 12 `contexts`) until a graph read or write ran it. Such a read
+  did not mark its `context` as recently used either, so a `context` that
+  was only searched was evicted as if idle. Now each of these reads marks
+  its `context` as used and evicts the least recently used unpinned
+  `contexts` once the budget is exceeded, as a recall does; a passage or
+  annotation write does the same without waiting for the periodic sweep.
+  A server whose searched `contexts` do not fit the budget together now
+  reloads an evicted one on its next search, which takes longer than a
+  search of a resident one; raise `TAGURU_CACHE_BYTES` or pin the
+  `contexts` to avoid that. No response shape, status code or metric name
+  changes (#1297).
 - A passage search no longer keeps missing a source that was stored
   while another store to the same `context` was running. The cached page
   of a search that ran between the two stores could be served until the
