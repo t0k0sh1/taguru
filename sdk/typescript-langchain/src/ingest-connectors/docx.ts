@@ -146,7 +146,9 @@ export const PARSER_NAME = "taguru-docx-connector";
 // Python's `zipfile` finds them, never bytes inside a member; a package
 // that directory, a member's local header, size or CRC-32 contradicts is
 // corrupt (issue #1306).
-export const PARSER_VERSION = "1.12.0";
+// 1.13.0: a paragraph's text includes the visible text of its hyperlinks, as
+// python-docx reads it (issue #1305).
+export const PARSER_VERSION = "1.13.0";
 
 const SUPPORTED_SUFFIXES: ReadonlySet<string> = new Set([".docx"]);
 const CONTENT_TYPE =
@@ -720,12 +722,25 @@ function runText(run: XmlNode): string {
   return text;
 }
 
-/** A `w:p` node's own text: its direct `w:r` children's `runText`,
- * concatenated — mirrors `python-docx`'s `Paragraph.text` (`self.runs`,
- * i.e. direct-child runs only, never a run nested inside a `w:hyperlink`
- * or other wrapper). */
+function hyperlinkText(hyperlink: XmlNode): string {
+  return xmlChildrenNamed(hyperlink, "w:r").map(runText).join("");
+}
+
+/** A `w:p` node's own text: its direct `w:r` and `w:hyperlink` children's
+ * text in document order, concatenated — mirrors `python-docx`'s
+ * `Paragraph.text` (`w:r | w:hyperlink`, never a run nested inside
+ * another wrapper). */
 function paragraphText(paragraph: XmlNode): string {
-  return xmlChildrenNamed(paragraph, "w:r").map(runText).join("");
+  let text = "";
+  for (const child of xmlChildren(paragraph)) {
+    const tag = xmlTagName(child);
+    if (tag === "w:r") {
+      text += runText(child);
+    } else if (tag === "w:hyperlink") {
+      text += hyperlinkText(child);
+    }
+  }
+  return text;
 }
 
 function paragraphStyleId(paragraph: XmlNode): string | null {

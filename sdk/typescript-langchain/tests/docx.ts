@@ -49,6 +49,9 @@ const DOCUMENT_RELS = `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
 <Relationship Id="rId1" Type=
  "http://schemas.openxmlformats.org/officeDocument/2006/relationships/styles"
  Target="styles.xml"/>
+<Relationship Id="rId2" Type=
+ "http://schemas.openxmlformats.org/officeDocument/2006/relationships/hyperlink"
+ Target="https://example.invalid/handbook" TargetMode="External"/>
 </Relationships>`;
 
 // Heading1..Heading6, each named "Heading N" (capitalized) — a heading
@@ -110,6 +113,46 @@ function escapeXml(text: string): string {
 
 function run(text: string): string {
   return `<w:r><w:t xml:space="preserve">${escapeXml(text)}</w:t></w:r>`;
+}
+
+export function runs(...texts: readonly string[]): string {
+  return texts.map(run).join("");
+}
+
+export function externalLink(...texts: readonly string[]): string {
+  return (
+    `<w:hyperlink xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"` +
+    ` r:id="rId2">${runs(...texts)}</w:hyperlink>`
+  );
+}
+
+export function anchorLink(...texts: readonly string[]): string {
+  return `<w:hyperlink w:anchor="chapter_two">${runs(...texts)}</w:hyperlink>`;
+}
+
+export function complexFieldLink(...texts: readonly string[]): string {
+  const fieldChar = (type: string): string => `<w:r><w:fldChar w:fldCharType="${type}"/></w:r>`;
+  return (
+    fieldChar("begin") +
+    `<w:r><w:instrText xml:space="preserve"> HYPERLINK "https://example.invalid/field" </w:instrText></w:r>` +
+    fieldChar("separate") +
+    runs(...texts) +
+    fieldChar("end")
+  );
+}
+
+export function paraOf(inline: string, options?: { style?: string }): string {
+  const ppr = options?.style
+    ? `<w:pPr><w:pStyle w:val="${options.style}"/></w:pPr>`
+    : "";
+  return `<w:p>${ppr}${inline}</w:p>`;
+}
+
+export function tableOf(rows: readonly (readonly string[])[]): string {
+  const rowXml = rows
+    .map((row) => `<w:tr>${row.map((cell) => `<w:tc><w:tcPr/>${cell}</w:tc>`).join("")}</w:tr>`)
+    .join("");
+  return `<w:tbl><w:tblPr/><w:tblGrid/>${rowXml}</w:tbl>`;
 }
 
 /** One plain (or styled) paragraph. */

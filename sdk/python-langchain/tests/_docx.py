@@ -54,6 +54,9 @@ _DOCUMENT_RELS = b"""<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
 <Relationship Id="rId1" Type=
  "http://schemas.openxmlformats.org/officeDocument/2006/relationships/styles"
  Target="styles.xml"/>
+<Relationship Id="rId2" Type=
+ "http://schemas.openxmlformats.org/officeDocument/2006/relationships/hyperlink"
+ Target="https://example.invalid/handbook" TargetMode="External"/>
 </Relationships>"""
 
 # Heading1..Heading6, each named exactly what `BabelFish.internal2ui` (real
@@ -85,6 +88,45 @@ def _escape(text: str) -> str:
 
 def _run(text: str) -> str:
     return f'<w:r><w:t xml:space="preserve">{_escape(text)}</w:t></w:r>'
+
+
+def runs(*texts: str) -> str:
+    return "".join(_run(text) for text in texts)
+
+
+def external_link(*texts: str) -> str:
+    return (
+        '<w:hyperlink xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/'
+        f'relationships" r:id="rId2">{runs(*texts)}</w:hyperlink>'
+    )
+
+
+def anchor_link(*texts: str) -> str:
+    return f'<w:hyperlink w:anchor="chapter_two">{runs(*texts)}</w:hyperlink>'
+
+
+def complex_field_link(*texts: str) -> str:
+    def field_char(kind: str) -> str:
+        return f'<w:r><w:fldChar w:fldCharType="{kind}"/></w:r>'
+
+    return (
+        field_char("begin")
+        + '<w:r><w:instrText xml:space="preserve"> HYPERLINK "https://example.invalid/field" '
+        "</w:instrText></w:r>" + field_char("separate") + runs(*texts) + field_char("end")
+    )
+
+
+def para_of(inline: str, *, style: str | None = None) -> str:
+    ppr = f'<w:pPr><w:pStyle w:val="{style}"/></w:pPr>' if style else ""
+    return f"<w:p>{ppr}{inline}</w:p>"
+
+
+def table_of(rows: Sequence[Sequence[str]]) -> str:
+    row_xml = "".join(
+        "<w:tr>" + "".join(f"<w:tc><w:tcPr/>{cell}</w:tc>" for cell in row) + "</w:tr>"
+        for row in rows
+    )
+    return f"<w:tbl><w:tblPr/><w:tblGrid/>{row_xml}</w:tbl>"
 
 
 def para(text: str, *, style: str | None = None) -> str:
