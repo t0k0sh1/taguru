@@ -15,7 +15,11 @@ Entries that change an on-disk format or a response shape say so.
   it rejected every connected client, and its next registration or token
   grant overwrote the copy, first on disk and then in the bucket. A
   directory that is brought up to date from the bucket at boot was
-  affected the same way (#1285).
+  affected the same way. Deleting `oauth.json` to revoke all grants
+  therefore no longer has an effect when the next start is on an empty
+  directory: delete it in the current writer's own directory, start the
+  writer there again, and wait until it logs `replication baseline
+  complete` (#1285).
 - `taguru serve` no longer starts without authentication when
   `TAGURU_API_TOKEN` or `TAGURU_API_TOKENS` holds a value that is not
   valid UTF-8. Such a value was read as unset, so every request was
