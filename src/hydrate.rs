@@ -53,7 +53,7 @@
 //! A writer that boots from the bucket claims before it serves: the claim
 //! stops the previous writer's shipping, and whatever that writer shipped
 //! after the hydration began is then hydrated as well. If the claim has to
-//! wait (a fence that cannot be written), it is refused later when the
+//! wait (a fence that cannot be written), it is refused later if the
 //! bucket moved past what was hydrated, and the next start hydrates again.
 //! The guard is ergonomics, not correctness: claims race, clocks skew, and
 //! none of it matters because the fence stays the only arbiter — a
@@ -118,61 +118,63 @@ pub(crate) async fn prepare_and_claim(
     data_dir: &FsPath,
     take_over: bool,
 ) -> io::Result<(Option<Arc<Hydrator>>, Option<u64>)> {
-    let mut former = ship::read_replication_record(data_dir)?;
-    let mut hydrator = prepare(store, root, url, data_dir, take_over).await?;
-    if !takes_its_state_from_the_bucket(data_dir, url)? {
-        return Ok((hydrator, None));
-    }
     std::fs::create_dir_all(data_dir)?;
     crate::storage::fsync_parent_dir(data_dir)?;
     let _lock = crate::storage::lock_data_dir(data_dir)?;
-    let claim_later = |error: io::Error| {
-        tracing::warn!(%error, "could not claim the replication fence at boot; retrying later");
-    };
-    let generation = match claim_before_serving(store, root, url, data_dir).await {
-        Ok(generation) => generation,
-        Err(error) => {
-            claim_later(error);
-            return Ok((hydrator, None));
-        }
+    let mut former = ship::read_replication_record(data_dir)?;
+    let mut hydrator = prepare(store, root, url, data_dir, take_over).await?;
+    if !follows_the_bucket(data_dir, url)? {
+        return Ok((hydrator, None));
+    }
+    let hydrated = hydrator.as_ref().map(|hydrator| hydrator.context_stems());
+    crate::registry::refuse_unusable_hydration(data_dir, &hydrated.unwrap_or_default())?;
+    let Some(generation) = claim_before_serving(store, root, url, data_dir).await? else {
+        return Ok((hydrator, None));
     };
     loop {
-        let record = ship::read_replication_record(data_dir)?
-            .unwrap_or_else(ship::ReplicationRecord::of_no_bucket);
-        let empty = essentially_empty(data_dir)?;
-        match lacks_a_shipped_state(store, root, url, &record, empty, generation).await {
-            Ok(false) => {
-                ship::record_claim(data_dir, &record, url, generation);
-                return Ok((hydrator, Some(generation)));
-            }
-            Ok(true) => {
-                tracing::info!(
-                    generation,
-                    "another writer shipped before this one claimed the bucket; hydrating again"
-                );
-                if let Some(record) = &former
-                    && let Some(claimed) =
-                        ship::landed_claim(store, root, url, record, generation - 1).await?
-                {
-                    former = Some(record.with_claim(url, claimed));
-                }
-                hydrator =
-                    prepare_judged_by(store, root, url, data_dir, take_over, former.as_ref())
-                        .await?;
-            }
-            Err(error) => {
-                claim_later(error);
-                return Ok((hydrator, None));
-            }
+        let record = recorded_or_none(data_dir)?;
+        let unseen = ship::newest_unseen_generation(store, root, url, &record, generation).await?;
+        if unseen.is_none() {
+            ship::record_claim(data_dir, &record, url, generation);
+            return Ok((hydrator, Some(generation)));
         }
+        tracing::info!(
+            generation,
+            "another writer shipped before this one claimed the bucket; hydrating again"
+        );
+        if let Some(record) = &former
+            && let Some(claimed) =
+                ship::landed_claim(store, root, url, record, generation - 1).await?
+        {
+            former = Some(record.with_claim(url, claimed));
+        }
+        hydrator =
+            prepare_judged_by(store, root, url, data_dir, take_over, former.as_ref()).await?;
     }
 }
 
-fn takes_its_state_from_the_bucket(data_dir: &FsPath, url: &str) -> io::Result<bool> {
-    match ship::read_replication_record(data_dir)?.filter(|record| record.url == url) {
-        Some(record) => Ok(record.claimed_generation.is_none()),
-        None => essentially_empty(data_dir),
+fn recorded_or_none(data_dir: &FsPath) -> io::Result<ship::ReplicationRecord> {
+    let on_disk = ship::read_replication_record(data_dir)?;
+    Ok(on_disk.unwrap_or_else(ship::ReplicationRecord::of_no_bucket))
+}
+
+fn follows_the_bucket(data_dir: &FsPath, url: &str) -> io::Result<bool> {
+    let record = recorded_or_none(data_dir)?;
+    if record.url == url {
+        return Ok(record.claimed_generation.is_none());
     }
+    let starts_from_nothing = essentially_empty(data_dir)?;
+    if starts_from_nothing {
+        ship::write_replication_record(
+            data_dir,
+            &ship::ReplicationRecord {
+                url: url.to_string(),
+                pending_claim: record.pending_claim,
+                ..ship::ReplicationRecord::of_no_bucket()
+            },
+        )?;
+    }
+    Ok(starts_from_nothing)
 }
 
 async fn claim_before_serving(
@@ -180,39 +182,34 @@ async fn claim_before_serving(
     root: &StorePath,
     url: &str,
     data_dir: &FsPath,
-) -> io::Result<u64> {
-    let mut record = ship::read_replication_record(data_dir)?
-        .unwrap_or_else(ship::ReplicationRecord::of_no_bucket);
+) -> io::Result<Option<u64>> {
+    let mut record = recorded_or_none(data_dir)?;
     let newest = ship::newest_fence(store, root)
         .await?
         .map_or(0, |fence| fence.generation);
     if let Some(claimed) = ship::landed_claim(store, root, url, &record, newest).await? {
-        let empty = essentially_empty(data_dir)?;
-        if !lacks_a_shipped_state(store, root, url, &record, empty, claimed).await? {
+        let unseen = ship::newest_unseen_generation(store, root, url, &record, claimed).await?;
+        if unseen.is_none() {
             record = record.with_claim(url, claimed);
         }
     }
     let admit_all = |_| Ok(());
-    Ok(
-        ship::claim_next_generation(store, root, url, data_dir, Some(&record), newest, admit_all)
-            .await?,
-    )
-}
-
-async fn lacks_a_shipped_state(
-    store: &Arc<dyn ObjectStore>,
-    root: &StorePath,
-    url: &str,
-    record: &ship::ReplicationRecord,
-    empty: bool,
-    claim: u64,
-) -> io::Result<bool> {
-    if record.url != url {
-        let shipped = ship::newest_complete_generation_up_to(store, root, claim).await?;
-        return Ok(empty && shipped.is_some_and(|generation| generation != claim));
+    let claim =
+        ship::claim_next_generation(store, root, url, data_dir, Some(&record), newest, admit_all);
+    let error = match claim.await {
+        Ok(generation) => return Ok(Some(generation)),
+        Err(error) => error,
+    };
+    let newest_now = ship::newest_fence(store, root)
+        .await?
+        .map_or(0, |fence| fence.generation);
+    let landed =
+        ship::landed_claim(store, root, url, &recorded_or_none(data_dir)?, newest_now).await?;
+    let landed = landed.filter(|generation| *generation > newest);
+    if landed.is_none() {
+        tracing::warn!(%error, "could not claim the replication fence at boot; retrying later");
     }
-    let unseen = ship::newest_unseen_generation(store, root, url, record, claim).await?;
-    Ok(unseen.is_some())
+    Ok(landed)
 }
 
 async fn prepare_judged_by(
@@ -270,7 +267,8 @@ async fn prepare_judged_by(
     let interrupted_before_verified = match (&on_disk, &own_claim) {
         (Some(on_disk), Some(own)) => {
             let claimed = own.claimed_generation.unwrap_or(fence.generation);
-            lacks_a_shipped_state(store, root, url, on_disk, empty, claimed).await?
+            let unseen = ship::newest_unseen_generation(store, root, url, on_disk, claimed);
+            unseen.await?.is_some()
         }
         _ => false,
     };
@@ -5249,7 +5247,9 @@ mod tests {
             let (bucket, writer) = shipped_bucket(&tag, true).await;
             let target = scratch(&format!("{tag}-target"));
             let mut claim = 2;
-            if !empty {
+            if empty {
+                follows_the_bucket(&target, &url_of(&tag)).unwrap();
+            } else {
                 prepared(&bucket, &target, &tag).await.unwrap();
                 ship_generation_2(&bucket, &writer, &tag).await;
                 claim = 3;
@@ -5313,7 +5313,121 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_directory_in_use_makes_no_claim() {
+    async fn a_hydration_that_could_not_boot_makes_no_claim() {
+        let tag = "claims-unusable";
+        let (bucket, writer) = shipped_bucket(tag, true).await;
+        std::fs::write(writer.join(format!("{CTX_B}.ctx")), b"copied").unwrap();
+        std::fs::write(
+            writer.join(format!("{CTX_B}.meta.json")),
+            meta_json(CTX_A, "ctx_a", "d"),
+        )
+        .unwrap();
+        ship_generation_2(&bucket, &writer, tag).await;
+        let target = scratch(&format!("{tag}-target"));
+
+        let error = claimed_at_boot(&local_store(&bucket), &target, tag, false)
+            .await
+            .unwrap_err();
+
+        assert!(error.to_string().contains("not its own stem"), "{error}");
+        assert_eq!(newest_fence_in(&bucket), 2);
+        for dir in [bucket, writer, target] {
+            let _ = std::fs::remove_dir_all(dir);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_boot_claim_whose_answer_was_lost_is_verified_before_serving() {
+        let tag = "displaced-lost-answer";
+        let (bucket, writer) = shipped_bucket(tag, true).await;
+        std::fs::write(writer.join(format!("{CTX_B}.ctx")), b"late").unwrap();
+        ship_generation_2(&bucket, &writer, tag).await;
+        let finish_baseline = unfinish_baseline(&bucket, 2);
+        let target = scratch(&format!("{tag}-target"));
+        let (landed, recorded_at) = (bucket.clone(), target.clone());
+        let store = interrupting_claim(&bucket, 3, move || {
+            finish_baseline()?;
+            let pending = recorded(&recorded_at).pending_claim.unwrap();
+            let fence = serde_json::json!({
+                "generation": 3,
+                "holder": "host#1",
+                "claimed_at_epoch_secs": 0,
+                "claim_id": pending.id,
+            });
+            std::fs::write(
+                landed.join("fence").join(format!("{:020}", 3)),
+                fence.to_string(),
+            )
+            .unwrap();
+            Err(object_store::Error::Generic {
+                store: "test",
+                source: "the answer was lost".into(),
+            })
+        });
+
+        let (hydrator, claimed) = claimed_at_boot(&store, &target, tag, true).await.unwrap();
+
+        assert_eq!(claimed, Some(3));
+        assert_eq!(hydrator.unwrap().context_stems(), [CTX_A, CTX_B]);
+        for dir in [bucket, writer, target] {
+            let _ = std::fs::remove_dir_all(dir);
+        }
+    }
+
+    #[tokio::test]
+    async fn an_empty_boot_that_could_not_claim_never_replaces_a_first_baseline() {
+        let tag = "displaced-first-late";
+        let (bucket, writer) = shipped_bucket(tag, true).await;
+        let finish_baseline = unfinish_baseline(&bucket, 1);
+        let target = scratch(&format!("{tag}-target"));
+        let unwritable = interrupting_claim(&bucket, 2, || {
+            Err(object_store::Error::NotImplemented {
+                operation: "put".to_string(),
+                implementer: "test".to_string(),
+            })
+        });
+        let (hydrator, claimed) = claimed_at_boot(&unwritable, &target, tag, true)
+            .await
+            .unwrap();
+        assert!(hydrator.is_none() && claimed.is_none());
+
+        finish_baseline().unwrap();
+        let refused = claimed_while_serving(&local_store(&bucket), &target, tag).await;
+
+        assert!(matches!(
+            refused.err(),
+            Some(ship::ShipError::Fenced {
+                newer_generation: 1
+            })
+        ));
+        assert_eq!(newest_fence_in(&bucket), 1);
+        for dir in [bucket, writer, target] {
+            let _ = std::fs::remove_dir_all(dir);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_directory_hydrated_past_its_own_claim_can_claim_again() {
+        let tag = "displaced-by-a-third";
+        let (bucket, writer) = shipped_bucket(tag, true).await;
+        ship_generation_2(&bucket, &writer, tag).await;
+        ship_generation_2(&bucket, &writer, tag).await;
+        let target = scratch(&format!("{tag}-target"));
+        prepared(&bucket, &target, tag).await.unwrap();
+        ship::record_claim(&target, &recorded(&target), &url_of(tag), 2);
+
+        let shipper = claimed_while_serving(&local_store(&bucket), &target, tag)
+            .await
+            .unwrap();
+        drop(shipper);
+        assert_eq!(newest_fence_in(&bucket), 4);
+        for dir in [bucket, writer, target] {
+            let _ = std::fs::remove_dir_all(dir);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_directory_in_use_is_neither_changed_nor_claimed() {
         let tag = "claims-locked";
         let (bucket, writer) = shipped_bucket(tag, true).await;
         let target = scratch(&format!("{tag}-target"));
@@ -5324,6 +5438,7 @@ mod tests {
             .unwrap_err();
 
         assert_eq!(newest_fence_in(&bucket), 1);
+        assert_eq!(std::fs::read_dir(&target).unwrap().count(), 1);
         drop(lock);
         for dir in [bucket, writer, target] {
             let _ = std::fs::remove_dir_all(dir);

@@ -581,8 +581,9 @@ Entries that change an on-disk format or a response shape say so.
   the bucket moved in the meantime. If the bucket cannot be claimed at
   boot, the server still starts and retries, but once another writer has
   shipped it reports `replication FENCED` instead of replacing that
-  writer's data; the next start hydrates again. A directory that another
-  process has locked is now refused before it claims the bucket (#1388).
+  writer's data; the next start hydrates again. A
+  writer's data directory that another process has locked is now refused
+  before any file in it changes (#1388).
 - One file that cannot ship no longer stops replication for every
   `context`. A corrupt line in one log, an unreadable local file or one
   object the store always refuses ended each shipping cycle, so the

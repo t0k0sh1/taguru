@@ -318,6 +318,13 @@ fn scanned_meta_or_refuse(data_dir: &Path, stem: &str) -> io::Result<MetaFile> {
     }
 }
 
+pub(crate) fn refuse_unusable_hydration(data_dir: &Path, stems: &[String]) -> io::Result<()> {
+    for stem in stems {
+        scanned_meta_or_refuse(data_dir, stem)?;
+    }
+    groups::scan_groups(data_dir).map(drop)
+}
+
 /// One boot-time pass over the data directory: crash leftovers of
 /// staged writes are deleted (never published, and nothing may linger
 /// as unbounded disk litter), and every `context` image found is

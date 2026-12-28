@@ -235,7 +235,17 @@ impl Shipper {
         )
         .await?;
         if let Some(record) = &record {
-            refuse_if_unseen(record, generation).await?;
+            let verified = refuse_if_unseen(record, generation).await;
+            if let Err(ShipError::Fenced { newer_generation }) = &verified {
+                tracing::error!(
+                    target: "taguru::audit",
+                    generation,
+                    unseen_generation = newer_generation,
+                    "this server claimed the bucket just after another writer shipped, so \
+                     neither ships now; restart this server to continue from the bucket",
+                );
+            }
+            verified?;
             record_claim(&data_dir, record, &url, generation);
         }
         Ok(Self::of_claimed_generation(
@@ -1364,19 +1374,17 @@ pub(crate) async fn newest_unseen_generation(
     let Some(newest) = newest_complete_generation_up_to(store, root, claim).await? else {
         return Ok(None);
     };
-    let seen = match record.claimed_generation {
-        _ if newest == claim => true,
-        Some(claimed) => newest <= claimed,
-        None if !record.hydration_landed => false,
-        None if record.hydrated_from > Some(newest) => true,
-        None => read_manifest(store.as_ref(), &gen_root(root, newest))
+    let made_it = newest == claim || record.claimed_generation >= Some(newest);
+    let hydrated_a_newer_one = record.hydration_landed && record.hydrated_from > Some(newest);
+    let seen = made_it
+        || hydrated_a_newer_one
+        || read_manifest(store.as_ref(), &gen_root(root, newest))
             .await?
-            .is_some_and(|manifest| record.names_landed_hydration(newest, &manifest)),
-    };
+            .is_some_and(|manifest| record.names_landed_hydration(newest, &manifest));
     Ok((!seen).then_some(newest))
 }
 
-pub(crate) async fn newest_complete_generation_up_to(
+async fn newest_complete_generation_up_to(
     store: &Arc<dyn ObjectStore>,
     root: &StorePath,
     last: u64,

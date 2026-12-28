@@ -130,6 +130,7 @@ pub(crate) enum QuotaGate {
     Admitted,
 }
 
+pub(crate) use boot::refuse_unusable_hydration;
 pub(crate) use concurrency::{Semaphore, dispatch_chunks_concurrently, parallel_map};
 #[allow(unused_imports)] // consumed by the taguru-code binary only
 pub(crate) use meta_io::stems_named;
