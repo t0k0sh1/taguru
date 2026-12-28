@@ -5,14 +5,15 @@
 //! same matches and the same placeholders on every run (manifests
 //! and checkpoints key on that, §3.5).
 //!
-//! - [`RuleSet`]: the versioned built-in rule set (`redact2`) in two
+//! - [`RuleSet`]: the versioned built-in rule set (`redact5`) in two
 //!   selectable groups (`secrets`, `pii`), in the order ADR 0038 §3.1
 //!   lists them, optionally extended by a user's rules (#884).
 //! - [`scan`]: every accepted match, paragraph by paragraph (ADR 0003
 //!   §7's splitter, so no match spans a paragraph separator),
 //!   ordered by start offset, then length descending, then rule
-//!   order, and accepted greedily — an overlapping later candidate is
-//!   dropped, so one span is one match. A value-only rule (a
+//!   order, and accepted greedily — an overlapping later candidate
+//!   keeps only what lies past the accepted match, so no byte is in
+//!   two matches. A value-only rule (a
 //!   credential assignment, an `Authorization` header, URL userinfo)
 //!   masks its value but owns its whole match: another rule's
 //!   candidate inside that match is shadowed, which is how a bearer
@@ -33,6 +34,7 @@
 //! digit, IP addresses, and hostnames.
 
 use std::collections::BTreeMap;
+use std::ops::{Range, RangeInclusive};
 use std::sync::{LazyLock, OnceLock};
 
 use regex::Regex;
@@ -50,8 +52,13 @@ use regex::Regex;
 /// line splits (an encrypted legacy PEM's headers end in one), one
 /// fragment per paragraph; `redact4` — a secret that starts inside
 /// an earlier accepted match and runs past it is masked from that
-/// match's end on, instead of being dropped whole.
-pub(crate) const RULESET_VERSION: &str = "redact4";
+/// match's end on, instead of being dropped whole; `redact5`
+/// (#1299) — word boundaries are ASCII, so a value directly next to
+/// Japanese text matches; assignments and headers take quoted keys and
+/// mask a quoted value whole; `url_userinfo` takes an empty user name;
+/// `my_number` and `payment_card` are found next to other digit groups;
+/// any losing candidate keeps its remainder, not only a secret.
+pub(crate) const RULESET_VERSION: &str = "redact5";
 
 /// The rule name the scanner gives a placeholder the input already
 /// carries (§3.2) — never a built-in's or a user rule's name.
@@ -113,25 +120,52 @@ enum Group {
     Pii,
 }
 
-/// One rule: what it matches, which part of the match is the secret
-/// (`value_group` — a credential assignment masks its value only, so
-/// `password = «…»` still reads as a configuration line), and an
-/// optional check the regex cannot express (a check digit).
+/// One rule: what it matches, whether only the capture group that took
+/// part is the secret (`value_only` — a credential assignment masks its
+/// value only, so `password = «…»` still reads as a configuration
+/// line), and an optional search inside the matched text for the spans
+/// that hold (a check digit).
 struct Rule {
     name: String,
     group: Group,
     regex: Regex,
-    value_group: Option<usize>,
-    validate: Option<fn(&str) -> bool>,
+    value_only: bool,
+    locate: Option<fn(&str) -> Vec<Range<usize>>>,
 }
 
 struct Builtin {
     name: &'static str,
     group: Group,
     pattern: &'static str,
-    value_group: Option<usize>,
-    validate: Option<fn(&str) -> bool>,
+    value_only: bool,
+    locate: Option<fn(&str) -> Vec<Range<usize>>>,
 }
+
+const DIGIT_GROUPS: &str = r"(?-u:\b)[0-9]+(?:[ -][0-9]+)*(?-u:\b)";
+
+const CREDENTIAL_ASSIGNMENT: &str = r#"(?ix)
+    (?-u:\b) [a-z0-9_]*
+    (?: password | passwd | secret(?:_access)?_key(?:_base)? | secret | token | api[_-]?key )
+    (?: [\\"'`*]+ \]? )?
+    \s* [=:]+ >? (?: \*+ \s )?
+    (?: (?: [\t\r\x20]* \n \s* [a-z0-9_.-]+ : )+ \s )?
+    \s*
+    (?:
+        " ( (?: [^"\\\n] | \\. | "" )+ ) "?
+      | ' ( (?: [^'\\\n] | \\. | '' )+ ) '?
+      | \\" ( (?: [^"\\\n] | \\[^"\\\n] | \\\\ (?: \\. | [^"\\\n] ) )+ ) (?: \\" )?
+      | [|>] [0-9+-]{0,2} [\t\r\x20]* \n [\t\x20]* ( [^\n]+ )
+      | (
+            (?: [bfru$@]{1,2}
+              | [^\s"',;«]* [:(] [\t\x20]*
+              | [^\s",;=«]+ (?: \x20 [^\s",;=«]+ ){0,2} [\t\x20]+ = [\t\x20]*
+            )
+            (?: " (?: [^"\\\n] | \\. )+ "? | ' (?: [^'\\\n] | \\. )+ '? )
+        )
+      | \\+ " ( [^"\n]+ )
+      | \\+ ' ( [^'\n]+ )
+      | ( [^\s"',;]+ )
+    )"#;
 
 /// The built-ins, in ADR 0038 §3.1's order — the tie-break order
 /// [`scan`] applies between candidates starting at the same offset
@@ -140,44 +174,44 @@ const BUILTINS: &[Builtin] = &[
     Builtin {
         name: "aws_access_key",
         group: Group::Secrets,
-        pattern: r"\b(?:AKIA|ASIA)[0-9A-Z]{16}\b",
-        value_group: None,
-        validate: None,
+        pattern: r"(?-u:\b)(?:AKIA|ASIA)[0-9A-Z]{16}(?-u:\b)",
+        value_only: false,
+        locate: None,
     },
     Builtin {
         name: "github_token",
         group: Group::Secrets,
-        pattern: r"\b(?:gh[pousr]_[A-Za-z0-9]{36,}|github_pat_[A-Za-z0-9_]{22,})\b",
-        value_group: None,
-        validate: None,
+        pattern: r"(?-u:\b)(?:gh[pousr]_[A-Za-z0-9]{36,}|github_pat_[A-Za-z0-9_]{22,})(?-u:\b)",
+        value_only: false,
+        locate: None,
     },
     Builtin {
         name: "openai_key",
         group: Group::Secrets,
-        pattern: r"\bsk-[A-Za-z0-9_-]{20,}\b",
-        value_group: None,
-        validate: None,
+        pattern: r"(?-u:\b)sk-[A-Za-z0-9_-]{20,}(?-u:\b)",
+        value_only: false,
+        locate: None,
     },
     Builtin {
         name: "slack_token",
         group: Group::Secrets,
-        pattern: r"\bxox[abpr]-[A-Za-z0-9-]{10,}\b",
-        value_group: None,
-        validate: None,
+        pattern: r"(?-u:\b)xox[abpr]-[A-Za-z0-9-]{10,}(?-u:\b)",
+        value_only: false,
+        locate: None,
     },
     Builtin {
         name: "google_api_key",
         group: Group::Secrets,
-        pattern: r"\bAIza[0-9A-Za-z_-]{35}\b",
-        value_group: None,
-        validate: None,
+        pattern: r"(?-u:\b)AIza[0-9A-Za-z_-]{35}(?-u:\b{end-half})",
+        value_only: false,
+        locate: None,
     },
     Builtin {
         name: "private_key",
         group: Group::Secrets,
         pattern: r"(?s)-----BEGIN [A-Z ]*PRIVATE KEY-----.*?-----END [A-Z ]*PRIVATE KEY-----",
-        value_group: None,
-        validate: None,
+        value_only: false,
+        locate: None,
     },
     Builtin {
         // Three base64url segments; `eyJ` is base64url for `{"`, so a
@@ -185,9 +219,9 @@ const BUILTINS: &[Builtin] = &[
         // object — the "first two decoding to `{`" test, by prefix.
         name: "jwt",
         group: Group::Secrets,
-        pattern: r"\beyJ[A-Za-z0-9_-]{8,}\.eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\b",
-        value_group: None,
-        validate: None,
+        pattern: r"(?-u:\b)eyJ[A-Za-z0-9_-]{8,}\.eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}(?-u:\b)",
+        value_only: false,
+        locate: None,
     },
     Builtin {
         // The keyword may end a longer identifier (`DB_PASSWORD=`,
@@ -199,16 +233,16 @@ const BUILTINS: &[Builtin] = &[
         // `SECRET_KEY_BASE`). redact2.
         name: "credential_assignment",
         group: Group::Secrets,
-        pattern: r#"(?i)\b[a-z0-9_]*(?:password|passwd|secret(?:_access)?_key(?:_base)?|secret|token|api[_-]?key)\s*[=:]\s*["']?([^\s"',;]+)"#,
-        value_group: Some(1),
-        validate: None,
+        pattern: CREDENTIAL_ASSIGNMENT,
+        value_only: true,
+        locate: Some(credential_value_spans),
     },
     Builtin {
         name: "authorization_header",
         group: Group::Secrets,
-        pattern: r"(?i)\bAuthorization:\s*(?:Bearer|Basic)\s+(\S+)",
-        value_group: Some(1),
-        validate: None,
+        pattern: r#"(?i)(?-u:\b)Authorization[\\"'`*]*\]?\s*[=:,][\s\\"'`*\[]*(?:Bearer|Basic)\s+([^\s\\"'`]+)"#,
+        value_only: true,
+        locate: None,
     },
     Builtin {
         // The secret only; the whole `scheme://user:secret@` match is
@@ -221,16 +255,16 @@ const BUILTINS: &[Builtin] = &[
         // line, and the URL's owned span would shadow the key block.
         name: "url_userinfo",
         group: Group::Secrets,
-        pattern: r"(?i)\b[a-z][a-z0-9+.]*(?:-[a-z0-9+.]+)*://[^\s/:@]+:([^\s/@]+)@",
-        value_group: Some(1),
-        validate: None,
+        pattern: r#"(?i)(?-u:\b)[a-z][a-z0-9+.]*(?:-[a-z0-9+.]+)*://[^\s/:@]*:([^\s/@]+(?:@[^\s/@?#,;"'<>()]+)*)@"#,
+        value_only: true,
+        locate: None,
     },
     Builtin {
         name: "email",
         group: Group::Pii,
-        pattern: r"\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b",
-        value_group: None,
-        validate: None,
+        pattern: r"(?-u:\b)[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}(?-u:\b)",
+        value_only: false,
+        locate: None,
     },
     Builtin {
         // Japanese fixed (`03-1234-5678`, `(03) 1234-5678`), mobile
@@ -240,23 +274,23 @@ const BUILTINS: &[Builtin] = &[
         // a price.
         name: "phone",
         group: Group::Pii,
-        pattern: r"(?:\b0\d{1,4}[-‐]\d{1,4}[-‐]\d{3,4}\b|\(0\d{1,4}\)\s?\d{1,4}[-‐]\d{3,4}\b|\+\d{1,3}[- ]\d{1,4}[- ]\d{2,4}[- ]\d{3,4}\b)",
-        value_group: None,
-        validate: None,
+        pattern: r"(?:(?-u:\b)0\d{1,4}[-‐]\d{1,4}[-‐]\d{3,4}|\(0\d{1,4}\)\s?\d{1,4}[-‐]\d{3,4}|\+\d{1,3}[- ]\d{1,4}[- ]\d{2,4}[- ]\d{3,4})(?-u:\b{end-half})",
+        value_only: false,
+        locate: None,
     },
     Builtin {
         name: "my_number",
         group: Group::Pii,
-        pattern: r"\b\d{4}[ -]?\d{4}[ -]?\d{4}\b",
-        value_group: None,
-        validate: Some(my_number_check_digit_holds),
+        pattern: DIGIT_GROUPS,
+        value_only: false,
+        locate: Some(my_number_spans),
     },
     Builtin {
         name: "payment_card",
         group: Group::Pii,
-        pattern: r"\b\d(?:[ -]?\d){12,18}\b",
-        value_group: None,
-        validate: Some(payment_card_holds),
+        pattern: DIGIT_GROUPS,
+        value_only: false,
+        locate: Some(payment_card_spans),
     },
 ];
 
@@ -283,8 +317,8 @@ impl RuleSet {
                 name: builtin.name.to_string(),
                 group: builtin.group,
                 regex: Regex::new(builtin.pattern).expect("built-in patterns are valid"),
-                value_group: builtin.value_group,
-                validate: builtin.validate,
+                value_only: builtin.value_only,
+                locate: builtin.locate,
             })
             .collect();
         RuleSet {
@@ -347,8 +381,8 @@ impl RuleSet {
                 // stricter, secrets standard of shadowing in `scan`.
                 group: Group::Secrets,
                 regex,
-                value_group: None,
-                validate: None,
+                value_only: false,
+                locate: None,
             });
         }
         self.user_digest = Some(crate::sha256::sha256_hex(text.as_bytes()));
@@ -454,6 +488,30 @@ static PEM_BLOCK: LazyLock<Regex> = LazyLock::new(|| {
     .expect("valid PEM block pattern")
 });
 
+fn unmasked_parts(
+    text: &str,
+    span: Range<usize>,
+    placeholders: &[Range<usize>],
+) -> Vec<Range<usize>> {
+    let first = placeholders.partition_point(|placeholder| placeholder.end <= span.start);
+    let inside: Vec<&Range<usize>> = placeholders[first..]
+        .iter()
+        .take_while(|placeholder| placeholder.start < span.end)
+        .collect();
+    if inside.is_empty() {
+        return vec![span];
+    }
+    let mut parts = Vec::new();
+    let mut from = span.start;
+    for placeholder in inside {
+        parts.push(from..placeholder.start.max(from));
+        from = placeholder.end;
+    }
+    parts.push(from..span.end.max(from));
+    parts.retain(|part| text[part.clone()].contains(char::is_alphanumeric));
+    parts
+}
+
 /// Every accepted match in `text` (ADR 0038 §3.1's "per paragraph, in
 /// a fixed order, and non-overlapping"): the scanner runs every rule
 /// over one paragraph at a time, lets each value-only rule shadow the
@@ -514,43 +572,60 @@ pub(crate) fn scan(text: &str, rules: &RuleSet) -> Vec<Match> {
                 });
             }
         }
-        for found in placeholder_regex().find_iter(paragraph) {
-            candidates.push(Candidate {
-                start: found.start(),
-                end: found.end(),
-                order: 0,
-                rule: PREEXISTING_RULE.to_string(),
-                preexisting: true,
-                secret: false,
-                owns: None,
-            });
-        }
         for (order, rule) in rules.rules.iter().enumerate() {
             for captures in rule.regex.captures_iter(paragraph) {
                 let whole = captures.get(0).expect("group 0 always participates");
-                let (value, owns) = match rule.value_group {
-                    Some(group) => match captures.get(group) {
+                let (value, owns) = if rule.value_only {
+                    match captures.iter().skip(1).flatten().next() {
                         Some(value) => (value, Some((whole.start(), whole.end()))),
                         None => continue,
-                    },
-                    None => (whole, None),
+                    }
+                } else {
+                    (whole, None)
                 };
-                if let Some(validate) = rule.validate
-                    && !validate(value.as_str())
-                {
-                    continue;
+                let spans = match rule.locate {
+                    Some(locate) => locate(value.as_str()),
+                    None => std::iter::once(0..value.len()).collect(),
+                };
+                for span in spans {
+                    candidates.push(Candidate {
+                        start: value.start() + span.start,
+                        end: value.start() + span.end,
+                        order,
+                        rule: rule.name.clone(),
+                        preexisting: false,
+                        secret: rule.group == Group::Secrets,
+                        owns,
+                    });
                 }
-                candidates.push(Candidate {
-                    start: value.start(),
-                    end: value.end(),
-                    order,
-                    rule: rule.name.clone(),
-                    preexisting: false,
-                    secret: rule.group == Group::Secrets,
-                    owns,
-                });
             }
         }
+        let placeholders: Vec<Range<usize>> = placeholder_regex()
+            .find_iter(paragraph)
+            .map(|found| found.range())
+            .collect();
+        candidates = candidates
+            .into_iter()
+            .flat_map(|candidate| {
+                unmasked_parts(paragraph, candidate.start..candidate.end, &placeholders)
+                    .into_iter()
+                    .map(move |part| Candidate {
+                        start: part.start,
+                        end: part.end,
+                        rule: candidate.rule.clone(),
+                        ..candidate
+                    })
+            })
+            .collect();
+        candidates.extend(placeholders.into_iter().map(|placeholder| Candidate {
+            start: placeholder.start,
+            end: placeholder.end,
+            order: 0,
+            rule: PREEXISTING_RULE.to_string(),
+            preexisting: true,
+            secret: false,
+            owns: None,
+        }));
         // A value-only rule owns its whole match: another rule's
         // candidate inside it is shadowed (a pre-existing placeholder
         // never is — what is already masked stays as it is). An owner
@@ -588,10 +663,7 @@ pub(crate) fn scan(text: &str, rules: &RuleSet) -> Vec<Match> {
                 })
         });
         // Start ascending, then length descending — which, once the
-        // starts tie, is end descending — then rule order (a
-        // pre-existing placeholder shares order 0 with the first rule,
-        // but the two can never tie on a span: the placeholder form
-        // matches no rule).
+        // starts tie, is end descending — then rule order.
         candidates.sort_by(|a, b| {
             a.start
                 .cmp(&b.start)
@@ -600,20 +672,15 @@ pub(crate) fn scan(text: &str, rules: &RuleSet) -> Vec<Match> {
         });
         let mut taken_until = 0usize;
         for mut candidate in candidates {
-            // A secret that starts inside an earlier-starting accepted
+            // A candidate that starts inside an earlier-starting accepted
             // match but runs past it (`` SECRET_KEY=`-----BEGIN … `` —
             // the assignment's value starts at the backtick, the key
             // block one byte later) keeps its remainder: trimmed to
             // start where that match ends, the two spans stay disjoint
-            // and together cover the whole secret. A secret wholly
+            // and together cover the whole secret. One wholly
             // inside the accepted match trims to nothing and is dropped
-            // below; anything else that overlaps is dropped too.
-            if candidate.secret {
-                candidate.start = candidate.start.max(taken_until);
-            }
-            if candidate.start < taken_until {
-                continue;
-            }
+            // below.
+            candidate.start = candidate.start.max(taken_until);
             if candidate.end <= candidate.start {
                 continue;
             }
@@ -725,6 +792,89 @@ fn distinguishing_prefix(digests: &[&str]) -> usize {
     full
 }
 
+fn credential_value_spans(value: &str) -> Vec<Range<usize>> {
+    let only_opens_a_structure = value.chars().all(|c| "{}[]()\\".contains(c));
+    let is_json_literal = matches!(
+        value.trim_end_matches(['}', ']']),
+        "null" | "true" | "false"
+    );
+    if only_opens_a_structure || is_json_literal {
+        Vec::new()
+    } else {
+        std::iter::once(0..value.len()).collect()
+    }
+}
+
+fn digit_groups(run: &str) -> Vec<Range<usize>> {
+    let mut groups = Vec::new();
+    let mut start = 0;
+    for group in run.split([' ', '-']) {
+        groups.push(start..start + group.len());
+        start += group.len() + 1;
+    }
+    groups
+}
+
+fn leading_windows(groups: &[Range<usize>], digits: RangeInclusive<usize>) -> Vec<&[Range<usize>]> {
+    let mut windows = Vec::new();
+    let mut total = 0;
+    for (last, group) in groups.iter().enumerate() {
+        total += group.len();
+        if total > *digits.end() {
+            break;
+        }
+        if digits.contains(&total) {
+            windows.push(&groups[..=last]);
+        }
+    }
+    windows
+}
+
+fn span_of(window: &[Range<usize>]) -> Range<usize> {
+    window[0].start..window[window.len() - 1].end
+}
+
+fn my_number_spans(run: &str) -> Vec<Range<usize>> {
+    let groups = digit_groups(run);
+    (0..groups.len())
+        .flat_map(|first| leading_windows(&groups[first..], 12..=12))
+        .filter(|window| window.iter().all(|group| group.len() % 4 == 0))
+        .map(span_of)
+        .filter(|span| my_number_check_digit_holds(&run[span.clone()]))
+        .collect()
+}
+
+fn is_printed_card_grouping(window: &[Range<usize>]) -> bool {
+    let lengths: Vec<usize> = window.iter().map(|group| group.len()).collect();
+    matches!(
+        lengths[..],
+        [_] | [4, 4, 4, 4] | [4, 4, 4, 4, 3] | [4, 6, 5]
+    )
+}
+
+fn payment_card_spans(run: &str) -> Vec<Range<usize>> {
+    let groups = digit_groups(run);
+    let mut spans = Vec::new();
+    let mut any_grouping_from = 0;
+    for first in 0..groups.len() {
+        let windows = leading_windows(&groups[first..], 13..=19);
+        spans.extend(
+            windows
+                .iter()
+                .filter(|window| is_printed_card_grouping(window))
+                .map(|window| span_of(window)),
+        );
+        if first >= any_grouping_from
+            && let Some(longest) = windows.last()
+        {
+            any_grouping_from = first + longest.len();
+            spans.push(span_of(longest));
+        }
+    }
+    spans.retain(|span| payment_card_holds(&run[span.clone()]));
+    spans
+}
+
 /// 個人番号's check digit (総務省令): with P1..P11 the first eleven
 /// digits counted from the right and Qn = n+1 for n ≤ 6, n−5 for
 /// n ≥ 7, the twelfth digit is 11 − (Σ Pn·Qn mod 11), or 0 when that
@@ -824,7 +974,7 @@ mod tests {
             ":secrets"
         );
         assert_eq!(Groups::parse(Some("pii")).unwrap().version_suffix(), ":pii");
-        assert_eq!(RULESET_VERSION, "redact4");
+        assert_eq!(RULESET_VERSION, "redact5");
     }
 
     #[test]
@@ -1382,6 +1532,260 @@ mod tests {
         );
     }
 
+    fn masked_with_rule_names(text: &str, rules: &RuleSet) -> String {
+        let digest = Regex::new(r"«redacted ([a-z_]+) [0-9a-f]+»").unwrap();
+        digest
+            .replace_all(&mask(text, DOC, rules).0, "<$1>")
+            .into_owned()
+    }
+
+    fn assert_masked(rules: &RuleSet, cases: &[(&str, &str)]) {
+        for (text, expected) in cases {
+            assert_eq!(&masked_with_rule_names(text, rules), expected, "{text}");
+            let (once, _) = mask(text, DOC, rules);
+            let (twice, redactions) = mask(&once, DOC, rules);
+            assert_eq!(twice, once, "{text}");
+            assert!(redactions.iter().all(|r| r.preexisting), "{text}");
+        }
+    }
+
+    #[test]
+    fn values_directly_next_to_japanese_text_are_masked() {
+        let google = format!("鍵はAIza{}-です", "0".repeat(34));
+        assert_masked(
+            &RuleSet::builtin(Groups::BOTH),
+            &[
+                ("連絡先はfoo@example.comまで", "連絡先は<email>まで"),
+                ("電話は03-1234-5678です", "電話は<phone>です"),
+                ("代表は(03) 1234-5678まで", "代表は<phone>まで"),
+                ("国際+81 3 1234 5678です", "国際<phone>です"),
+                ("鍵はAKIAIOSFODNN7EXAMPLEです", "鍵は<aws_access_key>です"),
+                (
+                    "鍵はghp_abcdefghijklmnopqrstuvwxyz0123456789です",
+                    "鍵は<github_token>です",
+                ),
+                (
+                    "鍵はsk-abcdefghijklmnopqrstuvwxyzです",
+                    "鍵は<openai_key>です",
+                ),
+                ("鍵はxoxb-1234567890-abcdefです", "鍵は<slack_token>です"),
+                (&google, "鍵は<google_api_key>です"),
+                (
+                    "鍵はeyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxIn0.sig_sig_sigです",
+                    "鍵は<jwt>です",
+                ),
+                (
+                    "設定はpassword=hunter2 です",
+                    "設定はpassword=<credential_assignment> です",
+                ),
+                (
+                    "値はAuthorization: Bearer abc です",
+                    "値はAuthorization: Bearer <authorization_header> です",
+                ),
+                (
+                    "接続先はhttps://u:s3cr3t@hです",
+                    "接続先はhttps://u:<url_userinfo>@hです",
+                ),
+                ("番号は1234-5678-9018です", "番号は<my_number>です"),
+                ("番号は5555-5555-5555-4444です", "番号は<payment_card>です"),
+            ],
+        );
+    }
+
+    #[test]
+    fn a_quoted_key_and_the_whole_quoted_value_are_read() {
+        assert_masked(
+            &RuleSet::builtin(Groups::BOTH),
+            &[
+                (
+                    r#"{"password": "hunter2", "n": 1}"#,
+                    r#"{"password": "<credential_assignment>", "n": 1}"#,
+                ),
+                (
+                    r#"{\"password\": \"correct horse\", \"n\": 1}"#,
+                    r#"{\"password\": \"<credential_assignment>\", \"n\": 1}"#,
+                ),
+                (
+                    r#"\\\"token\\\": \\\"correct horse\\\""#,
+                    r#"\\\"token\\\": \\\"<credential_assignment>""#,
+                ),
+                (
+                    r"echo password=\'correct horse\'",
+                    r"echo password=\'<credential_assignment>'",
+                ),
+                (
+                    r#"{"Authorization": "Bearer abc.def", "Accept": "x"}"#,
+                    r#"{"Authorization": "Bearer <authorization_header>", "Accept": "x"}"#,
+                ),
+                (
+                    r#".header("Authorization", "Basic abc=")"#,
+                    r#".header("Authorization", "Basic <authorization_header>")"#,
+                ),
+                (
+                    "curl -H 'Authorization: Bearer abc' https://h",
+                    "curl -H 'Authorization: Bearer <authorization_header>' https://h",
+                ),
+                (
+                    r#"env["API_TOKEN"] = "correct horse""#,
+                    r#"env["API_TOKEN"] = "<credential_assignment>""#,
+                ),
+                (
+                    "password='correct horse battery' next",
+                    "password='<credential_assignment>' next",
+                ),
+                (
+                    r#"password="correct \" horse" next"#,
+                    r#"password="<credential_assignment>" next"#,
+                ),
+                (
+                    "password=\"correct horse\nnext line",
+                    "password=\"<credential_assignment>\nnext line",
+                ),
+                (
+                    r#"password := "correct horse""#,
+                    r#"password := "<credential_assignment>""#,
+                ),
+                (
+                    "'password' => 'correct horse',",
+                    "'password' => '<credential_assignment>',",
+                ),
+                (
+                    "**Password:** hunter2",
+                    "**Password:** <credential_assignment>",
+                ),
+                (
+                    "**Password**: hunter2",
+                    "**Password**: <credential_assignment>",
+                ),
+            ],
+        );
+    }
+
+    #[test]
+    fn an_assignment_never_masks_the_wrong_word_and_leaves_the_secret() {
+        assert_masked(
+            &RuleSet::builtin(Groups::parse(Some("secrets")).unwrap()),
+            &[
+                (
+                    "secret:\n  password: hunter2\n  name: x",
+                    "secret:\n  password: <credential_assignment>\n  name: x",
+                ),
+                (
+                    "password: |\n  correct horse\nnext: 1",
+                    "password: |\n  <credential_assignment>\nnext: 1",
+                ),
+                (
+                    r#"password: str = "correct horse""#,
+                    "password: <credential_assignment>",
+                ),
+                (
+                    r#"const PASSWORD: &'static str = "correct horse";"#,
+                    "const PASSWORD: <credential_assignment>;",
+                ),
+                (
+                    r#"password = b"correct horse""#,
+                    "password = <credential_assignment>",
+                ),
+                (
+                    r#"password = String::from("correct horse")"#,
+                    "password = <credential_assignment>)",
+                ),
+                (
+                    r#"password="«redacted email 1a2b» horse""#,
+                    r#"password="<email><credential_assignment>""#,
+                ),
+                (
+                    r#"password="correct «redacted email 1a2b» horse""#,
+                    r#"password="<credential_assignment><email><credential_assignment>""#,
+                ),
+            ],
+        );
+    }
+
+    #[test]
+    fn a_url_password_needs_no_user_name_and_may_hold_an_at_sign() {
+        assert_masked(
+            &RuleSet::builtin(Groups::BOTH),
+            &[
+                (
+                    "redis://:s3cr3t@localhost:6379/0",
+                    "redis://:<url_userinfo>@localhost:6379/0",
+                ),
+                (
+                    "postgres://u:s3c@r3t@host/db",
+                    "postgres://u:<url_userinfo>@host/db",
+                ),
+                (
+                    "https://u:s3cr3t@host?to=me@example.com",
+                    "https://u:<url_userinfo>@host?to=<email>",
+                ),
+            ],
+        );
+    }
+
+    #[test]
+    fn check_digit_numbers_are_found_next_to_other_digit_groups() {
+        assert_masked(
+            &RuleSet::builtin(Groups::parse(Some("pii")).unwrap()),
+            &[
+                ("5555 5555 5555 4444 123", "<payment_card> 123"),
+                ("5555 5555 5555 4444 12/28", "<payment_card> 12/28"),
+                ("5555555555554444 123", "<payment_card> 123"),
+                ("3782 822463 10005 1234", "<payment_card> 1234"),
+                (
+                    "2026-12-28 5555 5555 5555 4444",
+                    "2026-12-28 <payment_card>",
+                ),
+                (
+                    "1234 5555-5555-5555-4444 123 1234",
+                    "1234 <payment_card> 123 1234",
+                ),
+                (
+                    "4111111111111111 5555 5555 5555 4444",
+                    "<payment_card> <payment_card>",
+                ),
+                ("5555-55555555-4444", "<payment_card>"),
+                ("4000 0000 0000 0000 006 1", "<payment_card> 1"),
+                ("2024 1234 5678 9018 7", "2024 <my_number> 7"),
+                ("20 12345678 9018", "20 <my_number>"),
+                (
+                    "1234 5678 9018 5555 5555 4444",
+                    "<my_number> 5555 5555 4444",
+                ),
+                (
+                    "1234 5678 9018 1111 1111 1111 1111",
+                    "<my_number> 1111 1111 1111 1111",
+                ),
+                (
+                    "4111 1111 1111 1111.foo@example.com",
+                    "<payment_card><email>",
+                ),
+            ],
+        );
+    }
+
+    #[test]
+    fn ordinary_text_stays_as_it_is() {
+        let rules = RuleSet::builtin(Groups::BOTH);
+        for text in [
+            "2026年12月28日の価格は1234567890円、第0123条、型番AB-1234-5678です",
+            "2026-12-28T10:59:27.123456789Z 1766880000000 1766880000123 20261228105927",
+            "123e4567-e89b-12d3-a456-426614174000",
+            "5555 5555 5555 4440 125",
+            "12345 5555 5555 4444 1111 22",
+            "12 345 678 901 8",
+            r#"{"token": {"type": "string"}, "secret": [], "password": null}"#,
+            r#"{"token":true,"api_key":{"secret":false}}"#,
+            r#"{"max_tokens": 4096, "token_count": 5, "tokens": ["a", "b"]}"#,
+            r#"{"type": "password", "required": ["password"], "password": ""}"#,
+            r#"The "token" is not a "password"; the Authorization header is."#,
+            "Authorization: Bearer",
+            "http://localhost:8080/@user",
+        ] {
+            assert_eq!(masked_with_rule_names(text, &rules), text);
+        }
+    }
+
     #[test]
     fn a_clean_document_is_returned_unchanged() {
         let rules = RuleSet::builtin(Groups::BOTH);
@@ -1416,14 +1820,14 @@ mod tests {
         assert_eq!(redactions[0].rule, "emp_id");
         // The version carries the file's whole digest after the group.
         let digest = crate::sha256::sha256_hex(file.as_bytes());
-        assert_eq!(rules.version(Groups::BOTH), format!("redact4+{digest}"));
+        assert_eq!(rules.version(Groups::BOTH), format!("redact5+{digest}"));
         assert_eq!(
             rules.version(Groups::parse(Some("pii")).unwrap()),
-            format!("redact4:pii+{digest}")
+            format!("redact5:pii+{digest}")
         );
         assert_eq!(
             RuleSet::builtin(Groups::BOTH).version(Groups::BOTH),
-            "redact4"
+            "redact5"
         );
         // A user rule cannot outrank a built-in on the same span: the
         // built-in comes first in rule order.
