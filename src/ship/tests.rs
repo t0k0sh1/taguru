@@ -2591,13 +2591,64 @@ async fn a_family_deleted_during_a_cycle_ships_whole_or_not_at_all() {
 }
 
 #[tokio::test]
-async fn an_unreadable_sidecar_fails_the_cycle() {
+async fn an_unreadable_schema_file_keeps_the_shipped_pair_while_other_files_ship() {
     let mut writer = SchemaWriter::with_schema_v1_shipped("schema-unreadable").await;
-    let before = contents(&writer.inner.dir);
+    let mut expected = contents(&writer.inner.dir);
     writer.write(SIDECAR, &sidecar_recording(Some(b"schema-v1")));
+    writer.write(IMAGE, b"image-v2");
     let scan = writer.inner.shipper.scan().unwrap();
-    writer.remove(SIDECAR);
-    std::fs::create_dir(writer.inner.dir.join(SIDECAR)).unwrap();
-    writer.inner.shipper.ship_scan(scan).await.unwrap_err();
-    assert_eq!(writer.restored().await, before);
+    writer.remove(SCHEMA);
+    std::fs::create_dir(writer.inner.dir.join(SCHEMA)).unwrap();
+    writer.inner.shipper.ship_scan(scan).await.unwrap();
+    expected.insert(IMAGE.to_string(), b"image-v2".to_vec());
+    assert_eq!(writer.restored().await, expected);
+}
+
+#[tokio::test]
+async fn an_unreadable_sidecar_that_never_shipped_fails_the_cycle() {
+    let mut writer = RationedWriter::with_two_shipped_contexts("sidecar-unreadable").await;
+    std::fs::write(writer.dir.join(SIDECAR), sidecar_recording(None)).unwrap();
+    let scan = writer.shipper.scan().unwrap();
+    std::fs::remove_file(writer.dir.join(SIDECAR)).unwrap();
+    std::fs::create_dir(writer.dir.join(SIDECAR)).unwrap();
+    writer.shipper.ship_scan(scan).await.unwrap_err();
+}
+
+#[tokio::test]
+async fn a_pair_that_never_settles_does_not_withhold_the_manifest_forever() {
+    let mut writer = RationedWriter::with_two_shipped_contexts("schema-never-settles").await;
+    let before = contents(&writer.dir);
+    let sidecar = sidecar_recording(Some(b"schema-v1"));
+    std::fs::write(writer.dir.join(SIDECAR), sidecar).unwrap();
+    std::fs::write(writer.dir.join("ctx_b.ctx"), b"image-v2").unwrap();
+    writer.cycle_with(usize::MAX).await.unwrap();
+    let restored = restored_contents(&writer.bucket, "schema-never-settles-old-out").await;
+    assert_eq!(restored, before);
+
+    writer.shipper.pair_patience = Duration::ZERO;
+    writer.cycle_with(usize::MAX).await.unwrap();
+    let restored = restored_contents(&writer.bucket, "schema-never-settles-out").await;
+    assert_eq!(restored, contents(&writer.dir));
+}
+
+#[tokio::test]
+async fn a_withheld_manifest_does_not_count_as_a_replication_success() {
+    let dir = scratch_dir("withheld-metric");
+    let state = state_for(&dir);
+    std::fs::write(dir.join(IMAGE), b"image-v1").unwrap();
+    let sidecar = sidecar_recording(Some(b"schema-v1"));
+    std::fs::write(dir.join(SIDECAR), sidecar).unwrap();
+    let progress = Arc::new(ShipProgress::new(crate::registry::DEFAULT_WAL_MAX_BYTES));
+    let mut shipper = claimed(&Arc::new(InMemory::new()), &dir, &state, &progress).await;
+    let never_succeeded = || {
+        let metrics = state.metrics().render_prometheus(&state.gauge_snapshot());
+        metrics.contains("taguru_replication_last_success_timestamp_seconds 0\n")
+    };
+    shipper.cycle().await.unwrap();
+    assert!(never_succeeded());
+
+    std::fs::write(dir.join(SCHEMA), b"schema-v1").unwrap();
+    shipper.cycle().await.unwrap();
+    assert!(!never_succeeded());
+    let _ = std::fs::remove_dir_all(&dir);
 }

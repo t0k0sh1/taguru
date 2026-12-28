@@ -4,6 +4,9 @@
 //! watches its generation against.
 
 use super::*;
+use std::io::Read;
+
+const PAIR_PATIENCE: Duration = Duration::from_secs(60);
 
 enum OwedDelete {
     File(StorePath),
@@ -77,6 +80,9 @@ pub(crate) struct Shipper {
     /// since retired, or a segment it never learned about) until an unrelated write came along to re-trip
     /// `shipped`.
     manifest_dirty: bool,
+    held_back: Vec<SchemaPair>,
+    manifest_withheld_since: Option<Instant>,
+    pub(super) pair_patience: Duration,
 }
 
 impl Shipper {
@@ -193,6 +199,9 @@ impl Shipper {
             baseline_complete: false,
             last_heartbeat: None,
             manifest_dirty: false,
+            held_back: Vec::new(),
+            manifest_withheld_since: None,
+            pair_patience: PAIR_PATIENCE,
         })
     }
 
@@ -260,6 +269,7 @@ impl Shipper {
         heartbeat_due: bool,
     ) -> Result<bool, ShipError> {
         let mut shipped = false;
+        let mut manifest_withheld = false;
         if dirty {
             let mut pairs = BTreeSet::new();
             for name in &scan.vanished {
@@ -291,18 +301,23 @@ impl Shipper {
             for name in &scan.lanes {
                 shipped |= self.ship_lane(name).await?;
             }
-            let lacks_a_sidecar = held_back.iter().any(|pair| {
+            manifest_withheld = held_back.iter().any(|pair| {
                 self.files.contains_key(&pair.image) && !self.files.contains_key(&pair.sidecar)
             });
-            if scan.hydration_drained && !held_back.is_empty() {
+            if manifest_withheld {
+                self.manifest_withheld_since
+                    .get_or_insert_with(Instant::now);
+            }
+            if scan.hydration_drained && !held_back.is_empty() && held_back != self.held_back {
                 tracing::warn!(
                     sidecars = ?held_back.iter().map(|pair| &pair.sidecar).collect::<Vec<_>>(),
-                    manifest_held_back = lacks_a_sidecar,
+                    manifest_withheld,
                     "replication held back a context's sidecar and schema file: on disk they do \
                      not belong together (a schema update or a deletion is under way, or was \
                      interrupted); will retry"
                 );
             }
+            self.held_back = held_back;
             // The manifest (`complete`) follows every batch of uploads
             // so it always describes the bucket's current state — but
             // never before a lazy hydration has drained (the field doc
@@ -312,10 +327,11 @@ impl Shipper {
             // THIS cycle uploaded nothing new — see the field's doc.
             if (!self.baseline_complete || shipped || self.manifest_dirty)
                 && scan.hydration_drained
-                && !lacks_a_sidecar
+                && !manifest_withheld
             {
                 self.put_manifest().await?;
                 self.manifest_dirty = false;
+                self.manifest_withheld_since = None;
                 shipped = true;
                 if !self.baseline_complete {
                     self.baseline_complete = true;
@@ -335,7 +351,7 @@ impl Shipper {
             .await?;
             self.last_heartbeat = Some(Instant::now());
         }
-        if shipped {
+        if shipped && !manifest_withheld {
             self.state.metrics().record_replication_success();
         }
         Ok(shipped)
@@ -432,12 +448,10 @@ impl Shipper {
     }
 
     /// Uploads one published file whole. The read races publication by
-    /// design: `fs::read` holds the opened inode, so it always
-    /// delivers ONE complete published version — if a newer rename
-    /// lands mid-read, the next cycle's signature check ships that one
-    /// too. The signature is taken BEFORE the read: taking it after
-    /// could stamp version N+1's signature on version N's bytes and
-    /// never re-ship N+1.
+    /// design: the signature and the bytes come from ONE opened inode,
+    /// so they always describe the same complete published version — if
+    /// a newer rename lands mid-read, the next cycle's signature check
+    /// ships that one too.
     async fn ship_published(&mut self, name: &str) -> Result<(), ShipError> {
         let local = self.read_published(name).map_err(ShipError::Io)?;
         let shipped = self.upload_published(name, local).await?;
@@ -446,8 +460,19 @@ impl Shipper {
     }
 
     async fn ship_schema_pair(&mut self, pair: &SchemaPair) -> Result<bool, ShipError> {
-        let sidecar = self.read_published_if_present(&pair.sidecar)?;
-        let schema = self.read_published_if_present(&pair.schema)?;
+        let already_shipped = self.files.contains_key(&pair.sidecar);
+        let read = self
+            .read_published_if_present(&pair.sidecar)
+            .and_then(|sidecar| Ok((sidecar, self.read_published_if_present(&pair.schema)?)));
+        let (sidecar, schema) = match read {
+            Ok(read) => read,
+            Err(error) if already_shipped => {
+                self.state.metrics().record_replication_error();
+                tracing::warn!(%error, sidecar = pair.sidecar, "could not read a sidecar or its schema file");
+                return Ok(false);
+            }
+            Err(error) => return Err(ShipError::Io(error)),
+        };
         let recorded_digest = sidecar
             .as_ref()
             .and_then(|file| crate::registry::schema_digest_in(&file.bytes));
@@ -456,7 +481,15 @@ impl Shipper {
             .map(|file| crate::sha256::sha256_hex(&file.bytes));
         let sidecar_is_missing = sidecar.is_none() && self.files.contains_key(&pair.image);
         if recorded_digest != digest || sidecar_is_missing {
-            return Ok(false);
+            if already_shipped || !self.waited_long_enough_for_pairs() {
+                return Ok(false);
+            }
+            tracing::warn!(
+                sidecar = pair.sidecar,
+                "shipping a sidecar and schema file that still do not belong together, so that \
+                 the other contexts stay restorable; a server refuses to start on the restored \
+                 directory until these two files are repaired"
+            );
         }
 
         let mut uploaded = Vec::new();
@@ -488,18 +521,26 @@ impl Shipper {
         Ok(true)
     }
 
+    fn waited_long_enough_for_pairs(&self) -> bool {
+        let waited = self
+            .manifest_withheld_since
+            .map_or(Duration::ZERO, |since| since.elapsed());
+        waited >= self.pair_patience
+    }
+
     fn read_published(&self, name: &str) -> io::Result<LocalFile> {
-        let path = self.data_dir.join(name);
-        let sig = FileSig::of(&std::fs::metadata(&path)?);
-        let bytes = std::fs::read(&path)?;
+        let mut file = std::fs::File::open(self.data_dir.join(name))?;
+        let sig = FileSig::of(&file.metadata()?);
+        let mut bytes = Vec::new();
+        file.read_to_end(&mut bytes)?;
         Ok(LocalFile { sig, bytes })
     }
 
-    fn read_published_if_present(&self, name: &str) -> Result<Option<LocalFile>, ShipError> {
+    fn read_published_if_present(&self, name: &str) -> io::Result<Option<LocalFile>> {
         match self.read_published(name) {
             Ok(local) => Ok(Some(local)),
             Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
-            Err(error) => Err(ShipError::Io(error)),
+            Err(error) => Err(error),
         }
     }
 

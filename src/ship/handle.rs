@@ -88,6 +88,9 @@ pub(crate) fn spawn(
         };
         loop {
             let stopping = *stopped.borrow();
+            if stopping {
+                shipper.pair_patience = Duration::ZERO;
+            }
             match shipper.cycle().await {
                 Ok(_) => {}
                 Err(ShipError::Fenced { newer_generation }) => {

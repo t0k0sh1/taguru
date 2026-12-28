@@ -93,8 +93,11 @@ Entries that change an on-disk format or a response shape say so.
   files now ship only together. While they disagree on disk, the bucket
   keeps the last matching pair, other changes still ship, and the server
   logs a warning. If a `context` has no matching pair in the bucket yet,
-  the generation's manifest waits for one. A generation that a lost writer
-  already left in this state is not repaired (#1278).
+  the generation's manifest waits for one, for at most a minute or until
+  the server stops; after that the files ship as they are, so that one
+  damaged `context` does not keep the others from being restorable. A
+  generation that a lost writer already left in this state is not
+  repaired (#1278).
 - Renaming or patching a `context` that a bucket boot has not fetched
   yet is no longer undone on disk when its files arrive (#1291).
 - `langchain-taguru` (Python and TypeScript): an object-storage sync whose
