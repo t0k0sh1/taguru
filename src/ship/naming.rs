@@ -185,17 +185,17 @@ pub(crate) fn forget_landed_hydration(data_dir: &FsPath) -> io::Result<()> {
     }
 }
 
-/// What `gen-{N}/complete` holds since issue #128: the exact shipped
-/// state, so a reader can verify every downloaded byte and decide
+/// What `gen-{N}/complete` holds since issue #128: the exact state a
+/// restore yields, so a reader can verify every downloaded byte and decide
 /// whether a LOCAL file already matches without downloading anything.
 /// The marker's existence still means what it always did — this
 /// generation restores whole — but an empty (pre-manifest) marker now
 /// names a generation from before #128, which `restore_into` refuses
 /// rather than reconstructing by listing.
-#[derive(Debug, Default, Clone, serde::Serialize, serde::Deserialize)]
+#[derive(Debug, Default, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub(crate) struct Manifest {
     pub(crate) generation: u64,
-    /// Published files: name → exactly the bytes last uploaded.
+    /// Published files: name → exactly the bytes a restore yields.
     pub(crate) files: BTreeMap<String, ManifestFile>,
     /// Log lanes: name → the newest series and its concatenated
     /// extent (every segment in order, as one byte string).
@@ -410,6 +410,16 @@ impl SchemaPair {
             schema: format!("{stem}.schema.json"),
         })
     }
+}
+
+pub(super) fn family_stem(name: &str) -> &str {
+    name.split_once('.').map_or(name, |(stem, _)| stem)
+}
+
+pub(super) fn is_rebuildable(name: &str) -> bool {
+    [".bm25.bin", ".vectors.bin", ".pvectors.bin"]
+        .iter()
+        .any(|suffix| name.ends_with(suffix))
 }
 
 /// The stem a lane's file name derives from — the passage suffix

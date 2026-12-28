@@ -106,6 +106,29 @@ struct FlakyStore {
     puts_land_but_fail: Arc<Mutex<usize>>,
     puts_sent_twice: Arc<Mutex<usize>>,
     undeletable: Option<&'static str>,
+    refused: Refusals,
+}
+
+#[derive(Debug, Default, Clone)]
+struct Refusals {
+    parts: Arc<Mutex<Vec<&'static str>>>,
+    answered: Arc<Mutex<usize>>,
+}
+
+impl Refusals {
+    fn set(&self, parts: &[&'static str]) {
+        *self.parts.lock() = parts.to_vec();
+        *self.answered.lock() = 0;
+    }
+
+    fn check(&self, location: &StorePath) -> object_store::Result<()> {
+        let parts = self.parts.lock();
+        if parts.iter().any(|part| location.as_ref().contains(part)) {
+            *self.answered.lock() += 1;
+            return Err(injected("refused put"));
+        }
+        Ok(())
+    }
 }
 
 impl FlakyStore {
@@ -119,6 +142,7 @@ impl FlakyStore {
             puts_land_but_fail: Arc::default(),
             puts_sent_twice: Arc::default(),
             undeletable: None,
+            refused: Refusals::default(),
         }
     }
 }
@@ -170,6 +194,7 @@ impl ObjectStore for FlakyStore {
                 source: "injected revoked credential".into(),
             });
         }
+        self.refused.check(location)?;
         spend_failure(&self.fail_puts, "put")?;
         spend(&self.writes_left, "put")?;
         if spend_failure(&self.puts_sent_twice, "put").is_err() {
@@ -278,6 +303,8 @@ struct RationedWriter {
     dir: PathBuf,
     bucket: Arc<InMemory>,
     writes_left: Arc<Mutex<usize>>,
+    refused: Refusals,
+    state: AppState,
     shipper: Shipper,
 }
 
@@ -292,8 +319,10 @@ impl RationedWriter {
         }
         let bucket = Arc::new(InMemory::new());
         let writes_left = Arc::new(Mutex::new(usize::MAX));
+        let refused = Refusals::default();
         let store = Arc::new(FlakyStore {
             writes_left: Arc::clone(&writes_left),
+            refused: refused.clone(),
             ..FlakyStore::over(&bucket)
         });
         let progress = Arc::new(ShipProgress::new(crate::registry::DEFAULT_WAL_MAX_BYTES));
@@ -303,6 +332,8 @@ impl RationedWriter {
             dir,
             bucket,
             writes_left,
+            refused,
+            state,
             shipper,
         }
     }
@@ -312,12 +343,35 @@ impl RationedWriter {
         self.shipper.cycle().await
     }
 
+    async fn restored(&self) -> DirContents {
+        let tag = self.dir.file_name().unwrap().to_str().unwrap();
+        restored_contents(&self.bucket, &format!("{tag}-out")).await
+    }
+
+    fn metrics(&self) -> String {
+        let gauges = self.state.gauge_snapshot();
+        self.state.metrics().render_prometheus(&gauges)
+    }
+
+    fn metric(&self, series: &str) -> u64 {
+        let metrics = self.metrics();
+        let value = metrics
+            .lines()
+            .find_map(|line| line.strip_prefix(series)?.strip_prefix(' '))
+            .unwrap_or_else(|| panic!("{series} is missing from {metrics}"));
+        value.parse().unwrap()
+    }
+
     fn flush_a_and_delete_b(&self) {
+        self.flush_a();
+        self.delete_b();
+    }
+
+    fn flush_a(&self) {
         std::fs::write(self.dir.join("ctx_a.ctx"), b"image-v2").unwrap();
         let log = self.dir.join("ctx_a.wal.jsonl");
         wal::reset(&log).unwrap();
         wal::append_batch(&log, 2, &[associate("second")]).unwrap();
-        self.delete_b();
     }
 
     fn delete_b(&self) {
@@ -516,21 +570,244 @@ async fn an_undeletable_object_does_not_keep_the_others() {
 }
 
 #[tokio::test]
-async fn a_log_that_cannot_ship_does_not_pile_up_the_other_files() {
-    let mut writer = RationedWriter::with_two_shipped_contexts("blocked-log").await;
-    let before = contents(&writer.dir);
-    let mut log = std::fs::read(writer.dir.join("ctx_b.wal.jsonl")).unwrap();
-    log.extend_from_slice(b"corrupt\n{}\n");
-    std::fs::write(writer.dir.join("ctx_b.wal.jsonl"), log).unwrap();
+async fn a_corrupt_log_stops_neither_the_other_contexts_nor_the_cleanup() {
+    let mut writer = RationedWriter::with_two_shipped_contexts("corrupt-log").await;
+    let mut expected = contents(&writer.dir);
+    append_corrupt_line(&writer.dir.join("ctx_b.wal.jsonl"));
     for version in 0..4 {
-        std::fs::write(writer.dir.join("ctx_a.ctx"), format!("blocked-{version}")).unwrap();
+        let image = format!("image-of-round-{version}").into_bytes();
+        std::fs::write(writer.dir.join("ctx_a.ctx"), &image).unwrap();
+        let error = writer.cycle_with(usize::MAX).await.unwrap_err();
+        assert!(error.to_string().contains("ctx_b.wal.jsonl"), "{error}");
+        expected.insert("ctx_a.ctx".to_string(), image);
+        assert_eq!(writer.restored().await, expected);
+    }
+    assert_eq!(count_objects(&writer.bucket, "/files/ctx_a.ctx/").await, 1);
+}
+
+fn append_corrupt_line(log: &FsPath) {
+    let mut bytes = std::fs::read(log).unwrap_or_default();
+    bytes.extend_from_slice(b"corrupt\n{\"seq\":9}\n");
+    std::fs::write(log, bytes).unwrap();
+}
+
+fn replace_with_directory(path: &FsPath) {
+    std::fs::remove_file(path).unwrap();
+    std::fs::create_dir(path).unwrap();
+}
+
+#[tokio::test]
+async fn an_image_that_covers_a_corrupt_log_still_ships() {
+    let mut writer = RationedWriter::with_two_shipped_contexts("covering-image").await;
+    let mut expected = contents(&writer.dir);
+    append_corrupt_line(&writer.dir.join("ctx_b.wal.jsonl"));
+    std::fs::write(writer.dir.join("ctx_b.ctx"), b"covering").unwrap();
+    writer.cycle_with(usize::MAX).await.unwrap_err();
+    expected.insert("ctx_b.ctx".to_string(), b"covering".to_vec());
+    assert_eq!(writer.restored().await, expected);
+}
+
+#[tokio::test]
+async fn a_log_that_cannot_ship_shows_as_an_error_and_as_lag() {
+    let mut writer = RationedWriter::with_two_shipped_contexts("stuck-metrics").await;
+    let errors_before = writer.metric("taguru_replication_errors_total");
+    append_corrupt_line(&writer.dir.join("ctx_b.wal.jsonl"));
+    append_corrupt_line(&writer.dir.join("ctx_c.wal.jsonl"));
+    std::fs::write(writer.dir.join("ctx_a.ctx"), b"image-v2").unwrap();
+    writer.cycle_with(usize::MAX).await.unwrap_err();
+    assert_eq!(
+        writer.metric("taguru_replication_errors_total"),
+        errors_before + 2
+    );
+    let lag = |stem: &str| {
+        format!(
+            "taguru_replication_lag_records{{context=\"{stem}\",context_id=\"{stem}\",lane=\"graph\"}}"
+        )
+    };
+    assert_eq!(writer.metric(&lag("ctx_b")), 8);
+    assert_eq!(writer.metric(&lag("ctx_c")), 9);
+
+    std::fs::remove_file(writer.dir.join("ctx_c.wal.jsonl")).unwrap();
+    writer.cycle_with(usize::MAX).await.unwrap_err();
+    assert!(!writer.metrics().contains("ctx_c"));
+}
+
+#[tokio::test]
+async fn an_object_the_store_always_refuses_does_not_stop_the_others() {
+    let mut writer = RationedWriter::with_two_shipped_contexts("refused-objects").await;
+    let mut expected = contents(&writer.dir);
+    writer.refused.set(&["0.group", "ctx_a.ctx", "ctx_a.wal"]);
+    std::fs::write(writer.dir.join("0.group"), b"{}").unwrap();
+    writer.flush_a();
+    let log = writer.dir.join("ctx_b.wal.jsonl");
+    wal::append_batch(&log, 2, &[associate("healthy")]).unwrap();
+    expected.insert("ctx_b.wal.jsonl".to_string(), std::fs::read(&log).unwrap());
+    let mut cycles = 0;
+    while writer.restored().await != expected {
+        cycles += 1;
+        assert!(cycles <= 4, "the healthy context never shipped");
         writer.cycle_with(usize::MAX).await.unwrap_err();
     }
-    assert_eq!(count_objects(&writer.bucket, "/files/ctx_a.ctx/").await, 2);
+    for _ in 0..3 {
+        writer.cycle_with(usize::MAX).await.unwrap_err();
+        assert_eq!(writer.restored().await, expected);
+    }
+
+    writer.refused.set(&["ctx_a.ctx"]);
+    std::fs::write(writer.dir.join("0.group"), b"{\"v\":2}").unwrap();
+    expected.insert("0.group".to_string(), b"{\"v\":2}".to_vec());
+    for _ in 0..3 {
+        writer.cycle_with(usize::MAX).await.unwrap_err();
+    }
+    assert_eq!(writer.restored().await, expected);
+
+    writer.refused.set(&[]);
+    writer.cycle_with(usize::MAX).await.unwrap();
+    assert_eq!(writer.restored().await, contents(&writer.dir));
+}
+
+#[tokio::test]
+async fn an_unreachable_store_costs_one_failed_upload_per_cycle() {
+    let mut writer = RationedWriter::with_two_shipped_contexts("outage").await;
+    writer.refused.set(&["gen-"]);
+    for round in 2..8 {
+        for stem in ["ctx_a", "ctx_b", "ctx_c"] {
+            let image = format!("image-of-round-{round}");
+            std::fs::write(writer.dir.join(format!("{stem}.ctx")), image).unwrap();
+        }
+        *writer.refused.answered.lock() = 0;
+        writer.cycle_with(usize::MAX).await.unwrap_err();
+        assert_eq!(*writer.refused.answered.lock(), 1, "round {round}");
+    }
+    writer.refused.set(&[]);
+    writer.cycle_with(usize::MAX).await.unwrap();
+    assert_eq!(writer.restored().await, contents(&writer.dir));
+}
+
+#[tokio::test]
+async fn an_unreadable_file_of_a_new_context_keeps_only_that_context_out() {
+    let mut writer = RationedWriter::with_two_shipped_contexts("unreadable-new").await;
+    let mut expected = contents(&writer.dir);
+    let errors_before = writer.metric("taguru_replication_errors_total");
+    std::fs::write(writer.dir.join("ctx_a.ctx"), b"image-v2").unwrap();
+    expected.insert("ctx_a.ctx".to_string(), b"image-v2".to_vec());
+    std::fs::write(writer.dir.join("ctx_c.ctx"), b"image-v1").unwrap();
+    let sources = writer.dir.join("ctx_c.sources.json");
+    std::fs::write(&sources, b"{}").unwrap();
+    let scan = writer.shipper.scan().unwrap();
+    replace_with_directory(&sources);
+    writer.shipper.ship_scan(scan).await.unwrap_err();
+    assert_eq!(writer.restored().await, expected);
     assert_eq!(
-        restored_contents(&writer.bucket, "blocked-log-out").await,
-        before
+        writer.metric("taguru_replication_errors_total"),
+        errors_before + 1
     );
+
+    std::fs::remove_dir(&sources).unwrap();
+    std::fs::write(&sources, b"{}").unwrap();
+    writer.cycle_with(usize::MAX).await.unwrap();
+    assert_eq!(writer.restored().await, contents(&writer.dir));
+}
+
+#[tokio::test]
+async fn a_new_context_deleted_during_a_cycle_ships_whole_or_not_at_all() {
+    let mut writer = RationedWriter::with_two_shipped_contexts("new-deleted").await;
+    let before = contents(&writer.dir);
+    for name in ["ctx_c.ctx", "ctx_c.sources.json"] {
+        std::fs::write(writer.dir.join(name), b"{}").unwrap();
+    }
+    let scan = writer.shipper.scan().unwrap();
+    std::fs::remove_file(writer.dir.join("ctx_c.sources.json")).unwrap();
+    writer.shipper.ship_scan(scan).await.unwrap();
+    assert_eq!(writer.restored().await, before);
+}
+
+#[tokio::test]
+async fn a_restarted_log_that_cannot_ship_keeps_its_new_snapshot_out_of_the_manifest() {
+    let mut writer = RationedWriter::with_two_shipped_contexts("restarted-log").await;
+    let log = writer.dir.join("ctx_a.wal.jsonl");
+    wal::append_batch(&log, 2, &[associate("rolled back")]).unwrap();
+    writer.cycle_with(usize::MAX).await.unwrap();
+    let before = contents(&writer.dir);
+
+    wal::reset(&log).unwrap();
+    wal::append_batch(&log, 2, &[associate("second")]).unwrap();
+    std::fs::write(writer.dir.join("ctx_a.ctx"), b"image-v2").unwrap();
+    writer.refused.set(&["ctx_a.wal"]);
+    for _ in 0..3 {
+        writer.cycle_with(usize::MAX).await.unwrap_err();
+        assert_eq!(writer.restored().await, before);
+    }
+
+    writer.refused.set(&[]);
+    writer.cycle_with(usize::MAX).await.unwrap();
+    assert_eq!(writer.restored().await, contents(&writer.dir));
+    assert_eq!(count_objects(&writer.bucket, "/files/ctx_a.ctx/").await, 1);
+}
+
+#[tokio::test]
+async fn a_generation_missing_a_file_is_alive_but_not_restorable() {
+    let dir = scratch_dir("damaged-baseline");
+    let bucket = Arc::new(InMemory::new());
+    let state = state_for(&dir);
+    let progress = Arc::new(ShipProgress::new(crate::registry::DEFAULT_WAL_MAX_BYTES));
+    let mut shipper = claimed(&bucket, &dir, &state, &progress).await;
+    for stem in ["ctx_a", "ctx_b"] {
+        std::fs::write(dir.join(format!("{stem}.ctx")), b"image-v1").unwrap();
+    }
+    let log = dir.join("ctx_a.wal.jsonl");
+    append_corrupt_line(&log);
+    let error = shipper.cycle().await.unwrap_err();
+    assert!(error.to_string().contains("not restorable"), "{error}");
+    let metrics = state.metrics().render_prometheus(&state.gauge_snapshot());
+    assert!(metrics.contains("taguru_replication_last_success_timestamp_seconds 0\n"));
+    assert_eq!(count_objects(&bucket, "/files/ctx_b.ctx/").await, 1);
+    assert_eq!(count_objects(&bucket, "/heartbeat").await, 1);
+    assert_eq!(count_objects(&bucket, "/complete").await, 0);
+
+    std::fs::remove_file(&log).unwrap();
+    shipper.cycle().await.unwrap();
+    let restored = restored_contents(&bucket, "damaged-baseline-out").await;
+    assert_eq!(restored, contents(&dir));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn a_generation_without_a_derived_sidecar_is_restorable() {
+    for name in ["ctx_a.bm25.bin", "ctx_a.vectors.bin", "ctx_a.pvectors.bin"] {
+        let dir = scratch_dir("derived-sidecar");
+        let bucket = Arc::new(InMemory::new());
+        let store = FlakyStore::over(&bucket);
+        store.refused.set(&[name]);
+        let mut shipper = shipper_of(&dir, store).await;
+        std::fs::write(dir.join("ctx_a.ctx"), b"image-v1").unwrap();
+        let expected = contents(&dir);
+        std::fs::write(dir.join(name), b"derived").unwrap();
+        for _ in 0..2 {
+            shipper.cycle().await.unwrap_err();
+        }
+        let restored = restored_contents(&bucket, "derived-sidecar-out").await;
+        assert_eq!(restored, expected, "{name}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn files_that_cannot_be_inspected_are_not_taken_for_deleted() {
+    use std::os::unix::fs::PermissionsExt;
+    let mut writer = RationedWriter::with_two_shipped_contexts("uninspectable").await;
+    let before = contents(&writer.dir);
+    let set_mode = |mode| {
+        let permissions = std::fs::Permissions::from_mode(mode);
+        std::fs::set_permissions(&writer.dir, permissions).unwrap();
+    };
+    set_mode(0o600);
+    let permissions_apply = std::fs::metadata(writer.dir.join("ctx_a.ctx")).is_err();
+    let outcome = writer.shipper.cycle().await;
+    set_mode(0o700);
+    assert_eq!(outcome.is_err(), permissions_apply);
+    assert_eq!(writer.restored().await, before);
 }
 
 #[tokio::test]
@@ -2926,7 +3203,8 @@ async fn an_unreadable_schema_file_keeps_the_shipped_pair_while_other_files_ship
     let scan = writer.inner.shipper.scan().unwrap();
     writer.remove(SCHEMA);
     std::fs::create_dir(writer.inner.dir.join(SCHEMA)).unwrap();
-    writer.inner.shipper.ship_scan(scan).await.unwrap();
+    let error = writer.inner.shipper.ship_scan(scan).await.unwrap_err();
+    assert!(error.to_string().starts_with(SCHEMA), "{error}");
     expected.insert(IMAGE.to_string(), b"image-v2".to_vec());
     assert_eq!(writer.restored().await, expected);
 }

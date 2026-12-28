@@ -104,7 +104,7 @@ exclude_re = [
     # still hit any of these windows in production; no test here can
     # pin that.
     "replace match guard vanished_mid_cycle\\(&error\\) with true in Shipper::ship_lane", # matches 2
-    "ship/shipper\\.rs:743:31: replace match guard vanished_mid_cycle\\(&error\\) with false in Shipper::ship_lane",
+    "ship/shipper\\.rs:918:31: replace match guard vanished_mid_cycle\\(&error\\) with false in Shipper::ship_lane",
     # `PassageStore::store`'s and `bounded_text`'s 4 GiB text-length
     # guards (issue #708): `>`, `>=`, and `==` all disagree only at
     # exactly `u32::MAX` bytes — allocating a ~4 GiB string to pin

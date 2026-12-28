@@ -115,9 +115,9 @@
 //! any point of a cycle therefore leaves the last manifest restorable. A
 //! restarted lane's older series stay until the lane itself vanishes.
 //!
-//! `complete` carries the [`Manifest`] — every shipped file's and
-//! lane's exact extent (length + CRC-32C), refreshed after each batch
-//! of uploads — so its existence still means "this generation
+//! `complete` carries the [`Manifest`] — the exact extent (length +
+//! CRC-32C) of every file and lane a restore yields, refreshed after
+//! each batch of uploads — so its existence still means "this generation
 //! restores whole", and its body lets a reader verify every
 //! downloaded byte and reuse local files without downloading at all
 //! (the boot-from-bucket path, `crate::hydrate`). `heartbeat` and
@@ -167,7 +167,7 @@ use error::{ShipError, store_error};
 pub(crate) use handle::spawn;
 use naming::{
     COMPLETE_MARKER, EntryKind, FENCE_PREFIX, FenceBody, HEARTBEAT_INTERVAL, SchemaPair, classify,
-    lane_prefix,
+    family_stem, is_rebuildable, lane_prefix,
 };
 pub(crate) use naming::{
     HEARTBEAT_MARKER, Manifest, ManifestFile, ManifestLane, PendingClaim, REPLICATION_RECORD,

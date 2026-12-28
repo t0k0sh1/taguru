@@ -102,7 +102,7 @@ pub(crate) fn spawn(
                     report_fenced(&state, Some(shipper.generation), newer_generation);
                     return;
                 }
-                Err(ShipError::Io(error)) => {
+                Err(ShipError::Io(error) | ShipError::Local(error)) => {
                     // Transient by assumption: the cursors did not
                     // advance past anything unshipped, so the next
                     // cycle retries exactly where this one failed.

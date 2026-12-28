@@ -673,7 +673,7 @@ impl Metrics {
             &mut out,
             "taguru_replication_errors_total",
             "counter",
-            "Failed replication operations (uploads, deletes, fence claims); the shipper retries.",
+            "Failed replication operations (uploads, deletes, fence claims and checks, local files that cannot be read or are corrupt); the shipper retries.",
             self.replication_errors.load(Ordering::Relaxed),
         );
         push_value(

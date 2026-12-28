@@ -1,14 +1,16 @@
-//! Why a shipping cycle stopped early: retryable I/O vs. a
-//! likely-permanent store error vs. terminal fencing.
+//! Why a shipping cycle shipped less than it found: retryable I/O vs. a
+//! local file that cannot ship vs. a likely-permanent store error vs.
+//! terminal fencing.
 
 use super::*;
 
-/// Why a cycle stopped early. `Io` is transient by default assumption
+/// Why a cycle shipped less than it found. `Io` is transient by default assumption
 /// — the next cycle retries from the recorded cursors; `Permanent` is
 /// still retried (credentials can be rotated back, a bucket policy
 /// can be relaxed) but is loud where `Io` is quiet, because it will
-/// not self-heal on its own the way a network blip does; `Fenced` is
-/// terminal by design.
+/// not self-heal on its own the way a network blip does; `Local` is a
+/// file on this machine that cannot be read or must not be copied, and
+/// says nothing about the store; `Fenced` is terminal by design.
 #[derive(Debug)]
 pub(crate) enum ShipError {
     /// A newer generation claimed the bucket: fail-stop.
@@ -16,6 +18,7 @@ pub(crate) enum ShipError {
         newer_generation: u64,
     },
     Io(io::Error),
+    Local(io::Error),
     /// object_store reported a condition a bare retry cannot fix by
     /// itself: bad/expired credentials, an operation this backend
     /// refuses to support, or a config key it does not recognize. See
@@ -30,7 +33,7 @@ impl std::fmt::Display for ShipError {
                 f,
                 "fenced: generation {newer_generation} claimed the bucket after ours"
             ),
-            Self::Io(error) | Self::Permanent(error) => error.fmt(f),
+            Self::Io(error) | Self::Local(error) | Self::Permanent(error) => error.fmt(f),
         }
     }
 }
@@ -38,6 +41,26 @@ impl std::fmt::Display for ShipError {
 impl ShipError {
     pub(super) fn may_have_landed(&self) -> bool {
         matches!(self, Self::Io(_))
+    }
+
+    pub(super) fn about(self, name: &str) -> Self {
+        let named = |error: io::Error| io::Error::new(error.kind(), format!("{name}: {error}"));
+        match self {
+            Self::Io(error) => Self::Io(named(error)),
+            Self::Local(error) => Self::Local(named(error)),
+            Self::Permanent(error) => Self::Permanent(named(error)),
+            Self::Fenced { .. } => self,
+        }
+    }
+
+    pub(super) fn join(self, other: Self) -> Self {
+        let message = io::Error::other(format!("{self}; {other}"));
+        match (self, other) {
+            (fenced @ Self::Fenced { .. }, _) | (_, fenced @ Self::Fenced { .. }) => fenced,
+            (Self::Permanent(_), _) | (_, Self::Permanent(_)) => Self::Permanent(message),
+            (Self::Io(_), _) | (_, Self::Io(_)) => Self::Io(message),
+            (Self::Local(_), Self::Local(_)) => Self::Local(message),
+        }
     }
 }
 
@@ -53,7 +76,7 @@ impl From<io::Error> for ShipError {
 impl From<ShipError> for io::Error {
     fn from(error: ShipError) -> Self {
         match error {
-            ShipError::Io(error) | ShipError::Permanent(error) => error,
+            ShipError::Io(error) | ShipError::Local(error) | ShipError::Permanent(error) => error,
             ShipError::Fenced { .. } => io::Error::other(error.to_string()),
         }
     }
