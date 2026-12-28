@@ -1155,6 +1155,7 @@ fn run_remote(base: &str, out: &std::path::Path, names: Vec<String>) -> i32 {
                     expected_file_names(&file_names, group_rows.iter().map(|row| row.id.as_str()));
                 let listed_ids: BTreeSet<&str> =
                     contexts.iter().map(|(id, _)| id.as_str()).collect();
+                let unidentified_is_gone = std::cell::OnceCell::new();
                 stale_failures =
                     prune_stale_streams(out, &expected, &failed_context_ids, |context_id| {
                         match context_id {
@@ -1162,7 +1163,11 @@ fn run_remote(base: &str, out: &std::path::Path, names: Vec<String>) -> i32 {
                             Some(id) if crate::registry::is_context_id(id) => {
                                 api.confirms_context_is_gone(id)
                             }
-                            _ => api.confirms_context_is_gone(&uuid::Uuid::nil().to_string()),
+                            _ => unidentified_is_gone
+                                .get_or_init(|| {
+                                    api.confirms_context_is_gone(&uuid::Uuid::nil().to_string())
+                                })
+                                .clone(),
                         }
                     });
             }
@@ -1473,7 +1478,8 @@ fn prune_stale_streams(
         if context_id.is_some_and(|id| failed_context_ids.contains(id)) {
             continue;
         }
-        if header["type"] != "group" {
+        let is_directory = entry.file_type().is_ok_and(|kind| kind.is_dir());
+        if header["type"] != "group" && !is_directory {
             match may_remove(context_id) {
                 Ok(true) => {}
                 Ok(false) => {
@@ -1712,6 +1718,7 @@ mod tests {
         fs::write(dir.join("gone.jsonl"), br#"{"context_id": "gone"}"#).unwrap();
         fs::write(dir.join("unnamed.jsonl"), b"{}").unwrap();
         fs::write(dir.join("gone.group.jsonl"), br#"{"type": "group"}"#).unwrap();
+        fs::create_dir(dir.join("undead.jsonl")).unwrap();
 
         let failures =
             prune_stale_streams(&dir, &BTreeSet::new(), &BTreeSet::new(), |id| match id {
@@ -1720,16 +1727,21 @@ mod tests {
                 _ => Ok(false),
             });
 
-        assert_eq!(failures, 1);
+        assert_eq!(failures, 2);
         let left: BTreeSet<_> = fs::read_dir(&dir)
             .unwrap()
             .map(|entry| entry.unwrap().file_name().into_string().unwrap())
             .collect();
         assert_eq!(
             left,
-            ["hidden.jsonl", "unjudged.jsonl", "unnamed.jsonl"]
-                .map(String::from)
-                .into()
+            [
+                "hidden.jsonl",
+                "undead.jsonl",
+                "unjudged.jsonl",
+                "unnamed.jsonl"
+            ]
+            .map(String::from)
+            .into()
         );
 
         let _ = fs::remove_dir_all(&dir);

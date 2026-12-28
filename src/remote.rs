@@ -316,7 +316,9 @@ impl Api {
             return Ok(false);
         }
         match finish(response, &url) {
-            Ok(_) => Ok(false),
+            Ok(_) => Err(format!(
+                "{url}: the context exists, but the listing left it out"
+            )),
             Err(ApiFailure::NotFound { code, .. }) if code.as_deref() == Some("no_context") => {
                 Ok(true)
             }
@@ -1639,7 +1641,7 @@ mod tests {
             ask("HTTP/1.1 403 Forbidden", json!({"code": "forbidden"})),
             Ok(false)
         );
-        assert_eq!(ask("HTTP/1.1 200 OK", json!({"result": {}})), Ok(false));
+        assert!(ask("HTTP/1.1 200 OK", json!({"result": {}})).is_err());
         assert!(ask("HTTP/1.1 404 Not Found", json!({"error": "no such page"})).is_err());
         assert!(
             ask(
