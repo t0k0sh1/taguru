@@ -15,11 +15,11 @@ Entries that change an on-disk format or a response shape say so.
   `taguru::audit` line that names another key and another `context`. In
   the text format, control characters, the Unicode line and paragraph
   separators and the characters that reorder text are now written as
-  escapes (`\n`, `\u{1b}`, `\u{202e}`), so every event is one line. This
-  covers every value and message in the server's, the router's and
-  `taguru-mcp`'s log, including Taguru's own messages that span several
-  lines. Other characters, among them non-ASCII text, quotes and
-  backslashes, are logged as before, and so is everything under
+  escapes (`\n`, `\u{1b}`, `\u{202e}`), so every log event of the
+  server, the router, `taguru-mcp` and the offline commands is one line,
+  including Taguru's own messages that span several lines. Other
+  characters, among them non-ASCII text, quotes and backslashes, are
+  logged as before, and so is everything under
   `TAGURU_LOG_FORMAT=json` (#1287).
 
 ### Fixed

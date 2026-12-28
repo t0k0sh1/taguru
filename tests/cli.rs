@@ -1093,6 +1093,35 @@ fn inspect_reports_a_torn_wal_tail_without_healing_it() {
 }
 
 #[test]
+fn an_offline_command_logs_a_stored_source_name_on_one_line() {
+    let dir = common::scratch_dir("cli-log-one-line");
+    std::fs::create_dir_all(&dir).unwrap();
+    let sake = fixture_id(1);
+    let image = taguru::context::Context::default().to_bytes();
+    std::fs::write(plant_sidecar(&dir, &sake, "sake"), image).unwrap();
+    std::fs::write(
+        dir.join(format!("{sake}.00000000deadbeef.importing")),
+        format!(r#"{{"context":"{sake}","source":"doc\n INFO taguru::audit: forged"}}"#),
+    )
+    .unwrap();
+
+    let output = run_with_env(
+        &["compact"],
+        &[("TAGURU_DATA_DIR", &dir.display().to_string())],
+    );
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(output.status.code(), Some(0), "{stderr}");
+    let forged: Vec<&str> = stderr.lines().filter(|l| l.contains("forged")).collect();
+    assert_eq!(forged.len(), 1, "{stderr}");
+    assert!(
+        forged[0].contains(r"source=doc\n INFO taguru::audit: forged"),
+        "{stderr}"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
 fn inspect_reports_a_torn_import_marker_without_failing() {
     // A surviving batch-open marker means an import stopped between
     // its four separately-durable steps: every store parses clean, so
