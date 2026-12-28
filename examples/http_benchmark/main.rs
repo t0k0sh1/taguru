@@ -42,6 +42,7 @@ fn main() {
         agent: ureq::Agent::config_builder()
             .timeout_global(Some(Duration::from_secs(30)))
             .http_status_as_error(false)
+            .max_redirects(0)
             .build()
             .into(),
         url: config.url.clone(),
@@ -243,7 +244,7 @@ impl Client {
             Ok(mut reply) => {
                 let code = reply.status().as_u16();
                 let text = reply.body_mut().read_to_string().unwrap_or_default();
-                if code < 400 {
+                if reply.status().is_success() {
                     Ok(text)
                 } else {
                     Err(format!("HTTP {code}"))

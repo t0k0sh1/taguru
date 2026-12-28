@@ -23,8 +23,9 @@
 #   never percent-encoded regardless of `safe`.
 # - x_dumps_compact__mutmut_3: `ensure_ascii=None` is falsy, same as False.
 # - x_dumps_compact__mutmut_12: "UTF-8" is a case-insensitive codec alias.
-# - x_raise_for_response__mutmut_6: httpx header lookup is case-insensitive.
-# - x_raise_for_response__mutmut_43/48: on the non-JSON path `time` is
+# - x_raise_for_response__mutmut_12/17: httpx header lookup is
+#   case-insensitive ("LOCATION", "RETRY-AFTER").
+# - x_raise_for_response__mutmut_54/59: on the non-JSON path `time` is
 #   always None, so `time=None` / dropping the kwarg changes nothing.
 # - x_incompatibility__mutmut_7: the joined SDK range currently has one
 #   element, so the separator string is never used.
@@ -47,6 +48,7 @@ taguru._retry.x_backoff_delay__mutmut_6
 taguru._shared.x_dumps_compact__mutmut_12
 taguru._shared.x_dumps_compact__mutmut_3
 taguru._shared.x_encode_name__mutmut_5
-taguru._shared.x_raise_for_response__mutmut_43
-taguru._shared.x_raise_for_response__mutmut_48
-taguru._shared.x_raise_for_response__mutmut_6
+taguru._shared.x_raise_for_response__mutmut_12
+taguru._shared.x_raise_for_response__mutmut_17
+taguru._shared.x_raise_for_response__mutmut_54
+taguru._shared.x_raise_for_response__mutmut_59

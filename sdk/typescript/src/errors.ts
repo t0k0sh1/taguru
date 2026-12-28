@@ -139,7 +139,14 @@ export class ShardUnreachableError extends ServerError {}
 /** No HTTP response was obtained (DNS, refused connection, timeout, ...). */
 export class TransportError extends TaguruError {}
 
-/** Any status with no specific mapping (e.g. 405) — exhaustiveness fallback. */
+/**
+ * Any status with no specific mapping (e.g. 405) — exhaustiveness fallback.
+ *
+ * Also every 3xx: the client never follows a redirect, so an answer from an
+ * intermediary that redirects (http to https, a login page) throws this
+ * with the `Location` it named in the message. An answer that a `fetch`
+ * passed in reports as `redirected` throws it too, whatever its status.
+ */
 export class UnexpectedStatusError extends TaguruError {}
 
 /**

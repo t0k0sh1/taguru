@@ -830,11 +830,13 @@ fn needs_plaintext_token_warning(base: &str, has_token: bool) -> bool {
 }
 
 /// The bridge's HTTP client: 4xx/5xx come back as responses, not
-/// errors, so their JSON error bodies stay readable for `call`.
+/// errors, so their JSON error bodies stay readable for `call`. A 3xx
+/// comes back as a response too, never followed.
 fn bridge_agent(timeout: Duration) -> ureq::Agent {
     ureq::Agent::config_builder()
         .timeout_global(Some(timeout))
         .http_status_as_error(false)
+        .max_redirects(0)
         .build()
         .into()
 }
@@ -910,7 +912,7 @@ impl Bridge {
             })
             .map_err(mcp::ToolError::from)?;
         let code = response.status().as_u16();
-        if code < 400 {
+        if response.status().is_success() {
             response
                 .body_mut()
                 .with_config()
@@ -1499,5 +1501,96 @@ mod tests {
             .expect_err("a 502 must refuse");
         assert_eq!(refusal.text, "HTTP 502: bad gateway (not json)");
         assert!(refusal.structured.is_none(), "{}", refusal.text);
+    }
+
+    struct RedirectingProxy {
+        base: String,
+        followed: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    }
+
+    fn read_whole_request(stream: &mut std::net::TcpStream) {
+        let mut head = Vec::new();
+        let mut byte = [0u8; 1];
+        while !head.ends_with(b"\r\n\r\n") {
+            match stream.read(&mut byte) {
+                Ok(1) => head.extend_from_slice(&byte),
+                _ => return,
+            }
+        }
+        let length: usize = String::from_utf8_lossy(&head)
+            .to_ascii_lowercase()
+            .lines()
+            .find_map(|line| line.strip_prefix("content-length:").map(str::to_string))
+            .and_then(|value| value.trim().parse().ok())
+            .unwrap_or(0);
+        let _ = stream.read_exact(&mut vec![0u8; length]);
+    }
+
+    fn answer_every_request(
+        listener: std::net::TcpListener,
+        response: String,
+        served: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    ) {
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let Ok(mut stream) = stream else { return };
+                read_whole_request(&mut stream);
+                served.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                let _ = stream.write_all(response.as_bytes());
+            }
+        });
+    }
+
+    fn redirecting_proxy(status: u16) -> RedirectingProxy {
+        let target = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let location = format!("http://{}/followed", target.local_addr().unwrap());
+        let followed = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let envelope = r#"{"status":"ok","result":{}}"#;
+        answer_every_request(
+            target,
+            format!(
+                "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{envelope}",
+                envelope.len()
+            ),
+            std::sync::Arc::clone(&followed),
+        );
+        let proxy = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let base = format!("http://{}", proxy.local_addr().unwrap());
+        answer_every_request(
+            proxy,
+            format!(
+                "HTTP/1.1 {status} Redirect\r\nlocation: {location}\r\ncontent-length: 5\r\nconnection: close\r\n\r\nlogin"
+            ),
+            std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+        );
+        RedirectingProxy { base, followed }
+    }
+
+    #[test]
+    fn bridge_call_reports_a_redirect_as_a_failure_and_never_follows_it() {
+        for status in [301, 302, 303, 307, 308] {
+            let proxy = redirecting_proxy(status);
+            let bridge = Bridge {
+                base: proxy.base.clone(),
+                token: Some("sesame".to_string()),
+                agent: bridge_agent(Duration::from_secs(5)),
+            };
+            let expected = format!("HTTP {status}: login");
+
+            let read = bridge
+                .call("GET", "/contexts", None)
+                .expect_err("a redirected read must fail");
+            assert_eq!(read.text, expected);
+            let written = bridge
+                .call("POST", "/import", Some(serde_json::json!({"cue": "x"})))
+                .expect_err("a redirected write must fail");
+            assert_eq!(written.text, expected);
+
+            assert_eq!(
+                proxy.followed.load(std::sync::atomic::Ordering::SeqCst),
+                0,
+                "no request may reach the redirect's target ({status})"
+            );
+        }
     }
 }

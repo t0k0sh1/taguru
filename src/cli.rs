@@ -654,6 +654,7 @@ fn health(args: &[String]) -> i32 {
     let agent: ureq::Agent = ureq::Agent::config_builder()
         .timeout_global(Some(std::time::Duration::from_secs(4)))
         .http_status_as_error(false)
+        .max_redirects(0)
         .build()
         .into();
     match agent.get(&url).call() {

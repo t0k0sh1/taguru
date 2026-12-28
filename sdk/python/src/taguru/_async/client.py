@@ -280,6 +280,7 @@ class AsyncTaguru:
                     params=dict(params) if params else None,
                     content=body,
                     headers=headers,
+                    follow_redirects=False,
                 )
             except httpx.HTTPError as exc:
                 # A pre-connect failure never reached the server; anything
@@ -290,7 +291,7 @@ class AsyncTaguru:
                     await asyncio.sleep(backoff_delay(attempt - 1))
                     continue
                 raise TransportError(str(exc) or type(exc).__name__) from exc
-            if response.status_code >= 400:
+            if response.status_code >= 300:
                 attempt += 1
                 if attempt < max_attempts and should_retry_status(response.status_code, retry):
                     delay = parse_retry_after(response.headers.get("retry-after"))
@@ -1820,8 +1821,10 @@ class AsyncContext:
         headers = dict(self._client._headers)
         _tracing.inject_headers(headers)
         try:
-            async with self._client._http.stream("GET", url, headers=headers) as response:
-                if response.status_code >= 400:
+            async with self._client._http.stream(
+                "GET", url, headers=headers, follow_redirects=False
+            ) as response:
+                if response.status_code >= 300:
                     await response.aread()
                     raise_for_response(response)
                 async for chunk in response.aiter_bytes():

@@ -84,9 +84,11 @@ def raise_for_response(response: httpx.Response) -> NoReturn:
 
     The body is normally the JSON error shape (whose ``code`` rides onto the
     error); a plain-text body (e.g. a pre-JSON-413 server) still maps by
-    status alone.
+    status alone. A 3xx is refused as a redirect, its body left unparsed.
     """
     status = response.status_code
+    if status < 400:
+        raise refused_redirect(status, response.headers.get("location"), response.text)
     retry_after = parse_retry_after(response.headers.get("retry-after"))
     time: float | None = None
     body: object
@@ -112,6 +114,16 @@ def raise_for_response(response: httpx.Response) -> NoReturn:
             status, message, code=code, time=time, body=body, retry_after=retry_after
         )
     raise error_for_status(status, message, time=time, body=body, retry_after=retry_after)
+
+
+def refused_redirect(status: int, location: str | None, body: str) -> TaguruError:
+    target = f"a redirect to {location}" if location else "not a taguru response"
+    return error_for_status(
+        status,
+        f"HTTP {status}: {target}; redirects are not followed, "
+        "point base_url at the address the server itself answers on",
+        body=body,
+    )
 
 
 def unwrap_envelope(response: httpx.Response) -> Any:
