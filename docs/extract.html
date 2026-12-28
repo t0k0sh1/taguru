@@ -368,7 +368,9 @@ TAGURU_EXTRACT_DIAGNOSTICS_RAW_BYTES  attach the model's raw answer text to
       value written directly next to Japanese text, a quoted key
       (<code>{"password": "…"}</code>), a URL password without a user name
       (<code>redis://:…@host</code>), and a card number or 個人番号 next to other digit groups,
-      and it masks a quoted value whole instead of only its first word.
+      and it masks a quoted value to its closing quote, or to the end of the line, instead of
+      only its first word. A secret that goes on after the line in which it starts is masked
+      only there, except for a private-key block.
     </p>
     <p>
       Accounting is by rule and paragraph, never by content: one stderr line per segment

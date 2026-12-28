@@ -15,8 +15,8 @@
 //!   keeps only what lies past the accepted match, so no byte is in
 //!   two matches. A value-only rule (a
 //!   credential assignment, an `Authorization` header, URL userinfo)
-//!   masks its value but owns its whole match: another rule's
-//!   candidate inside that match is shadowed, which is how a bearer
+//!   masks its value and shadows another rule's candidate inside that
+//!   value, which is how a bearer
 //!   token that is also e-mail-shaped is one `authorization_header`
 //!   redaction and `user:secret@host` loses its secret, not its host.
 //! - [`mask`]: the redacted text and one [`Redaction`] per accepted
@@ -130,15 +130,17 @@ struct Rule {
     group: Group,
     regex: Regex,
     value_only: bool,
-    locate: Option<fn(&str) -> Vec<Range<usize>>>,
+    locate: Option<LocateSpans>,
 }
+
+type LocateSpans = fn(&str) -> Vec<Range<usize>>;
 
 struct Builtin {
     name: &'static str,
     group: Group,
     pattern: &'static str,
     value_only: bool,
-    locate: Option<fn(&str) -> Vec<Range<usize>>>,
+    locate: Option<LocateSpans>,
 }
 
 const DIGIT_GROUPS: &str = r"(?-u:\b)[0-9]+(?:[ -][0-9]+)*(?-u:\b)";
@@ -147,24 +149,44 @@ const CREDENTIAL_ASSIGNMENT: &str = r#"(?ix)
     (?-u:\b) [a-z0-9_]*
     (?: password | passwd | secret(?:_access)?_key(?:_base)? | secret | token | api[_-]?key )
     (?: [\\"'`*]+ \]? )?
-    \s* [=:]+ >? (?: \*+ \s )?
-    (?: (?: [\t\r\x20]* \n \s* [a-z0-9_.-]+ : )+ \s )?
-    \s*
+    \s* [=:]+ >? (?: \*{1,2} [\t\x20] )?
     (?:
-        " ( (?: [^"\\\n] | \\. | "" )+ ) "?
-      | ' ( (?: [^'\\\n] | \\. | '' )+ ) '?
-      | \\" ( (?: [^"\\\n] | \\[^"\\\n] | \\\\ (?: \\. | [^"\\\n] ) )+ ) (?: \\" )?
-      | [|>] [0-9+-]{0,2} [\t\r\x20]* \n [\t\x20]* ( [^\n]+ )
-      | (
-            (?: [bfru$@]{1,2}
-              | [^\s"',;«]* [:(] [\t\x20]*
-              | [^\s",;=«]+ (?: \x20 [^\s",;=«]+ ){0,2} [\t\x20]+ = [\t\x20]*
+        [\t\r\x20]* \n \s* [a-z0-9_]*
+        (?: password | passwd | secret(?:_access)?_key(?:_base)? | secret | token | api[_-]?key )
+        [\t\x20]* [=:] [\t\x20]*
+      | [\t\x20]+ [a-z0-9_]*
+        (?: password | passwd | secret(?:_access)?_key(?:_base)? | secret | token | api[_-]?key )
+        [\t\x20]* [=:] [\t\x20]+
+    )*
+    (?:
+        [\t\r\x20]* \n \s*
+        ( [a-z0-9_.-]+ : [\t\x20]+
+          (?: " (?: [^"\\\n] | \\. )+ "? | ' (?: [^'\\\n] | \\. )+ '? | [^\s"',;]+ ) )
+      | \s* (?: (?: bearer | basic | - | \| | !![a-z]+ ) [\t\x20]+ )?
+        (?:
+            " ( (?: [^"\\\n] | \\. | "" )+ ) "?
+          | ' ( (?: [^'\\\n] | \\. | '' )+ ) '?
+          | ( ` [^`\n]+ `? )
+          | “ ( [^”\n]+ )
+          | 「 ( [^」\n]+ )
+          | \\" ( (?: [^"\\\n] | \\[^"\\\n] | \\\\ (?: \\. | [^"\\\n] ) )+ ) (?: \\" )?
+          | \[ \s* (
+                (?: " (?: [^"\\\n] | \\. )+ " | ' (?: [^'\\\n] | \\. )+ ' )
+                (?: \s* , \s* (?: " (?: [^"\\\n] | \\. )+ " | ' (?: [^'\\\n] | \\. )+ ' ) )*
             )
-            (?: " (?: [^"\\\n] | \\. )+ "? | ' (?: [^'\\\n] | \\. )+ '? )
+          | \{ \s* ( " (?: [^"\\\n] | \\. )+ " | ' (?: [^'\\\n] | \\. )+ ' ) \s* \}
+          | [|>] [0-9+-]{0,2} [\t\r\x20]* \n [\t\x20]* ( [^\n]+ )
+          | (
+                (?: [bfru$@]{1,2} \#{0,3}
+                  | [^\s"',;«]* [:(] [\t\x20]*
+                  | [^\s",;=«]+ (?: \x20 [^\s",;=«]+ ){0,2} [\t\x20]+ = [\t\x20]*
+                )
+                (?: " (?: [^"\\\n] | \\. )+ "? | ' (?: [^'\\\n] | \\. )+ '? )
+            )
+          | \\+ " ( [^"\n]+ )
+          | \\+ ' ( [^'\n]+ )
+          | ( [^\s"',;]+ )
         )
-      | \\+ " ( [^"\n]+ )
-      | \\+ ' ( [^'\n]+ )
-      | ( [^\s"',;]+ )
     )"#;
 
 /// The built-ins, in ADR 0038 §3.1's order — the tie-break order
@@ -240,7 +262,7 @@ const BUILTINS: &[Builtin] = &[
     Builtin {
         name: "authorization_header",
         group: Group::Secrets,
-        pattern: r#"(?i)(?-u:\b)Authorization[\\"'`*]*\]?\s*[=:,][\s\\"'`*\[]*(?:Bearer|Basic)\s+([^\s\\"'`]+)"#,
+        pattern: r#"(?i)(?-u:\b)Authorization(?:[\\"'`*]*\]?\s*[=:]+>?|\\*["'`]\s*,)[\s\\"'`*\[]*(?:Bearer|Basic)\s+[\\"'`]*((?:[^\s\\"'`]|\\[^\s"'`])+)"#,
         value_only: true,
         locate: None,
     },
@@ -255,7 +277,7 @@ const BUILTINS: &[Builtin] = &[
         // line, and the URL's owned span would shadow the key block.
         name: "url_userinfo",
         group: Group::Secrets,
-        pattern: r#"(?i)(?-u:\b)[a-z][a-z0-9+.]*(?:-[a-z0-9+.]+)*://[^\s/:@]*:([^\s/@]+(?:@[^\s/@?#,;"'<>()]+)*)@"#,
+        pattern: r#"(?i)(?-u:\b)[a-z][a-z0-9+.]*(?:-[a-z0-9+.]+)*://[^\s/:@]*:([^\s/@]+(?:@[!-~&&[^/@?#,;"'<>()|`]]+)*)@"#,
         value_only: true,
         locate: None,
     },
@@ -444,7 +466,7 @@ pub(crate) struct Match {
 
 /// One candidate span within a paragraph, before ordering: the span
 /// that would be masked, the rule's order, and — for a value-only
-/// rule — the whole match it owns.
+/// rule — where its whole match ends.
 struct Candidate {
     start: usize,
     end: usize,
@@ -454,7 +476,7 @@ struct Candidate {
     /// A secrets-group rule's candidate: only an owned span holding
     /// it whole shadows it (see `scan`).
     secret: bool,
-    owns: Option<(usize, usize)>,
+    owned_until: Option<usize>,
 }
 
 /// Whether `text` carries a placeholder anywhere — the mechanical
@@ -515,7 +537,7 @@ fn unmasked_parts(
 /// Every accepted match in `text` (ADR 0038 §3.1's "per paragraph, in
 /// a fixed order, and non-overlapping"): the scanner runs every rule
 /// over one paragraph at a time, lets each value-only rule shadow the
-/// other rules' candidates inside its whole match, orders what is
+/// other rules' candidates inside its value, orders what is
 /// left by start offset ascending, then length descending, then rule
 /// order (the pre-existing placeholder form first, so what is already
 /// masked is never re-masked), and accepts greedily. Offsets are into
@@ -568,16 +590,16 @@ pub(crate) fn scan(text: &str, rules: &RuleSet) -> Vec<Match> {
                     rule: PRIVATE_KEY_RULE.to_string(),
                     preexisting: false,
                     secret: true,
-                    owns: None,
+                    owned_until: None,
                 });
             }
         }
         for (order, rule) in rules.rules.iter().enumerate() {
             for captures in rule.regex.captures_iter(paragraph) {
                 let whole = captures.get(0).expect("group 0 always participates");
-                let (value, owns) = if rule.value_only {
+                let (value, owned_until) = if rule.value_only {
                     match captures.iter().skip(1).flatten().next() {
-                        Some(value) => (value, Some((whole.start(), whole.end()))),
+                        Some(value) => (value, Some(whole.end())),
                         None => continue,
                     }
                 } else {
@@ -595,7 +617,7 @@ pub(crate) fn scan(text: &str, rules: &RuleSet) -> Vec<Match> {
                         rule: rule.name.clone(),
                         preexisting: false,
                         secret: rule.group == Group::Secrets,
-                        owns,
+                        owned_until,
                     });
                 }
             }
@@ -624,42 +646,41 @@ pub(crate) fn scan(text: &str, rules: &RuleSet) -> Vec<Match> {
             rule: PREEXISTING_RULE.to_string(),
             preexisting: true,
             secret: false,
-            owns: None,
+            owned_until: None,
         }));
-        // A value-only rule owns its whole match: another rule's
-        // candidate inside it is shadowed (a pre-existing placeholder
-        // never is — what is already masked stays as it is). An owner
+        // A value-only rule shadows another rule's candidate inside its
+        // value (a pre-existing placeholder never is — what is already
+        // masked stays as it is). An owner
         // is never shadowed by another owner: two owned spans that
         // overlap (`token: https://user:secret@host` — the assignment's
         // value is the URL, the URL's owned span holds the password)
         // would otherwise remove each other's candidate and leave the
         // secret in plain text; between owners the ordering below and
         // the greedy accept decide, and the earlier, longer value wins.
-        let owned: Vec<(String, usize, usize)> = candidates
+        let owned: Vec<(usize, Range<usize>, usize)> = candidates
             .iter()
-            .filter_map(|candidate| {
-                candidate
-                    .owns
-                    .map(|(from, to)| (candidate.rule.clone(), from, to))
+            .filter_map(|owner| {
+                let until = owner.owned_until?;
+                Some((owner.order, owner.start..owner.end, until))
             })
             .collect();
-        // An overlap shadows PII (`https://user:me@example.com` — the
+        // PII that starts in the value and runs into the rest of the
+        // match is shadowed too (`https://user:me@example.com` — the
         // e-mail-shaped userinfo is one redaction under the URL's rule,
         // and the host stays readable), but a secret only when the
-        // owned match holds it whole: a secret that runs past the
-        // owned span (`SECRET_KEY=-----BEGIN PRIVATE KEY-----…` — the
+        // value holds it whole: a secret that runs past the
+        // value (`SECRET_KEY=-----BEGIN PRIVATE KEY-----…` — the
         // assignment's value is `-----BEGIN`, the key block runs on
-        // past it) would otherwise leave everything beyond the span in
+        // past it) would otherwise leave everything beyond the value in
         // plain text. Kept, it competes with the owner's value in the
-        // accept below, which trims rather than drops a losing secret.
+        // accept below, which trims rather than drops the loser.
         candidates.retain(|candidate| {
             candidate.preexisting
-                || candidate.owns.is_some()
-                || !owned.iter().any(|(rule, from, to)| {
-                    *rule != candidate.rule
-                        && candidate.start < *to
-                        && candidate.end > *from
-                        && (!candidate.secret || (candidate.start >= *from && candidate.end <= *to))
+                || candidate.owned_until.is_some()
+                || !owned.iter().any(|(order, value, until)| {
+                    *order != candidate.order
+                        && value.contains(&candidate.start)
+                        && (candidate.end <= value.end || (!candidate.secret && *until > value.end))
                 })
         });
         // Start ascending, then length descending — which, once the
@@ -834,11 +855,20 @@ fn span_of(window: &[Range<usize>]) -> Range<usize> {
     window[0].start..window[window.len() - 1].end
 }
 
+fn is_recent_year(group: &str) -> bool {
+    group.len() == 4 && (group.starts_with("19") || group.starts_with("20"))
+}
+
 fn my_number_spans(run: &str) -> Vec<Range<usize>> {
     let groups = digit_groups(run);
     (0..groups.len())
         .flat_map(|first| leading_windows(&groups[first..], 12..=12))
         .filter(|window| window.iter().all(|group| group.len() % 4 == 0))
+        .filter(|window| {
+            !window
+                .iter()
+                .all(|group| is_recent_year(&run[group.clone()]))
+        })
         .map(span_of)
         .filter(|span| my_number_check_digit_holds(&run[span.clone()]))
         .collect()
@@ -1041,8 +1071,8 @@ mod tests {
             .map(|f| (f.rule.as_str(), matched(text, f)))
             .collect();
         // The bearer value is JWT-shaped and the userinfo secret is
-        // e-mail-shaped: the value-only rules own their whole match,
-        // so each is one redaction under the header's / the URL's
+        // e-mail-shaped: a value-only rule shadows what is inside its
+        // value, so each is one redaction under the header's / the URL's
         // rule, and the URL keeps its host.
         assert_eq!(
             pairs,
@@ -1287,9 +1317,9 @@ mod tests {
         assert!(!masked.contains("s3cr3t"), "{masked}");
     }
 
-    /// A value-only rule's whole match shadows what lies INSIDE it and
-    /// nothing that merely touches its edges: a candidate starting
-    /// exactly where the owned match ends, or ending exactly where it
+    /// A value-only rule's value shadows what lies INSIDE it and
+    /// nothing that merely touches the edges of the match: a candidate
+    /// starting exactly where the match ends, or ending exactly where it
     /// begins, is still its own match.
     #[test]
     fn shadowing_covers_the_owned_span_but_not_its_edges() {
@@ -1622,6 +1652,18 @@ mod tests {
                     r#".header("Authorization", "Basic <authorization_header>")"#,
                 ),
                 (
+                    r#"Authorization: Bearer "abc.def""#,
+                    r#"Authorization: Bearer "<authorization_header>""#,
+                ),
+                (
+                    r"Authorization: Basic YWJj\/ZGVm==",
+                    "Authorization: Basic <authorization_header>",
+                ),
+                (
+                    r#""Authorization" => "Bearer abc""#,
+                    r#""Authorization" => "Bearer <authorization_header>""#,
+                ),
+                (
                     "curl -H 'Authorization: Bearer abc' https://h",
                     "curl -H 'Authorization: Bearer <authorization_header>' https://h",
                 ),
@@ -1671,6 +1713,66 @@ mod tests {
                     "secret:\n  password: <credential_assignment>\n  name: x",
                 ),
                 (
+                    "password:\n  hunter2: x\nnext: 1",
+                    "password:\n  <credential_assignment>\nnext: 1",
+                ),
+                (
+                    "token:\n  ghp_abcdefghijklmnopqrstuvwxyz0123456789: ci",
+                    "token:\n  <credential_assignment>",
+                ),
+                (
+                    "token:\n  hunter2:\n  (rotate yearly)",
+                    "token:\n  <credential_assignment>\n  (rotate yearly)",
+                ),
+                (
+                    "API_TOKEN=\nDB_PASSWORD=\"correct horse\"",
+                    "API_TOKEN=\nDB_PASSWORD=\"<credential_assignment>\"",
+                ),
+                (
+                    "secret: token: hunter2",
+                    "secret: token: <credential_assignment>",
+                ),
+                (
+                    "DB_PASSWORD=***\nDB_HOST=db1.internal",
+                    "DB_PASSWORD=<credential_assignment>\nDB_HOST=db1.internal",
+                ),
+                (
+                    r#"api_key = ["correct horse", 'battery']"#,
+                    "api_key = [<credential_assignment>]",
+                ),
+                (
+                    r#"password = {"hunter2"}"#,
+                    "password = {<credential_assignment>}",
+                ),
+                (
+                    "token: Bearer hunter2",
+                    "token: Bearer <credential_assignment>",
+                ),
+                (
+                    "password:\n  - hunter2",
+                    "password:\n  - <credential_assignment>",
+                ),
+                (
+                    "| Password: | hunter2 |",
+                    "| Password: | <credential_assignment> |",
+                ),
+                (
+                    "password: !!str hunter2",
+                    "password: !!str <credential_assignment>",
+                ),
+                (
+                    "password: “correct horse”",
+                    "password: “<credential_assignment>”",
+                ),
+                (
+                    "password: 「correct horse」",
+                    "password: 「<credential_assignment>」",
+                ),
+                (
+                    "`password`: `correct horse` next",
+                    "`password`: <credential_assignment> next",
+                ),
+                (
                     "password: |\n  correct horse\nnext: 1",
                     "password: |\n  <credential_assignment>\nnext: 1",
                 ),
@@ -1716,6 +1818,18 @@ mod tests {
                     "postgres://u:<url_userinfo>@host/db",
                 ),
                 (
+                    "https://u:s3cr3t@hostです。窓口はme@example.com",
+                    "https://u:<url_userinfo>@hostです。窓口は<email>",
+                ),
+                (
+                    "https://ghp_abcdefghijklmnopqrstuvwxyz0123456789:x-oauth-basic@github.com/o/r",
+                    "https://<github_token>:<url_userinfo>@github.com/o/r",
+                ),
+                (
+                    "https://user:me@example.com",
+                    "https://user:<url_userinfo>@example.com",
+                ),
+                (
                     "https://u:s3cr3t@host?to=me@example.com",
                     "https://u:<url_userinfo>@host?to=<email>",
                 ),
@@ -1745,6 +1859,7 @@ mod tests {
                     "<payment_card> <payment_card>",
                 ),
                 ("5555-55555555-4444", "<payment_card>"),
+                ("token: 4111 1111 1111 1111", "token: <payment_card>"),
                 ("4000 0000 0000 0000 006 1", "<payment_card> 1"),
                 ("2024 1234 5678 9018 7", "2024 <my_number> 7"),
                 ("20 12345678 9018", "20 <my_number>"),
@@ -1780,6 +1895,9 @@ mod tests {
             r#"{"type": "password", "required": ["password"], "password": ""}"#,
             r#"The "token" is not a "password"; the Authorization header is."#,
             "Authorization: Bearer",
+            "supports authentication, authorization, basic reporting and export",
+            "{ Authorization: 'Bearer ' + value }",
+            "2015 2016 2017 2018 2019 2020 2021 2022 2023 2024 2025 2026",
             "http://localhost:8080/@user",
         ] {
             assert_eq!(masked_with_rule_names(text, &rules), text);
