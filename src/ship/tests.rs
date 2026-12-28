@@ -1172,13 +1172,9 @@ async fn restore_refuses_a_manifest_naming_a_path_outside_the_target_directory()
         .unwrap();
     let bytes = read_object(&store, "gen-00000000000000000001/complete").await;
     let mut manifest: Manifest = serde_json::from_slice(&bytes).unwrap();
-    manifest.files.insert(
-        traversal_name.to_string(),
-        ManifestFile {
-            len: payload.len() as u64,
-            crc: crate::crc32c::crc32c(&payload),
-        },
-    );
+    manifest
+        .files
+        .insert(traversal_name.to_string(), ManifestFile::of(&payload));
     (store.as_ref() as &dyn ObjectStore)
         .put(
             &generation_root.clone().join(COMPLETE_MARKER),
@@ -1248,13 +1244,9 @@ async fn restore_refuses_a_manifest_naming_the_same_entry_as_a_file_and_a_lane()
         manifest.lanes.contains_key(colliding_name),
         "the fixture must already ship this name as a lane: {manifest:?}"
     );
-    manifest.files.insert(
-        colliding_name.to_string(),
-        ManifestFile {
-            len: payload.len() as u64,
-            crc: crate::crc32c::crc32c(&payload),
-        },
-    );
+    manifest
+        .files
+        .insert(colliding_name.to_string(), ManifestFile::of(&payload));
     (store.as_ref() as &dyn ObjectStore)
         .put(
             &generation_root.clone().join(COMPLETE_MARKER),
@@ -1878,5 +1870,59 @@ mod proptests {
             let _ = std::fs::remove_dir_all(&dir);
             let _ = std::fs::remove_dir_all(&restored_dir);
         }
+    }
+}
+
+#[test]
+fn a_manifest_entry_tells_images_of_equal_length_apart_only_by_their_digest() {
+    let image = |object: &str| {
+        let mut context = taguru::context::Context::default();
+        context.associate("s", "l", object, 1.0).unwrap();
+        context.to_bytes()
+    };
+    let without_digest = |bytes: &[u8]| ManifestFile {
+        sha256: None,
+        ..ManifestFile::of(bytes)
+    };
+    let (red, tan) = (image("red"), image("tan"));
+    assert_eq!(without_digest(&red), without_digest(&tan));
+
+    assert!(ManifestFile::of(&red).is_same_content(&ManifestFile::of(&red)));
+    assert!(!ManifestFile::of(&red).is_same_content(&ManifestFile::of(&tan)));
+    assert!(!without_digest(&red).is_same_content(&ManifestFile::of(&red)));
+    assert!(without_digest(b"{}").is_same_content(&ManifestFile::of(b"{}")));
+    assert!(!without_digest(b"{}").is_same_content(&ManifestFile::of(b"[]")));
+
+    assert!(super::verify_file_bytes("x", &red, ManifestFile::of(&red)).is_ok());
+    assert!(super::verify_file_bytes("x", &tan, ManifestFile::of(&red)).is_err());
+    assert!(super::verify_file_bytes("x", &red, without_digest(&red)).is_ok());
+}
+
+#[test]
+fn a_manifest_entry_carries_its_digest_as_hex_and_reads_entries_without_one() {
+    let entry = ManifestFile::of(b"abc");
+    let json = serde_json::to_string(&entry).unwrap();
+    assert_eq!(
+        json,
+        r#"{"len":3,"crc":910901175,"sha256":"ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"}"#
+    );
+    assert_eq!(serde_json::from_str::<ManifestFile>(&json).unwrap(), entry);
+
+    let older = r#"{"len":3,"crc":910901175}"#;
+    let parsed: ManifestFile = serde_json::from_str(older).unwrap();
+    assert_eq!(parsed.sha256, None);
+    assert_eq!(serde_json::to_string(&parsed).unwrap(), older);
+
+    for digest in [
+        "ba78".to_string(),
+        "g".repeat(64),
+        "+1".repeat(32),
+        "é".repeat(32),
+    ] {
+        let bad = format!(r#"{{"len":3,"crc":910901175,"sha256":"{digest}"}}"#);
+        assert!(
+            serde_json::from_str::<ManifestFile>(&bad).is_err(),
+            "{digest}"
+        );
     }
 }

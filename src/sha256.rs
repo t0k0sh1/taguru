@@ -9,9 +9,17 @@
 //! which is why this lives here rather than on `extract` itself.
 
 pub(crate) fn sha256_hex(bytes: &[u8]) -> String {
+    hex(&sha256(bytes))
+}
+
+pub(crate) fn sha256(bytes: &[u8]) -> [u8; 32] {
     use sha2::{Digest, Sha256};
+    Sha256::digest(bytes).into()
+}
+
+pub(crate) fn hex(digest: &[u8; 32]) -> String {
     use std::fmt::Write;
-    Sha256::digest(bytes)
+    digest
         .iter()
         .fold(String::with_capacity(64), |mut hex, byte| {
             let _ = write!(hex, "{byte:02x}");
