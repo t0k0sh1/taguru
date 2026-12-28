@@ -328,7 +328,7 @@ TAGURU_EXTRACT_DIAGNOSTICS_RAW_BYTES  attach the model's raw answer text to
       <li>
         <b>secrets</b>: AWS access keys, GitHub tokens, OpenAI keys, Slack tokens, Google API
         keys, PEM private-key blocks, JWTs, credential assignments
-        (<code>password = …</code>, <code>api_key: …</code>), <code>Authorization:</code>
+        (<code>password = …</code>, <code>"api_key": "…"</code>), <code>Authorization:</code>
         headers, and the password in a URL's userinfo. For an assignment, a header, and a
         userinfo the <i>value</i> is masked and the name around it stays, so the sentence
         still reads.
@@ -347,13 +347,13 @@ TAGURU_EXTRACT_DIAGNOSTICS_RAW_BYTES  attach the model's raw answer text to
       never share a placeholder. A placeholder already present in the input (a segment
       redacted upstream) is kept as it is and counted apart. Matching is per paragraph;
       overlapping candidates resolve to the earliest, then the longest, then the rule order
-      above.
+      above, and what the others hold past that match gets its own placeholder.
     </p>
     <p>
       What is <b>not</b> judged, on purpose: names, addresses, dates, IP addresses,
       high-entropy strings without a known shape, and anything only context can tell apart.
       Those need a model or a dictionary, and a gate that sends the segment to a model to
-      decide what not to send is no gate. The rule set is versioned (<code>redact4</code>)
+      decide what not to send is no gate. The rule set is versioned (<code>redact5</code>)
       and is a computation input: turning the flag on, off, or to another group re-extracts
       the segment; the manifest's <code>sha256</code> stays the file's own, so "did the
       file change" is unaffected. <code>redact3</code> changed two judgments over
@@ -364,7 +364,13 @@ TAGURU_EXTRACT_DIAGNOSTICS_RAW_BYTES  attach the model's raw answer text to
       paragraph it touches, one placeholder per paragraph, so paragraph numbering is unchanged.
       <code>redact4</code> masks a secret that starts inside an earlier match and runs past
       it (a key block one byte into a credential's value): the remainder gets its own
-      placeholder instead of being dropped with the overlap.
+      placeholder instead of being dropped with the overlap. <code>redact5</code> finds a
+      value written directly next to Japanese text, a quoted key
+      (<code>{"password": "…"}</code>), a URL password without a user name
+      (<code>redis://:…@host</code>), and a card number or 個人番号 next to other digit groups,
+      and it masks a quoted value to its closing quote, or to the end of the line, instead of
+      only its first word. An unquoted value that goes on over several lines, such as a YAML
+      block, is masked only on its first line.
     </p>
     <p>
       Accounting is by rule and paragraph, never by content: one stderr line per segment
@@ -387,18 +393,19 @@ TAGURU_EXTRACT_DIAGNOSTICS_RAW_BYTES  attach the model's raw answer text to
       <code>#</code> ignored. A name is <code>[a-z0-9_]+</code> — it is written into the
       placeholder, <code>«redacted emp_id 3f9a»</code> — and may not repeat a built-in's or an
       earlier line's; the pattern is a <a href="https://docs.rs/regex/latest/regex/#syntax">Rust
-      <code>regex</code></a> (no look-around; bound with <code>\b</code>), matched within one
+      <code>regex</code></a> (no look-around; bound with <code>(?-u:\b)</code>, because a plain <code>\b</code> sees no
+      boundary between a letter or digit and the Japanese text next to it), matched within one
       paragraph like every built-in (a private-key block alone is judged across paragraphs).
       A bad line is a usage error naming it, never a skipped
       rule. The file's SHA-256 joins the redaction version
-      (<code>redact4+&lt;64 hex&gt;</code>, <code>redact4:pii+…</code>), so editing the file
+      (<code>redact5+&lt;64 hex&gt;</code>, <code>redact5:pii+…</code>), so editing the file
       re-extracts every segment exactly as a changed built-in would. The file needs
       <code>--redact</code> on: a rules file with redaction off would run nothing.
     </p>
     <pre><code><span class="c"># redact-rules.tsv — one rule per line, name TAB regex</span>
-emp_id	\bEMP-\d{6}\b
-ticket	\bTCK-[0-9]{4,}\b
-customer_code	\bC[A-Z]{2}-\d{5}\b
+emp_id	(?-u:\b)EMP-\d{6}(?-u:\b)
+ticket	(?-u:\b)TCK-[0-9]{4,}(?-u:\b)
+customer_code	(?-u:\b)C[A-Z]{2}-\d{5}(?-u:\b)
 
 taguru extract --context cef2e28b-43f0-4b6c-8201-abab0785399f --out sources/ --redact --redact-rules redact-rules.tsv docs/</code></pre>
   </section>

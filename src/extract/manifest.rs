@@ -123,8 +123,8 @@ pub(super) struct ManifestEntry {
     /// the control (or revising the segmentation algorithm) re-extracts.
     #[serde(default)]
     pub(super) candidates: String,
-    /// `--redact`'s version (`""` = off; `redact4`, `redact4:secrets`,
-    /// `redact4:pii`) — ADR 0038 §3.5. Entries written before the
+    /// `--redact`'s version (`""` = off; `redact5`, `redact5:secrets`,
+    /// `redact5:pii`) — ADR 0038 §3.5. Entries written before the
     /// control existed default to `""` and keep matching default runs;
     /// the first `--redact` run over the segment re-extracts.
     #[serde(default)]

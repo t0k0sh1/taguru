@@ -143,8 +143,8 @@ taguru import --refuse-sensitive --redact-rules rules.tsv sources/   <span class
       that judges nothing is a usage error, not a no-op.
     </p>
     <pre><code><span class="c"># rules.tsv — one rule per line, name TAB regex</span>
-emp_id	\bEMP-\d{6}\b
-ticket	\bTCK-[0-9]{4,}\b
+emp_id	(?-u:\b)EMP-\d{6}(?-u:\b)
+ticket	(?-u:\b)TCK-[0-9]{4,}(?-u:\b)
 
 taguru import --refuse-sensitive --redact-rules rules.tsv sources/
 <span class="c">#   sources/ids.jsonl: batches[0].associations[0].object: sensitive: emp_id</span></code></pre>
