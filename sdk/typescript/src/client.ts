@@ -99,6 +99,8 @@ import {
   isPreConnectFailure,
   normalizeHeaders,
   normalizeImportOutcomes,
+  requestTimeoutMillis,
+  requireSeconds,
   sleep,
   sortedEntries,
   unwrapEnvelope,
@@ -115,7 +117,11 @@ export interface TaguruOptions {
   api_key?: string;
   /**
    * Per-request budget in seconds. Matches the server's own default; raise
-   * both together when the server calls an embedding provider.
+   * both together when the server calls an embedding provider. Fractions
+   * count to the millisecond. `undefined` and `null` mean the default.
+   * Zero, a negative value and NaN throw `RangeError`, and any other value
+   * that is not a number throws `TypeError`. A value above 2,147,483
+   * seconds (about 24.8 days), `Infinity` included, counts as 2,147,483.
    */
   timeout?: number;
   /** Additional attempts after the first, for retry-safe failures. */
@@ -149,7 +155,7 @@ export class Taguru {
   private readonly baseUrl: string;
   private readonly apiKey: string | undefined;
   private readonly retries: number;
-  private readonly timeoutSecs: number;
+  private readonly timeoutMs: number;
   private readonly headers: Record<string, string>;
   private readonly fetchImpl: typeof fetch;
   // One-time compatibility preflight state (ADR 0005 §3.8, §6) — see
@@ -179,7 +185,7 @@ export class Taguru {
     // disable auth.
     this.apiKey = options.api_key || env?.[ENV_TOKEN];
     this.retries = options.retries ?? DEFAULT_RETRIES;
-    this.timeoutSecs = options.timeout ?? DEFAULT_TIMEOUT_SECS;
+    this.timeoutMs = requestTimeoutMillis(options.timeout ?? DEFAULT_TIMEOUT_SECS);
     this.headers = normalizeHeaders(options.headers ?? {});
     if (this.apiKey) {
       this.headers["authorization"] = `Bearer ${this.apiKey}`;
@@ -318,7 +324,7 @@ export class Taguru {
           headers,
           body: body as BodyInit | undefined,
           redirect: "manual",
-          signal: AbortSignal.timeout(this.timeoutSecs * 1000),
+          signal: AbortSignal.timeout(this.timeoutMs),
         });
       } catch (error) {
         // A pre-connect failure never reached the server; anything after
@@ -395,13 +401,13 @@ export class Taguru {
     url: string;
     headers: Record<string, string>;
     fetchImpl: typeof fetch;
-    timeoutSecs: number;
+    timeoutMs: number;
   } {
     return {
       url: this.baseUrl + path,
       headers: { ...this.headers },
       fetchImpl: this.fetchImpl,
-      timeoutSecs: this.timeoutSecs,
+      timeoutMs: this.timeoutMs,
     };
   }
 
@@ -472,10 +478,27 @@ export class Taguru {
     return this.importBatches(await readFile(path));
   }
 
-  /** Poll `live` then `health` until both pass or `timeout` elapses. */
+  /**
+   * Poll `live` then `health` until both pass or `timeout` elapses. Both
+   * options are seconds. A `timeout` of zero or less probes once and
+   * `Infinity` waits without limit; `interval` is the pause between probes,
+   * cut to the time left, so the last probe starts once `timeout` has
+   * elapsed.
+   * A NaN `timeout` and a negative or NaN `interval` throw `RangeError`;
+   * an option that is neither a number nor `undefined` or `null` throws
+   * `TypeError`.
+   */
   async waitUntilReady(options: { timeout?: number; interval?: number } = {}): Promise<void> {
     const timeout = options.timeout ?? 30.0;
     const interval = options.interval ?? 0.5;
+    requireSeconds("timeout", timeout);
+    requireSeconds("interval", interval);
+    if (Number.isNaN(timeout)) {
+      throw new RangeError("timeout must be a number of seconds, got NaN");
+    }
+    if (!(interval >= 0)) {
+      throw new RangeError(`interval must be a non-negative number of seconds, got ${interval}`);
+    }
     // Monotonic clock: a wall-clock jump (NTP step, sleep/resume) must not
     // fire the deadline early or defer it. Mirrors the Python SDK's
     // time.monotonic().
@@ -497,10 +520,11 @@ export class Taguru {
         }
         lastError = error instanceof TaguruError ? error : new TaguruError(describeError(error));
       }
-      if (performance.now() >= deadline) {
+      const remainingSecs = (deadline - performance.now()) / 1000;
+      if (remainingSecs <= 0) {
         throw lastError ?? new TaguruError(`server not ready after ${timeout} seconds`);
       }
-      await sleep(interval);
+      await sleep(Math.min(interval, remainingSecs));
     }
   }
 
@@ -1913,7 +1937,7 @@ export class Context {
     // call, so the compatibility preflight has to run here explicitly
     // too. `streamUrl` is synchronous, so it can't hide this itself.
     await this.client.ensureContract();
-    const { url, headers, fetchImpl, timeoutSecs } = this.client.streamUrl(`${this.path}/export`);
+    const { url, headers, fetchImpl, timeoutMs } = this.client.streamUrl(`${this.path}/export`);
     await tracing.injectHeaders(headers);
     const controller = new AbortController();
     let timer: ReturnType<typeof setTimeout> | undefined;
@@ -1921,7 +1945,7 @@ export class Context {
       clearTimeout(timer);
       timer = setTimeout(
         () => controller.abort(new DOMException("This operation was aborted", "TimeoutError")),
-        timeoutSecs * 1000,
+        timeoutMs,
       );
     };
     try {

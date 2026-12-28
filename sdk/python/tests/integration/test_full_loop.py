@@ -683,3 +683,39 @@ def test_retract_association_withdraws_one_edge(client: Taguru, fresh_name: str)
     assert dead.matches[0].weight == 0.0
     assert dead.matches[0].count == 0
     client.contexts.delete(context_id)
+
+
+TIMEOUTS = [16.1, 8.03, float("inf"), 1e12, 2147483.648]
+
+
+@pytest.mark.parametrize("timeout", TIMEOUTS)
+def test_timeout_values_serve_requests(server, fresh_name: str, timeout: float) -> None:
+    from .conftest import ADMIN_TOKEN
+
+    with Taguru(server.base_url, ADMIN_TOKEN, timeout=timeout, retries=0) as timed:
+        timed.wait_until_ready(timeout=16.1, interval=0.0105)
+        row = timed.contexts.create(fresh_name, description="timeout values")
+        ctx = timed.context(row.id)
+        ctx.add_associations(
+            [{"subject": "s", "label": "l", "object": "o", "weight": 1.0, "source_id": "t.md"}]
+        )
+        assert b"".join(ctx.export_stream()).decode("utf-8") == ctx.export()
+        timed.contexts.delete(row.id)
+
+
+@pytest.mark.parametrize("timeout", TIMEOUTS)
+async def test_timeout_values_serve_requests_async(server, fresh_name: str, timeout: float) -> None:
+    from taguru import AsyncTaguru
+
+    from .conftest import ADMIN_TOKEN
+
+    async with AsyncTaguru(server.base_url, ADMIN_TOKEN, timeout=timeout, retries=0) as timed:
+        await timed.wait_until_ready(timeout=16.1, interval=0.0105)
+        row = await timed.contexts.create(fresh_name, description="timeout values")
+        ctx = timed.context(row.id)
+        await ctx.add_associations(
+            [{"subject": "s", "label": "l", "object": "o", "weight": 1.0, "source_id": "t.md"}]
+        )
+        streamed = b"".join([chunk async for chunk in ctx.export_stream()])
+        assert streamed.decode("utf-8") == await ctx.export()
+        await timed.contexts.delete(row.id)

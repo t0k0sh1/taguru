@@ -94,13 +94,16 @@ from .._shared import (
     MAX_OPS_PER_REQUEST,
     ContractState,
     batch_associations,
+    check_wait_options,
     drop_none,
     dumps_compact,
     encode_name,
     normalize_import_outcomes,
     raise_for_response,
+    request_timeout,
     call_blocking,
     run_contract_probe_once,
+    timer_secs,
     unwrap_envelope,
     unwrap_envelope_full,
     unwrap_envelope_partial,
@@ -132,8 +135,11 @@ class Taguru:
         timeout: Per-request budget in seconds, applied to the default
             client this constructor builds. Matches the server's own
             default; raise both together when the server calls an embedding
-            provider. Ignored when ``http_client`` is supplied — a
-            bring-your-own client carries its own timeout configuration.
+            provider. Zero, a negative value and NaN raise ``ValueError``;
+            a value above 2,147,483 seconds (about 24.8 days), ``inf``
+            included, counts as 2,147,483. Ignored, and not checked, when
+            ``http_client`` is supplied — a bring-your-own client carries
+            its own timeout configuration.
         retries: Additional attempts after the first, for retry-safe failures.
         headers: Extra headers sent on every request.
         http_client: Bring your own configured ``httpx`` client (proxies,
@@ -158,7 +164,11 @@ class Taguru:
         self._headers: dict[str, str] = dict(headers or {})
         if self._api_key:
             self._headers["authorization"] = f"Bearer {self._api_key}"
-        self._http = http_client if http_client is not None else httpx.Client(timeout=timeout)
+        self._http = (
+            http_client
+            if http_client is not None
+            else httpx.Client(timeout=request_timeout(timeout))
+        )
         self._owns_http = http_client is None
         # One-time compatibility preflight state (ADR 0005 §3.8, §6) — see
         # `_ensure_contract`/`_probe_contract`.
@@ -289,7 +299,9 @@ class Taguru:
                 attempt += 1
                 if attempt < max_attempts and should_retry_status(response.status_code, retry):
                     delay = parse_retry_after(response.headers.get("retry-after"))
-                    time.sleep(delay if delay is not None else backoff_delay(attempt - 1))
+                    time.sleep(
+                        timer_secs(delay) if delay is not None else backoff_delay(attempt - 1)
+                    )
                     continue
                 raise_for_response(response)
             return response
@@ -394,7 +406,15 @@ class Taguru:
         return self.import_batches(data)
 
     def wait_until_ready(self, *, timeout: float = 30.0, interval: float = 0.5) -> None:
-        """Poll ``live`` then ``health`` until both pass or ``timeout`` elapses."""
+        """Poll ``live`` then ``health`` until both pass or ``timeout`` elapses.
+
+        Both arguments are seconds. A ``timeout`` of zero or less probes
+        once and ``inf`` waits without limit; ``interval`` is the pause
+        between probes, cut to the time left, so the last probe starts once
+        ``timeout`` has elapsed. A NaN ``timeout`` and a negative or NaN
+        ``interval`` raise ``ValueError``.
+        """
+        check_wait_options(timeout, interval)
         deadline = time.monotonic() + timeout
         last_error: TaguruError | None = None
         while True:
@@ -412,11 +432,12 @@ class Taguru:
                 raise
             except TaguruError as exc:
                 last_error = exc
-            if time.monotonic() >= deadline:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
                 if last_error is not None:
                     raise last_error
                 raise TaguruError(f"server not ready after {timeout} seconds")
-            time.sleep(interval)
+            time.sleep(timer_secs(min(interval, remaining)))
 
     def context(self, context_id: str) -> Context:
         """A handle bound to one ``context`` by its id — the ``id`` column of
