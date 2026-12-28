@@ -1,6 +1,6 @@
 //! Bearer-token and OAuth-delegation coverage for every route.
 
-use serde_json::json;
+use serde_json::{Value, json};
 
 use crate::support::*;
 
@@ -198,6 +198,108 @@ fn oauth_flow_delegates_a_key_to_a_remote_mcp_client() {
         (status, dead["error"].as_str()),
         (400, Some("invalid_grant"))
     );
+}
+
+fn register_oauth_client(server: &Server) -> String {
+    let (status, registered) = server.call(
+        "POST",
+        "/oauth/register",
+        Some(json!({
+            "client_name": "claude",
+            "redirect_uris": ["https://claude.ai/api/mcp/auth_callback"],
+        })),
+    );
+    assert_eq!(status, 201, "{registered}");
+    registered["client_id"].as_str().unwrap().to_string()
+}
+
+fn request_token(server: &Server, form: &str) -> Value {
+    let (status, minted) = server.call_raw(
+        "POST",
+        "/oauth/token",
+        Some(form),
+        Some("application/x-www-form-urlencoded"),
+    );
+    assert_eq!(status, 200, "{minted}");
+    minted
+}
+
+fn approve_oauth_client(server: &Server, client_id: &str, key: &str) -> Value {
+    const VERIFIER: &str = "dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk";
+    const CHALLENGE: &str = "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM";
+    const CALLBACK: &str = "https%3A%2F%2Fclaude.ai%2Fapi%2Fmcp%2Fauth_callback";
+
+    let approved = no_redirect_agent()
+        .post(&format!("{}/oauth/authorize", server.base))
+        .header("Content-Type", "application/x-www-form-urlencoded")
+        .send(format!(
+            "response_type=code&client_id={client_id}&redirect_uri={CALLBACK}\
+             &code_challenge={CHALLENGE}&code_challenge_method=S256&key={key}"
+        ))
+        .expect("approval must answer");
+    assert_eq!(approved.status(), 303);
+    let location = header_text(&approved, "location");
+    let code = location
+        .split_once("code=")
+        .and_then(|(_, rest)| rest.split('&').next())
+        .unwrap();
+    request_token(
+        server,
+        &format!(
+            "grant_type=authorization_code&client_id={client_id}&code={code}\
+             &code_verifier={VERIFIER}&redirect_uri={CALLBACK}"
+        ),
+    )
+}
+
+fn refresh_oauth_grant(server: &Server, client_id: &str, grant: &Value) -> Value {
+    let refresh = grant["refresh_token"].as_str().unwrap();
+    request_token(
+        server,
+        &format!("grant_type=refresh_token&client_id={client_id}&refresh_token={refresh}"),
+    )
+}
+
+#[test]
+fn oauth_grants_survive_failovers_onto_empty_directories() {
+    let bucket = common::scratch_dir("oauth-failover-bucket");
+    std::fs::create_dir_all(&bucket).unwrap();
+    let url = format!("file://{}", bucket.display());
+    let start = |tag: &str| {
+        Server::start_with_env(
+            tag,
+            &[
+                ("TAGURU_API_TOKENS", "laptop:tok-op"),
+                ("TAGURU_PUBLIC_URL", "http://taguru.test"),
+                ("TAGURU_REPLICATE_URL", &url),
+                ("TAGURU_REPLICATE_INTERVAL_MS", "100"),
+            ],
+        )
+    };
+
+    let first = start("oauth-failover-first");
+    let client = register_oauth_client(&first);
+    let grant = approve_oauth_client(&first, &client, "tok-op");
+    let first_dir = first.stop_gracefully();
+
+    let second = start("oauth-failover-second");
+    let newcomer = register_oauth_client(&second);
+    let grant = refresh_oauth_grant(&second, &client, &grant);
+    let ping = json!({"jsonrpc": "2.0", "id": 1, "method": "ping"});
+    let (status, answer) =
+        second.call_with_token("POST", "/mcp", Some(ping), grant["access_token"].as_str());
+    assert_eq!(status, 200, "{answer}");
+    let second_dir = second.stop_gracefully();
+
+    let third = start("oauth-failover-third");
+    refresh_oauth_grant(&third, &client, &grant);
+    approve_oauth_client(&third, &newcomer, "tok-op");
+    approve_oauth_client(&third, &client, "tok-op");
+
+    drop(third);
+    for dir in [first_dir, second_dir, bucket] {
+        let _ = std::fs::remove_dir_all(dir);
+    }
 }
 
 /// `state` is opaque client data (RFC 6749 §4.1.2) that must round-trip
