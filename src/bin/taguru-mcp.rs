@@ -97,6 +97,17 @@ fn init_telemetry() -> Option<opentelemetry_sdk::trace::SdkTracerProvider> {
     provider
 }
 
+fn env_text_or_exit(key: &str) -> Option<String> {
+    match std::env::var(key) {
+        Ok(value) => Some(value),
+        Err(std::env::VarError::NotPresent) => None,
+        Err(std::env::VarError::NotUnicode(_)) => {
+            eprintln!("taguru-mcp: {key} is set but is not valid UTF-8");
+            std::process::exit(1);
+        }
+    }
+}
+
 fn main() {
     // Installed first, before anything can panic: the DEFAULT hook
     // prints the panic payload to stderr, and this process' stderr is
@@ -104,21 +115,15 @@ fn main() {
     // must not land there).
     std::panic::set_hook(Box::new(|info| eprintln!("{}", panic_line(info))));
     let tracer_provider = init_telemetry();
-    let base = std::env::var("TAGURU_URL").unwrap_or_else(|_| "http://127.0.0.1:8248".to_string());
-    let token = match std::env::var("TAGURU_API_TOKEN") {
-        Ok(token) => Some(token),
-        Err(std::env::VarError::NotPresent) => {
-            // Not an error — the server may run unauthenticated — but the
-            // operator who armed the server and forgot the bridge deserves
-            // an immediate stderr clue, not a 401 on the first tool call.
-            eprintln!("taguru-mcp: TAGURU_API_TOKEN not set; requests go out without credentials");
-            None
-        }
-        Err(std::env::VarError::NotUnicode(_)) => {
-            eprintln!("taguru-mcp: TAGURU_API_TOKEN is set but is not valid UTF-8");
-            std::process::exit(1);
-        }
-    };
+    let base =
+        env_text_or_exit("TAGURU_URL").unwrap_or_else(|| "http://127.0.0.1:8248".to_string());
+    let token = env_text_or_exit("TAGURU_API_TOKEN");
+    if token.is_none() {
+        // Not an error — the server may run unauthenticated — but the
+        // operator who armed the server and forgot the bridge deserves
+        // an immediate stderr clue, not a 401 on the first tool call.
+        eprintln!("taguru-mcp: TAGURU_API_TOKEN not set; requests go out without credentials");
+    }
     // The bridge must outlast the server's own request budget (default
     // 30s, above 60s with embeddings configured), or the agent sees a
     // raw transport error instead of the server's 408 in the error

@@ -157,15 +157,16 @@ fn remote_verbs_refuse_before_sending_a_request() {
 
 #[test]
 fn the_stdio_bridge_refuses_to_start() {
-    run_until_exit_or_listening(
-        env!("CARGO_BIN_EXE_taguru-mcp"),
-        &[],
-        &[
-            ("TAGURU_URL", b"http://127.0.0.1:1"),
-            ("TAGURU_API_TOKEN", NOT_UTF8),
-        ],
-    )
+    let bridge = |env: &[(&str, &[u8])]| {
+        run_until_exit_or_listening(env!("CARGO_BIN_EXE_taguru-mcp"), &[], env)
+    };
+    bridge(&[
+        ("TAGURU_URL", b"http://127.0.0.1:1"),
+        ("TAGURU_API_TOKEN", NOT_UTF8),
+    ])
     .assert_refused(1, "TAGURU_API_TOKEN");
+    bridge(&[("TAGURU_URL", NOT_UTF8), ("TAGURU_API_TOKEN", b"sekrit")])
+        .assert_refused(1, "TAGURU_URL");
 }
 
 #[test]
