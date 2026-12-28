@@ -1675,6 +1675,16 @@ def test_a_malformed_chart_part_loaded_as_a_plain_part_makes_the_deck_corrupt(
             id="no choice",
         ),
         pytest.param(
+            _pptx.alternate_content(
+                '<p:contentPart xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/'
+                'relationships" r:id="rId99"/>',
+                fallback=_pptx.text_shape("A picture of the ink.", 9190),
+            )
+            + _pptx.text_shape("After.", 9191),
+            "Body.\n\nAfter.",
+            id="ink, as PowerPoint writes it",
+        ),
+        pytest.param(
             _pptx.group_of(
                 _pptx.text_shape("First in the group.", 9111)
                 + _pptx.alternate_content(

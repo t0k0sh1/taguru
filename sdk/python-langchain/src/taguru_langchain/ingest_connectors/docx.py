@@ -83,6 +83,7 @@ text naturally reads it: repeated once per spanned position, the same
 
 from __future__ import annotations
 
+import bisect
 import hashlib
 import io
 import re
@@ -99,9 +100,11 @@ try:
     from docx.opc.part import XmlPart as _DocxXmlPart
     from docx.opc.pkgreader import PackageReader as _DocxPackageReader
     from docx.text.paragraph import Paragraph as _DocxParagraph
+    from lxml import etree as _etree  # type: ignore[import-untyped]
 except ImportError as _python_docx_import_error:  # pragma: no cover - exercised only
     # without python-docx installed
     _DocxDocument = None  # type: ignore[assignment]
+    _etree = None
     _DocxXmlPart = None  # type: ignore[assignment, misc]
     _DocxPartFactory = None  # type: ignore[assignment, misc]
     _DocxPackageReader = None  # type: ignore[assignment, misc]
@@ -111,7 +114,7 @@ except ImportError as _python_docx_import_error:  # pragma: no cover - exercised
 else:
     _PYTHON_DOCX_IMPORT_ERROR = None
 
-from .._extract import MAX_PASSAGE_BYTES
+from .._extract import MAX_PASSAGE_BYTES, _is_unicode_whitespace
 from ._structure import (
     UnreadableMemberError,
     byte_len,
@@ -271,19 +274,24 @@ def _shown(parent: Any, *tags: str) -> Iterator[Any]:
     return shown_children(parent, tags, _WRAPPER_TAGS, _holders_of_content)
 
 
+_HAS_TEXT_BEFORE_ITS_FIRST_ELEMENT: Any = (
+    None
+    if _etree is None
+    else _etree.XPath(
+        "boolean(text()[not(preceding-sibling::*)"
+        " and not(preceding-sibling::processing-instruction())])"
+    )
+)
+
+
 def _holds_text(text_element: Any) -> bool:
     """Whether a ``w:t`` holds text before its first child that is not a
-    comment, as the TypeScript twin sees it: its parser drops comments. The
-    child's class is asked, not its tag, which costs the length of a
-    namespace the file chose."""
+    comment; the TypeScript twin's parser drops comments. Asked inside
+    lxml: looking at a child from Python costs the length of a namespace
+    the file chose."""
     if text_element.text:
         return True
-    for child in text_element:
-        if type(child).__name__ != "_Comment":
-            break
-        if child.tail:
-            return True
-    return False
+    return bool(len(text_element)) and bool(_HAS_TEXT_BEFORE_ITS_FIRST_ELEMENT(text_element))
 
 
 def _texts_that_could_be_read(root: Any) -> int:
@@ -310,6 +318,8 @@ def _holds_text_the_walk_does_not_read(body: Any) -> bool:
             continue
         for child in holder.iterchildren(*wanted, *_WRAPPER_TAGS):
             tag = child.tag
+            if not len(child):
+                continue
             if tag in wanted:
                 pending.append((child, tag))
             elif tag == MC_ALTERNATE_CONTENT:
@@ -343,27 +353,53 @@ def _is_deleted(row: Any) -> bool:
     return properties is not None and properties.find(_DELETED_TAG) is not None
 
 
-class _TableRowTooWideError(Exception):
+def _without_blank_inner_lines(text: str) -> str:
+    """``text`` as :func:`sanitize_paragraph_text` leaves it inside a table
+    row: its first and last line share a line with the row's pipes and stay,
+    a blank line between them goes."""
+    if "\n" not in text:
+        return text
+    first, *inner, last = text.split("\n")
+    kept = [line for line in inner if not all(map(_is_unicode_whitespace, line))]
+    return "\n".join([first, *kept, last])
+
+
+class _TableTextTooLargeError(Exception):
     pass
 
 
 class _Row:
     """One ``w:tr`` and its cells, answering ``python-docx``'s
-    ``CT_Row.tc_at_grid_offset`` without walking the row once per question.
-    It reads ``grid_before`` and each ``grid_span`` no sooner than
-    ``python-docx`` does, so a value that makes it raise fails the same
-    documents."""
+    ``CT_Row.tc_at_grid_offset`` with one pass over the row for all
+    questions. That method walks the cells in order and stops at the first
+    whose grid offset is the one asked for, or past it: the first cell whose
+    offset is higher than every offset before it and not below the one
+    asked for. It reads ``grid_before`` and each ``grid_span`` no sooner
+    than ``python-docx`` does, so a value that makes it raise fails the
+    same documents."""
 
-    __slots__ = ("element", "cells", "is_deleted", "_before", "_cell_at", "_next", "_start")
+    __slots__ = (
+        "element",
+        "cells",
+        "is_deleted",
+        "_before",
+        "_spans",
+        "_highest_offsets",
+        "_cells_there",
+        "_next",
+        "_offset",
+    )
 
     def __init__(self, element: Any) -> None:
         self.element = element
         self.cells = list(_shown(element, _TC_TAG))
         self.is_deleted = _is_deleted(element)
         self._before: int | None = None
-        self._cell_at: dict[int, Any] | None = {}
+        self._spans: dict[Any, int] = {}
+        self._highest_offsets: list[int] = []
+        self._cells_there: list[Any] = []
         self._next = 0
-        self._start = 0
+        self._offset = 0
 
     @property
     def grid_before(self) -> int:
@@ -371,65 +407,60 @@ class _Row:
             self._before = self.element.grid_before
         return self._before
 
+    def grid_span(self, cell: Any) -> int:
+        span = self._spans.get(cell)
+        if span is None:
+            span = self._spans[cell] = cell.grid_span
+        return span
+
     def cell_at_grid_offset(self, grid_offset: int) -> Any:
         wanted = grid_offset - self.grid_before
-        if self._cell_at is None:
-            return self._cell_at_by_walking(wanted, grid_offset)
-        if wanted in self._cell_at:
-            return self._cell_at[wanted]
-        while self._next < len(self.cells) and self._start <= wanted:
+        highest = self._highest_offsets
+        while (not highest or highest[-1] < wanted) and self._next < len(self.cells):
             cell = self.cells[self._next]
-            self._cell_at.setdefault(self._start, cell)
-            if self._start == wanted:
-                return cell
-            span = cell.grid_span
-            if span < 0:
-                self._cell_at = None
-                return self._cell_at_by_walking(wanted, grid_offset)
-            self._start += span
+            if not highest or self._offset > highest[-1]:
+                highest.append(self._offset)
+                self._cells_there.append(cell)
+                if self._offset >= wanted:
+                    break
+            self._offset += self.grid_span(cell)
             self._next += 1
-        raise ValueError(f"no `tc` element at grid_offset={grid_offset}")
-
-    def _cell_at_by_walking(self, remaining: int, grid_offset: int) -> Any:
-        for cell in self.cells:
-            if remaining < 0:
-                break
-            if remaining == 0:
-                return cell
-            remaining -= cell.grid_span
+        found = bisect.bisect_left(highest, wanted)
+        if found < len(self._highest_offsets) and self._highest_offsets[found] == wanted:
+            return self._cells_there[found]
         raise ValueError(f"no `tc` element at grid_offset={grid_offset}")
 
 
 def _rows_as_python_docx_gives_them(table: Any) -> list[list[tuple[Any, int]]]:
     """The cells of each ``w:tr`` of ``table`` that is not marked deleted,
     as ``python-docx``'s ``_Row.cells`` gives them: each cell with the number
-    of grid columns it spans, and the cell that starts a vertical merge in
-    the place of each one continuing it. ``python-docx`` finds a row's cells
-    and the row above only where they sit directly in their parent. A cell
-    continuing a merge that starts in a deleted row stands for itself."""
+    of grid columns it spans, none for a span below one, and the cell that
+    starts a vertical merge in the place of each one continuing it.
+    ``python-docx`` finds a row's cells and the row above only where they
+    sit directly in their parent. A cell continuing a merge that starts in a
+    deleted row stands for itself."""
     rows = [_Row(row) for row in _shown(table, _TR_TAG)]
-    merge_start: dict[Any, Any] = {}
-    deleted: set[Any] = set()
+    merge_start: dict[Any, tuple[_Row, Any]] = {}
     given: list[list[tuple[Any, int]]] = []
     for index, row in enumerate(rows):
         row_cells: list[tuple[Any, int]] = []
         offset = 0
         summed = 0
         for position, cell in enumerate(row.cells):
-            start = cell
+            start = (row, cell)
             if cell.vMerge == "continue":
                 if index == 0:
                     raise ValueError("no tr above topmost tr in w:tbl")
                 while summed < position:
-                    offset += row.cells[summed].grid_span
+                    offset += row.grid_span(row.cells[summed])
                     summed += 1
                 above = rows[index - 1].cell_at_grid_offset(row.grid_before + offset)
-                if merge_start[above] not in deleted:
+                if not merge_start[above][0].is_deleted:
                     start = merge_start[above]
             merge_start[cell] = start
-            if row.is_deleted:
-                deleted.add(cell)
-            row_cells.append((start, start.grid_span))
+            span = start[0].grid_span(start[1])
+            if span > 0:
+                row_cells.append((start[1], span))
         if not row.is_deleted:
             given.append(row_cells)
     return given
@@ -493,6 +524,7 @@ def _build_body(
 ) -> _BodyResult:
     result = _BodyResult()
     heading_stack: list[tuple[int, str]] = []
+    table_bytes = 0
     body = document.element.body
     if body is None:
         raise ValueError("the document part has no w:body")
@@ -530,18 +562,23 @@ def _build_body(
             result.sections.append(SectionEntry(paragraph=index, section=breadcrumb))
 
     def handle_table(table: Any, path: list[int]) -> None:
+        nonlocal table_bytes
         cell_texts: dict[Any, str] = {}
+        cell_bytes: dict[Any, int] = {}
         rows_text = []
         for row_cells in _rows_as_python_docx_gives_them(table):
             for cell, _ in row_cells:
                 if cell not in cell_texts:
-                    cell_texts[cell] = _cell_text(cell)
+                    text = _without_blank_inner_lines(_cell_text(cell))
+                    cell_texts[cell] = text
+                    cell_bytes[cell] = byte_len(text) + (3 if text else 2)
             if not any(cell_texts[cell].strip() for cell, _ in row_cells):
                 continue
-            width = sum(max(span, 0) for _, span in row_cells)
-            if width > MAX_PASSAGE_BYTES:
-                raise _TableRowTooWideError(
-                    f"a table row of {width} cells exceeds the {MAX_PASSAGE_BYTES}-byte passage cap"
+            table_bytes += 1 + sum(span * cell_bytes[cell] for cell, span in row_cells)
+            if table_bytes > MAX_PASSAGE_BYTES:
+                raise _TableTextTooLargeError(
+                    f"at least {table_bytes} bytes of table text exceeds the "
+                    f"{MAX_PASSAGE_BYTES}-byte passage cap"
                 )
             rows_text.append(
                 table_row([cell_texts[cell] for cell, span in row_cells for _ in range(span)])
@@ -823,7 +860,7 @@ class DocxConnector:
                 heading_separator=self._heading_separator,
                 extract_tables=self._extract_tables,
             )
-        except _TableRowTooWideError as error:
+        except _TableTextTooLargeError as error:
             return failure("content_too_large", str(error), raw_content_sha256)
         except Exception as error:  # noqa: BLE001 - python-docx raises a
             # grab-bag of zipfile/lxml/KeyError/ValueError for a malformed

@@ -1618,6 +1618,17 @@ describe("shapes inside mc:AlternateContent (issue #1307)", () => {
       "Body.\n\nOnly a fallback.\n\nAfter.",
     ],
     [
+      "ink, as PowerPoint writes it",
+      alternateContent(
+        [
+          '<p:contentPart xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/' +
+            'relationships" r:id="rId99"/>',
+        ],
+        textShape("A picture of the ink.", 9190),
+      ) + textShape("After.", 9191),
+      "Body.\n\nAfter.",
+    ],
+    [
       "inside a group",
       groupOf(
         textShape("First in the group.", 9111) +

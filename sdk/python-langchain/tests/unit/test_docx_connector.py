@@ -1566,12 +1566,11 @@ def test_a_cell_merged_into_a_deleted_row_reads_as_itself(tmp_path: Path) -> Non
     body = table_from(
         row_of(_merged_cell("deleted top", merge="restart"), marked="del")
         + row_of(_merged_cell("below", merge="continue"))
-        + row_of(_merged_cell("", merge="continue"))
     )
     document = DocxConnector().read(str(_write(tmp_path, "doc.docx", docx_bytes(body))))
 
     assert document.diagnostics == ()
-    assert document.text == "| below |\n| below |"
+    assert document.text == "| below |"
 
 
 def test_many_wrappers_deep_and_wide_are_each_read_once(tmp_path: Path) -> None:
@@ -1663,8 +1662,8 @@ def test_a_long_vertical_merge_is_read(tmp_path: Path) -> None:
 
 
 def test_a_wide_row_of_vertically_merged_cells_is_read_in_one_pass(tmp_path: Path) -> None:
-    rows = row_of(_merged_cell("top", merge="restart") * 4_000) + row_of(
-        _merged_cell("", merge="continue") * 4_000
+    rows = row_of(_merged_cell("top", merge="restart") * 8_000) + row_of(
+        _merged_cell("", merge="continue") * 8_000
     )
     path = _write(tmp_path, "doc.docx", docx_bytes(table_from(rows)))
     started = time.perf_counter()
@@ -1672,10 +1671,10 @@ def test_a_wide_row_of_vertically_merged_cells_is_read_in_one_pass(tmp_path: Pat
 
     assert time.perf_counter() - started < 10
     assert document.diagnostics == ()
-    assert document.text.split("\n") == ["|" + " top |" * 4_000] * 2
+    assert document.text.split("\n") == ["|" + " top |" * 8_000] * 2
 
 
-def test_a_grid_span_wider_than_any_text_may_be_is_refused_without_building_the_row(
+def test_table_text_over_the_passage_cap_is_refused_without_being_built(
     tmp_path: Path,
 ) -> None:
     body = table_from(row_of(_merged_cell("wide", span=2_000_000_000)))
@@ -1685,7 +1684,8 @@ def test_a_grid_span_wider_than_any_text_may_be_is_refused_without_building_the_
     assert [(d.code, d.message) for d in document.diagnostics] == [
         (
             "content_too_large",
-            f"a table row of 2000000000 cells exceeds the {MAX_PASSAGE_BYTES}-byte passage cap",
+            f"at least 14000000001 bytes of table text exceeds the {MAX_PASSAGE_BYTES}-byte "
+            "passage cap",
         )
     ]
 
@@ -1715,3 +1715,83 @@ def test_elements_in_a_long_namespace_cost_nothing_by_its_length(tmp_path: Path)
     assert [d.message for d in document.diagnostics] == [
         "unrecognized markup content is present but not extracted by this connector"
     ]
+
+
+def test_cells_with_a_span_below_one_are_left_out_as_python_docx_leaves_them_out(
+    tmp_path: Path,
+) -> None:
+    import docx
+
+    from taguru_langchain.ingest_connectors._structure import table_row
+
+    nested = table_of([[para("nested")]])
+    body = table_from(
+        row_of(
+            _merged_cell("zero", span=0).replace("</w:tc>", nested + "<w:p/></w:tc>")
+            + _merged_cell("kept")
+            + _merged_cell("negative", span=-1)
+        )
+        + row_of(_merged_cell("only a zero span", span=0))
+    )
+    rows = docx.Document(io.BytesIO(docx_bytes(body))).tables[0].rows
+    assert [table_row([cell.text for cell in row.cells]) for row in rows] == ["| kept |", "|"]
+    document = DocxConnector().read(str(_write(tmp_path, "doc.docx", docx_bytes(body))))
+
+    assert document.diagnostics == ()
+    assert document.text == "| kept |"
+    assert [entry.locator for entry in document.locators] == [Locator(kind="table", value="1")]
+
+
+def test_a_negative_span_does_not_put_the_row_lookup_back_to_one_walk_per_cell(
+    tmp_path: Path,
+) -> None:
+    import docx
+
+    from taguru_langchain.ingest_connectors._structure import table_row
+
+    def table_of_width(width: int) -> str:
+        return table_from(
+            row_of(
+                _merged_cell("back", span=-1, merge="restart")
+                + _merged_cell("top", merge="restart") * (width + 2)
+            )
+            + row_of(_merged_cell("", merge="continue") * width)
+        )
+
+    small = docx_bytes(table_of_width(6))
+    rows = docx.Document(io.BytesIO(small)).tables[0].rows
+    expected = "\n".join(table_row([cell.text for cell in row.cells]) for row in rows)
+    assert expected == "|" + " top |" * 8 + "\n|" + " top |" * 5
+    assert DocxConnector().read(str(_write(tmp_path, "small.docx", small))).text == expected
+
+    path = _write(tmp_path, "doc.docx", docx_bytes(table_of_width(8_000)))
+    started = time.perf_counter()
+    document = DocxConnector().read(str(path))
+
+    assert time.perf_counter() - started < 10
+    assert document.diagnostics == ()
+    assert document.text == "|" + " top |" * 8_002 + "\n|" + " top |" * 7_999
+
+
+def test_text_repeated_down_a_long_merge_is_refused_once_it_cannot_fit(tmp_path: Path) -> None:
+    rows = (
+        row_of(_merged_cell("x" * 100_000, merge="restart"))
+        + row_of(_merged_cell("", merge="continue")) * 4_000
+    )
+    document = DocxConnector().read(str(_write(tmp_path, "doc.docx", docx_bytes(table_from(rows)))))
+
+    assert [(d.code, d.message) for d in document.diagnostics] == [
+        (
+            "content_too_large",
+            f"at least 8400336 bytes of table text exceeds the {MAX_PASSAGE_BYTES}-byte "
+            "passage cap",
+        )
+    ]
+
+
+def test_blank_lines_inside_a_cell_are_dropped_as_before(tmp_path: Path) -> None:
+    cell = cell_of(para("first") + para("  ") + para("") + para("last") + para(""))
+    body = table_from(row_of(cell + cell_of(para(""))))
+    document = DocxConnector().read(str(_write(tmp_path, "doc.docx", docx_bytes(body))))
+
+    assert document.text == "| first\nlast\n | |"

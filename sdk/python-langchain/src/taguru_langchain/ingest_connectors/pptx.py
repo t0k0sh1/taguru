@@ -80,6 +80,7 @@ from __future__ import annotations
 import hashlib
 import io
 import xml.etree.ElementTree as ET
+from collections import Counter
 from collections.abc import Callable, Iterable, Iterator
 from pathlib import Path
 from typing import Any, Final
@@ -212,8 +213,11 @@ _PARTIAL_CONTENT_MARKERS: Final = (
 
 _P_NS: Final = "http://schemas.openxmlformats.org/presentationml/2006/main"
 _GROUP_TAG: Final = f"{{{_P_NS}}}grpSp"
+# python-pptx's own `_shape_tags` but for `p:contentPart` (ink): it has no
+# shape class for one and fails the deck on it, where the TypeScript twin
+# and PowerPoint's own `mc:Fallback` picture read on.
 _SHAPE_TAGS: Final = frozenset(
-    f"{{{_P_NS}}}{name}" for name in ("sp", "grpSp", "graphicFrame", "cxnSp", "pic", "contentPart")
+    f"{{{_P_NS}}}{name}" for name in ("sp", "grpSp", "graphicFrame", "cxnSp", "pic")
 )
 
 _EMPTY_SHA256: Final = hashlib.sha256(b"").hexdigest()
@@ -234,20 +238,19 @@ def _shown_shape_elements(shape_tree: Any) -> Iterator[Any]:
     )
 
 
-def _markers_in_alternatives_not_shown(shape_tree: Any, tags: Iterable[str]) -> list[str]:
-    found: list[str] = []
+def _markers_in_alternatives_not_shown(shape_tree: Any, tags: Iterable[str]) -> Counter[str]:
+    found: Counter[str] = Counter()
     pending = [shape_tree]
     while pending:
         for child in pending.pop().iterchildren(_GROUP_TAG, MC_ALTERNATE_CONTENT):
             if child.tag == _GROUP_TAG:
                 pending.append(child)
-            else:
-                shown = shown_alternative(child)
-                for alternative in child:
-                    if alternative is shown:
-                        pending.append(alternative)
-                    else:
-                        found.extend(element.tag for element in alternative.iter(*tags))
+                continue
+            found.update(element.tag for element in child.iter(*tags))
+            shown = shown_alternative(child)
+            if shown is not None:
+                found.subtract(element.tag for element in shown.iter(*tags))
+                pending.append(shown)
     return found
 
 
@@ -622,8 +625,9 @@ def _marker_message(
     for slide in presentation.slides:
         for element in slide.element.iter(*tags):
             counts[tags[element.tag]] += 1
-        for tag in _markers_in_alternatives_not_shown(slide.element.spTree, tags):
-            counts[tags[tag]] -= 1
+        not_shown = _markers_in_alternatives_not_shown(slide.element.spTree, tags)
+        for tag, count in not_shown.items():
+            counts[tags[tag]] -= count
     # With chart extraction on, `chart` is named only when the slides hold
     # more chart references than the walked chart frames do: a reference
     # inside `mc:AlternateContent` below a frame's `a:graphicData`, which the
