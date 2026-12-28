@@ -227,9 +227,15 @@ pub(crate) async fn prepare(
         LanePolicy::KeepAckedTail,
     ));
     ship::forget_landed_hydration(data_dir)?;
-    hydrator
-        .settle_local_tails(&LastShipment::by(store, root, record.as_ref()))
-        .await?;
+    let last = LastShipment::by(store, root, record.as_ref());
+    hydrator.settle_local_tails(&last).await?;
+    let (judged_from, judged_manifest) = match last.consulted() {
+        Some(shipment) => (Some(shipment.generation), Some(shipment.manifest.digest())),
+        None => (
+            record.as_ref().and_then(|record| record.hydrated_from),
+            record.as_ref().and_then(|record| record.hydrated_manifest),
+        ),
+    };
     // Written in TWO phases, exactly like `prepare_replica` below: a
     // degraded `serve --replica` boot trusts `hydrated_from.is_some()`
     // as proof this directory finished a verified hydration against
@@ -237,25 +243,21 @@ pub(crate) async fn prepare(
     // runs would let a crash or error mid-hydration leave a record
     // that overclaims a cache no replica may actually trust — phase
     // one only marks the directory as this URL's cache workspace
-    // (carrying forward whatever an EARLIER hydration verified, and
-    // the claim whose shipments a retry judges the local logs by), and
-    // phase two advances `hydrated_from` to this generation only after
-    // the shared hydration actually lands.
-    let mut former_cache = record
-        .filter(|record| record.hydrated_from.is_some())
-        .unwrap_or_else(ship::ReplicationRecord::of_no_bucket);
-    let bucket_was_rolled_back = former_cache.claimed_generation > Some(fence.generation);
-    if bucket_was_rolled_back {
-        former_cache.claimed_generation = None;
-        former_cache.claims_since = None;
-    }
+    // (carrying forward whatever an EARLIER hydration verified, or
+    // the shipment the local logs were just judged by, so that a retry
+    // judges them the same way without the claim), and phase two
+    // advances `hydrated_from` to this generation only after the
+    // shared hydration actually lands.
     ship::write_replication_record(
         data_dir,
         &ship::ReplicationRecord {
             url: url.to_string(),
+            claimed_generation: None,
+            claims_since: None,
+            hydrated_from: judged_from,
+            hydrated_manifest: judged_manifest,
             hydration_landed: false,
             pending_claim: None,
-            ..former_cache
         },
     )?;
 
@@ -338,6 +340,7 @@ fn is_unreadable(error: &io::Error) -> bool {
 }
 
 struct Shipment {
+    generation: u64,
     root: StorePath,
     manifest: Manifest,
 }
@@ -366,6 +369,10 @@ impl<'a> LastShipment<'a> {
     async fn get(&self) -> io::Result<Option<&Shipment>> {
         let found = self.found.get_or_try_init(|| self.find()).await?;
         Ok(found.as_ref())
+    }
+
+    fn consulted(&self) -> Option<&Shipment> {
+        self.found.get()?.as_ref()
     }
 
     async fn vouches_for_unlisted(&self, log: &str, lineage: &Manifest) -> io::Result<bool> {
@@ -420,9 +427,11 @@ impl<'a> LastShipment<'a> {
     async fn shipment(&self, generation: u64) -> io::Result<Option<Shipment>> {
         let root = ship::gen_root(self.root, generation);
         let manifest = if_readable(ship::read_manifest(self.store.as_ref(), &root).await)?;
-        Ok(manifest
-            .flatten()
-            .map(|manifest| Shipment { root, manifest }))
+        Ok(manifest.flatten().map(|manifest| Shipment {
+            generation,
+            root,
+            manifest,
+        }))
     }
 }
 
@@ -5833,6 +5842,52 @@ mod tests {
             for dir in [bucket, target] {
                 let _ = std::fs::remove_dir_all(dir);
             }
+        }
+    }
+
+    #[tokio::test]
+    async fn a_cut_off_hydration_starts_over_when_the_fence_returns_to_the_former_claim() {
+        let tag = "fence-returned";
+        let bucket = scratch(&format!("{tag}-bucket"));
+        let target = scratch(&format!("{tag}-target"));
+        let base = Some(("base", 3));
+        for generation in [1, 2] {
+            lay_flushed_generation(&bucket, generation, Lane::Graph, base);
+            unlist_log(&bucket, generation, Lane::Graph);
+        }
+        let other_image = format!("{CTX_B}.ctx");
+        let bytes = Lane::Graph.snapshot_bytes("other", 1);
+        let extent = ManifestFile {
+            upload: Some(0),
+            ..ManifestFile::of(&bytes)
+        };
+        let root = ship::gen_root(&StorePath::default(), 1);
+        let object = bucket.join(extent.key(&root, &other_image).as_ref());
+        std::fs::create_dir_all(object.parent().unwrap()).unwrap();
+        std::fs::write(object, &bytes).unwrap();
+        edit_manifest(&bucket, 1, |manifest| {
+            manifest.files.insert(other_image.clone(), extent);
+        });
+        let tail = lay_former_writer(&bucket, &target, tag, Lane::Graph, base, 4);
+        std::fs::write(target.join(&other_image), &bytes).unwrap();
+        let sidecar = published_path(&bucket, 2, &format!("{CTX_A}.meta.json"));
+        std::fs::write(sidecar, b"rotten").unwrap();
+        try_prepared(&bucket, &target, tag)
+            .await
+            .expect_err("a shared file cannot be verified");
+        assert!(!target.join(&other_image).exists());
+
+        std::fs::remove_file(bucket.join("fence").join(format!("{:020}", 2))).unwrap();
+        std::fs::remove_dir_all(bucket.join(format!("gen-{:020}", 2))).unwrap();
+        let hydrator = prepared(&bucket, &target, tag)
+            .await
+            .expect("an interrupted hydration is no warm restart");
+        hydrator.ensure_context(CTX_B).unwrap();
+
+        assert_eq!(std::fs::read(target.join(&other_image)).unwrap(), bytes);
+        assert_tail(&target, Lane::Graph, &tail, true, tag);
+        for dir in [bucket, target] {
+            let _ = std::fs::remove_dir_all(dir);
         }
     }
 
