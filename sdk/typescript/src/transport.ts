@@ -329,6 +329,21 @@ export function describeError(error: unknown): string {
   return String(error);
 }
 
+// Node's timers hold at most 2^31 - 1 milliseconds and fire after 1 ms past
+// it; `AbortSignal.timeout` also throws on a delay that is not a whole number.
+export const MAX_TIMER_SECS = 2_147_483;
+
+export function timerMillis(seconds: number): number {
+  return Math.min(Math.max(Math.round(seconds * 1000), 1), MAX_TIMER_SECS * 1000);
+}
+
+export function requestTimeoutMillis(timeout: number): number {
+  if (typeof timeout !== "number" || !(timeout > 0)) {
+    throw new RangeError(`timeout must be a positive number of seconds, got ${String(timeout)}`);
+  }
+  return timerMillis(timeout);
+}
+
 export function sleep(seconds: number): Promise<void> {
-  return new Promise((resolve) => setTimeout(resolve, seconds * 1000));
+  return new Promise((resolve) => setTimeout(resolve, timerMillis(seconds)));
 }

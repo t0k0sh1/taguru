@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import math
 from collections.abc import Awaitable, Callable, Iterator, Mapping
 from dataclasses import dataclass
 from typing import Any, NoReturn
@@ -28,9 +29,41 @@ ENV_TOKEN = "TAGURU_API_TOKEN"
 # Matches the server's own TAGURU_REQUEST_TIMEOUT_SECS default; raise both
 # together when the server has an embedding provider configured.
 DEFAULT_TIMEOUT_SECS = 30.0
+# The longest wait both SDKs can hold: the TypeScript SDK's timers take at
+# most 2^31 - 1 milliseconds, and ``time.sleep`` and a socket timeout raise
+# ``OverflowError`` on a value that does not fit the C clock.
+MAX_TIMER_SECS = 2_147_483
 # Server-enforced caps mirrored client-side by add_associations_batched.
 MAX_OPS_PER_REQUEST = 10_000
 MAX_BATCH_BYTES = 8 * 1024 * 1024
+
+
+def request_timeout(timeout: float | None) -> float | None:
+    """The per-request budget the default ``httpx`` client is built with.
+
+    Zero, a negative value and NaN raise ``ValueError``; a value above
+    ``MAX_TIMER_SECS``, ``inf`` included, counts as ``MAX_TIMER_SECS``.
+    ``None`` is outside the declared type and reaches ``httpx`` unchanged.
+    """
+    if timeout is None:
+        return None
+    if not timeout > 0:
+        raise ValueError(f"timeout must be a positive number of seconds, got {timeout!r}")
+    return min(timeout, MAX_TIMER_SECS)
+
+
+def timer_secs(seconds: float) -> float:
+    """``seconds`` as a wait both clients can sleep: at most ``MAX_TIMER_SECS``."""
+    return min(seconds, MAX_TIMER_SECS)
+
+
+def check_wait_options(timeout: float, interval: float) -> None:
+    """Refuse the ``wait_until_ready`` options that could never end the wait
+    (a NaN ``timeout``) or that no sleep takes (a negative or NaN ``interval``)."""
+    if math.isnan(timeout):
+        raise ValueError(f"timeout must be a number of seconds, got {timeout!r}")
+    if not interval >= 0:
+        raise ValueError(f"interval must be a non-negative number of seconds, got {interval!r}")
 
 
 def encode_name(name: str) -> str:

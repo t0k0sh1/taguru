@@ -105,6 +105,24 @@ Entries that change an on-disk format or a response shape say so.
 
 ### Fixed
 
+- The TypeScript SDK now sends requests under any positive `timeout`. A
+  value whose milliseconds are not a whole number in binary, such as
+  16.1 or 2.01 (71 of the two-decimal values up to 60), made every call
+  throw `TransportError: The value of "delay" is out of range`, as did
+  `Infinity` and anything above 4,294,967 seconds; between 2,147,483 and
+  4,294,967 seconds the request was given up after one millisecond. The
+  timeout is now rounded to the millisecond, at least one. Both SDKs
+  read the option the same way: zero, a negative value and NaN are
+  refused when the client is built (`RangeError` in TypeScript,
+  `ValueError` in Python) instead of failing every request, and a value
+  above 2,147,483 seconds (about 24.8 days), `Infinity` or `inf`
+  included, counts as 2,147,483; the sync Python client raised
+  `OverflowError` on such a value. A `Retry-After` or a
+  `waitUntilReady` / `wait_until_ready` interval above that limit is
+  waited as 2,147,483 seconds, where the TypeScript SDK retried after one
+  millisecond and the sync Python client raised `OverflowError`.
+  `waitUntilReady` / `wait_until_ready` refuse a NaN `timeout`, which
+  polled without end, and a negative or NaN `interval` (#1310).
 - The TypeScript `DocxConnector` now reads the text of hyperlinks. It took
   a paragraph's text from its plain runs only, so the visible text of
   every link was missing from the paragraph, the table cell or the

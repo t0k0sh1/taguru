@@ -1007,3 +1007,29 @@ describe("retract association", () => {
     await client.contexts.delete(contextId);
   });
 });
+
+describe("timeout values", () => {
+  it.each([16.1, 2.01, 0.57, Infinity, 1e12, 2147483.648])(
+    "reads, writes and streams with a timeout of %s seconds",
+    async (timeout) => {
+      const timed = new Taguru({
+        base_url: server.baseUrl,
+        api_key: ADMIN_TOKEN,
+        timeout,
+        retries: 0,
+      });
+      await timed.waitUntilReady({ timeout: 16.1, interval: 0.0105 });
+      const row = await timed.contexts.create(fresh(), { description: "timeout values" });
+      const ctx = timed.context(row.id);
+      await ctx.addAssociations([
+        { subject: "青嶺酒造", label: "杜氏", object: "高瀬", weight: 1.0, source_id: "t.md" },
+      ]);
+      const chunks: Uint8Array[] = [];
+      for await (const chunk of ctx.exportStream()) {
+        chunks.push(chunk);
+      }
+      expect(Buffer.concat(chunks).toString("utf-8")).toBe(await ctx.export());
+      await timed.contexts.delete(row.id);
+    },
+  );
+});
