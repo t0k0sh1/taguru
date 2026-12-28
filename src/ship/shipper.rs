@@ -817,19 +817,31 @@ impl Shipper {
 
     async fn ship_parent_snapshot(&mut self, lane_name: &str) -> Result<bool, ShipError> {
         let parent = parent_snapshot_of(lane_name).expect("lane names always carry a wal suffix");
+        let image = format!("{}.ctx", lane_stem(lane_name));
+        let family_landed_after_the_scan =
+            !self.files.contains_key(&image) && self.data_dir.join(&image).exists();
+        if family_landed_after_the_scan {
+            return Ok(false);
+        }
         let shipped_sig = self.files.get(&parent).map(|file| file.sig);
         match std::fs::metadata(self.data_dir.join(&parent)) {
-            Ok(metadata) if shipped_sig == Some(FileSig::of(&metadata)) => Ok(true),
-            Ok(_) => {
-                self.ship_published(&parent).await?;
-                Ok(true)
+            Ok(metadata) => {
+                if shipped_sig != Some(FileSig::of(&metadata)) {
+                    self.ship_published(&parent).await?;
+                }
             }
             Err(error) if vanished_mid_cycle(&error) => {
-                let next_scan_retires_it = shipped_sig.is_some();
-                Ok(!next_scan_retires_it)
+                if shipped_sig.is_some() {
+                    let context_was_recreated = self.data_dir.join(&image).exists();
+                    if !context_was_recreated {
+                        return Ok(false);
+                    }
+                    self.retire(&parent);
+                }
             }
-            Err(error) => Err(ShipError::Io(error)),
+            Err(error) => return Err(ShipError::Io(error)),
         }
+        Ok(true)
     }
 
     async fn put(&self, key: &StorePath, bytes: Vec<u8>) -> Result<(), ShipError> {

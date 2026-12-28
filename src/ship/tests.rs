@@ -1069,8 +1069,52 @@ async fn a_log_whose_snapshot_was_deleted_during_a_cycle_waits_for_the_next_one(
     writer.shipper.ship_scan(scan).await.unwrap();
     assert_eq!(writer.restored_sources().await, ["first"]);
 
+    std::fs::remove_file(writer.dir.join(PASSAGE_LOG)).unwrap();
     writer.shipper.cycle().await.unwrap();
-    assert_eq!(writer.restored_sources().await, ["second"]);
+    assert!(writer.restored_sources().await.is_empty());
+}
+
+#[tokio::test]
+async fn a_context_recreated_during_a_cycle_never_ships_with_the_old_passages() {
+    let mut writer = PassageWriter::with_compacted_passage_shipped("recreated-mid-cycle").await;
+    let image = writer.dir.join("ctx_a.ctx");
+    std::fs::write(&image, b"image-v1").unwrap();
+    store_passage(&writer.passages, "second");
+    writer.shipper.cycle().await.unwrap();
+
+    std::fs::write(&image, b"image-v2").unwrap();
+    let scan = writer.shipper.scan().unwrap();
+    std::fs::remove_file(writer.dir.join(PASSAGE_SNAPSHOT)).unwrap();
+    std::fs::remove_file(writer.dir.join(PASSAGE_LOG)).unwrap();
+    std::fs::write(&image, b"image-of-the-new-context").unwrap();
+    writer.passages = PassageWriter::load(&writer.dir);
+    store_passage(&writer.passages, "reborn");
+    writer.shipper.ship_scan(scan).await.unwrap();
+    assert_eq!(writer.restored_sources().await, ["reborn"]);
+}
+
+#[tokio::test]
+async fn a_log_scanned_before_its_image_waits_for_the_next_cycle() {
+    let dir = scratch_dir("log-before-image");
+    let log = dir.join("ctx_a.wal.jsonl");
+    wal::append_batch(&log, 1, &[associate("first")]).unwrap();
+    let bucket = Arc::new(InMemory::new());
+    let progress = Arc::new(ShipProgress::new(crate::registry::DEFAULT_WAL_MAX_BYTES));
+    let mut shipper = claimed(&bucket, &dir, &state_for(&dir), &progress).await;
+    let scan = shipper.scan().unwrap();
+    std::fs::write(dir.join("ctx_a.meta.json"), br#"{"id":"ctx_a"}"#).unwrap();
+    std::fs::write(dir.join("ctx_a.ctx"), b"image-v1").unwrap();
+    shipper.ship_scan(scan).await.unwrap();
+    assert!(
+        restored_contents(&bucket, "log-before-image-1")
+            .await
+            .is_empty()
+    );
+
+    shipper.cycle().await.unwrap();
+    let restored = restored_contents(&bucket, "log-before-image-2").await;
+    assert_eq!(restored, contents(&dir));
+    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[cfg(unix)]
