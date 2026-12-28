@@ -92,10 +92,9 @@ pub(crate) struct TargetFingerprint {
     pub identity: u64,
     /// [`op_lanes`]' pair, in that fixed per-op order.
     pub lanes: [u64; 2],
-    /// The annotation revision, for the one op whose response carries
-    /// annotations (passage search); 0 for the rest.
+    /// [`super::Entry::annotation_revision`] for the ops that search the
+    /// passage index (passage and community search); 0 for the rest.
     pub annotations: u64,
-    pub passage_index: u64,
 }
 
 /// The whole key: operation, the resolved target list in effective
@@ -313,16 +312,14 @@ impl AppState {
                     name: inner.name.clone(),
                     identity: inner.cache_identity,
                     lanes: op_lanes(op, entry.revision_snapshot(&inner)),
-                    annotations: if matches!(op, RetrievalCacheOp::SearchPassages) {
+                    annotations: if matches!(
+                        op,
+                        RetrievalCacheOp::SearchPassages | RetrievalCacheOp::SearchCommunities
+                    ) {
                         entry.annotation_revision.load(Ordering::Relaxed)
                     } else {
                         0
                     },
-                    passage_index: entry
-                        .passages
-                        .lock()
-                        .as_ref()
-                        .map_or(0, |store| store.index_stamp()),
                 })
             })
             .collect::<Option<Box<[_]>>>()?;
@@ -377,7 +374,6 @@ mod tests {
                 identity: 1,
                 lanes: [0, 0],
                 annotations: 0,
-                passage_index: 0,
             }]),
             params: params.to_string(),
         }
@@ -451,6 +447,57 @@ mod tests {
             before, after,
             "a passage vector publish must move the SearchPassages key"
         );
+
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_store_indexed_after_a_later_one_moves_the_community_search_key() {
+        let dir = crate::registry::test_support::scratch_dir("retrieval-cache-late-fold");
+        let state = AppState::boot(dir.clone(), usize::MAX, None).unwrap();
+        state
+            .create("sake", crate::registry::ContextMeta::default())
+            .unwrap();
+        let id = state.id_of("sake");
+        let store_one = |state: &AppState, id: &str, source: &str| {
+            let passages =
+                std::collections::BTreeMap::from([(source.to_string(), "text".to_string())]);
+            state
+                .store_passages(id, crate::registry::test_support::plain(passages))
+                .unwrap()
+                .unwrap();
+        };
+        let key = || {
+            state
+                .retrieval_key(
+                    RetrievalCacheOp::SearchCommunities,
+                    std::slice::from_ref(&id),
+                    Some("params".to_string()),
+                )
+                .unwrap()
+        };
+
+        let (reached, wait_reached) = std::sync::mpsc::channel();
+        let (release, wait_release) = std::sync::mpsc::channel();
+        let late_store = std::thread::spawn({
+            let (state, id) = (state.clone(), id.clone());
+            move || {
+                crate::registry::test_support::arm_before_index_fold_checkpoint(move || {
+                    reached.send(()).unwrap();
+                    wait_release.recv().unwrap();
+                });
+                store_one(&state, &id, "late");
+            }
+        });
+        wait_reached
+            .recv_timeout(std::time::Duration::from_secs(60))
+            .expect("the store never reached its index fold");
+        store_one(&state, &id, "early");
+        let between = key();
+        release.send(()).unwrap();
+        late_store.join().unwrap();
+
+        assert_ne!(between, key());
 
         let _ = std::fs::remove_dir_all(dir);
     }

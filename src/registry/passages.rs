@@ -64,6 +64,10 @@ pub(super) fn hit_before_index_fold_checkpoint() {
 #[mutants::skip] // dead under cfg(test) — mirrors hit_quota_write_checkpoint
 pub(super) fn hit_before_index_fold_checkpoint() {}
 
+pub(super) fn rekey_passage_searches(entry: &super::Entry) {
+    entry.annotation_revision.fetch_add(1, Ordering::Relaxed);
+}
+
 /// Why a passage store was refused — the write path's two failure
 /// families kept apart so a handler can answer 507 for the policy
 /// refusal and 500 for the disk one, instead of flattening both into
@@ -142,7 +146,7 @@ impl AppState {
                     // paragraphs into the resident index.
                     self.refresh_bm25(&entry, &store, &sources);
                     entry.passages_embed_dirty.store(true, Ordering::Relaxed);
-                    store.stamp_index_change();
+                    rekey_passage_searches(&entry);
                     // Bump AFTER the batch applied (a reader observing
                     // the new value sees the new passages); fetch_max
                     // because concurrent batches finish out of order.

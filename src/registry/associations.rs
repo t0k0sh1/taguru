@@ -193,7 +193,7 @@ impl AppState {
                                 std::slice::from_ref(&source.to_string()),
                             );
                             entry.passages_embed_dirty.store(true, Ordering::Relaxed);
-                            store.stamp_index_change();
+                            super::passages::rekey_passage_searches(&entry);
                             // Same bump-after-apply as store_passages:
                             // the retraction landed in the log, so the
                             // watermark moved.
