@@ -7,8 +7,8 @@
  * Every fetch here targets `127.0.0.1` — a private/loopback address the
  * connector refuses by default (its own SSRF mitigation, documented in
  * `html.ts`'s module header) — so every `HtmlConnector` below except
- * `a private destination is refused by default` itself passes
- * `allowPrivateNetworks: true` to reach the test server at all.
+ * the `... is refused by default` tests passes `allowPrivateNetworks: true`
+ * to reach the test server at all.
  */
 
 import { expect, test } from "vitest";
@@ -54,6 +54,20 @@ test("a private destination is refused by default", async () => {
     expect(document.diagnostics.map((d) => d.code)).toEqual(["unreadable"]);
   });
 });
+
+test.each(["[::1]", "[::ffff:127.0.0.1]", "[::]"])(
+  "a private IPv6 literal %s is refused by default",
+  async (host) => {
+    await withServer({ "/page": { body: PAGE } }, async (server) => {
+      const url = server.baseUrl.replace("127.0.0.1", host);
+      const document = await new HtmlConnector().read(`${url}/page`);
+
+      expect(document.text).toBe("");
+      expect(document.diagnostics.map((d) => d.code)).toEqual(["unreadable"]);
+      expect(document.diagnostics[0]!.message).toContain("private/internal");
+    });
+  },
+);
 
 test("404 is reported unreadable", async () => {
   await withServer({ "/page": { status: 404, body: Buffer.from("not found") } }, async (server) => {
