@@ -100,6 +100,7 @@ import {
   normalizeHeaders,
   normalizeImportOutcomes,
   requestTimeoutMillis,
+  requireSeconds,
   sleep,
   sortedEntries,
   unwrapEnvelope,
@@ -118,7 +119,7 @@ export interface TaguruOptions {
    * Per-request budget in seconds. Matches the server's own default; raise
    * both together when the server calls an embedding provider. Fractions
    * count to the millisecond. Zero, a negative value and NaN throw
-   * `RangeError`; a value above 2,147,483 seconds (about 24.8 days),
+   * `RangeError` and anything but a number `TypeError`; a value above 2,147,483 seconds (about 24.8 days),
    * `Infinity` included, counts as 2,147,483.
    */
   timeout?: number;
@@ -485,13 +486,13 @@ export class Taguru {
   async waitUntilReady(options: { timeout?: number; interval?: number } = {}): Promise<void> {
     const timeout = options.timeout ?? 30.0;
     const interval = options.interval ?? 0.5;
-    if (typeof timeout !== "number" || Number.isNaN(timeout)) {
-      throw new RangeError(`timeout must be a number of seconds, got ${String(timeout)}`);
+    requireSeconds("timeout", timeout);
+    requireSeconds("interval", interval);
+    if (Number.isNaN(timeout)) {
+      throw new RangeError("timeout must be a number of seconds, got NaN");
     }
-    if (typeof interval !== "number" || !(interval >= 0)) {
-      throw new RangeError(
-        `interval must be a non-negative number of seconds, got ${String(interval)}`,
-      );
+    if (!(interval >= 0)) {
+      throw new RangeError(`interval must be a non-negative number of seconds, got ${interval}`);
     }
     // Monotonic clock: a wall-clock jump (NTP step, sleep/resume) must not
     // fire the deadline early or defer it. Mirrors the Python SDK's

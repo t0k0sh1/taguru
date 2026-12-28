@@ -1009,7 +1009,7 @@ describe("retract association", () => {
 });
 
 describe("timeout values", () => {
-  it.each([16.1, 2.01, 0.57, Infinity, 1e12, 2147483.648])(
+  it.each([16.1, 4.35, Infinity, 1e12, 2147483.648])(
     "reads, writes and streams with a timeout of %s seconds",
     async (timeout) => {
       const timed = new Taguru({

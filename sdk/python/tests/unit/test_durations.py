@@ -39,13 +39,14 @@ def test_request_timeout_refuses_what_is_not_positive(timeout: float) -> None:
     assert str(raised.value) == f"timeout must be a positive number of seconds, got {timeout!r}"
 
 
-def test_request_timeout_refuses_a_string() -> None:
-    with pytest.raises(TypeError):
-        request_timeout("5")  # type: ignore[arg-type]
+@pytest.mark.parametrize("timeout", [None, httpx.Timeout(10, connect=2), (5, 5, 5, 5), "5"])
+def test_request_timeout_leaves_what_is_not_a_number_to_httpx(timeout: object) -> None:
+    assert request_timeout(timeout) is timeout  # type: ignore[arg-type]
 
 
-def test_request_timeout_passes_none_through() -> None:
-    assert request_timeout(None) is None
+def test_a_client_still_takes_an_httpx_timeout() -> None:
+    with Taguru("http://test", timeout=httpx.Timeout(10, connect=2)) as client:  # type: ignore[arg-type]
+        assert client._http.timeout == httpx.Timeout(10, connect=2)
 
 
 @pytest.mark.parametrize(

@@ -61,8 +61,14 @@ describe("requestTimeoutMillis", () => {
     );
   });
 
-  it.each(["5", null, undefined, {}])("refuses the non-number %s", (timeout) => {
-    expect(() => requestTimeoutMillis(timeout as unknown as number)).toThrow(RangeError);
+  it.each([
+    ["30", 'timeout must be a number of seconds, got "30"'],
+    [null, "timeout must be a number of seconds, got null"],
+    [true, "timeout must be a number of seconds, got true"],
+  ])("refuses the non-number %j", (timeout, message) => {
+    expect(() => requestTimeoutMillis(timeout as unknown as number)).toThrow(
+      new TypeError(message),
+    );
   });
 
   it.each([
@@ -197,6 +203,15 @@ describe("waitUntilReady options", () => {
   it("refuses a NaN timeout, which no deadline ever reaches", async () => {
     await expect(ready().waitUntilReady({ timeout: NaN })).rejects.toThrow(
       new RangeError("timeout must be a number of seconds, got NaN"),
+    );
+  });
+
+  it("refuses options that are not numbers", async () => {
+    await expect(ready().waitUntilReady({ timeout: "5" as unknown as number })).rejects.toThrow(
+      new TypeError('timeout must be a number of seconds, got "5"'),
+    );
+    await expect(ready().waitUntilReady({ interval: "1" as unknown as number })).rejects.toThrow(
+      new TypeError('interval must be a number of seconds, got "1"'),
     );
   });
 

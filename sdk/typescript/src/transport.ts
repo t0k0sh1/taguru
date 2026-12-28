@@ -337,9 +337,16 @@ export function timerMillis(seconds: number): number {
   return Math.min(Math.max(Math.round(seconds * 1000), 1), MAX_TIMER_SECS * 1000);
 }
 
+export function requireSeconds(name: string, value: unknown): asserts value is number {
+  if (typeof value !== "number") {
+    throw new TypeError(`${name} must be a number of seconds, got ${JSON.stringify(value)}`);
+  }
+}
+
 export function requestTimeoutMillis(timeout: number): number {
-  if (typeof timeout !== "number" || !(timeout > 0)) {
-    throw new RangeError(`timeout must be a positive number of seconds, got ${String(timeout)}`);
+  requireSeconds("timeout", timeout);
+  if (!(timeout > 0)) {
+    throw new RangeError(`timeout must be a positive number of seconds, got ${timeout}`);
   }
   return timerMillis(timeout);
 }

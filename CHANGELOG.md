@@ -109,18 +109,21 @@ Entries that change an on-disk format or a response shape say so.
   value whose milliseconds are not a whole number in binary, such as
   16.1 or 2.01 (71 of the two-decimal values up to 60), made every call
   throw `TransportError: The value of "delay" is out of range`, as did
-  `Infinity` and anything above 4,294,967 seconds; between 2,147,483 and
-  4,294,967 seconds the request was given up after one millisecond. The
+  `Infinity` and anything above 4,294,967.295 seconds; between
+  2,147,483.648 and that, the request was given up after one millisecond. The
   timeout is now rounded to the millisecond, at least one. Both SDKs
   read the option the same way: zero, a negative value and NaN are
   refused when the client is built (`RangeError` in TypeScript,
   `ValueError` in Python) instead of failing every request, and a value
   above 2,147,483 seconds (about 24.8 days), `Infinity` or `inf`
   included, counts as 2,147,483; the sync Python client raised
-  `OverflowError` on such a value. A `Retry-After` or a
-  `waitUntilReady` / `wait_until_ready` interval above that limit is
-  waited as 2,147,483 seconds, where the TypeScript SDK retried after one
-  millisecond and the sync Python client raised `OverflowError`.
+  `OverflowError` on `inf` and on values from about 292 years up. A
+  `Retry-After` or a `waitUntilReady` / `wait_until_ready` interval above
+  that limit is waited as 2,147,483 seconds, where the TypeScript SDK
+  retried after one millisecond and the sync Python client raised
+  `OverflowError` from about 292 years up. In the TypeScript SDK a
+  `timeout` or an `interval` that is not a number, such as the string
+  `"30"`, now throws `TypeError`, as it fails in Python.
   `waitUntilReady` / `wait_until_ready` refuse a NaN `timeout`, which
   polled without end, and a negative or NaN `interval` (#1310).
 - The TypeScript `DocxConnector` now reads the text of hyperlinks. It took

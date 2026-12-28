@@ -685,7 +685,7 @@ def test_retract_association_withdraws_one_edge(client: Taguru, fresh_name: str)
     client.contexts.delete(context_id)
 
 
-TIMEOUTS = [16.1, 2.01, 0.57, float("inf"), 1e12, 2147483.648]
+TIMEOUTS = [16.1, 4.35, float("inf"), 1e12, 2147483.648]
 
 
 @pytest.mark.parametrize("timeout", TIMEOUTS)

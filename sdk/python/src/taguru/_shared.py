@@ -29,9 +29,10 @@ ENV_TOKEN = "TAGURU_API_TOKEN"
 # Matches the server's own TAGURU_REQUEST_TIMEOUT_SECS default; raise both
 # together when the server has an embedding provider configured.
 DEFAULT_TIMEOUT_SECS = 30.0
-# The longest wait both SDKs can hold: the TypeScript SDK's timers take at
-# most 2^31 - 1 milliseconds, and ``time.sleep`` and a socket timeout raise
-# ``OverflowError`` on a value that does not fit the C clock.
+# The longest wait both SDKs hold. The limit is the TypeScript SDK's: Node's
+# timers take at most 2^31 - 1 milliseconds. It also keeps a wait below the
+# 2^63 nanoseconds past which ``time.sleep`` and a socket timeout raise
+# ``OverflowError``.
 MAX_TIMER_SECS = 2_147_483
 # Server-enforced caps mirrored client-side by add_associations_batched.
 MAX_OPS_PER_REQUEST = 10_000
@@ -43,10 +44,11 @@ def request_timeout(timeout: float | None) -> float | None:
 
     Zero, a negative value and NaN raise ``ValueError``; a value above
     ``MAX_TIMER_SECS``, ``inf`` included, counts as ``MAX_TIMER_SECS``.
-    ``None`` is outside the declared type and reaches ``httpx`` unchanged.
+    Anything but an ``int`` or a ``float`` (``None``, an ``httpx.Timeout``)
+    is outside the declared type and reaches ``httpx`` unchanged.
     """
-    if timeout is None:
-        return None
+    if not isinstance(timeout, (int, float)):
+        return timeout
     if not timeout > 0:
         raise ValueError(f"timeout must be a positive number of seconds, got {timeout!r}")
     return min(timeout, MAX_TIMER_SECS)
