@@ -3922,7 +3922,9 @@ mod tests {
             }
         });
 
-        search_for_the_festival(&state, "a");
+        for _ in 0..crate::registry::BUDGET_SWEEP_PERIOD {
+            search_for_the_festival(&state, "a");
+        }
         let resident: usize = ["a", "b", "c"]
             .map(|name| state.lookup_named(name).unwrap().cache_footprint())
             .iter()

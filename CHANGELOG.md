@@ -67,8 +67,9 @@ Entries that change an on-disk format or a response shape say so.
   number of `contexts` searched (19.6 MB under a 4 MB budget after
   searching 12 `contexts`) until a graph read or write ran it. Such a read
   did not mark its `context` as recently used either, so a `context` that
-  was only searched was evicted as if idle. Now each of these reads marks
-  its `context` as used and evicts the least recently used unpinned
+  was only searched was evicted as if idle. Now each of these reads that
+  reaches the stored passages (an answer from the retrieval cache does
+  not) marks its `context` as used and evicts the least recently used unpinned
   `contexts` once the budget is exceeded, as a recall does; a passage or
   annotation write does the same without waiting for the periodic sweep.
   A server whose searched `contexts` do not fit the budget together now

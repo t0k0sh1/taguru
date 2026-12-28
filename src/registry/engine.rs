@@ -800,8 +800,9 @@ impl AppState {
         // locks behind `budget_saturated_except` only run once
         // `budget_saturated` is already true (short-circuited), so the
         // ordinary fast path stays lock-free atomic loads throughout.
-        // Gloss-vector residency and a resident BM25 index's growth
-        // are NOT tracked between sweeps either,
+        // Residency no `budgeted_cache_use` charged (gloss vectors, a
+        // resident BM25 index's growth, what an embedding refresh, an
+        // export or a compaction loads) is NOT tracked between sweeps either,
         // so every `BUDGET_SWEEP_PERIOD`th operation forces a real
         // sweep regardless of either arm — its reconciling store below
         // bounds any staleness or drift (estimate, or saturation) at
@@ -918,8 +919,11 @@ impl AppState {
         let entry = self.lookup_id(id)?;
         let before = entry.cache_residency();
         let outcome = cache_use(&entry);
+        let Some(gained) = entry.cache_bytes_gained_since(&before) else {
+            return outcome;
+        };
         self.touch(&entry);
-        if let Some(gained) = std::num::NonZeroUsize::new(entry.cache_bytes_gained_since(&before))
+        if let Some(gained) = std::num::NonZeroUsize::new(gained)
             && !entry.inner.read().meta.pinned
         {
             self.0
@@ -1100,34 +1104,47 @@ impl AppState {
 }
 
 pub(crate) struct CacheResidency {
+    passage_store: Option<std::sync::Weak<crate::passages::PassageStore>>,
     passage_bytes: usize,
-    bm25_cold: bool,
-    passage_vectors_cold: bool,
+    bm25_resident: bool,
+    passage_vectors_resident: bool,
 }
 
 impl Entry {
     fn cache_residency(&self) -> CacheResidency {
+        let passages = self.passages.lock();
         CacheResidency {
-            passage_bytes: self.passages_footprint(),
-            bm25_cold: self.bm25.try_read().is_some_and(|index| index.is_none()),
-            passage_vectors_cold: self
+            passage_store: passages.as_ref().map(Arc::downgrade),
+            passage_bytes: passages.as_ref().map_or(0, |store| store.footprint()),
+            bm25_resident: self.bm25.try_read().is_some_and(|index| index.is_some()),
+            passage_vectors_resident: self
                 .passage_vectors
                 .try_lock()
-                .is_some_and(|store| store.is_none()),
+                .is_some_and(|store| store.is_some()),
         }
     }
 
-    fn cache_bytes_gained_since(&self, before: &CacheResidency) -> usize {
-        let mut gained = self
-            .passages_footprint()
-            .saturating_sub(before.passage_bytes);
-        if before.bm25_cold {
+    fn cache_bytes_gained_since(&self, before: &CacheResidency) -> Option<usize> {
+        let (passage_bytes, kept_its_store) = {
+            let passages = self.passages.lock();
+            let store = passages.as_ref()?;
+            let kept = before
+                .passage_store
+                .as_ref()
+                .is_some_and(|was| std::ptr::eq(was.as_ptr(), Arc::as_ptr(store)));
+            (store.footprint(), kept)
+        };
+        let mut gained = passage_bytes;
+        if kept_its_store {
+            gained = gained.saturating_sub(before.passage_bytes);
+        }
+        if !(kept_its_store && before.bm25_resident) {
             gained += self.bm25_bytes_unless_locked();
         }
-        if before.passage_vectors_cold {
+        if !(kept_its_store && before.passage_vectors_resident) {
             gained += self.passage_vector_bytes_unless_locked();
         }
-        gained
+        Some(gained)
     }
 
     fn bm25_bytes_unless_locked(&self) -> usize {
@@ -5556,7 +5573,7 @@ mod tests {
         let entry = state.lookup_named("fruit").unwrap();
         assert!(state.evict_entry("fruit", &entry));
         let cold = entry.cache_residency();
-        assert_eq!(entry.cache_bytes_gained_since(&cold), 0);
+        assert_eq!(entry.cache_bytes_gained_since(&cold), None);
 
         state
             .search_passages(&id, "りんご", 3, None, None, Deadline::unbounded())
@@ -5570,20 +5587,37 @@ mod tests {
 
         assert_eq!(
             entry.cache_bytes_gained_since(&cold),
-            passages + bm25 + vectors
+            Some(passages + bm25 + vectors)
         );
-        assert_eq!(entry.cache_bytes_gained_since(&entry.cache_residency()), 0);
-        let gained_since = |passage_bytes, bm25_cold, passage_vectors_cold| {
+        assert_eq!(
+            entry.cache_bytes_gained_since(&entry.cache_residency()),
+            Some(0)
+        );
+        let gained_since = |passage_bytes, bm25_resident, passage_vectors_resident| {
+            let passage_store = entry.passages.lock().as_ref().map(Arc::downgrade);
             entry.cache_bytes_gained_since(&CacheResidency {
+                passage_store,
                 passage_bytes,
-                bm25_cold,
-                passage_vectors_cold,
+                bm25_resident,
+                passage_vectors_resident,
             })
         };
-        assert_eq!(gained_since(passages, true, false), bm25);
-        assert_eq!(gained_since(passages, false, true), vectors);
-        assert_eq!(gained_since(passages - 1, false, false), 1);
-        assert_eq!(gained_since(passages + 1, false, false), 0);
+        assert_eq!(gained_since(passages, false, true), Some(bm25));
+        assert_eq!(gained_since(passages, true, false), Some(vectors));
+        assert_eq!(gained_since(passages - 1, true, true), Some(1));
+        assert_eq!(gained_since(passages + 1, true, true), Some(0));
+
+        let warm = entry.cache_residency();
+        assert!(state.evict_entry("fruit", &entry));
+        state
+            .search_passages(&id, "りんご", 3, None, None, Deadline::unbounded())
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            entry.cache_bytes_gained_since(&warm),
+            Some(passages + bm25 + vectors),
+            "a store evicted and loaded again since the snapshot is charged in full"
+        );
 
         let _ = fs::remove_dir_all(dir);
     }
@@ -5667,6 +5701,43 @@ mod tests {
             in_time
         });
         assert_eq!(in_time, Ok(1));
+
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_use_whose_passage_store_cannot_load_does_not_mark_the_context_as_used() {
+        let dir = scratch_dir("cache-use-load-failure");
+        let log = {
+            let state = AppState::boot(dir.clone(), usize::MAX, None).unwrap();
+            state
+                .create("sake", ContextMeta::default())
+                .map_err(|_| "create")
+                .unwrap();
+            state
+                .store_passages(
+                    &state.id_of("sake"),
+                    plain(BTreeMap::from([("doc".to_string(), "本文。".to_string())])),
+                )
+                .unwrap()
+                .unwrap();
+            state.flush_dirty();
+            crate::registry::passages_wal_path(&dir, &state.stem_of("sake").unwrap())
+        };
+        let mut corrupt = fs::read(&log).unwrap();
+        corrupt.splice(0..0, *b"not json\n");
+        fs::write(&log, &corrupt).unwrap();
+
+        let state = AppState::boot(dir.clone(), usize::MAX, None).unwrap();
+        let entry = state.lookup_named("sake").unwrap();
+        let stamp = entry.last_touch.load(Ordering::Relaxed);
+        assert!(
+            state
+                .lookup_passages(&state.id_of("sake"), &["doc".to_string()])
+                .unwrap()
+                .is_err()
+        );
+        assert_eq!(entry.last_touch.load(Ordering::Relaxed), stamp);
 
         let _ = fs::remove_dir_all(dir);
     }
