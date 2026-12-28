@@ -248,7 +248,7 @@ never pays for a PDF parser:
   0007 §6.1). A URL fetch refuses private/loopback/link-local
   destinations (including via redirects) unless `allowPrivateNetworks`
   is set.
-- `DocxConnector` (issue #350; `npm install fflate fast-xml-parser`) —
+- `DocxConnector` (issue #350; `npm install fast-xml-parser`) —
   body walked in real document order; heading breadcrumbs become
   `sections`; each table becomes exactly one paragraph (each row written
   `| a | b |`) carrying a `{"kind": "table", "value": ...}` locator.
@@ -256,7 +256,7 @@ never pays for a PDF parser:
   are `encrypted`, unreachable footnote/comment/text-box content is one
   `partial_extraction` diagnostic, and `.doc`/`.docm` are
   `unsupported_format`.
-- `PptxConnector` (issue #352; same two packages as `DocxConnector`) —
+- `PptxConnector` (issue #352; same package as `DocxConnector`) —
   shapes walked in document order; every body paragraph carries a
   `{"kind": "slide", "value": ...}` locator, speaker notes carry
   `{"kind": "speaker_notes", ...}`, and slide titles double as
@@ -276,7 +276,7 @@ never pays for a PDF parser:
   text in the group around it. No position is read; the lines that are
   not rows are counted in `partial_extraction`, except on a slide where
   no connector is glued at all. `extractFlows: false` turns this off.
-- `XlsxConnector` (issue #1115, ADR 0061; same two packages as
+- `XlsxConnector` (issue #1115, ADR 0061; same package as
   `DocxConnector`) — `.xlsx`/`.xlsm` read straight from their XML, the
   same text as the Python twin. Each visible worksheet is cut into blocks
   at blank rows; a block becomes one paragraph of `| a | b |` rows

@@ -4,8 +4,8 @@
  * `taguru_langchain.ingest_connectors.xlsx` module; both read the shared
  * fixture `tests/fixtures/xlsx/cases.json`.
  *
- * The workbook's OOXML is read directly (fflate + fast-xml-parser, the same
- * optional dependencies the DOCX/PPTX connectors use), elements and
+ * The workbook's OOXML is read directly (fast-xml-parser, the same
+ * optional dependency the DOCX/PPTX connectors use), elements and
  * attributes matched by local name, so a Strict-conformance workbook reads
  * the same. Each worksheet is cut into blocks at blank rows; each block
  * becomes one table paragraph (`| a | b |` rows) carrying a `sheet` locator
@@ -67,7 +67,11 @@ export const PARSER_NAME = "taguru-xlsx-connector";
 // 1.5.0: every part passes the XML gate both languages share: a DTD, an
 // encoding other than UTF-8 or UTF-16, a declaration its bytes disagree
 // with or a character XML forbids makes it corrupt (ADR 0065).
-export const PARSER_VERSION = "1.5.0";
+// 1.6.0: the members are the ones the package's central directory lists, as
+// Python's `zipfile` finds them, never bytes inside a member; a package
+// that directory, a member's local header, size or CRC-32 contradicts is
+// corrupt (issue #1306).
+export const PARSER_VERSION = "1.6.0";
 
 const CONTENT_TYPES: ReadonlyMap<string, string> = new Map([
   [".xlsx", "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"],
@@ -281,25 +285,19 @@ function isDigits(value: string | null): value is string {
 // -- the package -------------------------------------------------------------
 
 interface OoxmlDeps {
-  Unzip: typeof import("fflate").Unzip;
-  UnzipInflate: typeof import("fflate").UnzipInflate;
   XMLParser: typeof import("fast-xml-parser").XMLParser;
   XMLValidator: typeof import("fast-xml-parser").XMLValidator;
 }
 
-/** Loads the optional OOXML deps only when a workbook is about to be read,
+/** Loads the optional OOXML dep only when a workbook is about to be read,
  * as the DOCX/PPTX connectors do. */
 async function loadOoxmlDeps(): Promise<OoxmlDeps> {
   try {
-    const [{ Unzip, UnzipInflate }, { XMLParser, XMLValidator }] = await Promise.all([
-      import("fflate"),
-      import("fast-xml-parser"),
-    ]);
-    return { Unzip, UnzipInflate, XMLParser, XMLValidator };
+    const { XMLParser, XMLValidator } = await import("fast-xml-parser");
+    return { XMLParser, XMLValidator };
   } catch (error) {
     throw new Error(
-      "XlsxConnector requires fflate and fast-xml-parser — install with " +
-        "npm install fflate fast-xml-parser",
+      "XlsxConnector requires fast-xml-parser — install with npm install fast-xml-parser",
       { cause: error },
     );
   }
@@ -1556,7 +1554,7 @@ export class XlsxConnector implements Connector {
     let workbook: Workbook;
     let title: string | null;
     try {
-      const entries = unzipWithinCap(deps, raw, this.maxDecompressedBytes);
+      const entries = unzipWithinCap(raw, this.maxDecompressedBytes);
       ({ workbook, title } = readWorkbook(
         new Package(deps, entries),
         this.extractCharts,

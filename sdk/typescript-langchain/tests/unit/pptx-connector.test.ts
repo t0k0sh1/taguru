@@ -1148,7 +1148,7 @@ test("the parser version moved when character references began to be decoded", (
   // decodes numeric character references and refuses the references XML
   // forbids (issue #1152). A checkpoint recorded under any of them must not
   // skip re-reading the deck.
-  expect(new PptxConnector().parserVersion).toBe("1.13.0");
+  expect(new PptxConnector().parserVersion).toBe("1.14.0");
 });
 
 test("numeric-looking slide and table text is kept verbatim", async () => {
@@ -1394,13 +1394,13 @@ test("metadata content_type is the OOXML presentation MIME type", async () => {
 describe("missing OOXML dependencies", () => {
   beforeEach(() => {
     vi.resetModules();
-    vi.doMock("fflate", () => {
-      throw new Error("Cannot find module 'fflate'");
+    vi.doMock("fast-xml-parser", () => {
+      throw new Error("Cannot find module 'fast-xml-parser'");
     });
   });
 
   afterEach(() => {
-    vi.doUnmock("fflate");
+    vi.doUnmock("fast-xml-parser");
     vi.resetModules();
   });
 
@@ -1410,7 +1410,7 @@ describe("missing OOXML dependencies", () => {
     const path = await write("deck.pptx", pptxBytes({ bodies: ["Body."] }));
 
     await expect(new IsolatedPptxConnector().read(path)).rejects.toThrow(
-      /fflate and fast-xml-parser/,
+      /requires fast-xml-parser/,
     );
   });
 });

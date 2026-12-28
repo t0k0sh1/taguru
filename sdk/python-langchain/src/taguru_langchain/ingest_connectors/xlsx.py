@@ -77,7 +77,10 @@ PARSER_NAME: Final = "taguru-xlsx-connector"
 # 1.4.0: every part passes the XML gate both languages share: a DTD, an
 # encoding other than UTF-8 or UTF-16, a declaration its bytes disagree
 # with or a character XML forbids makes it corrupt (ADR 0065).
-PARSER_VERSION: Final = "1.4.0"
+# 1.5.0: a package whose central directory, a member's local header, size or
+# CRC-32 contradict each other is corrupt, as the TypeScript twin refuses it,
+# also when the member is one no parser reads (issue #1306).
+PARSER_VERSION: Final = "1.5.0"
 
 _CONTENT_TYPES: Final = {
     ".xlsx": "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
@@ -1146,7 +1149,7 @@ class XlsxConnector:
             decompressed = decompressed_size_within(raw, self._max_decompressed_bytes)
         except UnreadableMemberError as error:
             return failure("corrupt", str(error), raw_content_sha256)
-        if decompressed is not None and decompressed > self._max_decompressed_bytes:
+        if decompressed > self._max_decompressed_bytes:
             return failure(
                 "content_too_large",
                 f"{decompressed} decompressed bytes exceeds the "
