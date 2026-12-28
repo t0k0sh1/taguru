@@ -18,7 +18,7 @@ vi.mock("node:dns/promises", async (importOriginal) => {
   const real = await importOriginal<typeof import("node:dns/promises")>();
   const lookup = (async (hostname: string, options: unknown) => {
     if (hostname === "127.0.0.1") {
-      return [{ address: "203.0.113.7", family: 4 }]; // TEST-NET-3: reads as public
+      return [{ address: "8.8.8.8", family: 4 }];
     }
     if (hostname === "redirect-target.internal") {
       return [{ address: "169.254.169.254", family: 4 }]; // the metadata endpoint
@@ -43,8 +43,29 @@ test("a redirect to a private address is refused with the guard on", async () =>
 
     expect(document.text).toBe("");
     expect(document.diagnostics.map((diagnostic) => diagnostic.code)).toEqual(["unreadable"]);
-    expect(document.diagnostics[0]!.message).toContain("private/internal");
+    expect(document.diagnostics[0]!.message).toContain(
+      "refusing to fetch 'redirect-target.internal'",
+    );
   } finally {
     await server.close();
+  }
+});
+
+test("a redirect to a private IPv6 literal is refused with the guard on", async () => {
+  const internal = await serve({
+    "/held": { body: Buffer.from("<p>internal only</p>") },
+  });
+  const origin = await serve({
+    "/start": { location: `${internal.baseUrl.replace("127.0.0.1", "[::ffff:127.0.0.1]")}/held` },
+  });
+  try {
+    const document = await new HtmlConnector().read(`${origin.baseUrl}/start`);
+
+    expect(document.text).toBe("");
+    expect(document.diagnostics.map((diagnostic) => diagnostic.code)).toEqual(["unreadable"]);
+    expect(document.diagnostics[0]!.message).toContain("refusing to fetch '::ffff:7f00:1'");
+  } finally {
+    await origin.close();
+    await internal.close();
   }
 });

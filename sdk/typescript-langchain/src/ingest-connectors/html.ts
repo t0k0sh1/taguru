@@ -464,18 +464,18 @@ function isBlockedIp(rawAddress: string): boolean {
  * a destination.
  */
 async function assertPublicDestination(urlString: string): Promise<void> {
-  const hostname = new URL(urlString).hostname;
+  const unbracketedHost = new URL(urlString).hostname.replace(/^\[(.*)\]$/, "$1");
   const { lookup } = await import("node:dns/promises");
   let addresses: Array<{ address: string; family: number }>;
   try {
-    addresses = await lookup(hostname, { all: true, verbatim: true });
+    addresses = await lookup(unbracketedHost, { all: true, verbatim: true });
   } catch {
     return;
   }
   for (const { address } of addresses) {
     if (isBlockedIp(address)) {
       throw new BlockedDestinationError(
-        `refusing to fetch '${hostname}': resolves to a private/internal address`,
+        `refusing to fetch '${unbracketedHost}': resolves to a private/internal address`,
       );
     }
   }

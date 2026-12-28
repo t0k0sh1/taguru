@@ -17,6 +17,12 @@ Entries that change an on-disk format or a response shape say so.
   may belong to a `context` the key cannot see is kept and reported as
   `kept`, and an export that cannot get an answer about a file keeps it
   and exits 1 (#1281).
+- `langchain-taguru` (TypeScript): `HtmlConnector` now refuses a private or
+  loopback destination written as an IPv6 literal, such as `http://[::1]/`
+  or `http://[::ffff:127.0.0.1]/`, given directly or reached through a
+  redirect. It used to fetch the page and return its text, although
+  `http://127.0.0.1/` was refused. The Python connector was not affected
+  (#1283).
 - `taguru export` no longer loses backups when the output directory is on
   a filesystem that ignores letter case (the macOS default). After a
   `context` had been renamed from `live` to `Live`, a full export into the
