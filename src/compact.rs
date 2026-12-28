@@ -206,13 +206,14 @@ fn runs_sequentially(parallel: usize) -> bool {
 
 fn run_local(names: Vec<String>, parallel: usize, as_json: bool) -> i32 {
     crate::ingest::init_logging();
-    let state = match crate::registry::BootConfig::from_env().boot(None, None, None, None, None) {
-        Ok(state) => state,
-        Err(error) => {
-            eprintln!("taguru: compact: {error}");
-            return 1;
-        }
-    };
+    let state =
+        match crate::registry::BootConfig::from_env().boot(None, None, None, None, None, None) {
+            Ok(state) => state,
+            Err(error) => {
+                eprintln!("taguru: compact: {error}");
+                return 1;
+            }
+        };
 
     // Explicit arguments are context IDS (#964); the full sweep reads
     // them off the directory rows.
@@ -285,13 +286,14 @@ fn run_local(names: Vec<String>, parallel: usize, as_json: bool) -> i32 {
 /// opened or rewritten.
 fn run_local_dry_run(names: Vec<String>, as_json: bool) -> i32 {
     crate::ingest::init_logging();
-    let state = match crate::registry::BootConfig::from_env().boot(None, None, None, None, None) {
-        Ok(state) => state,
-        Err(error) => {
-            eprintln!("taguru: compact: {error}");
-            return 1;
-        }
-    };
+    let state =
+        match crate::registry::BootConfig::from_env().boot(None, None, None, None, None, None) {
+            Ok(state) => state,
+            Err(error) => {
+                eprintln!("taguru: compact: {error}");
+                return 1;
+            }
+        };
 
     let rows: Vec<(String, Option<DirectoryEntry>)> = if names.is_empty() {
         let all = state.directory();

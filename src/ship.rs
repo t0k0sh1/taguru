@@ -184,7 +184,7 @@ pub(crate) use restore::{
 };
 pub(crate) use shipper::{
     FenceInfo, Shipper, claim_next_generation, fence_holder, landed_claim, newest_fence,
-    newest_unseen_generation, record_claim,
+    newest_unseen_generation, record_claim, retire_generation,
 };
 // Re-exported only for the sibling test module below (`use super::*` in
 // ship/tests.rs) — not reachable from outside `#[cfg(test)]` builds.

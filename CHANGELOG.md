@@ -579,8 +579,8 @@ Entries that change an on-disk format or a response shape say so.
   and `taguru restore`. Such a boot now claims the bucket before it
   serves, which stops the former writer's shipping, and hydrates again if
   the bucket moved in the meantime. If the bucket cannot be claimed at
-  boot, the server still starts and retries, but once another writer has
-  shipped it reports `replication FENCED` instead of replacing that
+  boot, the server still starts and retries, but if another writer has
+  shipped by then it reports `replication FENCED` instead of replacing that
   writer's data; the next start hydrates again. A
   writer's data directory that another process has locked is now refused
   before any file in it changes (#1388).

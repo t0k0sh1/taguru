@@ -34,7 +34,10 @@ impl AppState {
         // directory (a second serve, or an import against a running
         // server) would each cache and flush independently — last
         // writer wins, silently.
-        let dir_lock = lock_data_dir(&data_dir)?;
+        let dir_lock = match options.dir_lock {
+            Some(held) => held,
+            None => lock_data_dir(&data_dir)?,
+        };
         let mut registry = scan_data_dir(&data_dir, options.hydrator.as_deref())?;
         // A lazy bucket boot: the manifest's contexts are real even
         // though their images are not local yet — register them cold

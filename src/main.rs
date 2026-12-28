@@ -420,10 +420,10 @@ async fn serve(
             }
         );
     }
-    let (hydrator, claimed) = match &replicate {
+    let (hydrator, claimed, started_empty, dir_lock) = match &replicate {
         Some((replicate, store, root)) if replica_mode => {
             match hydrate::prepare_replica(store, root, &replicate.url, &config.data_dir).await {
-                Ok(hydrator) => (Some(hydrator), None),
+                Ok(hydrator) => (Some(hydrator), None, false, None),
                 Err(error) => {
                     tracing::error!(%error, "refusing to start");
                     std::process::exit(1);
@@ -440,14 +440,19 @@ async fn serve(
             )
             .await
             {
-                Ok(prepared) => prepared,
+                Ok(prepared) => (
+                    prepared.hydrator,
+                    prepared.claimed,
+                    prepared.started_empty,
+                    Some(prepared.dir_lock),
+                ),
                 Err(error) => {
                     tracing::error!(%error, "refusing to start");
                     std::process::exit(1);
                 }
             }
         }
-        None => (None, None),
+        None => (None, None, false, None),
     };
     let replica_info = replica_mode.then(|| {
         Arc::new(replica::ReplicaInfo::new(
@@ -464,11 +469,15 @@ async fn serve(
         ship_progress.clone(),
         hydrator.clone(),
         replica_info.clone(),
+        dir_lock,
     ) {
         Ok(state) => state,
         // A held lock or an unreadable directory is an operator
         // problem, not a bug: one line, no backtrace.
         Err(error) => {
+            if let (Some(generation), Some((_, store, root))) = (claimed, &replicate) {
+                ship::retire_generation(store, root, generation).await;
+            }
             tracing::error!(%error, "data directory is not usable");
             std::process::exit(1);
         }
@@ -540,6 +549,7 @@ async fn serve(
                 hydrator.clone(),
                 take_over,
                 claimed,
+                started_empty,
             ))
         }
         _ => None,

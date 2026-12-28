@@ -161,10 +161,8 @@ pub(crate) struct Shipper {
 }
 
 impl Shipper {
-    /// Claims the next generation and returns a shipper whose first
-    /// cycle will run the baseline sync. Everything before the claim
-    /// succeeds is refusal-shaped: a bucket that cannot even take the
-    /// fence write is a bucket that cannot take data.
+    /// [`Self::claim_after_boot`] for a directory that held data at boot.
+    #[cfg(test)]
     #[allow(clippy::too_many_arguments)]
     pub(crate) async fn claim(
         store: Arc<dyn ObjectStore>,
@@ -175,6 +173,30 @@ impl Shipper {
         state: AppState,
         hydration: Option<Arc<crate::hydrate::Hydrator>>,
         take_over: bool,
+    ) -> Result<Self, ShipError> {
+        Self::claim_after_boot(
+            store, root, url, data_dir, progress, state, hydration, take_over, false,
+        )
+        .await
+    }
+
+    /// Claims the next generation and returns a shipper whose first
+    /// cycle will run the baseline sync. Everything before the claim
+    /// succeeds is refusal-shaped: a bucket that cannot even take the
+    /// fence write is a bucket that cannot take data.
+    /// `started_empty`: the boot found nothing in the directory, so a
+    /// generation another writer completed since is refused, not contested.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) async fn claim_after_boot(
+        store: Arc<dyn ObjectStore>,
+        root: StorePath,
+        url: String,
+        data_dir: PathBuf,
+        progress: Arc<ShipProgress>,
+        state: AppState,
+        hydration: Option<Arc<crate::hydrate::Hydrator>>,
+        take_over: bool,
+        started_empty: bool,
     ) -> Result<Self, ShipError> {
         let on_disk = match read_replication_record(&data_dir) {
             Ok(record) => Some(record.unwrap_or_else(ReplicationRecord::of_no_bucket)),
@@ -190,8 +212,15 @@ impl Shipper {
         let record = match on_disk {
             Some(record) => match landed_claim(&store, &root, &url, &record, newest).await? {
                 Some(claimed) => {
-                    let unseen =
-                        newest_unseen_generation(&store, &root, &url, &record, claimed).await?;
+                    let unseen = newest_unseen_generation(
+                        &store,
+                        &root,
+                        &url,
+                        &record,
+                        claimed,
+                        started_empty,
+                    )
+                    .await?;
                     if let Some(newer_generation) = unseen {
                         return Err(ShipError::Fenced { newer_generation });
                     }
@@ -214,7 +243,12 @@ impl Shipper {
         refuse_if_superseded(newest)?;
         let refuse_if_unseen =
             async |record: &ReplicationRecord, claim| match newest_unseen_generation(
-                &store, &root, &url, record, claim,
+                &store,
+                &root,
+                &url,
+                record,
+                claim,
+                started_empty,
             )
             .await?
             {
@@ -242,7 +276,8 @@ impl Shipper {
                     generation,
                     unseen_generation = newer_generation,
                     "this server claimed the bucket just after another writer shipped, so \
-                     neither ships now; restart this server to continue from the bucket",
+                     neither ships now; restart this server to continue from the bucket, \
+                     which can drop local changes the bucket lacks",
                 );
             }
             verified?;
@@ -1121,10 +1156,18 @@ impl Shipper {
     /// next claimant waits out [`super::naming::TAKEOVER_GRACE`] or
     /// passes `--take-over`, exactly the posture a crash should leave.
     pub(crate) async fn retire_generation(&self) {
-        let key = gen_root(&self.root, self.generation).join(RETIRED_MARKER);
-        if let Err(error) = self.put(&key, Vec::new()).await {
-            tracing::warn!(%error, "could not mark the replication generation retired");
-        }
+        retire_generation(&self.store, &self.root, self.generation).await;
+    }
+}
+
+pub(crate) async fn retire_generation(
+    store: &Arc<dyn ObjectStore>,
+    root: &StorePath,
+    generation: u64,
+) {
+    let key = gen_root(root, generation).join(RETIRED_MARKER);
+    if let Err(error) = store.put(&key, PutPayload::default()).await {
+        tracing::warn!(%error, "could not mark the replication generation retired");
     }
 }
 
@@ -1366,14 +1409,21 @@ pub(crate) async fn newest_unseen_generation(
     url: &str,
     record: &ReplicationRecord,
     claim: u64,
+    started_empty: bool,
 ) -> io::Result<Option<u64>> {
-    let never_hydrated = record.claimed_generation.is_some() && record.hydrated_from.is_none();
-    if record.url != url || never_hydrated {
+    let never_hydrated = match record.url == url {
+        true => record.claimed_generation.is_some() && record.hydrated_from.is_none(),
+        false => !started_empty,
+    };
+    if never_hydrated {
         return Ok(None);
     }
     let Some(newest) = newest_complete_generation_up_to(store, root, claim).await? else {
         return Ok(None);
     };
+    if record.url != url {
+        return Ok((newest != claim).then_some(newest));
+    }
     let made_it = newest == claim || record.claimed_generation >= Some(newest);
     let hydrated_a_newer_one = record.hydration_landed && record.hydrated_from > Some(newest);
     let seen = made_it
