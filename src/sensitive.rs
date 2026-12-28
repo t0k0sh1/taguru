@@ -68,6 +68,8 @@ pub(crate) const PREEXISTING_RULE: &str = "preexisting";
 /// paragraph breaks ([`PEM_BLOCK`]).
 const PRIVATE_KEY_RULE: &str = "private_key";
 
+const PAYMENT_CARD_RULE: &str = "payment_card";
+
 /// The shortest digest prefix a placeholder carries (§3.2).
 const MIN_DIGEST_HEX: usize = 4;
 
@@ -144,6 +146,9 @@ struct Builtin {
 }
 
 const DIGIT_GROUPS: &str = r"(?-u:\b)[0-9]+(?:[ -][0-9]+)*(?-u:\b)";
+
+static DIGIT_RUN: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(DIGIT_GROUPS).expect("valid digit run pattern"));
 
 macro_rules! credential_keyword {
     () => {
@@ -346,7 +351,7 @@ const BUILTINS: &[Builtin] = &[
         locate: Some(my_number_spans),
     },
     Builtin {
-        name: "payment_card",
+        name: PAYMENT_CARD_RULE,
         group: Group::Pii,
         pattern: DIGIT_GROUPS,
         value_only: false,
@@ -600,6 +605,10 @@ pub(crate) fn scan(text: &str, rules: &RuleSet) -> Vec<Match> {
     // a paragraph are passed for good, and one crossing its end stays
     // at the cursor for the next paragraph.
     let mut next_block = 0usize;
+    let judges_cards = rules
+        .rules
+        .iter()
+        .any(|rule| rule.name == PAYMENT_CARD_RULE);
     let mut accepted = Vec::new();
     for span in crate::paragraph::split(text) {
         let (start, end) = (span.start as usize, span.end as usize);
@@ -752,6 +761,7 @@ pub(crate) fn scan(text: &str, rules: &RuleSet) -> Vec<Match> {
                 .then(a.order.cmp(&b.order))
         });
         let mut taken_until = 0usize;
+        let first_in_paragraph = accepted.len();
         for mut candidate in candidates {
             // A candidate that starts inside an earlier-starting accepted
             // match but runs past it (`` SECRET_KEY=`-----BEGIN … `` —
@@ -773,6 +783,24 @@ pub(crate) fn scan(text: &str, rules: &RuleSet) -> Vec<Match> {
                 end: start + candidate.end,
                 preexisting: candidate.preexisting,
             });
+        }
+        if judges_cards {
+            let masked: Vec<Range<usize>> = accepted[first_in_paragraph..]
+                .iter()
+                .map(|found| found.start - start..found.end - start)
+                .collect();
+            accepted.extend(
+                cards_left_between(paragraph, &masked)
+                    .into_iter()
+                    .map(|card| Match {
+                        rule: PAYMENT_CARD_RULE.to_string(),
+                        paragraph: span.index,
+                        start: start + card.start,
+                        end: start + card.end,
+                        preexisting: false,
+                    }),
+            );
+            accepted[first_in_paragraph..].sort_by_key(|found| found.start);
         }
     }
     accepted
@@ -932,35 +960,78 @@ fn my_number_spans(run: &str) -> Vec<Range<usize>> {
         .collect()
 }
 
-fn is_printed_card_grouping(window: &[Range<usize>]) -> bool {
-    let lengths: Vec<usize> = window.iter().map(|group| group.len()).collect();
-    matches!(
-        lengths[..],
-        [_] | [4, 4, 4, 4] | [4, 4, 4, 4, 3] | [4, 6, 5]
-    )
+fn breaks_only_where_cards_do(window: &[Range<usize>]) -> bool {
+    let mut digits = 0;
+    let ends: Vec<usize> = window
+        .iter()
+        .map(|group| {
+            digits += group.len();
+            digits
+        })
+        .collect();
+    let printed_breaks: &[usize] = match digits {
+        15 => &[4, 10],
+        16 => &[4, 8, 12],
+        19 => &[4, 8, 12, 16],
+        _ => &[],
+    };
+    ends[..ends.len() - 1]
+        .iter()
+        .all(|end| printed_breaks.contains(end))
+}
+
+fn is_pair_of_eights(window: &[Range<usize>]) -> bool {
+    window.len() == 2 && window.iter().all(|group| group.len() == 8)
 }
 
 fn payment_card_spans(run: &str) -> Vec<Range<usize>> {
     let groups = digit_groups(run);
+    let mut spans: Vec<Range<usize>> = (0..groups.len())
+        .flat_map(|first| leading_windows(&groups[first..], 13..=19))
+        .filter(|window| breaks_only_where_cards_do(window) && !is_pair_of_eights(window))
+        .map(span_of)
+        .collect();
+    spans.retain(|span| payment_card_holds(&run[span.clone()]));
+    spans.extend(cards_in_any_grouping(run));
+    spans
+}
+
+fn cards_in_any_grouping(run: &str) -> Vec<Range<usize>> {
+    let groups = digit_groups(run);
     let mut spans = Vec::new();
-    let mut any_grouping_from = 0;
-    for first in 0..groups.len() {
-        let windows = leading_windows(&groups[first..], 13..=19);
-        spans.extend(
-            windows
-                .iter()
-                .filter(|window| is_printed_card_grouping(window))
-                .map(|window| span_of(window)),
-        );
-        if first >= any_grouping_from
-            && let Some(longest) = windows.last()
-        {
-            any_grouping_from = first + longest.len();
-            spans.push(span_of(longest));
+    let mut first = 0;
+    while first < groups.len() {
+        match leading_windows(&groups[first..], 13..=19).last() {
+            Some(longest) => {
+                spans.push(span_of(longest));
+                first += longest.len();
+            }
+            None => first += 1,
         }
     }
     spans.retain(|span| payment_card_holds(&run[span.clone()]));
     spans
+}
+
+fn cards_left_between(text: &str, masked: &[Range<usize>]) -> Vec<Range<usize>> {
+    let gap_starts = std::iter::once(0).chain(masked.iter().map(|span| span.end));
+    let gap_ends = masked
+        .iter()
+        .map(|span| span.start)
+        .chain(std::iter::once(text.len()));
+    gap_starts
+        .zip(gap_ends)
+        .flat_map(|(from, until)| {
+            DIGIT_RUN
+                .find_iter(&text[from..until])
+                .flat_map(move |run| {
+                    let at = from + run.start();
+                    cards_in_any_grouping(run.as_str())
+                        .into_iter()
+                        .map(move |card| at + card.start..at + card.end)
+                })
+        })
+        .collect()
 }
 
 /// 個人番号's check digit (総務省令): with P1..P11 the first eleven
@@ -1270,6 +1341,10 @@ mod tests {
         let found = scan(text, &rules);
         assert_eq!(found.len(), 1);
         assert_eq!(found[0].paragraph, 1);
+        let text = "one\n\n03-1234-5678 55555555 55554444";
+        let found = scan(text, &rules);
+        assert_eq!(names_of(&found), vec!["phone", "payment_card"]);
+        assert_eq!((found[0].paragraph, found[1].paragraph), (1, 1));
         // Paragraph numbering: a match in the third paragraph says so.
         let text = "one\n\ntwo\n\nmail me@example.com";
         assert_eq!(scan(text, &rules)[0].paragraph, 2);
@@ -2038,6 +2113,39 @@ mod tests {
                     "<payment_card> <payment_card>",
                 ),
                 ("5555-55555555-4444", "<payment_card>"),
+                ("03-1234-5678 5555-55555555-4444", "<phone> <payment_card>"),
+                ("5555-55555555-4444 03-1234-5678", "<payment_card> <phone>"),
+                (
+                    "1234 5678 9018 5555-55555555-4444",
+                    "<my_number> <payment_card>",
+                ),
+                (
+                    "5555-55555555-4444 1234 5678 9018",
+                    "<payment_card> <my_number>",
+                ),
+                ("12 34 5555-55555555-4444 56", "12 34 <payment_card> 56"),
+                ("5555 555555554444 12/28", "<payment_card> 12/28"),
+                (
+                    "03-1234-5678 555 5555 555554 444 0120-123-456",
+                    "<phone> <payment_card> <phone>",
+                ),
+                (
+                    "0120-123-456 1234 5678 9018 03-1234-5678",
+                    "<phone> <my_number> <phone>",
+                ),
+                ("555 5555 555554 444", "<payment_card>"),
+                ("37828224 6310005 63220", "<payment_card> 63220"),
+                ("378282246310 005", "<payment_card>"),
+                ("55555555 55554444", "<payment_card>"),
+                ("12345678 55555555 55554444", "12345678 55555555 55554444"),
+                (
+                    "連絡先\n\n電話 03-1234-5678 55555555 55554444 まで",
+                    "連絡先\n\n電話 <phone> <payment_card> まで",
+                ),
+                (
+                    "28695 5555 5 55555554444 51162",
+                    "28695 <payment_card> 51162",
+                ),
                 ("token: 4111 1111 1111 1111", "token: <payment_card>"),
                 ("4000 0000 0000 0000 006 1", "<payment_card> 1"),
                 ("2024 1234 5678 9018 7", "2024 <my_number> 7"),
