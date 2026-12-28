@@ -222,6 +222,9 @@ impl Shipper {
                     )
                     .await?;
                     if let Some(newer_generation) = unseen {
+                        if started_empty {
+                            record_superseded_start(&data_dir, &url)?;
+                        }
                         return Err(ShipError::Fenced { newer_generation });
                     }
                     Some(record.with_claim(&url, claimed))
@@ -252,7 +255,12 @@ impl Shipper {
             )
             .await?
             {
-                Some(newer_generation) => Err(ShipError::Fenced { newer_generation }),
+                Some(newer_generation) => {
+                    if started_empty {
+                        record_superseded_start(&data_dir, &url)?;
+                    }
+                    Err(ShipError::Fenced { newer_generation })
+                }
                 None => Ok(()),
             };
         if let Some(record) = &record {
@@ -276,8 +284,9 @@ impl Shipper {
                     generation,
                     unseen_generation = newer_generation,
                     "this server claimed the bucket just after another writer shipped, so \
-                     neither ships now; restart this server to continue from the bucket, \
-                     which can drop local changes the bucket lacks",
+                     neither ships now; restart this server. A directory hydrated from the bucket \
+                     then continues from it, which can drop local changes the bucket lacks; one \
+                     that started empty needs --take-over",
                 );
             }
             verified?;
@@ -1160,6 +1169,22 @@ impl Shipper {
     }
 }
 
+pub(crate) fn beat_until_aborted(
+    store: Arc<dyn ObjectStore>,
+    root: &StorePath,
+    generation: u64,
+) -> tokio::task::JoinHandle<()> {
+    let key = gen_root(root, generation).join(HEARTBEAT_MARKER);
+    tokio::spawn(async move {
+        loop {
+            if let Err(error) = store.put(&key, PutPayload::default()).await {
+                tracing::warn!(%error, "could not refresh the replication heartbeat");
+            }
+            tokio::time::sleep(HEARTBEAT_INTERVAL).await;
+        }
+    })
+}
+
 pub(crate) async fn retire_generation(
     store: &Arc<dyn ObjectStore>,
     root: &StorePath,
@@ -1401,6 +1426,17 @@ pub(crate) fn record_claim(
     if let Err(error) = write_replication_record(data_dir, &record.with_claim(url, generation)) {
         tracing::warn!(%error, "could not persist {REPLICATION_RECORD}");
     }
+}
+
+fn record_superseded_start(data_dir: &FsPath, url: &str) -> io::Result<()> {
+    write_replication_record(
+        data_dir,
+        &ReplicationRecord {
+            url: url.to_string(),
+            claimed_generation: Some(0),
+            ..ReplicationRecord::of_no_bucket()
+        },
+    )
 }
 
 pub(crate) async fn newest_unseen_generation(

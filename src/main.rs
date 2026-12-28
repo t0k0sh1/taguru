@@ -454,6 +454,14 @@ async fn serve(
         }
         None => (None, None, false, None),
     };
+    let boot_heartbeat = match (claimed, &replicate) {
+        (Some(generation), Some((_, store, root))) => Some(ship::beat_until_aborted(
+            Arc::clone(store),
+            root,
+            generation,
+        )),
+        _ => None,
+    };
     let replica_info = replica_mode.then(|| {
         Arc::new(replica::ReplicaInfo::new(
             std::env::var("TAGURU_WRITER_URL")
@@ -554,6 +562,9 @@ async fn serve(
         }
         _ => None,
     };
+    if let Some(heartbeat) = boot_heartbeat {
+        heartbeat.abort();
+    }
     let tailer = match &replicate {
         Some((replicate, store, root)) if replica_mode => {
             info!(
@@ -723,6 +734,9 @@ async fn serve(
                 "cannot bind — is the port already in use, or the address not local? \
                  Set TAGURU_ADDR to change where the server listens"
             );
+            if let (Some(generation), Some((_, store, root))) = (claimed, &replicate) {
+                ship::retire_generation(store, root, generation).await;
+            }
             std::process::exit(1);
         }
     };
