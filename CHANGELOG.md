@@ -9,6 +9,14 @@ Entries that change an on-disk format or a response shape say so.
 
 ### Fixed
 
+- A full `taguru export --url` with a key whose grant lists `contexts` no
+  longer deletes the backups of `contexts` outside that grant. It took
+  every `context` missing from its listing for deleted, removed the file
+  an earlier export had left, and exited 0. A leftover file is now removed
+  only after the server confirms that its `context` is gone. A file that
+  may belong to a `context` the key cannot see is kept and reported as
+  `kept`, and an export that cannot get an answer about a file keeps it
+  and exits 1 (#1281).
 - `taguru export` no longer loses backups when the output directory is on
   a filesystem that ignores letter case (the macOS default). After a
   `context` had been renamed from `live` to `Live`, a full export into the

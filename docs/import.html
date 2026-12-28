@@ -653,7 +653,10 @@ taguru import --url "$TAGURU_URL" --dry-run backups/   <span class="c"># preview
       <b>running</b> server instead of a local data directory: it enumerates <code>GET /contexts</code>
       — and, without <code>ID</code> arguments (a full export), <code>GET /groups</code> too,
       both keyset-paged — fetching each item from its own export endpoint and writing the identical
-      files a local export would. Auth rides <code>TAGURU_API_TOKEN</code> (or
+      files a local export would. A full export removes a leftover <code>*.jsonl</code> file from
+      <code>DIR</code> only when the server confirms that its <code>context</code> or
+      <code>group</code> is gone: with a key whose grant lists <code>contexts</code>, a file that
+      may belong to a <code>context</code> outside the grant is kept and reported. Auth rides <code>TAGURU_API_TOKEN</code> (or
       the first <code>name:token</code> entry of <code>TAGURU_API_TOKENS</code>), the same variables
       the server reads; a URL carrying <code>user:password@</code> is refused. This is <b>not</b> a
       point-in-time snapshot across <code>contexts</code> — each <code>context</code>'s own stream is internally consistent,

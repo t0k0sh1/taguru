@@ -87,8 +87,9 @@ id; import
 restores groups after every source and schema, so the files re-apply
 in any order). A full export owns DIR's *.jsonl files: one left by a
 previous export whose context or group no longer exists is removed,
-so importing DIR never resurrects a deleted entity. Naming context IDs
-exports just those, groups omitted and nothing removed.
+so importing DIR never resurrects a deleted entity; with --url, a file
+whose context the key's grant may be hiding is kept and named. Naming
+context IDs exports just those, groups omitted and nothing removed.
 Re-importing a stream is idempotent (per-source retract-then-apply;
 per-group replace); `taguru import --dry-run` validates an exported
 file without touching anything.
@@ -1015,7 +1016,7 @@ fn run_local(out: &std::path::Path, names: Vec<String>) -> i32 {
         }
         let expected =
             expected_file_names(&file_names, all_groups.iter().map(|view| view.id.as_str()));
-        stale_failures = prune_stale_streams(out, &expected, &failed_context_ids);
+        stale_failures = prune_stale_streams(out, &expected, &failed_context_ids, |_| Ok(true));
     }
 
     println!(
@@ -1152,7 +1153,23 @@ fn run_remote(base: &str, out: &std::path::Path, names: Vec<String>) -> i32 {
                 }
                 let expected =
                     expected_file_names(&file_names, group_rows.iter().map(|row| row.id.as_str()));
-                stale_failures = prune_stale_streams(out, &expected, &failed_context_ids);
+                let listed_ids: BTreeSet<&str> =
+                    contexts.iter().map(|(id, _)| id.as_str()).collect();
+                let unidentified_is_gone = std::cell::OnceCell::new();
+                stale_failures =
+                    prune_stale_streams(out, &expected, &failed_context_ids, |context_id| {
+                        match context_id {
+                            Some(id) if listed_ids.contains(id) => Ok(true),
+                            Some(id) if crate::registry::is_context_id(id) => {
+                                api.confirms_context_is_gone(id)
+                            }
+                            _ => unidentified_is_gone
+                                .get_or_init(|| {
+                                    api.confirms_context_is_gone(&uuid::Uuid::nil().to_string())
+                                })
+                                .clone(),
+                        }
+                    });
             }
             Err(error) => {
                 // A full export that cannot even learn its group list
@@ -1396,12 +1413,14 @@ fn group_file_name(id: &str) -> String {
 /// (a directory, a permissions refusal) as a counted failure. Subset
 /// exports never call this: they write a slice, not the whole truth.
 /// A stream of a `context` in `failed_context_ids` stays under whatever
-/// name it has: nothing newer replaced it. Returns how many removals
-/// failed.
+/// name it has: nothing newer replaced it. So does one `may_remove`
+/// refuses: a scoped key's listing omits live `contexts` (#1281). Returns
+/// how many entries could not be judged or removed.
 fn prune_stale_streams(
     out: &std::path::Path,
     expected: &BTreeSet<String>,
     failed_context_ids: &BTreeSet<&str>,
+    may_remove: impl Fn(Option<&str>) -> Result<bool, String>,
 ) -> usize {
     // Collected upfront so a listing that errors PARTWAY is a failure
     // too — an unlisted stale file silently surviving to exit 0 would
@@ -1454,8 +1473,32 @@ fn prune_stale_streams(
         // converge `out` on the source's truth, and a directory import
         // would trip over the entry too.
         let path = entry.path();
-        if stream_context_id(&path).is_some_and(|id| failed_context_ids.contains(id.as_str())) {
+        let header = stream_header(&path);
+        let context_id = header["context_id"].as_str();
+        if context_id.is_some_and(|id| failed_context_ids.contains(id)) {
             continue;
+        }
+        let is_directory = entry.file_type().is_ok_and(|kind| kind.is_dir());
+        if header["type"] != "group" && !is_directory {
+            match may_remove(context_id) {
+                Ok(true) => {}
+                Ok(false) => {
+                    println!(
+                        "{}: kept — its context may still exist at the source, where this key \
+                         cannot see it",
+                        path.display()
+                    );
+                    continue;
+                }
+                Err(error) => {
+                    eprintln!(
+                        "taguru: export: cannot tell whether {} is stale, so it stays: {error}",
+                        path.display()
+                    );
+                    failures += 1;
+                    continue;
+                }
+            }
         }
         match fs::remove_file(&path) {
             Ok(()) => println!(
@@ -1474,13 +1517,13 @@ fn prune_stale_streams(
     failures
 }
 
-fn stream_context_id(path: &std::path::Path) -> Option<String> {
+fn stream_header(path: &std::path::Path) -> Value {
     let mut header = String::new();
-    std::io::BufReader::new(fs::File::open(path).ok()?)
-        .read_line(&mut header)
-        .ok()?;
-    let header: Value = serde_json::from_str(&header).ok()?;
-    Some(header.get("context_id")?.as_str()?.to_string())
+    match fs::File::open(path).and_then(|file| std::io::BufReader::new(file).read_line(&mut header))
+    {
+        Ok(_) => serde_json::from_str(&header).unwrap_or(Value::Null),
+        Err(_) => Value::Null,
+    }
 }
 
 /// The final report line, identical whether the streams came from the
@@ -1616,7 +1659,10 @@ mod tests {
         fs::write(dir.join("notes.txt"), b"bystander").unwrap();
 
         let expected = expected_file_names(&["keep.jsonl".to_string()], std::iter::once("keep"));
-        assert_eq!(prune_stale_streams(&dir, &expected, &BTreeSet::new()), 0);
+        assert_eq!(
+            prune_stale_streams(&dir, &expected, &BTreeSet::new(), |_| Ok(true)),
+            0
+        );
 
         assert!(dir.join("keep.jsonl").exists());
         assert!(dir.join("keep.group.jsonl").exists());
@@ -1640,7 +1686,10 @@ mod tests {
         fs::write(dir.join("stale.jsonl"), b"{}").unwrap();
 
         let expected = expected_file_names(&[], std::iter::empty::<&str>());
-        assert_eq!(prune_stale_streams(&dir, &expected, &BTreeSet::new()), 2);
+        assert_eq!(
+            prune_stale_streams(&dir, &expected, &BTreeSet::new(), |_| Ok(true)),
+            2
+        );
         assert!(dir.join("undead.jsonl").exists());
         assert!(!dir.join("stale.jsonl").exists());
 
@@ -1648,8 +1697,51 @@ mod tests {
         // an unlisted stale file surviving to exit 0 would defeat the
         // pruning contract.
         assert_eq!(
-            prune_stale_streams(&dir.join("does-not-exist"), &expected, &BTreeSet::new()),
+            prune_stale_streams(
+                &dir.join("does-not-exist"),
+                &expected,
+                &BTreeSet::new(),
+                |_| Ok(true)
+            ),
             1
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn prune_keeps_a_context_stream_it_may_not_remove() {
+        let dir = scratch_dir("prune-may-not-remove");
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("hidden.jsonl"), br#"{"context_id": "hidden"}"#).unwrap();
+        fs::write(dir.join("unjudged.jsonl"), br#"{"context_id": "unjudged"}"#).unwrap();
+        fs::write(dir.join("gone.jsonl"), br#"{"context_id": "gone"}"#).unwrap();
+        fs::write(dir.join("unnamed.jsonl"), b"{}").unwrap();
+        fs::write(dir.join("gone.group.jsonl"), br#"{"type": "group"}"#).unwrap();
+        fs::create_dir(dir.join("undead.jsonl")).unwrap();
+
+        let failures =
+            prune_stale_streams(&dir, &BTreeSet::new(), &BTreeSet::new(), |id| match id {
+                Some("gone") => Ok(true),
+                Some("unjudged") => Err("stub".to_string()),
+                _ => Ok(false),
+            });
+
+        assert_eq!(failures, 2);
+        let left: BTreeSet<_> = fs::read_dir(&dir)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+            .collect();
+        assert_eq!(
+            left,
+            [
+                "hidden.jsonl",
+                "undead.jsonl",
+                "unjudged.jsonl",
+                "unnamed.jsonl"
+            ]
+            .map(String::from)
+            .into()
         );
 
         let _ = fs::remove_dir_all(&dir);
@@ -1734,11 +1826,17 @@ mod tests {
         }
         let expected: BTreeSet<String> = ["live.id-1.jsonl".to_string()].into();
 
-        assert_eq!(prune_stale_streams(&dir, &expected, &["id-1"].into()), 0);
+        assert_eq!(
+            prune_stale_streams(&dir, &expected, &["id-1"].into(), |_| Ok(true)),
+            0
+        );
         assert!(dir.join("live.jsonl").exists());
         assert!(!dir.join("gone.jsonl").exists());
 
-        assert_eq!(prune_stale_streams(&dir, &expected, &BTreeSet::new()), 0);
+        assert_eq!(
+            prune_stale_streams(&dir, &expected, &BTreeSet::new(), |_| Ok(true)),
+            0
+        );
         assert!(!dir.join("live.jsonl").exists());
 
         let _ = fs::remove_dir_all(&dir);
@@ -1751,13 +1849,16 @@ mod tests {
         fs::write(dir.join("live.jsonl"), b"{}").unwrap();
         let below_a_file: BTreeSet<String> = ["live.jsonl/x.jsonl".to_string()].into();
         assert_eq!(
-            prune_stale_streams(&dir, &below_a_file, &BTreeSet::new()),
+            prune_stale_streams(&dir, &below_a_file, &BTreeSet::new(), |_| Ok(true)),
             1
         );
         assert!(dir.join("live.jsonl").exists());
 
         let too_long: BTreeSet<String> = [format!("{}.jsonl", "x".repeat(300))].into();
-        assert_eq!(prune_stale_streams(&dir, &too_long, &BTreeSet::new()), 0);
+        assert_eq!(
+            prune_stale_streams(&dir, &too_long, &BTreeSet::new(), |_| Ok(true)),
+            0
+        );
         assert!(!dir.join("live.jsonl").exists());
 
         let _ = fs::remove_dir_all(&dir);
@@ -1770,7 +1871,10 @@ mod tests {
         let expected: BTreeSet<String> = ["Live.jsonl".to_string()].into();
 
         fs::write(dir.join("live.jsonl"), b"previous").unwrap();
-        assert_eq!(prune_stale_streams(&dir, &expected, &BTreeSet::new()), 0);
+        assert_eq!(
+            prune_stale_streams(&dir, &expected, &BTreeSet::new(), |_| Ok(true)),
+            0
+        );
         assert_eq!(
             dir.join("live.jsonl").exists(),
             filesystem_ignores_case(&dir)
@@ -1779,7 +1883,10 @@ mod tests {
         fs::write(dir.join("live.jsonl"), b"previous").unwrap();
         crate::storage::write_atomic(&dir.join("Live.jsonl"), b"current").unwrap();
         fs::write(dir.join("gone.jsonl"), b"stale").unwrap();
-        assert_eq!(prune_stale_streams(&dir, &expected, &BTreeSet::new()), 0);
+        assert_eq!(
+            prune_stale_streams(&dir, &expected, &BTreeSet::new(), |_| Ok(true)),
+            0
+        );
         assert_eq!(fs::read(dir.join("Live.jsonl")).unwrap(), b"current");
         assert_eq!(fs::read_dir(&dir).unwrap().count(), 1);
 
