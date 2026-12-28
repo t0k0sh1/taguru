@@ -537,6 +537,12 @@ curl -X POST localhost:8248/import \
         <code>integrity</code> and <code>durable_batches</code> too but omit
         <code>retryable_after_correction</code> — there is nothing to correct; resume (or
         re-POST as-is) with more budget.</li>
+      <li>The <code>group</code> records of a context-scoped key
+        (<code>TAGURU_KEY_GRANTS</code>) are judged twice: before anything applies, and again
+        when they are written, after every source and schema record. A <code>group</code> that
+        came to reach a <code>context</code> outside the grant in between is a
+        <code>403 forbidden</code>: no <code>group</code> record applies, and
+        <code>integrity</code> and <code>durable_batches</code> name what landed before.</li>
       <li>Embeddings are not refreshed within the request. With <code>TAGURU_EMBED_AUTO</code> on, they ride the next flush, same as live writes.</li>
     </ul>
     <p class="note warn">

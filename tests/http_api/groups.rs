@@ -1340,3 +1340,85 @@ fn pre_rename_cross_target_keys_are_refused_beside_valid_targets() {
         }
     }
 }
+
+#[test]
+fn a_scoped_admin_key_writes_no_group_that_reaches_beyond_its_grant() {
+    let grants = format!(
+        r#"{{"potter": {{"role": "admin", "contexts": ["{}"]}}}}"#,
+        fixed_id("sake")
+    );
+    let server = Server::start_with_env(
+        "groups-scoped-admin",
+        &[
+            ("TAGURU_API_TOKENS", "boss:atok,potter:stok"),
+            ("TAGURU_KEY_GRANTS", grants.as_str()),
+        ],
+    );
+    let call = |method: &str, path: &str, body: Option<Value>, token: &str| {
+        server.call_with_token(method, path, body, Some(token))
+    };
+    for context in ["sake", "bunko"] {
+        server.create_fixed_as(context, "", Some("atok"));
+    }
+    let create = |name: &str, body: Value| {
+        let (status, created) = call("POST", "/groups", group_body(name, Some(body)), "atok");
+        assert_eq!(status, 200, "{created}");
+        created["result"]["id"].as_str().unwrap().to_string()
+    };
+    let ours = create("ours", json!({"context_ids": [server.cx("sake")]}));
+    let theirs = create("theirs", json!({"context_ids": [server.cx("bunko")]}));
+    let nested = create("nested", json!({"group_ids": [theirs]}));
+    let listed = || call("GET", "/groups", None, "atok").1["result"].clone();
+    let before = listed();
+
+    for beyond in [&theirs, &nested] {
+        for (method, path, body) in [
+            (
+                "POST",
+                "/groups".to_string(),
+                Some(json!({"name": "wrapper", "group_ids": [beyond]})),
+            ),
+            (
+                "PATCH",
+                format!("/groups/{beyond}"),
+                Some(json!({"description": "defaced"})),
+            ),
+            (
+                "PATCH",
+                format!("/groups/{ours}"),
+                Some(json!({"add_group_ids": [beyond]})),
+            ),
+            (
+                "PATCH",
+                format!("/groups/{ours}"),
+                Some(json!({"remove_group_ids": [beyond]})),
+            ),
+            (
+                "POST",
+                format!("/groups/{beyond}/rename"),
+                Some(json!({"to": "defaced"})),
+            ),
+            ("DELETE", format!("/groups/{beyond}"), None),
+        ] {
+            let (status, refusal) = call(method, &path, body.clone(), "stok");
+            assert_eq!(status, 403, "{method} {path} {body:?}: {refusal}");
+            assert_eq!(refusal["code"], "forbidden", "{refusal}");
+            let message = refusal["error"].as_str().unwrap();
+            assert!(message.contains("nothing was applied"), "{refusal}");
+            assert!(!message.contains(&server.cx("bunko")), "{refusal}");
+            assert_eq!(listed(), before, "{method} {path} {body:?}");
+        }
+    }
+
+    for (method, path, body) in [
+        (
+            "POST",
+            format!("/groups/{ours}/rename"),
+            Some(json!({"to": "renamed"})),
+        ),
+        ("DELETE", format!("/groups/{ours}"), None),
+    ] {
+        let (status, answer) = call(method, &path, body, "stok");
+        assert_eq!(status, 200, "{method} {path}: {answer}");
+    }
+}

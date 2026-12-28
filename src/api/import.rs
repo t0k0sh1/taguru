@@ -9,11 +9,12 @@ use serde::{Deserialize, Serialize};
 use taguru::context::AliasError;
 use taguru::deadline::Deadline;
 
+use crate::groups::BeyondGrant;
 use crate::ingest::AliasRejection;
 use crate::metrics::ErrorKind;
 use crate::registry::{AccessError, AppState};
 
-use super::groups::{scope_refusal, scoped_member_contexts};
+use super::groups::{beyond_grant_text, scope_refusal, scoped_member_contexts};
 use super::{
     AppBytes, AppQuery, ContextIdPath, ErrorCode, GroupIdPath, Issue, RefusalDetail, access_error,
     access_error_noted, collected_validation_message, deadline_exceeded, error, group_not_found,
@@ -545,6 +546,33 @@ pub(super) fn restore_refusal(
     }
 }
 
+fn restore_beyond_grant_refusal(
+    key: &Option<axum::Extension<crate::auth::AuthKey>>,
+    batches_landed: usize,
+    schemas_landed: usize,
+    started_at: Instant,
+) -> Response {
+    let integrity = if batches_landed + schemas_landed == 0 {
+        "nothing_written"
+    } else {
+        "durable_prefix"
+    };
+    validation_error(
+        ErrorCode::Forbidden,
+        format!(
+            "{}; no group record was applied, and {batches_landed} source file(s) and \
+             {schemas_landed} schema record(s) are durable",
+            beyond_grant_text(key)
+        ),
+        RefusalDetail {
+            integrity: Some(integrity),
+            durable_batches: (batches_landed > 0).then_some(batches_landed),
+            ..Default::default()
+        },
+        started_at,
+    )
+}
+
 /// Maps one `schema` record's [`crate::ingest::SchemaApplyError`]
 /// onto the response — the schema twin of [`import_refusal`], simpler
 /// because `put_schema` is atomic (no partial-write "how much of this
@@ -1073,8 +1101,7 @@ pub async fn import_batch(
     // rest of the closure (standing members, children's members) is
     // what `GET /groups` hides from a scoped key, so a refusal reached
     // only through it names no id ([`scope_refusal`]). Gated on the
-    // grant first, [`scoped_group_refusal`]'s discipline: a key with no
-    // grant never pays for the closure read.
+    // grant first: a key with no grant never pays for the closure read.
     if grant.is_some()
         && !stream.groups.is_empty()
         && let Some(refusal) = scope_refusal(
@@ -1284,7 +1311,18 @@ pub async fn import_batch(
         // report a guess.
         let mut group_outcomes: Vec<GroupImportOutcome> = Vec::new();
         if !stream.groups.is_empty() && !query.dry_run {
-            match state.restore_groups(&stream.groups, deadline) {
+            let restored = match state.group_restore_within(grant.as_deref(), &stream.groups) {
+                Ok(groups) => groups.restore(&stream.groups, deadline),
+                Err(BeyondGrant) => {
+                    return Err(Box::new(restore_beyond_grant_refusal(
+                        &key,
+                        total,
+                        schema_outcomes.len(),
+                        started_at,
+                    )));
+                }
+            };
+            match restored {
                 Ok(restored) => {
                     for (record, applied) in &restored {
                         // A restore replaces the whole record —
@@ -1546,6 +1584,94 @@ mod tests {
             .await
             .unwrap();
         serde_json::from_slice(&bytes).unwrap()
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_scoped_import_refuses_a_group_that_gained_an_out_of_grant_member_meanwhile() {
+        let state = scratch_state("group-grew-meanwhile");
+        state.create("sake", ContextMeta::default()).unwrap();
+        state.create("beer", ContextMeta::default()).unwrap();
+        let (sake, beer) = (state.id_of("sake"), state.id_of("beer"));
+        let kura = state
+            .create_group(
+                None,
+                "kura",
+                String::new(),
+                [sake.clone()].into(),
+                Default::default(),
+            )
+            .unwrap()
+            .id;
+        let grant = crate::auth::KeyGrant {
+            role: crate::auth::Role::Admin,
+            contexts: Some(std::sync::Arc::new([sake.clone()].into())),
+        };
+        let sources = 60;
+        let mut body = schema_line(&sake);
+        for index in 0..sources {
+            body.push_str(&format!(
+                "{{\"type\": \"source\", \"context_id\": \"{sake}\", \"id\": \"doc{index}\"}}\n\
+                 {{\"subject\": \"s{index}\", \"label\": \"l\", \"object\": \"o\", \"weight\": 1.0}}\n"
+            ));
+        }
+        body.push_str(&format!(
+            "{{\"type\": \"group\", \"id\": \"{kura}\", \"name\": \"replaced\", \
+             \"context_ids\": [\"{sake}\"]}}\n"
+        ));
+        let untouched = state.context_revision(&sake).unwrap().graph;
+        let import = tokio::spawn({
+            let state = state.clone();
+            async move { call_import_as(&state, &body, Some(grant)).await }
+        });
+        while state.context_revision(&sake).unwrap().graph == untouched {
+            assert!(!import.is_finished(), "the import never wrote a source");
+            tokio::task::yield_now().await;
+        }
+        state
+            .update_group(
+                &kura,
+                None,
+                [beer.clone()].into(),
+                Default::default(),
+                Default::default(),
+                Default::default(),
+            )
+            .unwrap();
+
+        let response = import.await.unwrap();
+        assert_eq!(response.status(), StatusCode::FORBIDDEN);
+        let refusal = json_body(response).await;
+        assert_eq!(refusal["code"], "forbidden", "{refusal}");
+        assert_eq!(refusal["integrity"], "durable_prefix", "{refusal}");
+        assert_eq!(refusal["durable_batches"], sources, "{refusal}");
+        let message = refusal["error"].as_str().unwrap();
+        assert!(
+            message.contains("60 source file(s) and 1 schema record(s) are durable"),
+            "{refusal}"
+        );
+        assert!(!message.contains(&beer), "{refusal}");
+        let standing = state.group(&kura).unwrap();
+        assert_eq!(standing.name, "kura");
+        assert_eq!(standing.record.context_ids, [sake, beer].into());
+    }
+
+    #[tokio::test]
+    async fn a_group_restore_beyond_the_grant_counts_everything_that_landed() {
+        for (batches, schemas, integrity, durable_batches) in [
+            (0, 0, "nothing_written", serde_json::Value::Null),
+            (0, 1, "durable_prefix", serde_json::Value::Null),
+            (2, 0, "durable_prefix", serde_json::json!(2)),
+        ] {
+            let refusal = json_body(restore_beyond_grant_refusal(
+                &None,
+                batches,
+                schemas,
+                Instant::now(),
+            ))
+            .await;
+            assert_eq!(refusal["integrity"], integrity, "{refusal}");
+            assert_eq!(refusal["durable_batches"], durable_batches, "{refusal}");
+        }
     }
 
     /// A context-scoped admin key POSTing a v0.9.7 stream gets ONE
