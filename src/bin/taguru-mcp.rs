@@ -20,6 +20,8 @@
 //! server rather than opening the data directory itself, so any number
 //! of agents can share one running server.
 
+#[path = "../log_text.rs"]
+mod log_text;
 #[path = "../mcp.rs"]
 mod mcp;
 #[path = "../trace.rs"]
@@ -85,6 +87,7 @@ fn init_telemetry() -> Option<opentelemetry_sdk::trace::SdkTracerProvider> {
         .with(
             tracing_subscriber::fmt::layer()
                 .with_writer(std::io::stderr)
+                .fmt_fields(log_text::SingleLineFields::default())
                 .with_filter(filter),
         )
         .init();

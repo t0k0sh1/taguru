@@ -72,6 +72,19 @@ fn json_log_session_with_inherited_rust_log(
     extra_env: &[(&str, &str)],
     drive: impl FnOnce(&str),
 ) -> Vec<Value> {
+    let json_env = [&[("TAGURU_LOG_FORMAT", "json")], extra_env].concat();
+    stderr_session(tag, inherited_rust_log, &json_env, drive)
+        .iter()
+        .filter_map(|line| serde_json::from_str(line).ok())
+        .collect()
+}
+
+fn stderr_session(
+    tag: &str,
+    inherited_rust_log: Option<&str>,
+    extra_env: &[(&str, &str)],
+    drive: impl FnOnce(&str),
+) -> Vec<String> {
     let data_dir = common::scratch_dir(&format!("log-{tag}"));
     let mut command = Command::new(env!("CARGO_BIN_EXE_taguru"));
     if let Some(value) = inherited_rust_log {
@@ -79,8 +92,7 @@ fn json_log_session_with_inherited_rust_log(
     }
     common::scrub_taguru_env(&mut command)
         .env("TAGURU_ADDR", "127.0.0.1:0")
-        .env("TAGURU_DATA_DIR", &data_dir)
-        .env("TAGURU_LOG_FORMAT", "json");
+        .env("TAGURU_DATA_DIR", &data_dir);
     for (key, value) in extra_env {
         command.env(key, value);
     }
@@ -100,8 +112,7 @@ fn json_log_session_with_inherited_rust_log(
         BufReader::new(stderr)
             .lines()
             .map_while(Result::ok)
-            .filter_map(|line| serde_json::from_str::<Value>(&line).ok())
-            .collect::<Vec<Value>>()
+            .collect::<Vec<String>>()
     });
 
     drive(&base);
@@ -235,4 +246,40 @@ fn access_log_survives_an_inherited_rust_log_warn() {
         lines.iter().any(|line| line["fields"]["message"] == "http"),
         "expected access-log lines despite an inherited RUST_LOG=warn: {lines:?}"
     );
+}
+
+#[test]
+fn a_request_value_cannot_forge_an_audit_line() {
+    let forged = "x\r\n2026-01-01T00:00:00.000000Z  INFO taguru::audit: context deleted key=adm";
+    let source_id = format!("{forged}\u{2028}\u{1b}[2K");
+    let retract = |base: &str| {
+        let own = raw_create(base, "own");
+        let path = format!("/contexts/{own}/sources/retract");
+        let body = json!({"source_id": source_id});
+        assert_eq!(raw_call(base, "POST", &path, Some(body)), 200);
+    };
+
+    let text = stderr_session("forged-text", None, &[("RUST_LOG", "info")], retract);
+    let mentions: Vec<&String> = text
+        .iter()
+        .filter(|line| line.contains("context deleted"))
+        .collect();
+    assert_eq!(mentions.len(), 1, "{text:?}");
+    assert!(
+        mentions[0].contains(" INFO taguru::audit: source retracted key=- context="),
+        "{mentions:?}"
+    );
+    assert!(
+        mentions[0].contains(
+            r" source=x\r\n2026-01-01T00:00:00.000000Z  INFO taguru::audit: context deleted key=adm\u{2028}\u{1b}[2K associations_touched=0"
+        ),
+        "{mentions:?}"
+    );
+
+    let json = json_log_session("forged-json", &[("RUST_LOG", "info")], retract);
+    let retracted = json
+        .iter()
+        .find(|line| line["fields"]["message"] == "source retracted")
+        .expect("the retraction must be logged");
+    assert_eq!(retracted["fields"]["source"], json!(source_id));
 }

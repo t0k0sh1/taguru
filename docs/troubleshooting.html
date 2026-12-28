@@ -356,7 +356,8 @@ curl -X POST localhost:8248/contexts/$CTX/compact</code></pre>
     <pre><code>{"fields":{"message":"http","method":"POST","route":"/contexts/{id}/sources/search","context":"0be6e28e-9f21-4a49-9dd6-3a9f24246b3e","group":"-","status":200,"key":"-","latency_ms":6.2}}</code></pre>
     <p>
       The default, human-readable stderr format carries the same fields on one line per request,
-      timestamp and level first. <code>TAGURU_LOG_SEARCHES=1</code> adds a second,
+      timestamp and level first; a line break or other control character inside a value is written
+      as an escape such as <code>\n</code>. <code>TAGURU_LOG_SEARCHES=1</code> adds a second,
       opt-in line per <code>resolve</code>/<code>activate</code>/<code>sources/search</code> call
       naming the cue, hit count, and top score — useful for judging relevance, though it doesn't
       carry latency itself.
