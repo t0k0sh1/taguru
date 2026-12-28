@@ -63,9 +63,11 @@ describe("requestTimeoutMillis", () => {
 
   it.each([
     ["30", 'timeout must be a number of seconds, got "30"'],
-    [null, "timeout must be a number of seconds, got null"],
-    [true, "timeout must be a number of seconds, got true"],
-  ])("refuses the non-number %j", (timeout, message) => {
+    [true, "timeout must be a number of seconds, got boolean"],
+    [30n, "timeout must be a number of seconds, got bigint"],
+    [Symbol("s"), "timeout must be a number of seconds, got symbol"],
+    [{ toJSON: () => 30 }, "timeout must be a number of seconds, got object"],
+  ])("refuses a non-number with %s", (timeout, message) => {
     expect(() => requestTimeoutMillis(timeout as unknown as number)).toThrow(
       new TypeError(message),
     );
@@ -92,6 +94,16 @@ describe("the client's timeout option", () => {
     for (let hundredths = 1; hundredths <= 6000; hundredths++) {
       await liveClient(hundredths / 100).live();
     }
+  });
+
+  it("refuses a numeric string when the client is built", () => {
+    expect(() => liveClient("30" as unknown as number)).toThrow(
+      new TypeError('timeout must be a number of seconds, got "30"'),
+    );
+  });
+
+  it("takes null for the default", async () => {
+    await expect(liveClient(null as unknown as number).live()).resolves.toBeUndefined();
   });
 
   it.each([0, -1, NaN])("refuses %s when the client is built", (timeout) => {

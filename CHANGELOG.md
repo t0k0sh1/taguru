@@ -123,7 +123,7 @@ Entries that change an on-disk format or a response shape say so.
   retried after one millisecond and the sync Python client raised
   `OverflowError` from about 292 years up. In the TypeScript SDK a
   `timeout` or an `interval` that is not a number, such as the string
-  `"30"`, now throws `TypeError`, as it fails in Python.
+  `"30"`, now throws `TypeError`; it was read as a number before.
   `waitUntilReady` / `wait_until_ready` refuse a NaN `timeout`, which
   polled without end, and a negative or NaN `interval` (#1310).
 - The TypeScript `DocxConnector` now reads the text of hyperlinks. It took

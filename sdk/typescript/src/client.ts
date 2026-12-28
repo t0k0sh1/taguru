@@ -118,9 +118,10 @@ export interface TaguruOptions {
   /**
    * Per-request budget in seconds. Matches the server's own default; raise
    * both together when the server calls an embedding provider. Fractions
-   * count to the millisecond. Zero, a negative value and NaN throw
-   * `RangeError` and anything but a number `TypeError`; a value above 2,147,483 seconds (about 24.8 days),
-   * `Infinity` included, counts as 2,147,483.
+   * count to the millisecond. `undefined` and `null` mean the default.
+   * Zero, a negative value and NaN throw `RangeError`, and any other value
+   * that is not a number throws `TypeError`. A value above 2,147,483
+   * seconds (about 24.8 days), `Infinity` included, counts as 2,147,483.
    */
   timeout?: number;
   /** Additional attempts after the first, for retry-safe failures. */
@@ -481,7 +482,9 @@ export class Taguru {
    * Poll `live` then `health` until both pass or `timeout` elapses. Both
    * options are seconds. A `timeout` of zero or less probes once and
    * `Infinity` waits without limit; `interval` is the pause between probes.
-   * A NaN `timeout` and a negative or NaN `interval` throw `RangeError`.
+   * A NaN `timeout` and a negative or NaN `interval` throw `RangeError`;
+   * an option that is neither a number nor `undefined` or `null` throws
+   * `TypeError`.
    */
   async waitUntilReady(options: { timeout?: number; interval?: number } = {}): Promise<void> {
     const timeout = options.timeout ?? 30.0;

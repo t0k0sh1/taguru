@@ -339,7 +339,8 @@ export function timerMillis(seconds: number): number {
 
 export function requireSeconds(name: string, value: unknown): asserts value is number {
   if (typeof value !== "number") {
-    throw new TypeError(`${name} must be a number of seconds, got ${JSON.stringify(value)}`);
+    const got = typeof value === "string" ? JSON.stringify(value) : typeof value;
+    throw new TypeError(`${name} must be a number of seconds, got ${got}`);
   }
 }
 
