@@ -90,7 +90,9 @@ import { MAX_PASSAGE_BYTES } from "../extract.js";
 export const PARSER_NAME = "taguru-html-connector";
 // 1.2.0: blank lines and a paragraph's edges are judged by Unicode's
 // White_Space, as the paragraph splitter judges them (PR #1163).
-export const PARSER_VERSION = "1.2.0";
+// 1.3.0: a line break, a rule and a block element separate the text on
+// either side of them, inside a table cell and a heading too (#1308).
+export const PARSER_VERSION = "1.3.0";
 
 const SUPPORTED_SUFFIXES: ReadonlySet<string> = new Set([".html", ".htm", ".xhtml"]);
 const SUPPORTED_URL_SCHEMES: ReadonlySet<string> = new Set(["http", "https"]);
@@ -186,16 +188,44 @@ const HEADING_TAGS: ReadonlySet<string> = new Set(["h1", "h2", "h3", "h4", "h5",
 // (malformed markup); ordinarily table rows are consumed whole by the
 // table handler below and never reach this generic dispatch.
 const BLOCK_TAGS: ReadonlySet<string> = new Set([
-  "p",
-  "div",
-  "section",
+  "address",
   "article",
-  "li",
+  "aside",
   "blockquote",
-  "figcaption",
-  "dt",
+  "caption",
+  "center",
   "dd",
+  "details",
+  "dialog",
+  "dir",
+  "div",
+  "dl",
+  "dt",
+  "fieldset",
+  "figcaption",
+  "figure",
+  "footer",
+  "form",
+  "header",
+  "hgroup",
+  "hr",
+  "legend",
+  "li",
+  "main",
+  "menu",
+  "nav",
+  "ol",
+  "p",
+  "search",
+  "section",
+  "summary",
+  "tbody",
+  "td",
+  "tfoot",
+  "th",
+  "thead",
   "tr",
+  "ul",
   "h1",
   "h2",
   "h3",
@@ -203,6 +233,7 @@ const BLOCK_TAGS: ReadonlySet<string> = new Set([
   "h5",
   "h6",
 ]);
+const TEXT_SEPARATING_TAGS: ReadonlySet<string> = new Set([...BLOCK_TAGS, "br", "pre", "table"]);
 
 const EMPTY_SHA256 = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855";
 
@@ -858,6 +889,14 @@ class TreeBuilder {
   }
 }
 
+function isRendered(node: HtmlNode): boolean {
+  return !Object.hasOwn(node.attrs, "hidden");
+}
+
+function separatesText(node: HtmlNode): boolean {
+  return TEXT_SEPARATING_TAGS.has(node.tag) && isRendered(node);
+}
+
 function findFirst(node: HtmlNode, tag: string): HtmlNode | null {
   for (const child of node.children) {
     if (typeof child === "string") {
@@ -894,6 +933,7 @@ function findAll(
 
 /**
  * Whitespace-collapsed concatenation of every descendant text node,
+ * with a space where a `TEXT_SEPARATING_TAGS` element starts and ends,
  * skipping `DROP_TAGS` (so e.g. a `<title>` never absorbs stray
  * `<script>` content some templating leaves inside it) and, when passed,
  * never descending into `stopTags` — used for a table cell's own text
@@ -906,8 +946,17 @@ function elementText(node: HtmlNode, stopTags: ReadonlySet<string> = new Set()):
     for (const child of current.children) {
       if (typeof child === "string") {
         parts.push(child);
-      } else if (!DROP_TAGS.has(child.tag) && !stopTags.has(child.tag)) {
+        continue;
+      }
+      const separates = TEXT_SEPARATING_TAGS.has(child.tag);
+      if (separates) {
+        parts.push(" ");
+      }
+      if (!DROP_TAGS.has(child.tag) && !stopTags.has(child.tag)) {
         visit(child);
+      }
+      if (separates) {
+        parts.push(" ");
       }
     }
   };
@@ -1044,6 +1093,12 @@ class Extractor {
   }
 
   private visit(node: HtmlNode, ambientId: string | null): void {
+    if (node.tag === "br") {
+      if (isRendered(node)) {
+        this.buffer.push("\n");
+      }
+      return;
+    }
     if (this.shouldDrop(node)) {
       // Flag only a frame a reader would have seen. One hidden by its
       // own attributes contributes no visible content, and one inside an
@@ -1053,15 +1108,14 @@ class Extractor {
       if ((node.tag === "iframe" || node.tag === "frame") && !this.hiddenByAttrs(node)) {
         this.hadDroppedFrame = true;
       }
+      if (separatesText(node)) {
+        this.flushBuffer();
+      }
       return;
     }
     const ownId = node.attrs["id"];
     const effectiveId = ownId ? ownId : ambientId;
     const tag = node.tag;
-    if (tag === "br") {
-      this.buffer.push("\n");
-      return;
-    }
     if (HEADING_TAGS.has(tag)) {
       this.flushBuffer();
       this.handleHeading(node, Number(tag[1]), effectiveId);
@@ -1111,12 +1165,17 @@ class Extractor {
       for (const child of current.children) {
         if (typeof child === "string") {
           parts.push(child);
-        } else if (!this.shouldDrop(child)) {
-          if (child.tag === "br") {
-            parts.push("\n");
-          } else {
-            visit(child);
-          }
+          continue;
+        }
+        const separates = separatesText(child);
+        if (separates) {
+          parts.push("\n");
+        }
+        if (!this.shouldDrop(child)) {
+          visit(child);
+        }
+        if (separates && child.tag !== "br") {
+          parts.push("\n");
         }
       }
     };

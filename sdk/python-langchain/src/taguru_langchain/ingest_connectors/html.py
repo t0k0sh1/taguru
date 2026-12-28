@@ -87,7 +87,9 @@ from .sources import canonicalize_url, check_source_id, file_source_id
 PARSER_NAME: Final = "taguru-html-connector"
 # 1.2.0: blank lines and a paragraph's edges are judged by Unicode's
 # White_Space, as the paragraph splitter judges them (PR #1163).
-PARSER_VERSION: Final = "1.2.0"
+# 1.3.0: a line break, a rule and a block element separate the text on
+# either side of them, inside a table cell and a heading too (#1308).
+PARSER_VERSION: Final = "1.3.0"
 
 _SUPPORTED_SUFFIXES: Final = frozenset({".html", ".htm", ".xhtml"})
 _SUPPORTED_URL_SCHEMES: Final = frozenset({"http", "https"})
@@ -173,9 +175,49 @@ _HEADING_TAGS: Final = frozenset({"h1", "h2", "h3", "h4", "h5", "h6"})
 # ordinarily table rows are consumed whole by the table handler below and
 # never reach this generic dispatch.
 _BLOCK_TAGS: Final = frozenset(
-    {"p", "div", "section", "article", "li", "blockquote", "figcaption", "dt", "dd", "tr"}
+    {
+        "address",
+        "article",
+        "aside",
+        "blockquote",
+        "caption",
+        "center",
+        "dd",
+        "details",
+        "dialog",
+        "dir",
+        "div",
+        "dl",
+        "dt",
+        "fieldset",
+        "figcaption",
+        "figure",
+        "footer",
+        "form",
+        "header",
+        "hgroup",
+        "hr",
+        "legend",
+        "li",
+        "main",
+        "menu",
+        "nav",
+        "ol",
+        "p",
+        "search",
+        "section",
+        "summary",
+        "tbody",
+        "td",
+        "tfoot",
+        "th",
+        "thead",
+        "tr",
+        "ul",
+    }
     | _HEADING_TAGS
 )
+_TEXT_SEPARATING_TAGS: Final = _BLOCK_TAGS | {"br", "pre", "table"}
 
 _EMPTY_SHA256: Final = hashlib.sha256(b"").hexdigest()
 
@@ -355,6 +397,14 @@ class _TreeBuilder(HTMLParser):
             self._stack[-1].children.append(data)
 
 
+def _is_rendered(node: _Node) -> bool:
+    return "hidden" not in node.attrs
+
+
+def _separates_text(node: _Node) -> bool:
+    return node.tag in _TEXT_SEPARATING_TAGS and _is_rendered(node)
+
+
 def _find_first(node: _Node, tag: str) -> _Node | None:
     for child in node.children:
         if isinstance(child, str):
@@ -380,6 +430,7 @@ def _find_all(node: _Node, tag: str, stop_tags: frozenset[str] = frozenset()) ->
 
 def _element_text(node: _Node, *, stop_tags: frozenset[str] = frozenset()) -> str:
     """Whitespace-collapsed concatenation of every descendant text node,
+    with a space where a `_TEXT_SEPARATING_TAGS` element starts and ends,
     skipping `_DROP_TAGS` (so e.g. a `<title>` never absorbs stray
     `<script>` content some templating leaves inside it) and, when passed,
     never descending into `stop_tags` — used for a table cell's own text
@@ -395,8 +446,14 @@ def _element_text(node: _Node, *, stop_tags: frozenset[str] = frozenset()) -> st
         for child in current.children:
             if isinstance(child, str):
                 parts.append(child)
-            elif child.tag not in _DROP_TAGS and child.tag not in stop_tags:
+                continue
+            separates = child.tag in _TEXT_SEPARATING_TAGS
+            if separates:
+                parts.append(" ")
+            if child.tag not in _DROP_TAGS and child.tag not in stop_tags:
                 visit(child)
+            if separates:
+                parts.append(" ")
 
     visit(node)
     return _WS_RE.sub(" ", "".join(parts)).strip()
@@ -498,6 +555,10 @@ class _Extractor:
         self._commit_paragraph(text)
 
     def _visit(self, node: _Node, ambient_id: str | None) -> None:
+        if node.tag == "br":
+            if _is_rendered(node):
+                self._buffer.append("\n")
+            return
         if self._should_drop(node):
             # Flag only a frame a reader would have seen. One hidden by its
             # own attributes contributes no visible content, and one inside
@@ -506,13 +567,12 @@ class _Extractor:
             # was not fetched", not "a frame tag existed somewhere".
             if node.tag in ("iframe", "frame") and not self._hidden_by_attrs(node):
                 self.had_dropped_frame = True
+            if _separates_text(node):
+                self._flush_buffer()
             return
         own_id = node.attrs.get("id")
         effective_id = own_id if own_id else ambient_id
         tag = node.tag
-        if tag == "br":
-            self._buffer.append("\n")
-            return
         if tag in _HEADING_TAGS:
             self._flush_buffer()
             self._handle_heading(node, int(tag[1]), effective_id)
@@ -555,11 +615,14 @@ class _Extractor:
             for child in current.children:
                 if isinstance(child, str):
                     parts.append(child)
-                elif not self._should_drop(child):
-                    if child.tag == "br":
-                        parts.append("\n")
-                    else:
-                        visit(child)
+                    continue
+                separates = _separates_text(child)
+                if separates:
+                    parts.append("\n")
+                if not self._should_drop(child):
+                    visit(child)
+                if separates and child.tag != "br":
+                    parts.append("\n")
 
         visit(node)
         return "".join(parts)
