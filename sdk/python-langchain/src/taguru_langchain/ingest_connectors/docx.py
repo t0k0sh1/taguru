@@ -131,7 +131,10 @@ PARSER_NAME: Final = "taguru-docx-connector"
 # 1.4.0: every part passes the XML gate both languages share: a DTD, an
 # encoding other than UTF-8 or UTF-16, a declaration its bytes disagree
 # with or a character XML forbids makes it corrupt (ADR 0065).
-PARSER_VERSION: Final = "1.4.0"
+# 1.5.0: a package whose central directory, a member's local header, size or
+# CRC-32 contradict each other is corrupt, as the TypeScript twin refuses it,
+# also when the member is one no parser reads (issue #1306).
+PARSER_VERSION: Final = "1.5.0"
 
 _SUPPORTED_SUFFIXES: Final = frozenset({".docx"})
 _CONTENT_TYPE: Final = "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
@@ -542,14 +545,12 @@ class DocxConnector:
         # high-ratio zip can pass `max_file_bytes` (a cap on the COMPRESSED
         # size) and still exhaust memory decompressing during parsing. The
         # size is measured by real (bounded) decompression, not the
-        # forgeable `file_size` header — see `_structure`. A non-zip file
-        # falls through (`None`) to the existing `corrupt` path below,
-        # unchanged.
+        # forgeable `file_size` header — see `_structure`.
         try:
             decompressed_size = decompressed_size_within(raw, self._max_decompressed_bytes)
         except UnreadableMemberError as error:
             return failure("corrupt", str(error), raw_content_sha256)
-        if decompressed_size is not None and decompressed_size > self._max_decompressed_bytes:
+        if decompressed_size > self._max_decompressed_bytes:
             return failure(
                 "content_too_large",
                 f"{decompressed_size} decompressed bytes exceeds the "

@@ -244,7 +244,7 @@ print(report.to_dict())  <span class="c"># one JSON object: counts, duration_ms,
       <li><b><code>XlsxConnector</code>.</b> Reads <code>.xlsx</code> and <code>.xlsm</code> (the
         macros are not read) straight from their XML, with no spreadsheet library (the Python
         connector needs nothing beyond the standard library; the TypeScript one, the same
-        <code>fflate</code> and <code>fast-xml-parser</code> peers as DOCX and PPTX), so the Python
+        <code>fast-xml-parser</code> peer as DOCX and PPTX), so the Python
         and TypeScript connectors produce the same text for the same workbook (<a
         href="https://github.com/t0k0sh1/taguru/blob/main/adr/0061-an-xlsx-sheet-becomes-table-paragraphs.md">ADR
         0061</a>). Each visible worksheet, in workbook order, is cut into blocks at blank rows;

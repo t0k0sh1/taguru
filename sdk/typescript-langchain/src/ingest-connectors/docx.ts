@@ -9,11 +9,11 @@
  * Node has no equivalent OOXML library, so this port reads the same OOXML
  * parts DIRECTLY — the document part and its styles part (found, as
  * python-docx finds them, through the package's relationships; Word
- * writes them at `word/document.xml` and `word/styles.xml`) — through two
- * optional dependencies loaded ONLY via dynamic `import()` inside `read()`
- * (never at module top level, so a caller who never ingests DOCX never
- * pays for them): `fflate` (streaming `Unzip`, the zip container) and
- * `fast-xml-parser` (`XMLParser` with `preserveOrder: true`, so element
+ * writes them at `word/document.xml` and `word/styles.xml`) — out of the
+ * zip container (`unzipWithinCap`, structure.ts) through one optional
+ * dependency loaded ONLY via dynamic `import()` inside `read()` (never at
+ * module top level, so a caller who never ingests DOCX never pays for
+ * it): `fast-xml-parser` (`XMLParser` with `preserveOrder: true`, so element
  * order — paragraphs vs tables vs runs — survives exactly as OOXML wrote
  * it, plus `XMLValidator` to reject malformed XML `XMLParser.parse` itself
  * would otherwise silently mis-parse rather than throw on).
@@ -142,7 +142,11 @@ export const PARSER_NAME = "taguru-docx-connector";
 // 1.11.0: every part passes the XML gate both languages share: a DTD, an
 // encoding other than UTF-8 or UTF-16, a declaration its bytes disagree
 // with or a character XML forbids makes it corrupt (ADR 0065).
-export const PARSER_VERSION = "1.11.0";
+// 1.12.0: the members are the ones the package's central directory lists, as
+// Python's `zipfile` finds them, never bytes inside a member; a package
+// that directory, a member's local header, size or CRC-32 contradicts is
+// corrupt (issue #1306).
+export const PARSER_VERSION = "1.12.0";
 
 const SUPPORTED_SUFFIXES: ReadonlySet<string> = new Set([".docx"]);
 const CONTENT_TYPE =
@@ -157,15 +161,15 @@ const DEFAULT_MAX_FILE_BYTES = 64 * 1024 * 1024;
 
 // OOXML is XML and compresses extremely well: a package under the raw
 // file cap above can still decompress to tens of GiB (a zip bomb). The
-// real decompressed size is measured by bounded streaming inflation
+// real decompressed size is measured by bounded inflation
 // (`unzipWithinCap`, structure.ts) — never the forgeable declared entry
 // sizes — and a package past this cap is refused with a
 // `content_too_large` diagnostic; the cap and the diagnostic are kept
 // identical between docx.ts and pptx.ts.
 const MAX_DECOMPRESSED_BYTES = 256 * 1024 * 1024;
 
-function unzipBounded(deps: OoxmlDeps, raw: Uint8Array): Record<string, Uint8Array> {
-  return unzipWithinCap(deps, raw, MAX_DECOMPRESSED_BYTES);
+function unzipBounded(raw: Uint8Array): Record<string, Uint8Array> {
+  return unzipWithinCap(raw, MAX_DECOMPRESSED_BYTES);
 }
 
 // MS-OFFCRYPTO password-protected Office documents (including .docx) are
@@ -423,16 +427,14 @@ function basenameOf(reference: string): string {
 }
 
 interface OoxmlDeps {
-  Unzip: typeof import("fflate").Unzip;
-  UnzipInflate: typeof import("fflate").UnzipInflate;
   XMLParser: typeof import("fast-xml-parser").XMLParser;
   XMLValidator: typeof import("fast-xml-parser").XMLValidator;
 }
 
 /**
- * Loads the two optional OOXML deps ONLY when a `.docx` is actually about
+ * Loads the optional OOXML dep ONLY when a `.docx` is actually about
  * to be parsed — never at module top level, so a caller who never
- * constructs (or never calls `read` on) a `DocxConnector` never pays their
+ * constructs (or never calls `read` on) a `DocxConnector` never pays its
  * import cost. Throws the same clear, install-instruction-bearing error
  * the Python twin's constructor raises for a missing `python-docx` (this
  * port's own gate happens inside `read` instead: a TS constructor cannot
@@ -440,15 +442,11 @@ interface OoxmlDeps {
  */
 async function loadOoxmlDeps(): Promise<OoxmlDeps> {
   try {
-    const [{ Unzip, UnzipInflate }, { XMLParser, XMLValidator }] = await Promise.all([
-      import("fflate"),
-      import("fast-xml-parser"),
-    ]);
-    return { Unzip, UnzipInflate, XMLParser, XMLValidator };
+    const { XMLParser, XMLValidator } = await import("fast-xml-parser");
+    return { XMLParser, XMLValidator };
   } catch (error) {
     throw new Error(
-      "DocxConnector requires fflate and fast-xml-parser — install with " +
-        "npm install fflate fast-xml-parser",
+      "DocxConnector requires fast-xml-parser — install with npm install fast-xml-parser",
       { cause: error },
     );
   }
@@ -1214,7 +1212,7 @@ export class DocxConnector implements Connector {
     const markerCounts = new Map<string, number>();
     let coreTitle: string | null;
     try {
-      const entries = unzipBounded(deps, raw);
+      const entries = unzipBounded(raw);
       // Every part is found as python-docx finds it, through the
       // package's relationships, never at the path Word happens to use
       // (issue #1125).

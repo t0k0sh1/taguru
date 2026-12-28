@@ -30,6 +30,23 @@ Entries that change an on-disk format or a response shape say so.
   on an `httpx` client passed to the Python SDK with
   `follow_redirects=True`. Point `base_url`, `--url` or `TAGURU_URL` at
   the address the server itself answers on (#1309).
+- The TypeScript `DocxConnector`, `PptxConnector` and `XlsxConnector` no
+  longer read the members of an embedded archive as members of the
+  package. They found members by scanning for local file headers, so a
+  `.docx`, `.pptx` or `.xlsx` written as a stream that held another Office
+  file uncompressed gave the text of that attachment in place of the
+  document's, without a diagnostic, while the Python connectors read the
+  document. Both languages now take the members from the package's central
+  directory, as Python's `zipfile` does, and refuse the same malformed
+  packages as `corrupt` before any part is parsed: one with an entry or
+  member that is encrypted, overlaps what follows it, is named differently
+  by its local header, shares its local header with another entry, or has
+  another size or CRC-32 than its entry declares, also when the document
+  never refers to that member. In TypeScript a package with data in front
+  of its first member now reads as in Python, and `fflate` is no longer
+  needed: it is dropped from the peer dependencies and the connectors
+  unzip with `node:zlib`. The three connectors' parser versions moved in
+  both languages, so a checkpointed Office file is read again (#1306).
 - A request value can no longer add a line to the log. The default text
   format wrote line breaks as they came, so a key with write access could
   put one in, for example, the `source_id` of a retraction and forge a

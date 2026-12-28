@@ -12,9 +12,9 @@
  * writes it at `ppt/presentation.xml`) (+ its own `.rels`, for slide
  * order), each `ppt/slides/slideN.xml` (+ its own
  * `.rels`, for a speaker-notes relationship), and each referenced
- * `ppt/notesSlides/notesSlideN.xml` — through the same two dynamically
- * `import()`-ed optional deps `docx.ts` uses (`fflate`'s streaming `Unzip`,
- * `fast-xml-parser`'s `XMLParser`/`XMLValidator`).
+ * `ppt/notesSlides/notesSlideN.xml` — through the same dynamically
+ * `import()`-ed optional dep `docx.ts` uses (`fast-xml-parser`'s
+ * `XMLParser`/`XMLValidator`).
  *
  * A slide's shapes are walked in `p:spTree`'s own child order (the slide
  * part's XML document order — the same "trust the format's own
@@ -143,7 +143,11 @@ export const PARSER_NAME = "taguru-pptx-connector";
 // 1.13.0: every part passes the XML gate both languages share: a DTD, an
 // encoding other than UTF-8 or UTF-16, a declaration its bytes disagree
 // with or a character XML forbids makes it corrupt (ADR 0065).
-export const PARSER_VERSION = "1.13.0";
+// 1.14.0: the members are the ones the package's central directory lists, as
+// Python's `zipfile` finds them, never bytes inside a member; a package
+// that directory, a member's local header, size or CRC-32 contradicts is
+// corrupt (issue #1306).
+export const PARSER_VERSION = "1.14.0";
 
 const SUPPORTED_SUFFIXES: ReadonlySet<string> = new Set([".pptx"]);
 const CONTENT_TYPE =
@@ -155,15 +159,15 @@ const DEFAULT_MAX_FILE_BYTES = 64 * 1024 * 1024;
 
 // OOXML is XML and compresses extremely well: a package under the raw
 // file cap above can still decompress to tens of GiB (a zip bomb). The
-// real decompressed size is measured by bounded streaming inflation
+// real decompressed size is measured by bounded inflation
 // (`unzipWithinCap`, structure.ts) — never the forgeable declared entry
 // sizes — and a package past this cap is refused with a
 // `content_too_large` diagnostic; the cap and the diagnostic are kept
 // identical between docx.ts and pptx.ts.
 const MAX_DECOMPRESSED_BYTES = 256 * 1024 * 1024;
 
-function unzipBounded(deps: OoxmlDeps, raw: Uint8Array): Record<string, Uint8Array> {
-  return unzipWithinCap(deps, raw, MAX_DECOMPRESSED_BYTES);
+function unzipBounded(raw: Uint8Array): Record<string, Uint8Array> {
+  return unzipWithinCap(raw, MAX_DECOMPRESSED_BYTES);
 }
 
 // MS-OFFCRYPTO password-protected Office documents (including .pptx) are
@@ -302,27 +306,21 @@ function basenameOf(reference: string): string {
 }
 
 interface OoxmlDeps {
-  Unzip: typeof import("fflate").Unzip;
-  UnzipInflate: typeof import("fflate").UnzipInflate;
   XMLParser: typeof import("fast-xml-parser").XMLParser;
   XMLValidator: typeof import("fast-xml-parser").XMLValidator;
 }
 
-/** Loads the two optional OOXML deps ONLY when a `.pptx` is actually
+/** Loads the optional OOXML dep ONLY when a `.pptx` is actually
  * about to be parsed — see docx.ts's own `loadOoxmlDeps` for the full
  * rationale (identical here, duplicated rather than shared so this
  * module never depends on docx.ts). */
 async function loadOoxmlDeps(): Promise<OoxmlDeps> {
   try {
-    const [{ Unzip, UnzipInflate }, { XMLParser, XMLValidator }] = await Promise.all([
-      import("fflate"),
-      import("fast-xml-parser"),
-    ]);
-    return { Unzip, UnzipInflate, XMLParser, XMLValidator };
+    const { XMLParser, XMLValidator } = await import("fast-xml-parser");
+    return { XMLParser, XMLValidator };
   } catch (error) {
     throw new Error(
-      "PptxConnector requires fflate and fast-xml-parser — install with " +
-        "npm install fflate fast-xml-parser",
+      "PptxConnector requires fast-xml-parser — install with npm install fast-xml-parser",
       { cause: error },
     );
   }
@@ -1579,7 +1577,7 @@ export class PptxConnector implements Connector {
     let entries: Record<string, Uint8Array>;
     let coreTitle: string | null;
     try {
-      entries = unzipBounded(deps, raw);
+      entries = unzipBounded(raw);
       const contentTypeOf = contentTypesOf(deps, entries);
       body = buildPresentation(deps, entries, contentTypeOf, {
         extractTitles: this.extractTitles,

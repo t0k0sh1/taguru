@@ -8,6 +8,9 @@
  * `taguru_langchain.ingest_connectors._structure` module (issue #415).
  */
 
+import { constants as bufferConstants } from "node:buffer";
+import { crc32, inflateRawSync } from "node:zlib";
+
 import { isBlankLine } from "../extract.js";
 
 export function byteLen(text: string): number {
@@ -97,75 +100,377 @@ export function checkXmlDepth(nodes: readonly Record<string, unknown>[]): void {
  */
 export class DecompressedSizeExceededError extends Error {}
 
-/** The fflate pieces `unzipWithinCap` needs, injected by the connectors'
- * own optional-dependency loading (`OoxmlDeps`). */
-export interface BoundedUnzipDeps {
-  Unzip: typeof import("fflate").Unzip;
-  UnzipInflate: typeof import("fflate").UnzipInflate;
+const END_RECORD_SIGNATURE = 0x06054b50;
+const END_RECORD_BYTES = 22;
+const MAX_ARCHIVE_COMMENT_BYTES = 0xffff;
+const ZIP64_LOCATOR_SIGNATURE = 0x07064b50;
+const ZIP64_LOCATOR_BYTES = 20;
+const ZIP64_END_RECORD_SIGNATURE = 0x06064b50;
+const ZIP64_END_RECORD_BYTES = 56;
+const CENTRAL_ENTRY_SIGNATURE = 0x02014b50;
+const CENTRAL_ENTRY_BYTES = 46;
+const LOCAL_HEADER_SIGNATURE = 0x04034b50;
+const LOCAL_HEADER_BYTES = 30;
+
+const ENCRYPTED_FLAG = 0x0001;
+const PATCHED_DATA_FLAG = 0x0020;
+const STRONG_ENCRYPTION_FLAG = 0x0040;
+const UTF8_NAME_FLAG = 0x0800;
+
+const STORED = 0;
+const DEFLATED = 8;
+const MAX_VERSION_NEEDED = 63;
+const ZIP64_EXTRA_FIELD = 0x0001;
+const UNICODE_PATH_EXTRA_FIELD = 0x7075;
+const UINT32_MAX = 0xffffffff;
+
+const MIN_INFLATE_CHUNK_BYTES = 64;
+const MAX_INFLATE_CHUNK_BYTES = 1 << 16;
+
+const CP437_UPPER_HALF =
+  "ÇüéâäàåçêëèïîìÄÅÉæÆôöòûùÿÖÜ¢£¥₧ƒáíóúñÑªº¿⌐¬½¼¡«»░▒▓│┤╡╢╖╕╣║╗╝╜╛┐└┴┬├─┼╞╟╚╔╩╦╠═╬╧╨╤╥╙╘╒╓╫╪┘┌" +
+  "█▄▌▐▀αßΓπΣσµτΦΘΩδ∞φε∩≡±≥≤⌠⌡÷≈°∙·√ⁿ²■\u00a0";
+
+interface CentralDirectory {
+  start: number;
+  end: number;
+  offsetShift: number;
+}
+
+interface ZipEntry {
+  name: string;
+  nameBytes: Uint8Array;
+  flags: number;
+  method: number;
+  crc: number;
+  compressedSize: number;
+  size: number;
+  headerOffset: number;
+}
+
+function safeUint64(view: DataView, at: number, what: string): number {
+  const value = view.getBigUint64(at, true);
+  if (value > BigInt(Number.MAX_SAFE_INTEGER)) {
+    throw new Error(`${what} is out of range`);
+  }
+  return Number(value);
+}
+
+function endRecordOffset(raw: Uint8Array, view: DataView): number {
+  const last = raw.length - END_RECORD_BYTES;
+  if (last < 0) {
+    throw new Error("not a zip archive: too short for an end of central directory record");
+  }
+  const commentBytes = view.getUint16(last + 20, true);
+  if (view.getUint32(last, true) === END_RECORD_SIGNATURE && commentBytes === 0) {
+    return last;
+  }
+  const first = Math.max(last - MAX_ARCHIVE_COMMENT_BYTES, 0);
+  for (let at = raw.length - 4; at >= first; at -= 1) {
+    if (view.getUint32(at, true) === END_RECORD_SIGNATURE) {
+      if (at > last) {
+        throw new Error("not a zip archive: the end of central directory record is cut short");
+      }
+      return at;
+    }
+  }
+  throw new Error("not a zip archive: no end of central directory record");
+}
+
+function zip64CentralDirectory(view: DataView, locator: number): CentralDirectory {
+  if (view.getUint32(locator + 4, true) !== 0 || view.getUint32(locator + 16, true) > 1) {
+    throw new Error("zip archives that span several disks are not supported");
+  }
+  const record = locator - ZIP64_END_RECORD_BYTES;
+  if (
+    record < 0 ||
+    safeUint64(view, locator + 8, "the zip64 end record offset") !== record ||
+    view.getUint32(record, true) !== ZIP64_END_RECORD_SIGNATURE ||
+    safeUint64(view, record + 4, "the zip64 end record size") !== ZIP64_END_RECORD_BYTES - 12
+  ) {
+    throw new Error("the zip64 end of central directory record is not where its locator says");
+  }
+  const size = safeUint64(view, record + 40, "the central directory size");
+  const start = safeUint64(view, record + 48, "the central directory offset");
+  if (start + size !== record) {
+    throw new Error("the central directory does not end at the zip64 end record");
+  }
+  return { start, end: record, offsetShift: 0 };
+}
+
+function centralDirectory(raw: Uint8Array, view: DataView): CentralDirectory {
+  const endRecord = endRecordOffset(raw, view);
+  const locator = endRecord - ZIP64_LOCATOR_BYTES;
+  if (locator >= 0 && view.getUint32(locator, true) === ZIP64_LOCATOR_SIGNATURE) {
+    return zip64CentralDirectory(view, locator);
+  }
+  const size = view.getUint32(endRecord + 12, true);
+  const declaredStart = view.getUint32(endRecord + 16, true);
+  const start = endRecord - size;
+  if (start < 0) {
+    throw new Error("the central directory is larger than the archive");
+  }
+  return { start, end: endRecord, offsetShift: start - declaredStart };
+}
+
+function memberName(bytes: Uint8Array, flags: number): string {
+  let name: string;
+  if (flags & UTF8_NAME_FLAG) {
+    try {
+      name = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(bytes);
+    } catch {
+      throw new Error("a member name is not valid UTF-8");
+    }
+  } else {
+    name = Array.from(bytes, (byte) =>
+      byte < 0x80 ? String.fromCharCode(byte) : CP437_UPPER_HALF[byte - 0x80],
+    ).join("");
+  }
+  if (name.includes("\u0000")) {
+    throw new Error(`member name ${JSON.stringify(name)} holds a NUL character`);
+  }
+  return name;
+}
+
+function checkUnicodePath(field: Uint8Array, entry: ZipEntry): void {
+  if (field.length < 5) {
+    throw new Error(`${JSON.stringify(entry.name)} has a corrupt unicode path extra field`);
+  }
+  const view = new DataView(field.buffer, field.byteOffset, field.byteLength);
+  if (field[0] !== 1 || view.getUint32(1, true) !== crc32(entry.nameBytes)) {
+    return;
+  }
+  let unicodeName: string;
+  try {
+    unicodeName = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(
+      field.subarray(5),
+    );
+  } catch {
+    throw new Error(`${JSON.stringify(entry.name)} has a corrupt unicode path extra field`);
+  }
+  if (unicodeName !== entry.name) {
+    throw new Error(`${JSON.stringify(entry.name)} is given another name by its extra field`);
+  }
+}
+
+const ZIP64_FIELD_VALUES = [
+  ["size", "size"],
+  ["compressedSize", "compressed size"],
+  ["headerOffset", "header offset"],
+] as const;
+
+function applyZip64Field(field: Uint8Array, entry: ZipEntry): void {
+  const view = new DataView(field.buffer, field.byteOffset, field.byteLength);
+  let at = 0;
+  for (const [property, what] of ZIP64_FIELD_VALUES) {
+    if (entry[property] !== UINT32_MAX) {
+      continue;
+    }
+    if (at + 8 > field.length) {
+      throw new Error(`${JSON.stringify(entry.name)} has a corrupt zip64 extra field`);
+    }
+    entry[property] = safeUint64(view, at, `the ${what} of ${JSON.stringify(entry.name)}`);
+    at += 8;
+  }
+}
+
+function applyExtraFields(extra: Uint8Array, entry: ZipEntry): void {
+  const view = new DataView(extra.buffer, extra.byteOffset, extra.byteLength);
+  let sawZip64 = false;
+  let at = 0;
+  while (extra.length - at >= 4) {
+    const id = view.getUint16(at, true);
+    const end = at + 4 + view.getUint16(at + 2, true);
+    if (end > extra.length) {
+      throw new Error(`${JSON.stringify(entry.name)} has a corrupt extra field`);
+    }
+    if (id === ZIP64_EXTRA_FIELD) {
+      if (sawZip64) {
+        throw new Error(`${JSON.stringify(entry.name)} has two zip64 extra fields`);
+      }
+      sawZip64 = true;
+      applyZip64Field(extra.subarray(at + 4, end), entry);
+    } else if (id === UNICODE_PATH_EXTRA_FIELD) {
+      checkUnicodePath(extra.subarray(at + 4, end), entry);
+    }
+    at = end;
+  }
+}
+
+function centralEntries(raw: Uint8Array, view: DataView, directory: CentralDirectory): ZipEntry[] {
+  const entries: ZipEntry[] = [];
+  let at = directory.start;
+  while (at < directory.end) {
+    if (at + CENTRAL_ENTRY_BYTES > directory.end) {
+      throw new Error("the central directory is cut short");
+    }
+    if (view.getUint32(at, true) !== CENTRAL_ENTRY_SIGNATURE) {
+      throw new Error("the central directory holds something that is not an entry");
+    }
+    const versionNeeded = view.getUint16(at + 6, true);
+    if (versionNeeded > MAX_VERSION_NEEDED) {
+      throw new Error(`zip version ${versionNeeded / 10} is not supported`);
+    }
+    const nameStart = at + CENTRAL_ENTRY_BYTES;
+    const extraStart = nameStart + view.getUint16(at + 28, true);
+    const commentStart = extraStart + view.getUint16(at + 30, true);
+    const next = commentStart + view.getUint16(at + 32, true);
+    if (next > directory.end) {
+      throw new Error("the central directory is cut short");
+    }
+    const flags = view.getUint16(at + 8, true);
+    const nameBytes = raw.subarray(nameStart, extraStart);
+    const entry: ZipEntry = {
+      name: memberName(nameBytes, flags),
+      nameBytes,
+      flags,
+      method: view.getUint16(at + 10, true),
+      crc: view.getUint32(at + 16, true),
+      compressedSize: view.getUint32(at + 20, true),
+      size: view.getUint32(at + 24, true),
+      headerOffset: view.getUint32(at + 42, true),
+    };
+    applyExtraFields(raw.subarray(extraStart, commentStart), entry);
+    entry.headerOffset += directory.offsetShift;
+    entries.push(entry);
+    at = next;
+  }
+  return entries;
+}
+
+function sameBytes(left: Uint8Array, right: Uint8Array): boolean {
+  return left.length === right.length && left.every((byte, index) => byte === right[index]);
+}
+
+function compressedData(
+  raw: Uint8Array,
+  view: DataView,
+  entry: ZipEntry,
+  offsetOfWhatFollows: number,
+): Uint8Array | null {
+  const quoted = JSON.stringify(entry.name);
+  if (entry.flags & ENCRYPTED_FLAG) {
+    throw new Error(`${quoted} is encrypted`);
+  }
+  if (entry.flags & (PATCHED_DATA_FLAG | STRONG_ENCRYPTION_FLAG)) {
+    throw new Error(`${quoted} uses a zip feature that is not supported`);
+  }
+  const header = entry.headerOffset;
+  if (header < 0 || header + LOCAL_HEADER_BYTES > raw.length) {
+    throw new Error(`${quoted} has no local header inside the archive`);
+  }
+  if (view.getUint32(header, true) !== LOCAL_HEADER_SIGNATURE) {
+    throw new Error(`${quoted} has no local header where its entry says`);
+  }
+  const nameStart = header + LOCAL_HEADER_BYTES;
+  const nameEnd = nameStart + view.getUint16(header + 26, true);
+  const sameEncoding =
+    ((view.getUint16(header + 6, true) ^ entry.flags) & UTF8_NAME_FLAG) === 0 ||
+    entry.nameBytes.every((byte) => byte < 0x80);
+  if (!sameEncoding || !sameBytes(raw.subarray(nameStart, nameEnd), entry.nameBytes)) {
+    throw new Error(`${quoted} is named differently by its local header`);
+  }
+  const dataStart = nameEnd + view.getUint16(header + 28, true);
+  const dataEnd = dataStart + entry.compressedSize;
+  if (dataEnd > Math.min(offsetOfWhatFollows, raw.length)) {
+    throw new Error(`${quoted} overlaps what follows it`);
+  }
+  if (entry.method !== STORED && entry.method !== DEFLATED) {
+    if (entry.name.endsWith("/")) {
+      return null;
+    }
+    throw new Error(`${quoted} uses compression method ${entry.method}, not stored or deflate`);
+  }
+  return raw.subarray(dataStart, dataEnd);
+}
+
+function inflateWithin(data: Uint8Array, limit: number, quoted: string, cap: number): Uint8Array {
+  try {
+    return inflateRawSync(data, {
+      maxOutputLength: Math.min(Math.max(limit, 1), bufferConstants.MAX_LENGTH),
+      chunkSize: Math.min(Math.max(data.length, MIN_INFLATE_CHUNK_BYTES), MAX_INFLATE_CHUNK_BYTES),
+    });
+  } catch (error) {
+    if ((error as { code?: unknown }).code === "ERR_BUFFER_TOO_LARGE") {
+      throw new DecompressedSizeExceededError(`the package decompresses to more than ${cap} bytes`);
+    }
+    throw new Error(`${quoted} does not inflate: ${(error as Error).message}`);
+  }
+}
+
+function nextHeaderOrDirectoryOffset(
+  headerOffset: number,
+  sortedHeaderOffsets: readonly number[],
+  directoryStart: number,
+): number {
+  let low = 0;
+  let high = sortedHeaderOffsets.length;
+  while (low < high) {
+    const middle = (low + high) >>> 1;
+    if (sortedHeaderOffsets[middle]! > headerOffset) {
+      high = middle;
+    } else {
+      low = middle + 1;
+    }
+  }
+  return low < sortedHeaderOffsets.length ? sortedHeaderOffsets[low]! : directoryStart;
 }
 
 /**
- * `unzipSync`, but refusing any package whose entries decompress to more
- * than `cap` bytes in total — measured by ACTUALLY inflating every entry
- * through fflate's streaming `Unzip` rather than trusting the central
- * directory's declared `originalSize`, which an attacker can forge to a
- * small value while the deflate stream still expands to gigabytes. The
- * stream aborts at the first byte past `cap`, so a bomb never
- * materializes more than `cap` bytes; a package within the cap is
- * assembled from this same single decompression pass. Mirrors the Python
- * twin's `_structure.decompressed_size_within`. Any other failure (a
- * malformed zip, an unsupported compression method) propagates for the
- * caller's own `corrupt` path, exactly as a plain `unzipSync` call would.
+ * The members of the zip package `raw`, by name, as the Python twins'
+ * `zipfile` finds them: listed by the central directory (the last entry
+ * wins a repeated name), never by scanning for local headers, so bytes
+ * inside a member are never taken for a member. Directories are left out.
+ *
+ * Throws {@link DecompressedSizeExceededError} once the members inflate to
+ * more than `cap` bytes in total, measured by inflating each one and never
+ * by its declared size; inflation stops within 64 KiB past `cap`. Any
+ * other error means the package is corrupt: no central directory, an
+ * entry or member that is malformed, encrypted, in a method other than
+ * stored or deflate, overlapping what follows it, or whose size or CRC-32
+ * is not what its entry declares. Mirrors Python's
+ * `_structure.decompressed_size_within`, which refuses the same packages.
  */
-export function unzipWithinCap(
-  deps: BoundedUnzipDeps,
-  raw: Uint8Array,
-  cap: number,
-): Record<string, Uint8Array> {
-  // fflate's streaming Unzip silently yields zero entries for a non-zip
-  // byte stream (it just never finds a local-header signature), where
-  // `unzipSync` would throw — check the PK magic up front so a non-zip
-  // still surfaces as an error for the caller's `corrupt` path.
-  if (raw.length < 4 || raw[0] !== 0x50 || raw[1] !== 0x4b) {
-    throw new Error("not a zip archive (no PK signature)");
+export function unzipWithinCap(raw: Uint8Array, cap: number): Record<string, Uint8Array> {
+  const view = new DataView(raw.buffer, raw.byteOffset, raw.byteLength);
+  const directory = centralDirectory(raw, view);
+  const entries = centralEntries(raw, view, directory);
+  const sortedHeaderOffsets = [...new Set(entries.map((entry) => entry.headerOffset))].sort(
+    (left, right) => left - right,
+  );
+  if (sortedHeaderOffsets.length !== entries.length) {
+    throw new Error("two entries of the central directory share a local header");
   }
+  const members: Record<string, Uint8Array> = Object.create(null);
   let total = 0;
-  const collected = new Map<string, Uint8Array[]>();
-  const unzip = new deps.Unzip((file) => {
-    if (file.name.endsWith("/")) {
-      // A directory entry carries no bytes worth keeping (unzipSync
-      // surfaces them as empty entries; nothing here reads them).
-      return;
+  for (const entry of entries) {
+    const quoted = JSON.stringify(entry.name);
+    const data = compressedData(
+      raw,
+      view,
+      entry,
+      nextHeaderOrDirectoryOffset(entry.headerOffset, sortedHeaderOffsets, directory.start),
+    );
+    if (data === null) {
+      continue;
     }
-    const parts: Uint8Array[] = [];
-    collected.set(file.name, parts);
-    file.ondata = (error, data, _final) => {
-      if (error) {
-        throw error;
-      }
-      total += data.length;
-      if (total > cap) {
-        throw new DecompressedSizeExceededError(
-          `the package decompresses to more than ${cap} bytes`,
-        );
-      }
-      parts.push(data);
-    };
-    file.start();
-  });
-  unzip.register(deps.UnzipInflate);
-  unzip.push(raw, true);
-  const entries: Record<string, Uint8Array> = {};
-  for (const [name, parts] of collected) {
-    const merged = new Uint8Array(parts.reduce((size, part) => size + part.length, 0));
-    let offset = 0;
-    for (const part of parts) {
-      merged.set(part, offset);
-      offset += part.length;
+    const content =
+      entry.method === STORED ? data : inflateWithin(data, cap - total, quoted, cap);
+    total += content.length;
+    if (total > cap) {
+      throw new DecompressedSizeExceededError(`the package decompresses to more than ${cap} bytes`);
     }
-    entries[name] = merged;
+    if (content.length !== entry.size) {
+      throw new Error(`${quoted} holds ${content.length} bytes, not the ${entry.size} declared`);
+    }
+    if (crc32(content) !== entry.crc) {
+      throw new Error(`${quoted} does not match its CRC-32`);
+    }
+    if (!entry.name.endsWith("/")) {
+      members[entry.name] = content;
+    }
   }
-  return entries;
+  return members;
 }
 
 /**

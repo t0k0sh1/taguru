@@ -641,13 +641,13 @@ test("metadata content_type is the OOXML wordprocessing MIME type", async () => 
 describe("missing OOXML dependencies", () => {
   beforeEach(() => {
     vi.resetModules();
-    vi.doMock("fflate", () => {
-      throw new Error("Cannot find module 'fflate'");
+    vi.doMock("fast-xml-parser", () => {
+      throw new Error("Cannot find module 'fast-xml-parser'");
     });
   });
 
   afterEach(() => {
-    vi.doUnmock("fflate");
+    vi.doUnmock("fast-xml-parser");
     vi.resetModules();
   });
 
@@ -657,7 +657,7 @@ describe("missing OOXML dependencies", () => {
     const path = await write("doc.docx", docxBytes(para("Body.")));
 
     await expect(new IsolatedDocxConnector().read(path)).rejects.toThrow(
-      /fflate and fast-xml-parser/,
+      /requires fast-xml-parser/,
     );
   });
 });
@@ -908,7 +908,7 @@ test("the parser version moved when character references began to be decoded", (
   // (issue #1141); 1.8.0 decodes numeric character references and refuses
   // the references XML forbids (issue #1152). A checkpoint recorded under
   // any of them must not skip re-reading the file.
-  expect(new DocxConnector().parserVersion).toBe("1.11.0");
+  expect(new DocxConnector().parserVersion).toBe("1.12.0");
 });
 
 describe("parts off the usual paths (issue #1125)", () => {
