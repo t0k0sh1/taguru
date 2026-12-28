@@ -283,7 +283,7 @@ async fn serve(
     // TAGURU_PUBLIC_URL turns on OAuth for the remote MCP transport —
     // the URL doubles as issuer and audience, so OAuth without it
     // would mint tokens for an address nobody can verify.
-    let oauth = match std::env::var("TAGURU_PUBLIC_URL") {
+    let oauth_public_url = match std::env::var("TAGURU_PUBLIC_URL") {
         Ok(url) if !url.trim().is_empty() => {
             if !auth_configured {
                 tracing::error!(
@@ -292,9 +292,7 @@ async fn serve(
                 );
                 std::process::exit(1);
             }
-            let oauth = Arc::new(oauth::Oauth::open(&url, &config.data_dir));
-            info!(issuer = %oauth.public_url(), "oauth enabled for remote MCP");
-            Some(oauth)
+            Some(url)
         }
         Ok(_) => {
             // Present-but-blank is almost always a templating accident
@@ -466,6 +464,12 @@ async fn serve(
             std::process::exit(1);
         }
     };
+
+    let oauth = oauth_public_url.map(|url| {
+        let oauth = Arc::new(oauth::Oauth::open(&url, &config.data_dir));
+        info!(issuer = %oauth.public_url(), "oauth enabled for remote MCP");
+        oauth
+    });
 
     // Every periodic task spawned below, stopped in order before the
     // final flush (see `stop_background_tasks`).
