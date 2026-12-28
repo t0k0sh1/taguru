@@ -61,150 +61,154 @@ impl AppState {
         filter: Option<&crate::passages::SourceFilter>,
         deadline: Deadline,
     ) -> Option<io::Result<PassageSearch>> {
-        let entry = self.lookup_id(id)?;
-        if limit == 0 {
-            tracing::info!(taguru.reason = "zero_limit", "taguru.skip");
-            return entry.read_unless_deleted().map(|_fence| {
-                self.short_circuit_filter_report(&entry, id, filter)
-                    .map(|filter| PassageSearch {
-                        hits: Vec::new(),
-                        lanes: PassageSearchLanes::ZeroLimit,
-                        filter,
-                    })
-            });
-        }
-        let query_grams = deduped_query_grams(query);
-        if query_grams.is_empty() {
-            tracing::info!(taguru.reason = "no_query_terms", "taguru.skip");
-            return entry.read_unless_deleted().map(|_fence| {
-                self.short_circuit_filter_report(&entry, id, filter)
-                    .map(|filter| PassageSearch {
-                        hits: Vec::new(),
-                        lanes: PassageSearchLanes::NoQueryTerms,
-                        filter,
-                    })
-            });
-        }
-        let pool = lane_pool(limit);
+        self.budgeted_cache_use(id, |entry| {
+            if limit == 0 {
+                tracing::info!(taguru.reason = "zero_limit", "taguru.skip");
+                return entry.read_unless_deleted().map(|_fence| {
+                    self.short_circuit_filter_report(entry, id, filter)
+                        .map(|filter| PassageSearch {
+                            hits: Vec::new(),
+                            lanes: PassageSearchLanes::ZeroLimit,
+                            filter,
+                        })
+                });
+            }
+            let query_grams = deduped_query_grams(query);
+            if query_grams.is_empty() {
+                tracing::info!(taguru.reason = "no_query_terms", "taguru.skip");
+                return entry.read_unless_deleted().map(|_fence| {
+                    self.short_circuit_filter_report(entry, id, filter)
+                        .map(|filter| PassageSearch {
+                            hits: Vec::new(),
+                            lanes: PassageSearchLanes::NoQueryTerms,
+                            filter,
+                        })
+                });
+            }
+            let pool = lane_pool(limit);
 
-        // The semantic lane's query embedding runs BEFORE any lock: a
-        // provider round trip must never extend the fence below.
-        let cue = self.passage_query_cue(query, deadline);
-        if let Err(error) = &cue {
-            // Degrade, loudly: the lexical lane still answers, and the
-            // plan hands the caller the same account this line logs.
-            //
-            // The field is deliberately never named `error`:
-            // tracing-opentelemetry special-cases exactly that name
-            // into an exception event and (by default) an ERROR
-            // status, which would color the whole active span ERROR
-            // for a request that goes on to answer successfully from
-            // the lexical lane alone (ADR 0008 §9). `taguru.degrade`,
-            // the actual span event for this outcome, is recorded
-            // separately where `VectorLaneStatus::QueryEmbeddingFailed`
-            // is known (`semantic_work`, below).
-            tracing::warn!(
-                context = %id,
-                reason = %error,
-                "passage query embedding failed; serving the lexical lane alone"
-            );
-        }
-
-        // Everything below holds the read fence: deletion is excluded
-        // for the whole search, so `store` IS the resident store
-        // throughout — an index built from a handle that predates a
-        // reload would silently hide writes that landed in the freshly
-        // reloaded store until the next rebuild. Eviction is a
-        // different story: this fence lets `Slot::Cold` through, so
-        // what actually keeps `evict_entry`'s teardown (`engine.rs`)
-        // from racing this search is narrower and holds separately —
-        // the resident `store` handle below is an `Arc` the eviction's
-        // `passages.take()` cannot invalidate out from under it, and
-        // `bm25_index` below hands back the index's own read guard,
-        // held for the rest of this call, which likewise keeps
-        // eviction's `bm25.take()` waiting until this search is done.
-        let fence = entry.read_unless_deleted()?;
-        let store = match self.entry_passages(&entry, &entry.id) {
-            Ok(store) => store,
-            Err(error) => return Some(Err(error)),
-        };
-
-        // The eligibility set, decided once before either lane runs —
-        // both lanes then serve from exactly this set, so they cannot
-        // disagree about who was allowed to answer.
-        let eligibility = filter.map(|filter| store.eligible_sources(filter));
-        let eligible = eligibility.as_ref().map(|(set, _)| set);
-        let filter_report = eligibility
-            .as_ref()
-            .map(|(set, total)| super::SourceFilterReport {
-                eligible: set.len(),
-                total: *total,
-            });
-
-        let index = match self.bm25_index(&entry, &store, id, deadline) {
-            Ok(index) => index,
-            Err(DeadlineExceeded) => return Some(Err(io::Error::other(DeadlineExceeded))),
-        };
-        // The two lanes touch disjoint locks — `entry.bm25` (held above
-        // as `index`, for the rest of this call) vs. the
-        // `passage_vectors` slot behind `passage_vector_gate` — and
-        // neither reads the other's output, so they run on their own
-        // scoped threads instead of back to back (same `thread::scope`
-        // shape `preload_pinned` uses, sized to exactly the two lanes
-        // there are) — but only when the semantic lane has real work
-        // to do. A failed or absent query embedding resolves to a
-        // fixed status with no lock and no sweep, so a lexical-only
-        // deployment (or any request whose embedding call failed)
-        // would spend a thread-spawn on that fixed lookup for nothing;
-        // both lanes run inline on the calling thread instead.
-
-        // `tracing`'s current-span stack is thread-local, so a lane on
-        // its own scoped thread would otherwise export as the root of
-        // a fresh trace. Captured HERE, on the calling thread — inside
-        // `taguru.passage_search` — and re-entered inside each lane,
-        // whichever thread it ends up running on (ADR 0008 §10).
-        // `Span::none()` when export is off, and `in_scope` on that is
-        // a closure call the optimizer removes.
-        let parent = tracing::Span::current();
-
-        // Lexical lane: BM25 over the resident index. Hoisted into a
-        // closure (previously duplicated between the two branches
-        // below) so the span is written once.
-        let lexical_work = || {
-            parent.in_scope(|| {
-                let span = crate::trace::span!(
-                    "taguru.search.bm25",
-                    otel.kind = "internal",
-                    taguru.search.terms = query_grams.len() as i64,
-                    taguru.search.pool = pool as i64,
-                    taguru.search.hits = tracing::field::Empty,
+            // The semantic lane's query embedding runs BEFORE any lock: a
+            // provider round trip must never extend the fence below.
+            let cue = self.passage_query_cue(query, deadline);
+            if let Err(error) = &cue {
+                // Degrade, loudly: the lexical lane still answers, and the
+                // plan hands the caller the same account this line logs.
+                //
+                // The field is deliberately never named `error`:
+                // tracing-opentelemetry special-cases exactly that name
+                // into an exception event and (by default) an ERROR
+                // status, which would color the whole active span ERROR
+                // for a request that goes on to answer successfully from
+                // the lexical lane alone (ADR 0008 §9). `taguru.degrade`,
+                // the actual span event for this outcome, is recorded
+                // separately where `VectorLaneStatus::QueryEmbeddingFailed`
+                // is known (`semantic_work`, below).
+                tracing::warn!(
+                    context = %id,
+                    reason = %error,
+                    "passage query embedding failed; serving the lexical lane alone"
                 );
-                let _guard = span.enter();
-                let hits = index.search(&query_grams, pool, eligible);
-                span.record("taguru.search.hits", hits.len() as i64);
-                hits
-            })
-        };
+            }
 
-        // Semantic lane: sweep the paragraph vectors with the
-        // pre-embedded query, then drop candidates below the same
-        // floor semantic_resolve applies to its own cosine matches
-        // — the caller's one-call override beats the context
-        // setting beats the server default (`fence` is already
-        // this entry's read lock, taken above). Every arm also
-        // names what it did: the status the handler serializes
-        // into the response's plan, and — for every arm but `Ran` —
-        // a `taguru.degrade` span event names it too (ADR 0008 §6.2).
-        let semantic_work = || -> (Vec<(String, u32, u64, f32)>, VectorLaneStatus) {
-            parent.in_scope(|| {
-                // Mirrors explain's own lazy gate read: only worth the
-                // call once a cue exists to check it against.
-                let gate = match &cue {
-                    Ok(Some(_)) => Some(self.passage_vector_gate(&entry, &entry.id)),
-                    _ => None,
-                };
-                let (hits, status) =
-                    match classify_vector_lane(&cue, gate.as_ref(), self.0.embedder.is_some()) {
+            // Everything below holds the read fence: deletion is excluded
+            // for the whole search, so `store` IS the resident store
+            // throughout — an index built from a handle that predates a
+            // reload would silently hide writes that landed in the freshly
+            // reloaded store until the next rebuild. Eviction is a
+            // different story: this fence lets `Slot::Cold` through, so
+            // what actually keeps `evict_entry`'s teardown (`engine.rs`)
+            // from racing this search is narrower and holds separately —
+            // the resident `store` handle below is an `Arc` the eviction's
+            // `passages.take()` cannot invalidate out from under it, and
+            // `bm25_index` below hands back the index's own read guard,
+            // held for the rest of this call, which likewise keeps
+            // eviction's `bm25.take()` waiting until this search is done.
+            let fence = entry.read_unless_deleted()?;
+            let store = match self.entry_passages(entry, &entry.id) {
+                Ok(store) => store,
+                Err(error) => return Some(Err(error)),
+            };
+
+            // The eligibility set, decided once before either lane runs —
+            // both lanes then serve from exactly this set, so they cannot
+            // disagree about who was allowed to answer.
+            let eligibility = filter.map(|filter| store.eligible_sources(filter));
+            let eligible = eligibility.as_ref().map(|(set, _)| set);
+            let filter_report =
+                eligibility
+                    .as_ref()
+                    .map(|(set, total)| super::SourceFilterReport {
+                        eligible: set.len(),
+                        total: *total,
+                    });
+
+            let index = match self.bm25_index(entry, &store, id, deadline) {
+                Ok(index) => index,
+                Err(DeadlineExceeded) => return Some(Err(io::Error::other(DeadlineExceeded))),
+            };
+            // The two lanes touch disjoint locks — `entry.bm25` (held above
+            // as `index`, for the rest of this call) vs. the
+            // `passage_vectors` slot behind `passage_vector_gate` — and
+            // neither reads the other's output, so they run on their own
+            // scoped threads instead of back to back (same `thread::scope`
+            // shape `preload_pinned` uses, sized to exactly the two lanes
+            // there are) — but only when the semantic lane has real work
+            // to do. A failed or absent query embedding resolves to a
+            // fixed status with no lock and no sweep, so a lexical-only
+            // deployment (or any request whose embedding call failed)
+            // would spend a thread-spawn on that fixed lookup for nothing;
+            // both lanes run inline on the calling thread instead.
+
+            // `tracing`'s current-span stack is thread-local, so a lane on
+            // its own scoped thread would otherwise export as the root of
+            // a fresh trace. Captured HERE, on the calling thread — inside
+            // `taguru.passage_search` — and re-entered inside each lane,
+            // whichever thread it ends up running on (ADR 0008 §10).
+            // `Span::none()` when export is off, and `in_scope` on that is
+            // a closure call the optimizer removes.
+            let parent = tracing::Span::current();
+
+            // Lexical lane: BM25 over the resident index. Hoisted into a
+            // closure (previously duplicated between the two branches
+            // below) so the span is written once.
+            let lexical_work = || {
+                parent.in_scope(|| {
+                    let span = crate::trace::span!(
+                        "taguru.search.bm25",
+                        otel.kind = "internal",
+                        taguru.search.terms = query_grams.len() as i64,
+                        taguru.search.pool = pool as i64,
+                        taguru.search.hits = tracing::field::Empty,
+                    );
+                    let _guard = span.enter();
+                    let hits = index.search(&query_grams, pool, eligible);
+                    span.record("taguru.search.hits", hits.len() as i64);
+                    hits
+                })
+            };
+
+            // Semantic lane: sweep the paragraph vectors with the
+            // pre-embedded query, then drop candidates below the same
+            // floor semantic_resolve applies to its own cosine matches
+            // — the caller's one-call override beats the context
+            // setting beats the server default (`fence` is already
+            // this entry's read lock, taken above). Every arm also
+            // names what it did: the status the handler serializes
+            // into the response's plan, and — for every arm but `Ran` —
+            // a `taguru.degrade` span event names it too (ADR 0008 §6.2).
+            let semantic_work = || -> (Vec<(String, u32, u64, f32)>, VectorLaneStatus) {
+                parent.in_scope(|| {
+                    // Mirrors explain's own lazy gate read: only worth the
+                    // call once a cue exists to check it against.
+                    let gate = match &cue {
+                        Ok(Some(_)) => Some(self.passage_vector_gate(entry, &entry.id)),
+                        _ => None,
+                    };
+                    let (hits, status) = match classify_vector_lane(
+                        &cue,
+                        gate.as_ref(),
+                        self.0.embedder.is_some(),
+                    ) {
                         Ok((cue, vectors)) => {
                             let floor = self.effective_semantic_floor(floor_override, &fence.meta);
                             (
@@ -217,54 +221,55 @@ impl AppState {
                         }
                         Err(idle) => (Vec::new(), idle.into()),
                     };
-                if !matches!(status, VectorLaneStatus::Ran { .. }) {
-                    let reason = format!("vector_{}", status.code());
-                    tracing::info!(taguru.reason = %reason, "taguru.degrade");
-                }
-                (hits, status)
-            })
-        };
+                    if !matches!(status, VectorLaneStatus::Ran { .. }) {
+                        let reason = format!("vector_{}", status.code());
+                        tracing::info!(taguru.reason = %reason, "taguru.degrade");
+                    }
+                    (hits, status)
+                })
+            };
 
-        let (lexical, (semantic, vector)) = if matches!(cue, Ok(Some(_))) {
-            std::thread::scope(|scope| {
-                let lexical_lane = scope.spawn(lexical_work);
-                let semantic_lane = scope.spawn(semantic_work);
+            let (lexical, (semantic, vector)) = if matches!(cue, Ok(Some(_))) {
+                std::thread::scope(|scope| {
+                    let lexical_lane = scope.spawn(lexical_work);
+                    let semantic_lane = scope.spawn(semantic_work);
 
-                // A lane panic surfaces exactly like it would have before
-                // this ran on two threads — propagate, not degrade (unlike
-                // hydrate's ensure_context, nothing here waits on a condvar
-                // that a swallowed panic would otherwise strand forever).
-                (
-                    lexical_lane.join().expect("lexical lane thread panicked"),
-                    semantic_lane.join().expect("semantic lane thread panicked"),
-                )
-            })
-        } else {
-            (lexical_work(), semantic_work())
-        };
+                    // A lane panic surfaces exactly like it would have before
+                    // this ran on two threads — propagate, not degrade (unlike
+                    // hydrate's ensure_context, nothing here waits on a condvar
+                    // that a swallowed panic would otherwise strand forever).
+                    (
+                        lexical_lane.join().expect("lexical lane thread panicked"),
+                        semantic_lane.join().expect("semantic lane thread panicked"),
+                    )
+                })
+            } else {
+                (lexical_work(), semantic_work())
+            };
 
-        let fuse_span = crate::trace::span!(
-            "taguru.search.fuse",
-            otel.kind = "internal",
-            taguru.search.lexical_pool = lexical.len() as i64,
-            taguru.search.semantic_pool = semantic.len() as i64,
-            taguru.passage.hit_count = tracing::field::Empty,
-        );
-        let _fuse_guard = fuse_span.enter();
-        // Fused iff the lane RAN, not iff any of its candidates
-        // survived the floor: a lane that swept and found nothing
-        // above the floor still ran, and the score scale it committed
-        // to (RRF) must not silently revert to raw BM25 underneath a
-        // plan that reports `vector.ran = true` (#601).
-        let vector_ran = matches!(vector, VectorLaneStatus::Ran { .. });
-        let hits = fuse_passage_lanes(&store, lexical, semantic, limit, vector_ran);
-        fuse_span.record("taguru.passage.hit_count", hits.len() as i64);
+            let fuse_span = crate::trace::span!(
+                "taguru.search.fuse",
+                otel.kind = "internal",
+                taguru.search.lexical_pool = lexical.len() as i64,
+                taguru.search.semantic_pool = semantic.len() as i64,
+                taguru.passage.hit_count = tracing::field::Empty,
+            );
+            let _fuse_guard = fuse_span.enter();
+            // Fused iff the lane RAN, not iff any of its candidates
+            // survived the floor: a lane that swept and found nothing
+            // above the floor still ran, and the score scale it committed
+            // to (RRF) must not silently revert to raw BM25 underneath a
+            // plan that reports `vector.ran = true` (#601).
+            let vector_ran = matches!(vector, VectorLaneStatus::Ran { .. });
+            let hits = fuse_passage_lanes(&store, lexical, semantic, limit, vector_ran);
+            fuse_span.record("taguru.passage.hit_count", hits.len() as i64);
 
-        Some(Ok(PassageSearch {
-            hits,
-            lanes: PassageSearchLanes::Ran { vector },
-            filter: filter_report,
-        }))
+            Some(Ok(PassageSearch {
+                hits,
+                lanes: PassageSearchLanes::Ran { vector },
+                filter: filter_report,
+            }))
+        })
     }
 
     /// The whole account of one source (or one of its paragraphs)
@@ -307,351 +312,353 @@ impl AppState {
         filter: Option<&crate::passages::SourceFilter>,
         deadline: Deadline,
     ) -> Option<io::Result<PassageExplainLookup>> {
-        let entry = self.lookup_id(id)?;
-        let query_terms = deduped_spelled_query_terms(query);
-        let query_grams: Vec<u64> = query_terms.iter().map(|&(_, gram)| gram).collect();
+        self.budgeted_cache_use(id, |entry| {
+            let query_terms = deduped_spelled_query_terms(query);
+            let query_grams: Vec<u64> = query_terms.iter().map(|&(_, gram)| gram).collect();
 
-        // Mirror search_passages: the embedding runs only when a search
-        // would have reached it, and before the fence.
-        let cue = if query_grams.is_empty() {
-            Ok(None)
-        } else {
-            self.passage_query_cue(query, deadline)
-        };
+            // Mirror search_passages: the embedding runs only when a search
+            // would have reached it, and before the fence.
+            let cue = if query_grams.is_empty() {
+                Ok(None)
+            } else {
+                self.passage_query_cue(query, deadline)
+            };
 
-        let fence = entry.read_unless_deleted()?;
-        let store = match self.entry_passages(&entry, &entry.id) {
-            Ok(store) => store,
-            Err(error) => return Some(Err(error)),
-        };
+            let fence = entry.read_unless_deleted()?;
+            let store = match self.entry_passages(entry, &entry.id) {
+                Ok(store) => store,
+                Err(error) => return Some(Err(error)),
+            };
 
-        let Some(record) = store.get(source) else {
-            return Some(Ok(PassageExplainLookup::UnknownSource));
-        };
-        let paragraphs = record.paragraphs.len();
-        if let Some(index) = paragraph
-            && (index as usize) >= paragraphs
-        {
-            return Some(Ok(PassageExplainLookup::IndexOutOfRange { paragraphs }));
-        }
-        if paragraphs == 0 {
-            return Some(Ok(PassageExplainLookup::IndexOutOfRange { paragraphs }));
-        }
-        // The filter verdict sits between the target checks and the
-        // lane verdicts: the target exists and is validly addressed,
-        // but the search being explained never considered it.
-        if let Some(filter) = filter
-            && !filter.matches(&record)
-        {
-            return Some(Ok(PassageExplainLookup::FilteredOut));
-        }
-        if query_grams.is_empty() {
-            return Some(Ok(PassageExplainLookup::NoQueryTerms));
-        }
+            let Some(record) = store.get(source) else {
+                return Some(Ok(PassageExplainLookup::UnknownSource));
+            };
+            let paragraphs = record.paragraphs.len();
+            if let Some(index) = paragraph
+                && (index as usize) >= paragraphs
+            {
+                return Some(Ok(PassageExplainLookup::IndexOutOfRange { paragraphs }));
+            }
+            if paragraphs == 0 {
+                return Some(Ok(PassageExplainLookup::IndexOutOfRange { paragraphs }));
+            }
+            // The filter verdict sits between the target checks and the
+            // lane verdicts: the target exists and is validly addressed,
+            // but the search being explained never considered it.
+            if let Some(filter) = filter
+                && !filter.matches(&record)
+            {
+                return Some(Ok(PassageExplainLookup::FilteredOut));
+            }
+            if query_grams.is_empty() {
+                return Some(Ok(PassageExplainLookup::NoQueryTerms));
+            }
 
-        let eligibility = filter.map(|filter| store.eligible_sources(filter));
-        let eligible = eligibility.as_ref().map(|(set, _)| set);
+            let eligibility = filter.map(|filter| store.eligible_sources(filter));
+            let eligible = eligibility.as_ref().map(|(set, _)| set);
 
-        let index = match self.bm25_index(&entry, &store, id, deadline) {
-            Ok(index) => index,
-            Err(DeadlineExceeded) => return Some(Err(io::Error::other(DeadlineExceeded))),
-        };
+            let index = match self.bm25_index(entry, &store, id, deadline) {
+                Ok(index) => index,
+                Err(DeadlineExceeded) => return Some(Err(io::Error::other(DeadlineExceeded))),
+            };
 
-        // Sweep both lanes whole, once: a lane's pool cap is a prefix
-        // of the same deterministically ordered sweep, so every pool
-        // size fusion needs below is a `take` away.
-        let lexical_full = index.search(&query_grams, usize::MAX, eligible);
-        let floor = self.effective_semantic_floor(floor_override, &fence.meta);
-        let gate = match &cue {
-            Ok(Some(_)) => Some(self.passage_vector_gate(&entry, &entry.id)),
-            _ => None,
-        };
-        let vector_rows: Vec<(String, u32, u64, f32)> = match (&cue, &gate) {
-            (Ok(Some(cue)), Some(PassageVectorGate::Ready(vectors))) => vectors
-                .top_matches(cue, usize::MAX, deadline, eligible)
-                .into_iter()
-                .map(|(key, score)| (key.source.clone(), key.index, key.hash, score))
-                .collect(),
-            _ => Vec::new(),
-        };
-        let lexical_lane = |pool: usize| -> Vec<crate::bm25::IndexHit> {
-            lexical_full.iter().take(pool).cloned().collect()
-        };
-        // Cheap owned handles (an `Arc` clone each, no data copy) to
-        // the cue and the ready store, stable across `semantic_lane`'s
-        // several calls below (#601 item 2's retry-loop replays call
-        // back into `top_matches` for a pool the search itself would
-        // approximate) instead of re-deriving them from `cue`/`gate`
-        // each time. `Some` under exactly the condition
-        // `VectorLaneReport::Ran` below settles on.
-        let ann_source: Option<(Arc<Vec<f32>>, Arc<crate::embedding::PassageVectorStore>)> =
-            match (&cue, &gate) {
-                (Ok(Some(cue)), Some(PassageVectorGate::Ready(vectors)))
-                    if cue.len() == vectors.dim() =>
-                {
-                    Some((Arc::clone(cue), Arc::clone(vectors)))
-                }
+            // Sweep both lanes whole, once: a lane's pool cap is a prefix
+            // of the same deterministically ordered sweep, so every pool
+            // size fusion needs below is a `take` away.
+            let lexical_full = index.search(&query_grams, usize::MAX, eligible);
+            let floor = self.effective_semantic_floor(floor_override, &fence.meta);
+            let gate = match &cue {
+                Ok(Some(_)) => Some(self.passage_vector_gate(entry, &entry.id)),
                 _ => None,
             };
-        // Whether the vector lane RAN — never "iff a candidate
-        // survived the floor" (#601 item 1, mirrors search_passages).
-        let lane_ran = ann_source.is_some();
-        // Pool first, floor second — the order search_passages applies
-        // them in (`top_matches(cue, pool)` then the filter). A pool
-        // the real search would approximate replays through the SAME
-        // `top_matches` call a search makes (#601 item 2) — below the
-        // ANN threshold, or at the full unbounded sweep, that call and
-        // taking a prefix of `vector_rows` return byte-for-byte the
-        // same rows, so the cheap prefix stays the fast path there.
-        let semantic_lane = |pool: usize| -> Vec<(String, u32, u64, f32)> {
-            if let Some((cue, vectors)) = &ann_source
-                && vectors.approximates(pool)
-            {
-                vectors
-                    .top_matches(cue, pool, deadline, eligible)
+            let vector_rows: Vec<(String, u32, u64, f32)> = match (&cue, &gate) {
+                (Ok(Some(cue)), Some(PassageVectorGate::Ready(vectors))) => vectors
+                    .top_matches(cue, usize::MAX, deadline, eligible)
                     .into_iter()
-                    .filter(|&(_, score)| score >= floor)
                     .map(|(key, score)| (key.source.clone(), key.index, key.hash, score))
-                    .collect()
-            } else {
-                vector_rows
-                    .iter()
-                    .take(pool)
-                    .filter(|&&(.., score)| score >= floor)
-                    .cloned()
-                    .collect()
-            }
-        };
+                    .collect(),
+                _ => Vec::new(),
+            };
+            let lexical_lane = |pool: usize| -> Vec<crate::bm25::IndexHit> {
+                lexical_full.iter().take(pool).cloned().collect()
+            };
+            // Cheap owned handles (an `Arc` clone each, no data copy) to
+            // the cue and the ready store, stable across `semantic_lane`'s
+            // several calls below (#601 item 2's retry-loop replays call
+            // back into `top_matches` for a pool the search itself would
+            // approximate) instead of re-deriving them from `cue`/`gate`
+            // each time. `Some` under exactly the condition
+            // `VectorLaneReport::Ran` below settles on.
+            let ann_source: Option<(Arc<Vec<f32>>, Arc<crate::embedding::PassageVectorStore>)> =
+                match (&cue, &gate) {
+                    (Ok(Some(cue)), Some(PassageVectorGate::Ready(vectors)))
+                        if cue.len() == vectors.dim() =>
+                    {
+                        Some((Arc::clone(cue), Arc::clone(vectors)))
+                    }
+                    _ => None,
+                };
+            // Whether the vector lane RAN — never "iff a candidate
+            // survived the floor" (#601 item 1, mirrors search_passages).
+            let lane_ran = ann_source.is_some();
+            // Pool first, floor second — the order search_passages applies
+            // them in (`top_matches(cue, pool)` then the filter). A pool
+            // the real search would approximate replays through the SAME
+            // `top_matches` call a search makes (#601 item 2) — below the
+            // ANN threshold, or at the full unbounded sweep, that call and
+            // taking a prefix of `vector_rows` return byte-for-byte the
+            // same rows, so the cheap prefix stays the fast path there.
+            let semantic_lane = |pool: usize| -> Vec<(String, u32, u64, f32)> {
+                if let Some((cue, vectors)) = &ann_source
+                    && vectors.approximates(pool)
+                {
+                    vectors
+                        .top_matches(cue, pool, deadline, eligible)
+                        .into_iter()
+                        .filter(|&(_, score)| score >= floor)
+                        .map(|(key, score)| (key.source.clone(), key.index, key.hash, score))
+                        .collect()
+                } else {
+                    vector_rows
+                        .iter()
+                        .take(pool)
+                        .filter(|&&(.., score)| score >= floor)
+                        .cloned()
+                        .collect()
+                }
+            };
 
-        // Rankings only, never the text (#601 item 3): every use below
-        // — locating the target, its rank/score/lane evidence, the
-        // `served`/`cutoff_score` verdicts, and the `limit_to_reach`
-        // probe's reruns — reads nothing but (source, index) identity
-        // and lane evidence.
-        let full = fuse_passage_ranking(
-            &store,
-            lexical_lane(usize::MAX),
-            semantic_lane(usize::MAX),
-            usize::MAX,
-            lane_ran,
-        );
-        // The served list exactly as `search_passages(limit)` builds it.
-        let served_hits = fuse_passage_ranking(
-            &store,
-            lexical_lane(lane_pool(limit)),
-            semantic_lane(lane_pool(limit)),
-            limit,
-            lane_ran,
-        );
+            // Rankings only, never the text (#601 item 3): every use below
+            // — locating the target, its rank/score/lane evidence, the
+            // `served`/`cutoff_score` verdicts, and the `limit_to_reach`
+            // probe's reruns — reads nothing but (source, index) identity
+            // and lane evidence.
+            let full = fuse_passage_ranking(
+                &store,
+                lexical_lane(usize::MAX),
+                semantic_lane(usize::MAX),
+                usize::MAX,
+                lane_ran,
+            );
+            // The served list exactly as `search_passages(limit)` builds it.
+            let served_hits = fuse_passage_ranking(
+                &store,
+                lexical_lane(lane_pool(limit)),
+                semantic_lane(lane_pool(limit)),
+                limit,
+                lane_ran,
+            );
 
-        let chosen = paragraph
-            .or_else(|| ranked_paragraph_of(&full, source, &record))
-            .unwrap_or_else(|| {
-                // Nothing of this record generation ranked: the best
-                // showing is the paragraph sharing the most query terms
-                // (the first one, when they tie — including at zero).
-                //
-                // When the source ranked nowhere at all, `shared` is 0
-                // for EVERY paragraph here (issue #604): a live posting
-                // with `tf > 0.0` for any query gram is precisely what
-                // `Bm25Index::search` touches to populate `full`. The
-                // loop sees a nonzero count only when hits of a NEWER
-                // generation (a re-register racing this read) were set
-                // aside by `ranked_paragraph_of`; whatever it then picks
-                // is in range for `record`, and the hash filter below
-                // withholds evidence about bytes this record lacks.
-                let mut best = (0u32, 0usize);
-                for at in 0..paragraphs as u32 {
-                    let shared = index.explain(&query_grams, source, at).map_or(0, |lex| {
-                        lex.terms.iter().filter(|term| term.tf > 0.0).count()
-                    });
-                    if shared > best.1 {
-                        best = (at, shared);
+            let chosen = paragraph
+                .or_else(|| ranked_paragraph_of(&full, source, &record))
+                .unwrap_or_else(|| {
+                    // Nothing of this record generation ranked: the best
+                    // showing is the paragraph sharing the most query terms
+                    // (the first one, when they tie — including at zero).
+                    //
+                    // When the source ranked nowhere at all, `shared` is 0
+                    // for EVERY paragraph here (issue #604): a live posting
+                    // with `tf > 0.0` for any query gram is precisely what
+                    // `Bm25Index::search` touches to populate `full`. The
+                    // loop sees a nonzero count only when hits of a NEWER
+                    // generation (a re-register racing this read) were set
+                    // aside by `ranked_paragraph_of`; whatever it then picks
+                    // is in range for `record`, and the hash filter below
+                    // withholds evidence about bytes this record lacks.
+                    let mut best = (0u32, 0usize);
+                    for at in 0..paragraphs as u32 {
+                        let shared = index.explain(&query_grams, source, at).map_or(0, |lex| {
+                            lex.terms.iter().filter(|term| term.tf > 0.0).count()
+                        });
+                        if shared > best.1 {
+                            best = (at, shared);
+                        }
+                    }
+                    best.0
+                });
+            // `chosen` is in range by construction: an explicit `paragraph`
+            // was bounds-checked against `record` above, a ranked one is
+            // taken only from a hit carrying this very `record` generation
+            // (`ranked_paragraph_of`), and the fallback loop walks
+            // `0..paragraphs`. The `let else` keeps that a checked
+            // invariant rather than a panic if any of those ever drifts.
+            let Some((span, text)) = record.paragraph(chosen as usize) else {
+                return Some(Ok(PassageExplainLookup::IndexOutOfRange { paragraphs }));
+            };
+
+            // The index answered for the text it saw; evidence about an
+            // edited paragraph would explain the wrong bytes, so it is
+            // withheld exactly like a stale search hit.
+            let lexical = index
+                .explain(&query_grams, source, chosen)
+                .filter(|lex| lex.hash == span.hash);
+            let overlap = lexical
+                .as_ref()
+                .is_some_and(|lex| lex.terms.iter().any(|term| term.tf > 0.0));
+            let paragraph_terms = (!overlap).then(|| {
+                // Both sides of the 表記ゆれ verdict on one table: the
+                // paragraph's own spellings, questions included, deduped.
+                let mut seen = std::collections::HashSet::new();
+                let mut terms: Vec<String> = Vec::new();
+                let mut take = |raw: &str| {
+                    for (spelling, gram) in spelled_passage_terms(raw) {
+                        if seen.insert(gram) {
+                            terms.push(spelling);
+                        }
+                    }
+                };
+                take(text);
+                for (at, question) in &record.questions {
+                    if *at == chosen {
+                        take(question);
                     }
                 }
-                best.0
+                terms
             });
-        // `chosen` is in range by construction: an explicit `paragraph`
-        // was bounds-checked against `record` above, a ranked one is
-        // taken only from a hit carrying this very `record` generation
-        // (`ranked_paragraph_of`), and the fallback loop walks
-        // `0..paragraphs`. The `let else` keeps that a checked
-        // invariant rather than a panic if any of those ever drifts.
-        let Some((span, text)) = record.paragraph(chosen as usize) else {
-            return Some(Ok(PassageExplainLookup::IndexOutOfRange { paragraphs }));
-        };
 
-        // The index answered for the text it saw; evidence about an
-        // edited paragraph would explain the wrong bytes, so it is
-        // withheld exactly like a stale search hit.
-        let lexical = index
-            .explain(&query_grams, source, chosen)
-            .filter(|lex| lex.hash == span.hash);
-        let overlap = lexical
-            .as_ref()
-            .is_some_and(|lex| lex.terms.iter().any(|term| term.tf > 0.0));
-        let paragraph_terms = (!overlap).then(|| {
-            // Both sides of the 表記ゆれ verdict on one table: the
-            // paragraph's own spellings, questions included, deduped.
-            let mut seen = std::collections::HashSet::new();
-            let mut terms: Vec<String> = Vec::new();
-            let mut take = |raw: &str| {
-                for (spelling, gram) in spelled_passage_terms(raw) {
-                    if seen.insert(gram) {
-                        terms.push(spelling);
+            let vector = match classify_vector_lane(&cue, gate.as_ref(), self.0.embedder.is_some())
+            {
+                Ok(_) => {
+                    // The target's best cosine across its rows (text row
+                    // and doc2query question rows alike), current-text rows
+                    // only — a stale row IS "not yet re-embedded". The
+                    // sweep is score-descending, so the first row is the
+                    // best one, floor or no floor. (A width mismatch never
+                    // reaches here — `classify_vector_lane` already routed
+                    // it to `WidthChanged`, so `vector_rows` being empty
+                    // from `top_matches` refusing the query can't be
+                    // misread as `Ran { cosine: None }`, "not yet
+                    // embedded", the wrong diagnosis with the wrong repair.)
+                    let cosine = vector_rows
+                        .iter()
+                        .find(|&&(ref row_source, row_index, hash, _)| {
+                            row_source == source && row_index == chosen && hash == span.hash
+                        })
+                        .map(|&(.., score)| score);
+                    VectorLaneReport::Ran { floor, cosine }
+                }
+                Err(idle) => idle.into(),
+            };
+
+            // Generation-safe like `chosen` itself: a newer generation's
+            // hit at the same (source, index) is evidence about other
+            // bytes, so it neither supplies the rank/lane evidence nor
+            // counts as served / reached.
+            let is_target = |hit: &RankedPassage| is_hit_of_record(hit, source, chosen, &record);
+            let rank = full.iter().position(is_target);
+            let target = rank.map(|at| &full[at]);
+            let served = served_hits.iter().any(is_target);
+
+            // The smallest VERIFIED limit that serves the target: start at
+            // its full-ranking rank (and low enough lane pools), rerun the
+            // real serve computation, and grow on a miss — RRF against
+            // capped pools can seat late double-lane candidates above a
+            // mid-pool single-lane hit, so the unbounded rank alone is a
+            // floor, not an answer. Three different endings, told apart by
+            // `LimitToReach` (#601 item 4): served already, never ranked
+            // at all (`rank` itself is `None` — nothing below needs to
+            // probe), or the probe below exhausts the raw ceiling without
+            // reaching it.
+            let limit_to_reach = if served {
+                LimitToReach::At(limit)
+            } else {
+                match rank {
+                    None => LimitToReach::NotRanked,
+                    Some(at) => {
+                        let first = at + 1;
+                        let lane_need = target
+                            .and_then(|hit| match (hit.bm25, hit.vector) {
+                                (Some((bm25, _)), Some((vector, _))) => Some(bm25.max(vector)),
+                                (Some((lane, _)), None) | (None, Some((lane, _))) => Some(lane),
+                                (None, None) => None,
+                            })
+                            .map_or(1, lane_pool_floor);
+                        // `lane_need` sizes the pool a RAW lane rank would
+                        // need, unlike `first` it is not bounded by
+                        // `full.len()` — two different things can inflate a
+                        // raw rank past it. Under heavy staleness, many raw
+                        // lane hits get filtered out before `full` is
+                        // built, so `lane_need` overshoots what is actually
+                        // necessary there and `full.len()` — always a
+                        // legal, still-untried candidate — is the right
+                        // first try. But a paragraph can also own several
+                        // LIVE rows in a lane (doc2query question rows in
+                        // the vector lane), and then `lane_need` is exactly
+                        // right while `full.len()`'s own pool
+                        // (`lane_pool(full.len())`) is too small to ever
+                        // reach it — no amount of retrying at or below
+                        // `full.len()` would. So: try the cheap
+                        // `full.len()`-bounded candidate first (keeps the
+                        // staleness case minimal), and only once that is
+                        // exhausted widen to the raw row ceiling `lane_need`
+                        // was actually sized for.
+                        let raw_ceiling = lexical_full.len().max(vector_rows.len()).max(full.len());
+                        let mut candidate = first.max(lane_need).min(full.len());
+                        let mut widened = false;
+                        let mut reached = None;
+                        for _ in 0..probe_budget(raw_ceiling) {
+                            // `probe_budget` bounds the ITERATION count, not
+                            // wall-clock: each rerun re-ranks up to
+                            // `lane_pool(raw_ceiling)` rows, so a caller's
+                            // deadline must still cut this short on a huge
+                            // corpus rather than trusting the log-scaled
+                            // budget alone. A cut-short probe cannot claim
+                            // "tried the whole raw ceiling and failed" any
+                            // more truthfully than it can claim success, so
+                            // it settles on the same `Unreachable` a
+                            // completed-but-failed probe does (#601).
+                            if deadline.expired() {
+                                break;
+                            }
+                            let rerun = fuse_passage_ranking(
+                                &store,
+                                lexical_lane(lane_pool(candidate)),
+                                semantic_lane(lane_pool(candidate)),
+                                candidate,
+                                lane_ran,
+                            );
+                            if rerun.iter().any(is_target) {
+                                reached = Some(candidate);
+                                break;
+                            }
+                            if candidate >= raw_ceiling {
+                                break;
+                            }
+                            candidate = advance_probe_candidate(
+                                candidate,
+                                lane_need,
+                                full.len(),
+                                raw_ceiling,
+                                &mut widened,
+                            );
+                        }
+                        reached.map_or(LimitToReach::Unreachable, LimitToReach::At)
                     }
                 }
             };
-            take(text);
-            for (at, question) in &record.questions {
-                if *at == chosen {
-                    take(question);
-                }
-            }
-            terms
-        });
 
-        let vector = match classify_vector_lane(&cue, gate.as_ref(), self.0.embedder.is_some()) {
-            Ok(_) => {
-                // The target's best cosine across its rows (text row
-                // and doc2query question rows alike), current-text rows
-                // only — a stale row IS "not yet re-embedded". The
-                // sweep is score-descending, so the first row is the
-                // best one, floor or no floor. (A width mismatch never
-                // reaches here — `classify_vector_lane` already routed
-                // it to `WidthChanged`, so `vector_rows` being empty
-                // from `top_matches` refusing the query can't be
-                // misread as `Ran { cosine: None }`, "not yet
-                // embedded", the wrong diagnosis with the wrong repair.)
-                let cosine = vector_rows
-                    .iter()
-                    .find(|&&(ref row_source, row_index, hash, _)| {
-                        row_source == source && row_index == chosen && hash == span.hash
-                    })
-                    .map(|&(.., score)| score);
-                VectorLaneReport::Ran { floor, cosine }
-            }
-            Err(idle) => idle.into(),
-        };
-
-        // Generation-safe like `chosen` itself: a newer generation's
-        // hit at the same (source, index) is evidence about other
-        // bytes, so it neither supplies the rank/lane evidence nor
-        // counts as served / reached.
-        let is_target = |hit: &RankedPassage| is_hit_of_record(hit, source, chosen, &record);
-        let rank = full.iter().position(is_target);
-        let target = rank.map(|at| &full[at]);
-        let served = served_hits.iter().any(is_target);
-
-        // The smallest VERIFIED limit that serves the target: start at
-        // its full-ranking rank (and low enough lane pools), rerun the
-        // real serve computation, and grow on a miss — RRF against
-        // capped pools can seat late double-lane candidates above a
-        // mid-pool single-lane hit, so the unbounded rank alone is a
-        // floor, not an answer. Three different endings, told apart by
-        // `LimitToReach` (#601 item 4): served already, never ranked
-        // at all (`rank` itself is `None` — nothing below needs to
-        // probe), or the probe below exhausts the raw ceiling without
-        // reaching it.
-        let limit_to_reach = if served {
-            LimitToReach::At(limit)
-        } else {
-            match rank {
-                None => LimitToReach::NotRanked,
-                Some(at) => {
-                    let first = at + 1;
-                    let lane_need = target
-                        .and_then(|hit| match (hit.bm25, hit.vector) {
-                            (Some((bm25, _)), Some((vector, _))) => Some(bm25.max(vector)),
-                            (Some((lane, _)), None) | (None, Some((lane, _))) => Some(lane),
-                            (None, None) => None,
-                        })
-                        .map_or(1, lane_pool_floor);
-                    // `lane_need` sizes the pool a RAW lane rank would
-                    // need, unlike `first` it is not bounded by
-                    // `full.len()` — two different things can inflate a
-                    // raw rank past it. Under heavy staleness, many raw
-                    // lane hits get filtered out before `full` is
-                    // built, so `lane_need` overshoots what is actually
-                    // necessary there and `full.len()` — always a
-                    // legal, still-untried candidate — is the right
-                    // first try. But a paragraph can also own several
-                    // LIVE rows in a lane (doc2query question rows in
-                    // the vector lane), and then `lane_need` is exactly
-                    // right while `full.len()`'s own pool
-                    // (`lane_pool(full.len())`) is too small to ever
-                    // reach it — no amount of retrying at or below
-                    // `full.len()` would. So: try the cheap
-                    // `full.len()`-bounded candidate first (keeps the
-                    // staleness case minimal), and only once that is
-                    // exhausted widen to the raw row ceiling `lane_need`
-                    // was actually sized for.
-                    let raw_ceiling = lexical_full.len().max(vector_rows.len()).max(full.len());
-                    let mut candidate = first.max(lane_need).min(full.len());
-                    let mut widened = false;
-                    let mut reached = None;
-                    for _ in 0..probe_budget(raw_ceiling) {
-                        // `probe_budget` bounds the ITERATION count, not
-                        // wall-clock: each rerun re-ranks up to
-                        // `lane_pool(raw_ceiling)` rows, so a caller's
-                        // deadline must still cut this short on a huge
-                        // corpus rather than trusting the log-scaled
-                        // budget alone. A cut-short probe cannot claim
-                        // "tried the whole raw ceiling and failed" any
-                        // more truthfully than it can claim success, so
-                        // it settles on the same `Unreachable` a
-                        // completed-but-failed probe does (#601).
-                        if deadline.expired() {
-                            break;
-                        }
-                        let rerun = fuse_passage_ranking(
-                            &store,
-                            lexical_lane(lane_pool(candidate)),
-                            semantic_lane(lane_pool(candidate)),
-                            candidate,
-                            lane_ran,
-                        );
-                        if rerun.iter().any(is_target) {
-                            reached = Some(candidate);
-                            break;
-                        }
-                        if candidate >= raw_ceiling {
-                            break;
-                        }
-                        candidate = advance_probe_candidate(
-                            candidate,
-                            lane_need,
-                            full.len(),
-                            raw_ceiling,
-                            &mut widened,
-                        );
-                    }
-                    reached.map_or(LimitToReach::Unreachable, LimitToReach::At)
-                }
-            }
-        };
-
-        Some(Ok(PassageExplainLookup::Explained(Box::new(
-            PassageSearchExplanation {
-                paragraph: chosen,
-                paragraphs,
-                paragraph_named: paragraph.is_some(),
-                query_terms,
-                lexical,
-                paragraph_terms,
-                vector,
-                fused: lane_ran,
-                ranked: full.len(),
-                rank: rank.map(|at| at + 1),
-                score: target.map(|hit| hit.score),
-                bm25_lane: target.and_then(|hit| hit.bm25),
-                vector_lane: target.and_then(|hit| hit.vector),
-                limit,
-                served,
-                cutoff_score: served_hits.last().map(|hit| hit.score),
-                limit_to_reach,
-            },
-        ))))
+            Some(Ok(PassageExplainLookup::Explained(Box::new(
+                PassageSearchExplanation {
+                    paragraph: chosen,
+                    paragraphs,
+                    paragraph_named: paragraph.is_some(),
+                    query_terms,
+                    lexical,
+                    paragraph_terms,
+                    vector,
+                    fused: lane_ran,
+                    ranked: full.len(),
+                    rank: rank.map(|at| at + 1),
+                    score: target.map(|hit| hit.score),
+                    bm25_lane: target.and_then(|hit| hit.bm25),
+                    vector_lane: target.and_then(|hit| hit.vector),
+                    limit,
+                    served,
+                    cutoff_score: served_hits.last().map(|hit| hit.score),
+                    limit_to_reach,
+                },
+            ))))
+        })
     }
 
     /// A resident BM25 index for this entry: build on the residency's
@@ -3781,5 +3788,165 @@ mod tests {
         );
         assert!(!is_hit_of_record(&hit(0, &held), "b.md", 0, &held));
         assert!(!is_hit_of_record(&hit(1, &held), "a.md", 0, &held));
+    }
+
+    #[test]
+    fn passage_searches_keep_resident_passages_within_the_cache_budget() {
+        use crate::registry::test_support::assert_a_later_cache_use_evicts_the_context_used_before as assert_budgeted;
+
+        assert_budgeted("budget-search", |state, id| {
+            let found = state
+                .search_passages(id, "仕込み水", 3, None, None, Deadline::unbounded())
+                .unwrap()
+                .unwrap();
+            assert!(!found.hits.is_empty());
+        });
+        assert_budgeted("budget-explain", |state, id| {
+            state
+                .explain_passage_search(
+                    id,
+                    "仕込み水",
+                    "doc",
+                    None,
+                    3,
+                    None,
+                    None,
+                    Deadline::unbounded(),
+                )
+                .unwrap()
+                .unwrap();
+        });
+        assert_budgeted("budget-zero-limit", |state, id| {
+            state
+                .search_passages(
+                    id,
+                    "仕込み水",
+                    0,
+                    None,
+                    Some(&crate::passages::SourceFilter {
+                        tags: Vec::new(),
+                        since: None,
+                        until: None,
+                    }),
+                    Deadline::unbounded(),
+                )
+                .unwrap()
+                .unwrap();
+        });
+    }
+
+    fn three_searchable_contexts_with_room_for_two(tag: &str) -> (std::path::PathBuf, AppState) {
+        let dir = scratch_dir(tag);
+        let one_context = {
+            let state = AppState::boot(dir.clone(), usize::MAX, None).unwrap();
+            for name in ["a", "b", "c"] {
+                state
+                    .create(name, ContextMeta::default())
+                    .map_err(|_| "create")
+                    .unwrap();
+                state
+                    .store_passages(
+                        &state.id_of(name),
+                        plain(BTreeMap::from([(
+                            "doc".to_string(),
+                            "蔵開きの祭りでは新酒がふるまわれる。\n\n".repeat(400),
+                        )])),
+                    )
+                    .unwrap()
+                    .unwrap();
+            }
+            state.flush_dirty();
+            search_for_the_festival(&state, "a");
+            state.lookup_named("a").unwrap().cache_footprint()
+        };
+        let state = AppState::boot(dir.clone(), one_context * 5 / 2, None).unwrap();
+        (dir, state)
+    }
+
+    fn search_for_the_festival(state: &AppState, name: &str) {
+        let found = state
+            .search_passages(
+                &state.id_of(name),
+                "蔵開きの祭り",
+                3,
+                None,
+                None,
+                Deadline::unbounded(),
+            )
+            .unwrap()
+            .unwrap();
+        assert_eq!(found.hits[0].source, "doc", "{name}");
+    }
+
+    #[test]
+    fn a_search_marks_its_context_as_recently_used_for_eviction() {
+        let (dir, state) = three_searchable_contexts_with_room_for_two("search-lru");
+        let [a, b, c] = ["a", "b", "c"].map(|name| state.lookup_named(name).unwrap());
+
+        search_for_the_festival(&state, "a");
+        search_for_the_festival(&state, "b");
+        search_for_the_festival(&state, "a");
+        assert!(a.last_touch.load(Ordering::Relaxed) > b.last_touch.load(Ordering::Relaxed));
+        search_for_the_festival(&state, "c");
+
+        assert_eq!(b.cache_footprint(), 0, "the least recently searched goes");
+        assert!(a.cache_footprint() > 0, "searched after b, so it stays");
+        assert!(c.cache_footprint() > 0);
+
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn concurrent_searches_and_stores_under_a_tight_budget_all_answer_and_lose_nothing() {
+        let (dir, state) = three_searchable_contexts_with_room_for_two("search-budget-race");
+        const ROUNDS: usize = 40;
+
+        std::thread::scope(|scope| {
+            for name in ["a", "b", "c"] {
+                let state = &state;
+                scope.spawn(move || {
+                    for round in 0..ROUNDS {
+                        search_for_the_festival(state, name);
+                        state
+                            .store_passages(
+                                &state.id_of(name),
+                                plain(BTreeMap::from([(
+                                    format!("note-{round}"),
+                                    format!("{name} の {round} 回目の追記。"),
+                                )])),
+                            )
+                            .unwrap()
+                            .unwrap();
+                    }
+                });
+            }
+        });
+
+        for _ in 0..crate::registry::BUDGET_SWEEP_PERIOD {
+            search_for_the_festival(&state, "a");
+        }
+        let resident: usize = ["a", "b", "c"]
+            .map(|name| state.lookup_named(name).unwrap().cache_footprint())
+            .iter()
+            .sum();
+        assert!(
+            resident <= state.0.cache_bytes,
+            "{resident} bytes resident under a budget of {}",
+            state.0.cache_bytes
+        );
+        drop(state);
+
+        let reopened = AppState::boot(dir.clone(), usize::MAX, None).unwrap();
+        for name in ["a", "b", "c"] {
+            let wanted: Vec<String> = (0..ROUNDS).map(|round| format!("note-{round}")).collect();
+            let (found, missing, _) = reopened
+                .lookup_passages(&reopened.id_of(name), &wanted)
+                .unwrap()
+                .unwrap();
+            assert_eq!(missing, Vec::<String>::new(), "{name}");
+            assert_eq!(found.len(), ROUNDS, "{name}");
+        }
+
+        let _ = fs::remove_dir_all(dir);
     }
 }

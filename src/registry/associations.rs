@@ -101,21 +101,16 @@ impl AppState {
         source: &str,
     ) -> Result<(usize, bool), AccessError> {
         let touched = self.read_context(id, |context| context.count_source_edges(source))?;
-        let Some(entry) = self.lookup_id(id) else {
-            return Ok((touched, false));
-        };
-        let Some(_fence) = entry.read_unless_deleted() else {
-            return Ok((touched, false));
-        };
-        // A passage-store load failure degrades to "no passage" rather
-        // than failing the preview: the graph half is the load-bearing
-        // number, and the real retraction reports its own passage
-        // failure honestly when it happens.
-        let passage_present = match self.entry_passages(&entry, &entry.id) {
-            Ok(store) => store.get(source).is_some(),
-            Err(_) => false,
-        };
-        Ok((touched, passage_present))
+        let passage_present = self.budgeted_cache_use(id, |entry| {
+            let _fence = entry.read_unless_deleted()?;
+            // A passage-store load failure degrades to "no passage" rather
+            // than failing the preview: the graph half is the load-bearing
+            // number, and the real retraction reports its own passage
+            // failure honestly when it happens.
+            let store = self.entry_passages(entry, &entry.id).ok()?;
+            Some(store.get(source).is_some())
+        });
+        Ok((touched, passage_present.unwrap_or(false)))
     }
 
     /// The marker-less core of [`Self::retract_source`] — see there for
@@ -168,67 +163,63 @@ impl AppState {
             return Ok((touched, false, false));
         }
 
-        let Some(entry) = self.lookup_id(id) else {
-            // Raced with a delete; there is nothing left to clean up.
-            return Ok((touched, false, false));
-        };
-        let Some(_fence) = entry.read_unless_deleted() else {
-            // Same race, one step later: the delete beat us to the lock.
-            return Ok((touched, false, false));
-        };
-        // The graph retraction above already succeeded; a passage-side
-        // failure must not turn it into an error, only into an honest
-        // `passage_removed: false` — paired with a `true` third element
-        // so a marker-clearing caller can still tell "nothing to
-        // remove" and "removal genuinely failed" apart.
-        let (passage_removed, passage_removal_errored) =
-            match self.entry_passages(&entry, &entry.id) {
-                Ok(store) => match store.retract(source) {
-                    Ok(retracted) => {
-                        if retracted.passage {
-                            super::passages::hit_before_index_fold_checkpoint();
-                            self.refresh_bm25(
-                                &entry,
-                                &store,
-                                std::slice::from_ref(&source.to_string()),
-                            );
-                            entry.passages_embed_dirty.store(true, Ordering::Relaxed);
-                            super::passages::rekey_passage_searches(&entry);
-                            // Same bump-after-apply as store_passages:
-                            // the retraction landed in the log, so the
-                            // watermark moved.
-                            entry
-                                .passage_revision
-                                .fetch_max(store.watermark(), Ordering::Relaxed);
-                            // A source whose graph edge was already
-                            // gone (`touched == 0`, retracted
-                            // independently earlier) but whose passage
-                            // genuinely comes off now is still a real
-                            // content change a polling client should
-                            // see. `touched > 0` already got this event
-                            // from `retract_single_op`'s own write
-                            // above (`events_of_ops`) — push it again
-                            // only for the touched-nothing-in-the-graph
-                            // case, or a real graph retraction would
-                            // double up.
-                            if touched == 0 {
-                                entry.changes.lock().push(ChangeKind::SourceRetracted {
-                                    source_id: source.to_string(),
-                                });
+        let (passage_removed, passage_removal_errored) = self
+            .budgeted_cache_use(id, |entry| {
+                let _fence = entry.read_unless_deleted()?;
+                // The graph retraction above already succeeded; a passage-side
+                // failure must not turn it into an error, only into an honest
+                // `passage_removed: false` — paired with a `true` third element
+                // so a marker-clearing caller can still tell "nothing to
+                // remove" and "removal genuinely failed" apart.
+                Some(match self.entry_passages(entry, &entry.id) {
+                    Ok(store) => match store.retract(source) {
+                        Ok(retracted) => {
+                            if retracted.passage {
+                                super::passages::hit_before_index_fold_checkpoint();
+                                self.refresh_bm25(
+                                    entry,
+                                    &store,
+                                    std::slice::from_ref(&source.to_string()),
+                                );
+                                entry.passages_embed_dirty.store(true, Ordering::Relaxed);
+                                super::passages::rekey_passage_searches(entry);
+                                // Same bump-after-apply as store_passages:
+                                // the retraction landed in the log, so the
+                                // watermark moved.
+                                entry
+                                    .passage_revision
+                                    .fetch_max(store.watermark(), Ordering::Relaxed);
+                                // A source whose graph edge was already
+                                // gone (`touched == 0`, retracted
+                                // independently earlier) but whose passage
+                                // genuinely comes off now is still a real
+                                // content change a polling client should
+                                // see. `touched > 0` already got this event
+                                // from `retract_single_op`'s own write
+                                // above (`events_of_ops`) — push it again
+                                // only for the touched-nothing-in-the-graph
+                                // case, or a real graph retraction would
+                                // double up.
+                                if touched == 0 {
+                                    entry.changes.lock().push(ChangeKind::SourceRetracted {
+                                        source_id: source.to_string(),
+                                    });
+                                }
                             }
+                            (retracted.passage, false)
                         }
-                        (retracted.passage, false)
-                    }
+                        Err(error) => {
+                            tracing::warn!("passage for '{source}' not removed from disk: {error}");
+                            (false, true)
+                        }
+                    },
                     Err(error) => {
-                        tracing::warn!("passage for '{source}' not removed from disk: {error}");
+                        tracing::warn!("passages for '{id}' unavailable during retract: {error}");
                         (false, true)
                     }
-                },
-                Err(error) => {
-                    tracing::warn!("passages for '{id}' unavailable during retract: {error}");
-                    (false, true)
-                }
-            };
+                })
+            })
+            .unwrap_or((false, false));
         Ok((touched, passage_removed, passage_removal_errored))
     }
 
@@ -352,29 +343,25 @@ impl AppState {
         if !ops.iter().any(|op| op.paragraph.is_some()) {
             return ops;
         }
-        let Some(entry) = self.lookup_id(id) else {
-            return ops;
-        };
-        let Some(_fence) = entry.read_unless_deleted() else {
-            return ops;
-        };
-        let Ok(store) = self.entry_passages(&entry, &entry.id) else {
-            return ops;
-        };
-        for op in &mut ops {
-            let Some(paragraph) = op.paragraph else {
-                continue;
-            };
-            let Some(source) = op.source.as_deref() else {
-                continue;
-            };
-            let Some(record) = store.get(source) else {
-                continue;
-            };
-            if paragraph as usize >= record.paragraphs.len() {
-                op.paragraph = None;
+        self.budgeted_cache_use(id, |entry| {
+            let _fence = entry.read_unless_deleted()?;
+            let store = self.entry_passages(entry, &entry.id).ok()?;
+            for op in &mut ops {
+                let Some(paragraph) = op.paragraph else {
+                    continue;
+                };
+                let Some(source) = op.source.as_deref() else {
+                    continue;
+                };
+                let Some(record) = store.get(source) else {
+                    continue;
+                };
+                if paragraph as usize >= record.paragraphs.len() {
+                    op.paragraph = None;
+                }
             }
-        }
+            Some(())
+        });
         ops
     }
 
@@ -1224,5 +1211,32 @@ mod tests {
         let cleared = warnings_while(|| state.clear_import_marker(&id, "doc"));
         assert_eq!(cleared, "");
         assert!(!marker.exists());
+    }
+
+    #[test]
+    fn the_retraction_paths_keep_resident_passages_within_the_cache_budget() {
+        use crate::registry::test_support::assert_a_later_cache_use_evicts_the_context_used_before as assert_budgeted;
+
+        assert_budgeted("budget-retract-preview", |state, id| {
+            state.retract_source_preview(id, "doc").unwrap();
+        });
+        assert_budgeted("budget-clamp", |state, id| {
+            state.clamp_out_of_range_paragraphs(
+                id,
+                vec![AssocOp {
+                    subject: "蔵".to_string(),
+                    label: "杜氏".to_string(),
+                    object: "高瀬".to_string(),
+                    weight: 1.0,
+                    source: Some("doc".to_string()),
+                    paragraph: Some(0),
+                }],
+            );
+        });
+        assert_budgeted("budget-retract-absent", |state, id| {
+            state
+                .retract_source_unmarked(id, "absent", PassageOnRetract::Remove)
+                .unwrap();
+        });
     }
 }

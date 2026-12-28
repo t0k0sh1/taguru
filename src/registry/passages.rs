@@ -108,73 +108,71 @@ impl AppState {
         passages: BTreeMap<String, crate::passages::PassageSubmission>,
         gate: QuotaGate,
     ) -> Option<Result<crate::passages::StoreOutcome, PassagesWriteError>> {
-        let entry = self.lookup_id(id)?;
-        if gate == QuotaGate::Check {
-            self.count_hydrated_family(&entry);
-        }
-        let fence = entry.read_unless_deleted()?;
-        // The storage-quota gate, before the store is even loaded: this
-        // entrance only ever grows the context (retraction goes through
-        // `retract_source`, which stays open at the ceiling), so no op
-        // inspection is needed — the graph gate's `WalOp::grows` split
-        // has no counterpart here. The admission lock is what makes
-        // the gate real under the SHARED fence: without it, two
-        // concurrent stores could read the same pre-write usage, both
-        // pass, and only then serialize at the store's writer mutex —
-        // already past the gate (see `Entry::passages_admission`).
-        let admission = entry.passages_admission.lock();
-        if gate == QuotaGate::Check
-            && let Some((used, ceiling)) = self.storage_quota_excess(&fence, &entry)
-        {
-            self.0.metrics.record_storage_quota_refusal();
-            return Some(Err(PassagesWriteError::QuotaExceeded(
-                super::storage_quota_message(&fence.name, &entry.id, used, ceiling),
-            )));
-        }
-        hit_quota_write_checkpoint();
-        let outcome = match self.entry_passages(&entry, &entry.id) {
-            Ok(store) => {
-                let sources: Vec<String> = passages.keys().cloned().collect();
-                let stored = store.store(passages);
-                // The append is settled (durable or refused) and its
-                // bytes are on the store's books — the next admission
-                // reads them; the index folding below needs no gate.
-                drop(admission);
-                if stored.is_ok() {
-                    hit_before_index_fold_checkpoint();
-                    // Every store lock is released again; fold the new
-                    // paragraphs into the resident index.
-                    self.refresh_bm25(&entry, &store, &sources);
-                    entry.passages_embed_dirty.store(true, Ordering::Relaxed);
-                    rekey_passage_searches(&entry);
-                    // Bump AFTER the batch applied (a reader observing
-                    // the new value sees the new passages); fetch_max
-                    // because concurrent batches finish out of order.
-                    entry
-                        .passage_revision
-                        .fetch_max(store.watermark(), Ordering::Relaxed);
-                    // The change feed's passage-side entrance (#422):
-                    // one event per source, the unit a syncing client
-                    // re-pulls. Under the shared fence like the store
-                    // itself; the ring's own mutex orders concurrent
-                    // batches.
-                    entry.changes.lock().extend(sources.iter().map(|source| {
-                        crate::registry::ChangeKind::SourceStored {
-                            source_id: source.clone(),
-                        }
-                    }));
-                }
-                stored.map_err(PassagesWriteError::Io)
+        self.budgeted_cache_use(id, |entry| {
+            if gate == QuotaGate::Check {
+                self.count_hydrated_family(entry);
             }
-            // The load failed before any write; the admission falls
-            // with the enclosing scope.
-            Err(error) => Err(PassagesWriteError::Io(error)),
-        };
-        drop(fence);
-        // Passage text is resident now; give the budget a chance to
-        // evict something (possibly this context's own cold graph).
-        self.enforce_budget(&entry.id);
-        Some(outcome)
+            let fence = entry.read_unless_deleted()?;
+            // The storage-quota gate, before the store is even loaded: this
+            // entrance only ever grows the context (retraction goes through
+            // `retract_source`, which stays open at the ceiling), so no op
+            // inspection is needed — the graph gate's `WalOp::grows` split
+            // has no counterpart here. The admission lock is what makes
+            // the gate real under the SHARED fence: without it, two
+            // concurrent stores could read the same pre-write usage, both
+            // pass, and only then serialize at the store's writer mutex —
+            // already past the gate (see `Entry::passages_admission`).
+            let admission = entry.passages_admission.lock();
+            if gate == QuotaGate::Check
+                && let Some((used, ceiling)) = self.storage_quota_excess(&fence, entry)
+            {
+                self.0.metrics.record_storage_quota_refusal();
+                return Some(Err(PassagesWriteError::QuotaExceeded(
+                    super::storage_quota_message(&fence.name, &entry.id, used, ceiling),
+                )));
+            }
+            hit_quota_write_checkpoint();
+            let outcome = match self.entry_passages(entry, &entry.id) {
+                Ok(store) => {
+                    let sources: Vec<String> = passages.keys().cloned().collect();
+                    let stored = store.store(passages);
+                    // The append is settled (durable or refused) and its
+                    // bytes are on the store's books — the next admission
+                    // reads them; the index folding below needs no gate.
+                    drop(admission);
+                    if stored.is_ok() {
+                        hit_before_index_fold_checkpoint();
+                        // Every store lock is released again; fold the new
+                        // paragraphs into the resident index.
+                        self.refresh_bm25(entry, &store, &sources);
+                        entry.passages_embed_dirty.store(true, Ordering::Relaxed);
+                        rekey_passage_searches(entry);
+                        // Bump AFTER the batch applied (a reader observing
+                        // the new value sees the new passages); fetch_max
+                        // because concurrent batches finish out of order.
+                        entry
+                            .passage_revision
+                            .fetch_max(store.watermark(), Ordering::Relaxed);
+                        // The change feed's passage-side entrance (#422):
+                        // one event per source, the unit a syncing client
+                        // re-pulls. Under the shared fence like the store
+                        // itself; the ring's own mutex orders concurrent
+                        // batches.
+                        entry.changes.lock().extend(sources.iter().map(|source| {
+                            crate::registry::ChangeKind::SourceStored {
+                                source_id: source.clone(),
+                            }
+                        }));
+                    }
+                    stored.map_err(PassagesWriteError::Io)
+                }
+                // The load failed before any write; the admission falls
+                // with the enclosing scope.
+                Err(error) => Err(PassagesWriteError::Io(error)),
+            };
+            drop(fence);
+            Some(outcome)
+        })
     }
 
     /// The window→eligible-source join of a windowed graph read
@@ -193,12 +191,13 @@ impl AppState {
         id: &str,
         filter: &crate::passages::SourceFilter,
     ) -> Option<io::Result<std::collections::BTreeSet<String>>> {
-        let entry = self.lookup_id(id)?;
-        let _fence = entry.read_unless_deleted()?;
-        Some(
-            self.entry_passages(&entry, &entry.id)
-                .map(|store| store.eligible_sources(filter).0),
-        )
+        self.budgeted_cache_use(id, |entry| {
+            let _fence = entry.read_unless_deleted()?;
+            Some(
+                self.entry_passages(entry, &entry.id)
+                    .map(|store| store.eligible_sources(filter).0),
+            )
+        })
     }
 
     /// Every source's effective time (`date.or(stored_at)`, the
@@ -212,17 +211,18 @@ impl AppState {
         &self,
         id: &str,
     ) -> Option<io::Result<std::collections::HashMap<String, u64>>> {
-        let entry = self.lookup_id(id)?;
-        let _fence = entry.read_unless_deleted()?;
-        Some(self.entry_passages(&entry, &entry.id).map(|store| {
-            store
-                .source_entries()
-                .into_iter()
-                .filter_map(|(source, meta)| {
-                    meta.date.or(meta.stored_at).map(|time| (source, time))
-                })
-                .collect()
-        }))
+        self.budgeted_cache_use(id, |entry| {
+            let _fence = entry.read_unless_deleted()?;
+            Some(self.entry_passages(entry, &entry.id).map(|store| {
+                store
+                    .source_entries()
+                    .into_iter()
+                    .filter_map(|(source, meta)| {
+                        meta.date.or(meta.stored_at).map(|time| (source, time))
+                    })
+                    .collect()
+            }))
+        })
     }
 
     /// Dereferences source ids (as found on attributions) back to their
@@ -233,28 +233,29 @@ impl AppState {
         id: &str,
         sources: &[String],
     ) -> Option<io::Result<FoundPassages>> {
-        let entry = self.lookup_id(id)?;
-        let _fence = entry.read_unless_deleted()?;
-        let store = match self.entry_passages(&entry, &entry.id) {
-            Ok(store) => store,
-            Err(error) => return Some(Err(error)),
-        };
-        let mut passages = BTreeMap::new();
-        let mut missing = Vec::new();
-        let mut annotations = BTreeMap::new();
-        for source in sources {
-            match store.get(source) {
-                Some(record) => {
-                    passages.insert(source.clone(), record.text.to_string());
-                    let on_source = store.annotations_on(source, None, &record);
-                    if !on_source.is_empty() {
-                        annotations.insert(source.clone(), on_source);
+        self.budgeted_cache_use(id, |entry| {
+            let _fence = entry.read_unless_deleted()?;
+            let store = match self.entry_passages(entry, &entry.id) {
+                Ok(store) => store,
+                Err(error) => return Some(Err(error)),
+            };
+            let mut passages = BTreeMap::new();
+            let mut missing = Vec::new();
+            let mut annotations = BTreeMap::new();
+            for source in sources {
+                match store.get(source) {
+                    Some(record) => {
+                        passages.insert(source.clone(), record.text.to_string());
+                        let on_source = store.annotations_on(source, None, &record);
+                        if !on_source.is_empty() {
+                            annotations.insert(source.clone(), on_source);
+                        }
                     }
+                    None => missing.push(source.clone()),
                 }
-                None => missing.push(source.clone()),
             }
-        }
-        Some(Ok((passages, missing, annotations)))
+            Some(Ok((passages, missing, annotations)))
+        })
     }
 
     /// Resolves one `(source, paragraph index)` pair to its verbatim
@@ -271,27 +272,28 @@ impl AppState {
         source: &str,
         index: u32,
     ) -> Option<io::Result<CitationLookup>> {
-        let entry = self.lookup_id(id)?;
-        let _fence = entry.read_unless_deleted()?;
-        let store = match self.entry_passages(&entry, &entry.id) {
-            Ok(store) => store,
-            Err(error) => return Some(Err(error)),
-        };
-        let Some(record) = store.get(source) else {
-            return Some(Ok(CitationLookup::UnknownSource));
-        };
-        let Some((_, text)) = record.paragraph(index as usize) else {
-            return Some(Ok(CitationLookup::IndexOutOfRange));
-        };
-        let section = record.section_for(index as usize).map(str::to_string);
-        let locator = record.locator_for(index as usize).cloned();
-        let annotations = store.annotations_on(source, Some(index), &record);
-        Some(Ok(CitationLookup::Found {
-            text: text.to_string(),
-            section,
-            locator,
-            annotations,
-        }))
+        self.budgeted_cache_use(id, |entry| {
+            let _fence = entry.read_unless_deleted()?;
+            let store = match self.entry_passages(entry, &entry.id) {
+                Ok(store) => store,
+                Err(error) => return Some(Err(error)),
+            };
+            let Some(record) = store.get(source) else {
+                return Some(Ok(CitationLookup::UnknownSource));
+            };
+            let Some((_, text)) = record.paragraph(index as usize) else {
+                return Some(Ok(CitationLookup::IndexOutOfRange));
+            };
+            let section = record.section_for(index as usize).map(str::to_string);
+            let locator = record.locator_for(index as usize).cloned();
+            let annotations = store.annotations_on(source, Some(index), &record);
+            Some(Ok(CitationLookup::Found {
+                text: text.to_string(),
+                section,
+                locator,
+                annotations,
+            }))
+        })
     }
 
     /// Resolves `(source, paragraph)` locator keys — as found on
@@ -324,44 +326,44 @@ impl AppState {
         if keys.peek().is_none() {
             return HashMap::new();
         }
-        let Some(entry) = self.lookup_id(id) else {
-            return HashMap::new();
-        };
-        let Some(_fence) = entry.read_unless_deleted() else {
-            return HashMap::new();
-        };
-        let store = match self.entry_passages(&entry, &entry.id) {
-            Ok(store) => store,
-            Err(error) => {
-                tracing::warn!(
-                    context = %id,
-                    %error,
-                    "marker resolution: passage store load failed; continuing without \
-                     section/locator labels"
-                );
-                return HashMap::new();
-            }
-        };
-        keys.filter_map(|(source, paragraph)| {
-            let record = store.get(&source)?;
-            let section = record.section_for(paragraph as usize).map(str::to_string);
-            let locator = record.locator_for(paragraph as usize).cloned();
-            if section.is_none() && locator.is_none() {
-                return None;
-            }
-            Some(((source, paragraph), Markers { section, locator }))
+        self.budgeted_cache_use(id, |entry| {
+            let _fence = entry.read_unless_deleted()?;
+            let store = self
+                .entry_passages(entry, &entry.id)
+                .inspect_err(|error| {
+                    tracing::warn!(
+                        context = %id,
+                        %error,
+                        "marker resolution: passage store load failed; continuing without \
+                         section/locator labels"
+                    );
+                })
+                .ok()?;
+            Some(
+                keys.filter_map(|(source, paragraph)| {
+                    let record = store.get(&source)?;
+                    let section = record.section_for(paragraph as usize).map(str::to_string);
+                    let locator = record.locator_for(paragraph as usize).cloned();
+                    if section.is_none() && locator.is_none() {
+                        return None;
+                    }
+                    Some(((source, paragraph), Markers { section, locator }))
+                })
+                .collect(),
+            )
         })
-        .collect()
+        .unwrap_or_default()
     }
 
     /// The source ids that currently have a registered passage.
     pub fn passage_sources(&self, id: &str) -> Option<io::Result<Vec<String>>> {
-        let entry = self.lookup_id(id)?;
-        let _fence = entry.read_unless_deleted()?;
-        Some(
-            self.entry_passages(&entry, &entry.id)
-                .map(|store| store.source_ids()),
-        )
+        self.budgeted_cache_use(id, |entry| {
+            let _fence = entry.read_unless_deleted()?;
+            Some(
+                self.entry_passages(entry, &entry.id)
+                    .map(|store| store.source_ids()),
+            )
+        })
     }
 
     /// [`Self::passage_sources`] with each source's metadata (#167)
@@ -371,12 +373,13 @@ impl AppState {
         &self,
         id: &str,
     ) -> Option<io::Result<Vec<(String, crate::passages::SourceMeta)>>> {
-        let entry = self.lookup_id(id)?;
-        let _fence = entry.read_unless_deleted()?;
-        Some(
-            self.entry_passages(&entry, &entry.id)
-                .map(|store| store.source_entries()),
-        )
+        self.budgeted_cache_use(id, |entry| {
+            let _fence = entry.read_unless_deleted()?;
+            Some(
+                self.entry_passages(entry, &entry.id)
+                    .map(|store| store.source_entries()),
+            )
+        })
     }
 
     /// Writes a reader's annotation on `source` (or one of its
@@ -390,45 +393,46 @@ impl AppState {
         body: String,
         author: Option<String>,
     ) -> Option<Result<Annotation, AnnotationWriteError>> {
-        let entry = self.lookup_id(id)?;
-        self.count_hydrated_family(&entry);
-        let fence = entry.read_unless_deleted()?;
-        let admission = entry.passages_admission.lock();
-        if let Some((used, ceiling)) = self.storage_quota_excess(&fence, &entry) {
-            self.0.metrics.record_storage_quota_refusal();
-            return Some(Err(AnnotationWriteError::QuotaExceeded(
-                super::storage_quota_message(&fence.name, &entry.id, used, ceiling),
-            )));
-        }
-        let outcome = match self.entry_passages(&entry, &entry.id) {
-            Ok(store) => {
-                let written = store
-                    .annotate(source, paragraph, body, author, mint_annotation_id())
-                    .map_err(AnnotationWriteError::Annotate);
-                drop(admission);
-                if written.is_ok() {
-                    entry.annotation_revision.fetch_add(1, Ordering::Relaxed);
-                    entry.changes.lock().push(ChangeKind::AnnotationsChanged {
-                        source_id: source.to_string(),
-                    });
-                }
-                written
+        self.budgeted_cache_use(id, |entry| {
+            self.count_hydrated_family(entry);
+            let fence = entry.read_unless_deleted()?;
+            let admission = entry.passages_admission.lock();
+            if let Some((used, ceiling)) = self.storage_quota_excess(&fence, entry) {
+                self.0.metrics.record_storage_quota_refusal();
+                return Some(Err(AnnotationWriteError::QuotaExceeded(
+                    super::storage_quota_message(&fence.name, &entry.id, used, ceiling),
+                )));
             }
-            Err(error) => Err(AnnotationWriteError::Annotate(AnnotateError::Io(error))),
-        };
-        drop(fence);
-        self.enforce_budget(&entry.id);
-        Some(outcome)
+            let outcome = match self.entry_passages(entry, &entry.id) {
+                Ok(store) => {
+                    let written = store
+                        .annotate(source, paragraph, body, author, mint_annotation_id())
+                        .map_err(AnnotationWriteError::Annotate);
+                    drop(admission);
+                    if written.is_ok() {
+                        entry.annotation_revision.fetch_add(1, Ordering::Relaxed);
+                        entry.changes.lock().push(ChangeKind::AnnotationsChanged {
+                            source_id: source.to_string(),
+                        });
+                    }
+                    written
+                }
+                Err(error) => Err(AnnotationWriteError::Annotate(AnnotateError::Io(error))),
+            };
+            drop(fence);
+            Some(outcome)
+        })
     }
 
     /// `source`'s annotations, in write order.
     pub fn annotations(&self, id: &str, source: &str) -> Option<io::Result<Vec<AnnotationView>>> {
-        let entry = self.lookup_id(id)?;
-        let _fence = entry.read_unless_deleted()?;
-        Some(
-            self.entry_passages(&entry, &entry.id)
-                .map(|store| store.annotations(Some(source))),
-        )
+        self.budgeted_cache_use(id, |entry| {
+            let _fence = entry.read_unless_deleted()?;
+            Some(
+                self.entry_passages(entry, &entry.id)
+                    .map(|store| store.annotations(Some(source))),
+            )
+        })
     }
 
     /// Adds the annotations an import stream brings for `source` (an
@@ -446,22 +450,20 @@ impl AppState {
         if annotations.is_empty() {
             return Ok(0);
         }
-        let Some(entry) = self.lookup_id(id) else {
-            return Ok(0);
-        };
-        let Some(_fence) = entry.read_unless_deleted() else {
-            return Ok(0);
-        };
-        let added = self
-            .entry_passages(&entry, &entry.id)?
-            .merge_annotations(source, annotations)?;
-        if added > 0 {
-            entry.annotation_revision.fetch_add(1, Ordering::Relaxed);
-            entry.changes.lock().push(ChangeKind::AnnotationsChanged {
-                source_id: source.to_string(),
-            });
-        }
-        Ok(added)
+        self.budgeted_cache_use(id, |entry| {
+            let _fence = entry.read_unless_deleted()?;
+            let added = self
+                .entry_passages(entry, &entry.id)
+                .and_then(|store| store.merge_annotations(source, annotations));
+            if let Ok(1..) = added {
+                entry.annotation_revision.fetch_add(1, Ordering::Relaxed);
+                entry.changes.lock().push(ChangeKind::AnnotationsChanged {
+                    source_id: source.to_string(),
+                });
+            }
+            Some(added)
+        })
+        .unwrap_or(Ok(0))
     }
 
     /// How many of `ids` the `context` holds on no source — what
@@ -474,12 +476,13 @@ impl AppState {
         ids: impl Iterator<Item = &'a str>,
         emptied: Option<&BTreeSet<String>>,
     ) -> Option<io::Result<usize>> {
-        let entry = self.lookup_id(id)?;
-        let _fence = entry.read_unless_deleted()?;
-        Some(
-            self.entry_passages(&entry, &entry.id)
-                .map(|store| store.unheld_annotation_ids(ids, emptied)),
-        )
+        self.budgeted_cache_use(id, |entry| {
+            let _fence = entry.read_unless_deleted()?;
+            Some(
+                self.entry_passages(entry, &entry.id)
+                    .map(|store| store.unheld_annotation_ids(ids, emptied)),
+            )
+        })
     }
 
     /// Deletes one annotation by id; `Ok(None)` when the `context` has
@@ -489,20 +492,21 @@ impl AppState {
         id: &str,
         annotation_id: &str,
     ) -> Option<io::Result<Option<String>>> {
-        let entry = self.lookup_id(id)?;
-        let _fence = entry.read_unless_deleted()?;
-        let store = match self.entry_passages(&entry, &entry.id) {
-            Ok(store) => store,
-            Err(error) => return Some(Err(error)),
-        };
-        let deleted = store.unannotate(annotation_id);
-        if let Ok(Some(source)) = &deleted {
-            entry.annotation_revision.fetch_add(1, Ordering::Relaxed);
-            entry.changes.lock().push(ChangeKind::AnnotationsChanged {
-                source_id: source.clone(),
-            });
-        }
-        Some(deleted)
+        self.budgeted_cache_use(id, |entry| {
+            let _fence = entry.read_unless_deleted()?;
+            let store = match self.entry_passages(entry, &entry.id) {
+                Ok(store) => store,
+                Err(error) => return Some(Err(error)),
+            };
+            let deleted = store.unannotate(annotation_id);
+            if let Ok(Some(source)) = &deleted {
+                entry.annotation_revision.fetch_add(1, Ordering::Relaxed);
+                entry.changes.lock().push(ChangeKind::AnnotationsChanged {
+                    source_id: source.clone(),
+                });
+            }
+            Some(deleted)
+        })
     }
 }
 
@@ -1377,5 +1381,83 @@ mod tests {
         );
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn every_passage_use_keeps_resident_passages_within_the_cache_budget() {
+        use crate::registry::test_support::assert_a_later_cache_use_evicts_the_context_used_before as assert_budgeted;
+
+        assert_budgeted("budget-lookup", |state, id| {
+            state
+                .lookup_passages(id, &["doc".to_string()])
+                .unwrap()
+                .unwrap();
+        });
+        assert_budgeted("budget-citation", |state, id| {
+            state.citation(id, "doc", 0).unwrap().unwrap();
+        });
+        assert_budgeted("budget-markers", |state, id| {
+            state.resolve_markers(id, [("doc".to_string(), 0)].into_iter());
+        });
+        assert_budgeted("budget-window", |state, id| {
+            state
+                .window_source_names(
+                    id,
+                    &crate::passages::SourceFilter {
+                        tags: Vec::new(),
+                        since: None,
+                        until: None,
+                    },
+                )
+                .unwrap()
+                .unwrap();
+        });
+        assert_budgeted("budget-effective-times", |state, id| {
+            state.source_effective_times(id).unwrap().unwrap();
+        });
+        assert_budgeted("budget-sources", |state, id| {
+            state.passage_sources(id).unwrap().unwrap();
+        });
+        assert_budgeted("budget-source-entries", |state, id| {
+            state.passage_source_entries(id).unwrap().unwrap();
+        });
+        assert_budgeted("budget-annotations", |state, id| {
+            state.annotations(id, "doc").unwrap().unwrap();
+        });
+        assert_budgeted("budget-unheld", |state, id| {
+            state
+                .unheld_annotation_ids(id, ["absent"].into_iter(), None)
+                .unwrap()
+                .unwrap();
+        });
+        assert_budgeted("budget-delete-annotation", |state, id| {
+            state.delete_annotation(id, "absent").unwrap().unwrap();
+        });
+        assert_budgeted("budget-annotate", |state, id| {
+            state
+                .annotate(id, "doc", None, "note".to_string(), None)
+                .unwrap()
+                .unwrap();
+        });
+        assert_budgeted("budget-restore-annotations", |state, id| {
+            let restored = [Annotation {
+                id: format!("restored-{id}"),
+                paragraph: None,
+                body: "back".to_string(),
+                text_sha256: "0".repeat(64),
+                created_at: 1,
+                author: None,
+            }];
+            state.restore_annotations(id, "doc", &restored).unwrap();
+        });
+        assert_budgeted("budget-store", |state, id| {
+            state
+                .store_passages(
+                    id,
+                    plain(BTreeMap::from([("more".to_string(), "追記。".to_string())])),
+                )
+                .unwrap()
+                .unwrap();
+        });
     }
 }

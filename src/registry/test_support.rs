@@ -175,6 +175,56 @@ pub(crate) fn boot_for_passage_embedding(
     .unwrap()
 }
 
+pub(crate) fn assert_a_later_cache_use_evicts_the_context_used_before(
+    tag: &str,
+    cache_use: impl Fn(&AppState, &str),
+) {
+    let dir = scratch_dir(tag);
+    let one_context = {
+        let state = AppState::boot(dir.clone(), usize::MAX, None).unwrap();
+        for name in ["first", "second"] {
+            state
+                .create(name, ContextMeta::default())
+                .map_err(|_| "create")
+                .unwrap();
+            state
+                .store_passages(
+                    &state.id_of(name),
+                    plain(BTreeMap::from([(
+                        "doc".to_string(),
+                        "仕込み水は雲居山の伏流水。\n\n".repeat(400),
+                    )])),
+                )
+                .unwrap()
+                .unwrap();
+        }
+        state.flush_dirty();
+        let first = state.lookup_named("first").unwrap();
+        assert!(state.evict_entry("first", &first));
+        cache_use(&state, &state.id_of("first"));
+        first.cache_footprint()
+    };
+    assert!(one_context > 0, "{tag}: the use loads no cache at all");
+
+    let state = AppState::boot(dir.clone(), one_context + one_context / 2, None).unwrap();
+    let first = state.lookup_named("first").unwrap();
+    let second = state.lookup_named("second").unwrap();
+    cache_use(&state, &state.id_of("first"));
+    assert!(first.cache_footprint() > 0, "{tag}: first is not resident");
+    cache_use(&state, &state.id_of("second"));
+    assert_eq!(
+        first.cache_footprint(),
+        0,
+        "{tag}: two contexts stayed resident under a budget with room for one"
+    );
+    assert!(
+        second.cache_footprint() > 0,
+        "{tag}: the context just used was evicted"
+    );
+
+    let _ = fs::remove_dir_all(dir);
+}
+
 /// Deterministic provider: a text starting with a mapped key gets
 /// that key's unit vector (glosses start with their name), anything
 /// else lands on an axis orthogonal to all of them. Counts provider

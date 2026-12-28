@@ -775,8 +775,9 @@ impl AppState {
     pub(crate) fn enforce_budget(&self, except: &str) {
         // Cheap gate in front of the O(contexts) sweep below, off
         // [`BUDGET_SWEEP_PERIOD`]'s forced-sweep beat: skip it when
-        // EITHER the atomic graph estimate (which per-entry recounts
-        // keep exact) already fits the budget, OR the sweep is
+        // EITHER the atomic estimate (its graph term kept exact by
+        // per-entry recounts, cache loads charged by
+        // [`Self::budgeted_cache_use`]) already fits the budget, OR the sweep is
         // known-saturated FOR THIS SAME `except` — set at the bottom
         // of this function when a sweep ran out of evictable
         // candidates while still over budget (a context bigger than
@@ -799,7 +800,9 @@ impl AppState {
         // locks behind `budget_saturated_except` only run once
         // `budget_saturated` is already true (short-circuited), so the
         // ordinary fast path stays lock-free atomic loads throughout.
-        // Vector-store residency is NOT tracked between sweeps either,
+        // Residency no `budgeted_cache_use` charged (gloss vectors, a
+        // resident BM25 index's growth, what an embedding refresh, an
+        // export or a compaction loads) is NOT tracked between sweeps either,
         // so every `BUDGET_SWEEP_PERIOD`th operation forces a real
         // sweep regardless of either arm — its reconciling store below
         // bounds any staleness or drift (estimate, or saturation) at
@@ -906,6 +909,29 @@ impl AppState {
         let saturated = total > self.0.cache_bytes;
         self.0.budget_saturated.store(saturated, Ordering::Relaxed);
         *self.0.budget_saturated_except.lock() = saturated.then(|| except.to_string());
+    }
+
+    pub(crate) fn budgeted_cache_use<R>(
+        &self,
+        id: &str,
+        cache_use: impl FnOnce(&Arc<Entry>) -> Option<R>,
+    ) -> Option<R> {
+        let entry = self.lookup_id(id)?;
+        let before = entry.cache_residency();
+        let outcome = cache_use(&entry);
+        let Some(gained) = entry.cache_bytes_gained_since(&before) else {
+            return outcome;
+        };
+        self.touch(&entry);
+        if let Some(gained) = std::num::NonZeroUsize::new(gained)
+            && !entry.inner.read().meta.pinned
+        {
+            self.0
+                .resident_estimate
+                .fetch_add(gained.get() as i64, Ordering::Relaxed);
+        }
+        self.enforce_budget(&entry.id);
+        outcome
     }
 
     /// Test-only window into [`Self::enforce_budget`]'s saturation
@@ -1074,6 +1100,65 @@ impl AppState {
             freed = true;
         }
         freed
+    }
+}
+
+pub(crate) struct CacheResidency {
+    passage_store: Option<std::sync::Weak<crate::passages::PassageStore>>,
+    passage_bytes: usize,
+    bm25_resident: bool,
+    passage_vectors_resident: bool,
+}
+
+impl Entry {
+    fn cache_residency(&self) -> CacheResidency {
+        let passages = self.passages.lock();
+        CacheResidency {
+            passage_store: passages.as_ref().map(Arc::downgrade),
+            passage_bytes: passages.as_ref().map_or(0, |store| store.footprint()),
+            bm25_resident: self.bm25.try_read().is_some_and(|index| index.is_some()),
+            passage_vectors_resident: self
+                .passage_vectors
+                .try_lock()
+                .is_some_and(|store| store.is_some()),
+        }
+    }
+
+    fn cache_bytes_gained_since(&self, before: &CacheResidency) -> Option<usize> {
+        let (passage_bytes, kept_its_store) = {
+            let passages = self.passages.lock();
+            let store = passages.as_ref()?;
+            let kept = before
+                .passage_store
+                .as_ref()
+                .is_some_and(|was| std::ptr::eq(was.as_ptr(), Arc::as_ptr(store)));
+            (store.footprint(), kept)
+        };
+        let mut gained = passage_bytes;
+        if kept_its_store {
+            gained = gained.saturating_sub(before.passage_bytes);
+        }
+        if !(kept_its_store && before.bm25_resident) {
+            gained += self.bm25_bytes_unless_locked();
+        }
+        if !(kept_its_store && before.passage_vectors_resident) {
+            gained += self.passage_vector_bytes_unless_locked();
+        }
+        Some(gained)
+    }
+
+    fn bm25_bytes_unless_locked(&self) -> usize {
+        self.bm25
+            .try_read()
+            .and_then(|index| index.as_ref().map(|index| index.footprint()))
+            .unwrap_or(0)
+    }
+
+    fn passage_vector_bytes_unless_locked(&self) -> usize {
+        self.passage_vectors
+            .try_lock()
+            .and_then(|store| store.as_ref().map(|store| store.footprint()))
+            .unwrap_or(0)
     }
 }
 
@@ -5455,6 +5540,205 @@ mod tests {
             generation + 1,
             "one compaction, one generation"
         );
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_cache_use_charges_the_budget_only_for_the_lanes_it_made_resident() {
+        use crate::registry::test_support::{MockEmbeddings, boot_for_passage_embedding};
+
+        let dir = scratch_dir("cache-gain-lanes");
+        let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let state =
+            boot_for_passage_embedding(&dir, Arc::new(MockEmbeddings::fruity(&calls)), 20_000);
+        state
+            .create("fruit", ContextMeta::default())
+            .map_err(|_| "create")
+            .unwrap();
+        let id = state.id_of("fruit");
+        state
+            .store_passages(
+                &id,
+                plain(BTreeMap::from([(
+                    "doc-a".to_string(),
+                    "りんごは真っ赤に実った。\n\nりんごの収穫は秋。".to_string(),
+                )])),
+            )
+            .unwrap()
+            .unwrap();
+        state
+            .refresh_passage_embeddings(&id, Deadline::unbounded())
+            .unwrap()
+            .unwrap();
+        let entry = state.lookup_named("fruit").unwrap();
+        assert!(state.evict_entry("fruit", &entry));
+        let cold = entry.cache_residency();
+        assert_eq!(entry.cache_bytes_gained_since(&cold), None);
+
+        state
+            .search_passages(&id, "りんご", 3, None, None, Deadline::unbounded())
+            .unwrap()
+            .unwrap();
+        let passages = entry.passages_footprint();
+        let bm25 = entry.bm25_footprint();
+        let vectors = entry.passage_vectors_footprint();
+        assert!(passages > 0 && bm25 > 0 && vectors > 0);
+        assert!(passages != bm25 && bm25 != vectors && passages != vectors);
+
+        assert_eq!(
+            entry.cache_bytes_gained_since(&cold),
+            Some(passages + bm25 + vectors)
+        );
+        assert_eq!(
+            entry.cache_bytes_gained_since(&entry.cache_residency()),
+            Some(0)
+        );
+        let gained_since = |passage_bytes, bm25_resident, passage_vectors_resident| {
+            let passage_store = entry.passages.lock().as_ref().map(Arc::downgrade);
+            entry.cache_bytes_gained_since(&CacheResidency {
+                passage_store,
+                passage_bytes,
+                bm25_resident,
+                passage_vectors_resident,
+            })
+        };
+        assert_eq!(gained_since(passages, false, true), Some(bm25));
+        assert_eq!(gained_since(passages, true, false), Some(vectors));
+        assert_eq!(gained_since(passages - 1, true, true), Some(1));
+        assert_eq!(gained_since(passages + 1, true, true), Some(0));
+
+        let warm = entry.cache_residency();
+        assert!(state.evict_entry("fruit", &entry));
+        state
+            .search_passages(&id, "りんご", 3, None, None, Deadline::unbounded())
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            entry.cache_bytes_gained_since(&warm),
+            Some(passages + bm25 + vectors),
+            "a store evicted and loaded again since the snapshot is charged in full"
+        );
+
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_pinned_contexts_passage_use_is_not_charged_to_the_budget() {
+        let dir = scratch_dir("cache-gain-pinned");
+        let state = AppState::boot(dir.clone(), usize::MAX, None).unwrap();
+        for name in ["pinned", "plain"] {
+            state
+                .create(name, ContextMeta::default())
+                .map_err(|_| "create")
+                .unwrap();
+            state
+                .store_passages(
+                    &state.id_of(name),
+                    plain(BTreeMap::from([("doc".to_string(), "本文。".to_string())])),
+                )
+                .unwrap()
+                .unwrap();
+            let entry = state.lookup_named(name).unwrap();
+            assert!(state.evict_entry(name, &entry));
+        }
+        state
+            .update_meta(&state.id_of("pinned"), None, Some(true), None, None)
+            .unwrap()
+            .unwrap();
+        state.enforce_budget("");
+        let charged = || state.0.resident_estimate.load(Ordering::Relaxed);
+        let before = charged();
+
+        state
+            .lookup_passages(&state.id_of("pinned"), &["doc".to_string()])
+            .unwrap()
+            .unwrap();
+        assert_eq!(charged(), before, "a pinned context is outside the budget");
+
+        state
+            .lookup_passages(&state.id_of("plain"), &["doc".to_string()])
+            .unwrap()
+            .unwrap();
+        let plain_entry = state.lookup_named("plain").unwrap();
+        assert_eq!(
+            charged(),
+            before + plain_entry.passages_footprint() as i64,
+            "an unpinned one is charged what it loaded"
+        );
+
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_passage_lookup_does_not_wait_for_the_search_index_or_the_paragraph_vectors() {
+        let dir = scratch_dir("cache-probe-nonblocking");
+        let state = AppState::boot(dir.clone(), usize::MAX, None).unwrap();
+        state
+            .create("sake", ContextMeta::default())
+            .map_err(|_| "create")
+            .unwrap();
+        let id = state.id_of("sake");
+        state
+            .store_passages(
+                &id,
+                plain(BTreeMap::from([("doc".to_string(), "本文。".to_string())])),
+            )
+            .unwrap()
+            .unwrap();
+        let entry = state.lookup_named("sake").unwrap();
+
+        let index_being_built = entry.bm25.write();
+        let vectors_being_loaded = entry.passage_vectors.lock();
+        let (answered, answer) = std::sync::mpsc::channel();
+        let in_time = std::thread::scope(|scope| {
+            scope.spawn(|| {
+                let found = state.lookup_passages(&id, &["doc".to_string()]);
+                answered.send(found.unwrap().unwrap().0.len()).unwrap();
+            });
+            let in_time = answer.recv_timeout(std::time::Duration::from_secs(30));
+            drop(index_being_built);
+            drop(vectors_being_loaded);
+            in_time
+        });
+        assert_eq!(in_time, Ok(1));
+
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_use_whose_passage_store_cannot_load_does_not_mark_the_context_as_used() {
+        let dir = scratch_dir("cache-use-load-failure");
+        let log = {
+            let state = AppState::boot(dir.clone(), usize::MAX, None).unwrap();
+            state
+                .create("sake", ContextMeta::default())
+                .map_err(|_| "create")
+                .unwrap();
+            state
+                .store_passages(
+                    &state.id_of("sake"),
+                    plain(BTreeMap::from([("doc".to_string(), "本文。".to_string())])),
+                )
+                .unwrap()
+                .unwrap();
+            state.flush_dirty();
+            crate::registry::passages_wal_path(&dir, &state.stem_of("sake").unwrap())
+        };
+        let mut corrupt = fs::read(&log).unwrap();
+        corrupt.splice(0..0, *b"not json\n");
+        fs::write(&log, &corrupt).unwrap();
+
+        let state = AppState::boot(dir.clone(), usize::MAX, None).unwrap();
+        let entry = state.lookup_named("sake").unwrap();
+        let stamp = entry.last_touch.load(Ordering::Relaxed);
+        assert!(
+            state
+                .lookup_passages(&state.id_of("sake"), &["doc".to_string()])
+                .unwrap()
+                .is_err()
+        );
+        assert_eq!(entry.last_touch.load(Ordering::Relaxed), stamp);
+
         let _ = fs::remove_dir_all(dir);
     }
 }
