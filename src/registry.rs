@@ -135,7 +135,7 @@ pub(crate) use concurrency::{Semaphore, dispatch_chunks_concurrently, parallel_m
 pub(crate) use meta_io::stems_named;
 use meta_io::{MetaFile, read_meta_file, save_files, write_meta};
 pub(crate) use meta_io::{ScannedMeta, read_scanned_meta};
-pub(crate) use meta_io::{context_files, schema_digest_of};
+pub(crate) use meta_io::{context_files, schema_digest_in, schema_digest_of};
 use paths::wal_lane_bytes;
 #[cfg(test)]
 pub(crate) use wal_replay::force_write_rejection_at_op;

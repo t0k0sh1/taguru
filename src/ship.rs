@@ -154,7 +154,8 @@ pub(crate) use config::{ReplicateConfig, open_store};
 use error::{ShipError, store_error};
 pub(crate) use handle::spawn;
 use naming::{
-    COMPLETE_MARKER, EntryKind, FENCE_PREFIX, FenceBody, HEARTBEAT_INTERVAL, classify, lane_prefix,
+    COMPLETE_MARKER, EntryKind, FENCE_PREFIX, FenceBody, HEARTBEAT_INTERVAL, SchemaPair, classify,
+    lane_prefix,
 };
 pub(crate) use naming::{
     HEARTBEAT_MARKER, Manifest, ManifestFile, ManifestLane, REPLICATION_RECORD, RETIRED_MARKER,

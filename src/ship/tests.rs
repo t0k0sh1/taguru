@@ -2395,3 +2395,260 @@ fn a_manifest_entry_carries_its_digest_as_hex_and_reads_entries_without_one() {
         );
     }
 }
+
+const SIDECAR: &str = "ctx_a.meta.json";
+const SCHEMA: &str = "ctx_a.schema.json";
+const IMAGE: &str = "ctx_a.ctx";
+
+fn sidecar_recording(schema: Option<&[u8]>) -> Vec<u8> {
+    let digest = schema.map(crate::sha256::sha256_hex);
+    serde_json::to_vec(&serde_json::json!({
+        "id": "ctx_a", "name": "sake", "schema_digest": digest,
+    }))
+    .unwrap()
+}
+
+struct SchemaWriter {
+    inner: RationedWriter,
+    out_tag: String,
+}
+
+impl SchemaWriter {
+    fn over(inner: RationedWriter, tag: &str) -> Self {
+        Self {
+            inner,
+            out_tag: format!("{tag}-out"),
+        }
+    }
+
+    async fn with_schema_v1_shipped(tag: &str) -> Self {
+        let inner = RationedWriter::with_two_shipped_contexts(tag).await;
+        let mut writer = Self::over(inner, tag);
+        writer.write(SIDECAR, &sidecar_recording(Some(b"schema-v1")));
+        writer.write(SCHEMA, b"schema-v1");
+        writer.ship().await;
+        assert_eq!(writer.restored().await, contents(&writer.inner.dir));
+        writer
+    }
+
+    fn write(&self, name: &str, bytes: &[u8]) {
+        std::fs::write(self.inner.dir.join(name), bytes).unwrap();
+    }
+
+    fn remove(&self, name: &str) {
+        std::fs::remove_file(self.inner.dir.join(name)).unwrap();
+    }
+
+    async fn ship(&mut self) {
+        self.inner.shipper.last_failed_delete = None;
+        self.inner.cycle_with(usize::MAX).await.unwrap();
+    }
+
+    async fn restored(&self) -> DirContents {
+        restored_contents(&self.inner.bucket, &self.out_tag).await
+    }
+
+    async fn assert_ships_everything(&mut self) {
+        self.ship().await;
+        assert_eq!(self.restored().await, contents(&self.inner.dir));
+        for name in [SIDECAR, SCHEMA] {
+            let expected = usize::from(self.inner.dir.join(name).exists());
+            let part = format!("/files/{name}");
+            assert_eq!(count_objects(&self.inner.bucket, &part).await, expected);
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_schema_put_during_a_cycle_leaves_a_generation_that_boots() {
+    let install = |state: &AppState, mode: &str| {
+        let document = serde_json::json!({
+            "type": "schema", "mode": mode, "closed_labels": false, "types": {}, "relations": {},
+        });
+        let document = serde_json::from_value(document).unwrap();
+        let installed = crate::schema::install(document).unwrap();
+        let id = state.id_of("sake");
+        state.put_schema(&id, installed).unwrap().unwrap();
+    };
+    let dir = scratch_dir("schema-put-mid-cycle");
+    let state = state_for(&dir);
+    state
+        .create("sake", crate::registry::ContextMeta::default())
+        .map_err(|_| "create")
+        .unwrap();
+    install(&state, "warn");
+    let progress = Arc::new(ShipProgress::new(crate::registry::DEFAULT_WAL_MAX_BYTES));
+    let store = Arc::new(InMemory::new());
+    let mut shipper = claimed(&store, &dir, &state, &progress).await;
+    shipper.cycle().await.unwrap();
+
+    let description = Some("only the sidecar changes".to_string());
+    state
+        .update_meta(&state.id_of("sake"), description, None, None, None)
+        .unwrap()
+        .unwrap();
+    let scan = shipper.scan().unwrap();
+    install(&state, "strict");
+    shipper.ship_scan(scan).await.unwrap();
+
+    let out = scratch_dir("schema-put-mid-cycle-out");
+    restore_into(store.as_ref(), &StorePath::default(), &out)
+        .await
+        .unwrap();
+    let restored = state_for(&out);
+    let schema = restored.schema_of(&restored.id_of("sake"));
+    let schema = schema.unwrap().unwrap().unwrap();
+    assert_eq!(schema.document().mode.as_str(), "strict");
+    let _ = std::fs::remove_dir_all(&dir);
+    let _ = std::fs::remove_dir_all(&out);
+}
+
+#[tokio::test]
+async fn a_half_written_schema_keeps_the_old_pair_while_other_files_ship() {
+    let mut writer = SchemaWriter::with_schema_v1_shipped("schema-half-written").await;
+    let mut expected = contents(&writer.inner.dir);
+    writer.write(SIDECAR, &sidecar_recording(Some(b"schema-v2")));
+    writer.write(IMAGE, b"image-v2");
+    writer.ship().await;
+    expected.insert(IMAGE.to_string(), b"image-v2".to_vec());
+    assert_eq!(writer.restored().await, expected);
+
+    writer.write(SCHEMA, b"schema-v2");
+    writer.assert_ships_everything().await;
+}
+
+#[tokio::test]
+async fn a_new_context_with_a_half_written_schema_waits_for_its_pair() {
+    let mut writer = RationedWriter::with_two_shipped_contexts("schema-new-context").await;
+    let before = contents(&writer.dir);
+    std::fs::write(writer.dir.join(IMAGE), b"image-v2").unwrap();
+    let sidecar = sidecar_recording(Some(b"schema-v1"));
+    std::fs::write(writer.dir.join(SIDECAR), sidecar).unwrap();
+    writer.cycle_with(usize::MAX).await.unwrap();
+    assert_eq!(
+        restored_contents(&writer.bucket, "schema-new-old-out").await,
+        before
+    );
+
+    std::fs::write(writer.dir.join(SCHEMA), b"schema-v1").unwrap();
+    SchemaWriter::over(writer, "schema-new-context")
+        .assert_ships_everything()
+        .await;
+}
+
+#[tokio::test]
+async fn an_orphan_schema_file_does_not_stop_the_manifest() {
+    let mut writer = RationedWriter::with_two_shipped_contexts("schema-orphan").await;
+    std::fs::write(writer.dir.join("ctx_c.schema.json"), b"orphan").unwrap();
+    std::fs::write(writer.dir.join(IMAGE), b"image-v2").unwrap();
+    writer.cycle_with(usize::MAX).await.unwrap();
+    let restored = restored_contents(&writer.bucket, "schema-orphan-out").await;
+    assert_eq!(restored[IMAGE], b"image-v2");
+}
+
+#[tokio::test]
+async fn a_pair_cut_off_between_its_uploads_never_ships_half() {
+    let mut writer = SchemaWriter::with_schema_v1_shipped("schema-cut-off").await;
+    let before = contents(&writer.inner.dir);
+    writer.write(SIDECAR, &sidecar_recording(Some(b"schema-v2")));
+    writer.write(SCHEMA, b"schema-v2");
+    writer.inner.cycle_with(1).await.unwrap_err();
+
+    writer.write(SIDECAR, &sidecar_recording(Some(b"schema-v3")));
+    writer.ship().await;
+    assert_eq!(writer.restored().await, before);
+
+    writer.write(SCHEMA, b"schema-v3");
+    writer.assert_ships_everything().await;
+}
+
+#[tokio::test]
+async fn a_missing_schema_file_keeps_the_shipped_pair_until_the_sidecar_agrees() {
+    let mut writer = SchemaWriter::with_schema_v1_shipped("schema-missing").await;
+    let before = contents(&writer.inner.dir);
+    writer.remove(SCHEMA);
+    writer.ship().await;
+    assert_eq!(writer.restored().await, before);
+
+    writer.write(SIDECAR, &sidecar_recording(None));
+    writer.assert_ships_everything().await;
+}
+
+#[tokio::test]
+async fn a_family_deleted_during_a_cycle_ships_whole_or_not_at_all() {
+    let mut writer = SchemaWriter::with_schema_v1_shipped("schema-deleted").await;
+    let before = contents(&writer.inner.dir);
+    writer.write(SIDECAR, &sidecar_recording(Some(b"schema-v1")));
+    let scan = writer.inner.shipper.scan().unwrap();
+    writer.remove(SIDECAR);
+    writer.remove(SCHEMA);
+    writer.inner.shipper.ship_scan(scan).await.unwrap();
+    assert_eq!(writer.restored().await, before);
+
+    writer.remove(IMAGE);
+    writer.remove("ctx_a.wal.jsonl");
+    writer.assert_ships_everything().await;
+}
+
+#[tokio::test]
+async fn an_unreadable_schema_file_keeps_the_shipped_pair_while_other_files_ship() {
+    let mut writer = SchemaWriter::with_schema_v1_shipped("schema-unreadable").await;
+    let mut expected = contents(&writer.inner.dir);
+    writer.write(SIDECAR, &sidecar_recording(Some(b"schema-v1")));
+    writer.write(IMAGE, b"image-v2");
+    let scan = writer.inner.shipper.scan().unwrap();
+    writer.remove(SCHEMA);
+    std::fs::create_dir(writer.inner.dir.join(SCHEMA)).unwrap();
+    writer.inner.shipper.ship_scan(scan).await.unwrap();
+    expected.insert(IMAGE.to_string(), b"image-v2".to_vec());
+    assert_eq!(writer.restored().await, expected);
+}
+
+#[tokio::test]
+async fn an_unreadable_sidecar_that_never_shipped_fails_the_cycle() {
+    let mut writer = RationedWriter::with_two_shipped_contexts("sidecar-unreadable").await;
+    std::fs::write(writer.dir.join(SIDECAR), sidecar_recording(None)).unwrap();
+    let scan = writer.shipper.scan().unwrap();
+    std::fs::remove_file(writer.dir.join(SIDECAR)).unwrap();
+    std::fs::create_dir(writer.dir.join(SIDECAR)).unwrap();
+    writer.shipper.ship_scan(scan).await.unwrap_err();
+}
+
+#[tokio::test]
+async fn a_pair_that_never_settles_does_not_withhold_the_manifest_forever() {
+    let mut writer = RationedWriter::with_two_shipped_contexts("schema-never-settles").await;
+    let before = contents(&writer.dir);
+    let sidecar = sidecar_recording(Some(b"schema-v1"));
+    std::fs::write(writer.dir.join(SIDECAR), sidecar).unwrap();
+    std::fs::write(writer.dir.join("ctx_b.ctx"), b"image-v2").unwrap();
+    writer.cycle_with(usize::MAX).await.unwrap();
+    let restored = restored_contents(&writer.bucket, "schema-never-settles-old-out").await;
+    assert_eq!(restored, before);
+
+    writer.shipper.pair_patience = Duration::ZERO;
+    writer.cycle_with(usize::MAX).await.unwrap();
+    let restored = restored_contents(&writer.bucket, "schema-never-settles-out").await;
+    assert_eq!(restored, contents(&writer.dir));
+}
+
+#[tokio::test]
+async fn a_withheld_manifest_does_not_count_as_a_replication_success() {
+    let dir = scratch_dir("withheld-metric");
+    let state = state_for(&dir);
+    std::fs::write(dir.join(IMAGE), b"image-v1").unwrap();
+    let sidecar = sidecar_recording(Some(b"schema-v1"));
+    std::fs::write(dir.join(SIDECAR), sidecar).unwrap();
+    let progress = Arc::new(ShipProgress::new(crate::registry::DEFAULT_WAL_MAX_BYTES));
+    let mut shipper = claimed(&Arc::new(InMemory::new()), &dir, &state, &progress).await;
+    let never_succeeded = || {
+        let metrics = state.metrics().render_prometheus(&state.gauge_snapshot());
+        metrics.contains("taguru_replication_last_success_timestamp_seconds 0\n")
+    };
+    shipper.cycle().await.unwrap();
+    assert!(never_succeeded());
+
+    std::fs::write(dir.join(SCHEMA), b"schema-v1").unwrap();
+    shipper.cycle().await.unwrap();
+    assert!(!never_succeeded());
+    let _ = std::fs::remove_dir_all(&dir);
+}
