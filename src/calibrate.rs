@@ -255,7 +255,7 @@ pub fn run(args: &[String]) -> i32 {
     // The config file first, then the URL default off the (possibly
     // just-loaded) environment — the same order health resolves in, so
     // one --config deployment file aims every CLI verb at its own port.
-    let config = config.or_else(|| std::env::var("TAGURU_CONFIG").ok().map(PathBuf::from));
+    let config = config.or_else(|| std::env::var_os("TAGURU_CONFIG").map(PathBuf::from));
     if let Some(path) = &config {
         load_config(path);
     }

@@ -162,7 +162,7 @@ pub fn run(args: &[String]) -> i32 {
              the id column of GET /contexts"
         ));
     }
-    let config = config.or_else(|| std::env::var("TAGURU_CONFIG").ok().map(PathBuf::from));
+    let config = config.or_else(|| std::env::var_os("TAGURU_CONFIG").map(PathBuf::from));
     // SAFETY (same contract as serve/communities): applied while the
     // process is still single-threaded.
     if let Some(path) = &config {

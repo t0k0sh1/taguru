@@ -1011,7 +1011,9 @@ fn load_models_file(path: &Path) -> Result<LoadedModelsFile, String> {
         validate_model_url(path, &entry.id, &entry.url)?;
         if let Some(name) = &entry.api_key_env {
             validate_api_key_env_name(path, &entry.id, name)?;
-            if std::env::var_os(name).is_none() {
+            let api_key = crate::env::env_text(name)
+                .map_err(|error| format!("{label}: model '{}': api_key_env: {error}", entry.id))?;
+            if api_key.is_none() {
                 return Err(format!(
                     "{label}: model '{}': api_key_env '{name}' is not set in the environment",
                     entry.id

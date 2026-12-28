@@ -748,11 +748,10 @@ pub fn run(args: &[String]) -> i32 {
         match ChatClient::from_env() {
             Ok(client) => Some(client),
             Err(message) => {
-                // TAGURU_EXTRACT_MODEL is already confirmed present
-                // above, so a failure here can only be a missing
-                // TAGURU_EXTRACT_URL — the one gap --replay strict
-                // tolerates, running on replay alone.
-                if replay_mode == ReplayMode::Strict {
+                // A missing TAGURU_EXTRACT_URL is the one gap --replay
+                // strict tolerates, running on replay alone.
+                if replay_mode == ReplayMode::Strict && std::env::var("TAGURU_EXTRACT_URL").is_err()
+                {
                     None
                 } else {
                     eprintln!("taguru: extract: {message}");
@@ -1046,8 +1045,8 @@ pub fn run(args: &[String]) -> i32 {
     // the same way the flag does, plus on/off spellings.
     let redaction = match args.redact {
         Some(groups) => Some(groups),
-        None => match std::env::var("TAGURU_EXTRACT_REDACT") {
-            Ok(value) => match redact_env_value(&value) {
+        None => match crate::env::env_text("TAGURU_EXTRACT_REDACT") {
+            Ok(Some(value)) => match redact_env_value(&value) {
                 Some(groups) => groups,
                 None => {
                     return crate::config::subcommand_usage_error(
@@ -1056,7 +1055,10 @@ pub fn run(args: &[String]) -> i32 {
                     );
                 }
             },
-            Err(_) => None,
+            Ok(None) => None,
+            Err(message) => {
+                return crate::config::subcommand_usage_error("extract", &message);
+            }
         },
     };
     // ADR 0038 §3.7: with redaction off and a model endpoint that is
@@ -1075,8 +1077,7 @@ pub fn run(args: &[String]) -> i32 {
     // segment is read, and only ever with redaction on (a rules file
     // that runs nothing is text that reaches the model).
     let redact_rules_path = args.redact_rules.or_else(|| {
-        std::env::var("TAGURU_EXTRACT_REDACT_RULES")
-            .ok()
+        std::env::var_os("TAGURU_EXTRACT_REDACT_RULES")
             .filter(|value| !value.is_empty())
             .map(PathBuf::from)
     });

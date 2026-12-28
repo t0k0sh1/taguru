@@ -700,7 +700,7 @@ impl Args {
         // but a deployment file baked in via the environment still
         // applies when it's absent — the same priority serve/health/
         // calibrate/communities/evaluate/restore already give it.
-        let config = config.or_else(|| std::env::var("TAGURU_CONFIG").ok().map(PathBuf::from));
+        let config = config.or_else(|| std::env::var_os("TAGURU_CONFIG").map(PathBuf::from));
         Ok(Self {
             dry_run,
             force,

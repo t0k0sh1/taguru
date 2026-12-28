@@ -1,8 +1,19 @@
 //! Loud environment-variable parsing: every knob here either resolves
 //! to a valid value or falls back to a default with a logged `warn!`,
-//! never a silent misconfiguration.
+//! never a silent misconfiguration. [`env_text`] instead returns the
+//! error, for the variables whose readers refuse to go on without them.
 
 use tracing::warn;
+
+pub(crate) fn env_text(key: &str) -> Result<Option<String>, String> {
+    match std::env::var(key) {
+        Ok(value) => Ok(Some(value)),
+        Err(std::env::VarError::NotPresent) => Ok(None),
+        Err(std::env::VarError::NotUnicode(_)) => {
+            Err(format!("{key} is set but is not valid UTF-8"))
+        }
+    }
+}
 
 pub(crate) fn env_number(key: &str, default: usize) -> usize {
     match std::env::var(key) {

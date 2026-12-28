@@ -18,6 +18,9 @@ use std::time::Duration;
 
 use serde_json::Value;
 
+use crate::config::usage_error;
+use crate::env::env_text;
+
 /// The `/health` version-skew preflight's own timeout — short and
 /// separate from `Api`'s 35s request budget, since it is a
 /// best-effort check that must not delay the real request behind it.
@@ -216,7 +219,7 @@ impl Api {
                 .build()
                 .into(),
             base,
-            token: bearer_token(),
+            token: bearer_token().unwrap_or_else(|message| usage_error(&message)),
         }
     }
 
@@ -902,14 +905,14 @@ fn finish(
 /// of `TAGURU_API_TOKENS`. `None` = an unauthenticated server.
 /// Crate-visible: every remote verb authenticates the same way — the
 /// same variables the server reads.
-pub(crate) fn bearer_token() -> Option<String> {
-    if let Ok(token) = std::env::var("TAGURU_API_TOKEN") {
+pub(crate) fn bearer_token() -> Result<Option<String>, String> {
+    if let Some(token) = env_text("TAGURU_API_TOKEN")? {
         let token = token.trim();
         if !token.is_empty() {
-            return Some(token.to_string());
+            return Ok(Some(token.to_string()));
         }
     }
-    token_from_ring(&std::env::var("TAGURU_API_TOKENS").ok()?)
+    Ok(env_text("TAGURU_API_TOKENS")?.and_then(|ring| token_from_ring(&ring)))
 }
 
 /// The first `name:token` entry of a keyring that carries a token —

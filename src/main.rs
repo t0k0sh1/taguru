@@ -59,7 +59,7 @@ use api::evidence::rerank::{EvidenceReranker, HttpReranker};
 use axum::Router;
 use axum::routing::{get, post};
 use env::{
-    DEFAULT_MAX_BODY_BYTES, DEFAULT_MCP_MAX_RESULT_BYTES, env_bool, env_number,
+    DEFAULT_MAX_BODY_BYTES, DEFAULT_MCP_MAX_RESULT_BYTES, env_bool, env_number, env_text,
     needs_off_loopback_warning, resolve_body_bytes, resolve_flush_secs, resolve_heavy_ops,
     resolve_mcp_max_result_bytes, resolve_per_minute, resolve_timeout_secs,
 };
@@ -225,20 +225,18 @@ async fn serve(
 
     // Misconfigured credentials refuse to boot: a keyring that
     // silently dropped an entry would surface as an auth hole.
-    let keyring = match auth::Keyring::parse(
-        std::env::var("TAGURU_API_TOKEN").ok(),
-        std::env::var("TAGURU_API_TOKENS").ok(),
-    )
-    .and_then(|mut keyring| {
-        // The pre-0.10.0 grants name refuses boot instead of arming
-        // no grant at all (see `auth::RETIRED_GRANTS_VAR`); a
-        // `--config` file's copy is in the environment by now too.
-        auth::refuse_retired_grants_var(std::env::var_os(auth::RETIRED_GRANTS_VAR).is_some())?;
-        // Grants are part of the same credential story: a grant that
-        // silently failed to arm is an authorization hole.
-        keyring.apply_grants(std::env::var("TAGURU_KEY_GRANTS").ok().as_deref())?;
-        Ok(keyring)
-    }) {
+    let keyring = match env_text("TAGURU_API_TOKEN")
+        .and_then(|single| auth::Keyring::parse(single, env_text("TAGURU_API_TOKENS")?))
+        .and_then(|mut keyring| {
+            // The pre-0.10.0 grants name refuses boot instead of arming
+            // no grant at all (see `auth::RETIRED_GRANTS_VAR`); a
+            // `--config` file's copy is in the environment by now too.
+            auth::refuse_retired_grants_var(std::env::var_os(auth::RETIRED_GRANTS_VAR).is_some())?;
+            // Grants are part of the same credential story: a grant that
+            // silently failed to arm is an authorization hole.
+            keyring.apply_grants(env_text("TAGURU_KEY_GRANTS")?.as_deref())?;
+            Ok(keyring)
+        }) {
         Ok(keyring) => keyring,
         Err(error) => {
             tracing::error!(%error, "refusing to start with broken credentials");
@@ -266,9 +264,9 @@ async fn serve(
 
     // Declared quotas share the credential story's failure posture: a
     // ceiling that silently failed to arm is an unbounded `context`.
-    config.context_quotas = match registry::parse_context_quotas(
-        std::env::var("TAGURU_CONTEXT_QUOTAS").ok().as_deref(),
-    ) {
+    config.context_quotas = match env_text("TAGURU_CONTEXT_QUOTAS")
+        .and_then(|json| registry::parse_context_quotas(json.as_deref()))
+    {
         Ok(quotas) => quotas,
         Err(error) => {
             tracing::error!(%error, "refusing to start with a broken quota declaration");

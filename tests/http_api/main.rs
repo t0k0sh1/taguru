@@ -34,6 +34,8 @@ mod groups_cross_mcp;
 mod key_grants_cross_context;
 mod mcp_basics;
 mod metrics;
+#[cfg(unix)]
+mod non_utf8_env;
 mod observability;
 mod offline_import;
 mod passages;
