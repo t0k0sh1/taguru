@@ -61,6 +61,8 @@ pub const COMMUNITY_ALGORITHM: &str = "louvain-cc/1";
 /// levels on real graphs; this is a runaway backstop, not a tunable.
 const MAX_LEVELS: usize = 8;
 
+const MAX_SWEEPS_PER_LEVEL: usize = 1024;
+
 /// Induced associations reported per leaf community, strongest first —
 /// sized for a summary prompt, not for completeness (the full set is
 /// reachable through `query` on the source `context`).
@@ -216,7 +218,7 @@ impl Context {
         let mut level_assignments: Vec<Vec<usize>> = Vec::new();
         let mut graph = leaf_graph;
         while level_assignments.len() < MAX_LEVELS {
-            let (assignment, community_count) = one_level(&graph, deadline)?;
+            let (assignment, community_count) = one_level(&graph, MAX_SWEEPS_PER_LEVEL, deadline)?;
             if community_count == graph.len() {
                 // Nothing merged — the ladder has converged; an
                 // identity level would add nothing but noise.
@@ -517,11 +519,14 @@ impl Context {
     }
 }
 
-/// One Louvain level: greedy modularity moves to convergence, then the
-/// component split. Returns each node's community (dense, renumbered
-/// by first member) and the community count.
+/// One Louvain level: greedy modularity moves until a sweep moves no
+/// node, the level is found back in a state it was in before, or
+/// `max_sweeps` sweeps ran, then the component split. Returns each node's
+/// community (dense, renumbered by first member) and the community
+/// count.
 fn one_level(
     graph: &WorkGraph,
+    max_sweeps: usize,
     deadline: Deadline,
 ) -> Result<(Vec<usize>, usize), DeadlineExceeded> {
     let n = graph.len();
@@ -535,8 +540,11 @@ fn one_level(
 
     let mut moved = true;
     let mut visits = 0usize;
-    while moved {
+    let mut sweeps = 0usize;
+    let mut earlier = EarlierSweep::starting_from(&community, &community_total);
+    while moved && sweeps < max_sweeps {
         moved = false;
+        sweeps += 1;
         for node in 0..n {
             visits += 1;
             if visits.is_multiple_of(DEADLINE_STRIDE) && deadline.expired() {
@@ -578,11 +586,52 @@ fn one_level(
                 moved = true;
             }
         }
+        if earlier.ended_like(&community, &community_total) {
+            break;
+        }
     }
 
     renumber(&mut community);
     let split = split_components(graph, &mut community);
     Ok((community, split))
+}
+
+struct EarlierSweep {
+    community: Vec<usize>,
+    community_total_bits: Vec<u64>,
+    sweeps_since: usize,
+    sweeps_until_replaced: usize,
+}
+
+impl EarlierSweep {
+    fn starting_from(community: &[usize], community_total: &[f64]) -> Self {
+        Self {
+            community: community.to_vec(),
+            community_total_bits: bits_of(community_total).collect(),
+            sweeps_since: 0,
+            sweeps_until_replaced: 1,
+        }
+    }
+
+    fn ended_like(&mut self, community: &[usize], community_total: &[f64]) -> bool {
+        if self.community == community
+            && bits_of(community_total).eq(self.community_total_bits.iter().copied())
+        {
+            return true;
+        }
+        self.sweeps_since += 1;
+        if self.sweeps_since == self.sweeps_until_replaced {
+            self.community.copy_from_slice(community);
+            self.community_total_bits = bits_of(community_total).collect();
+            self.sweeps_since = 0;
+            self.sweeps_until_replaced = self.sweeps_until_replaced.saturating_mul(2);
+        }
+        false
+    }
+}
+
+fn bits_of(values: &[f64]) -> impl Iterator<Item = u64> + '_ {
+    values.iter().map(|value| value.to_bits())
 }
 
 /// Renumbers an assignment densely in first-member order (node 0's
@@ -694,6 +743,172 @@ mod tests {
             .collect();
         leaves.sort();
         leaves
+    }
+
+    const HANG_GUARD: std::time::Duration = std::time::Duration::from_secs(10);
+
+    fn numbered_graph(nodes: usize, pairs: &[(usize, usize)], weight: f64) -> Context {
+        let mut context = Context::default();
+        for node in 0..nodes {
+            let name = format!("n{node:02}");
+            context.associate(&name, "自己", &name, weight).unwrap();
+        }
+        for &(a, b) in pairs {
+            context
+                .associate(format!("n{a:02}"), "近い", format!("n{b:02}"), weight)
+                .unwrap();
+        }
+        context
+    }
+
+    struct SplitMix64(u64);
+
+    impl SplitMix64 {
+        fn next(&mut self) -> u64 {
+            self.0 = self.0.wrapping_add(0x9E37_79B9_7F4A_7C15);
+            let mut z = self.0;
+            z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+            z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+            z ^ (z >> 31)
+        }
+
+        fn unit(&mut self) -> f64 {
+            (self.next() >> 11) as f64 / (1u64 << 53) as f64
+        }
+    }
+
+    fn random_pairs(rng: &mut SplitMix64, nodes: usize) -> Vec<(usize, usize)> {
+        let density = 0.15 + 0.5 * rng.unit();
+        let mut pairs = Vec::new();
+        for a in 0..nodes {
+            for b in a + 1..nodes {
+                if rng.unit() < density {
+                    pairs.push((a, b));
+                }
+            }
+        }
+        pairs
+    }
+
+    const TIED_NODE_PAIRS: [(usize, usize); 9] = [
+        (0, 2),
+        (0, 6),
+        (1, 5),
+        (1, 6),
+        (2, 3),
+        (3, 5),
+        (3, 6),
+        (4, 5),
+        (5, 6),
+    ];
+
+    #[test]
+    fn a_node_tied_between_two_communities_does_not_keep_the_analysis_running() {
+        let analysis = numbered_graph(7, &TIED_NODE_PAIRS, 0.8)
+            .communities(Deadline::after(HANG_GUARD))
+            .expect("the analysis must end");
+        assert_eq!(analysis.concept_count, 7);
+        let leaves = leaf_ids(&analysis);
+        assert_eq!(
+            leaves,
+            vec![vec!["n00", "n02", "n03", "n06"], vec!["n01", "n04", "n05"]]
+        );
+    }
+
+    #[test]
+    fn a_tied_node_ends_the_level_without_the_sweep_bound() {
+        let graph = work_graph(7, &TIED_NODE_PAIRS, 0.8);
+        let (assignment, communities) =
+            one_level(&graph, usize::MAX, Deadline::after(HANG_GUARD)).expect("the level must end");
+        assert_eq!((assignment, communities), (vec![0, 1, 0, 0, 1, 1, 0], 2));
+    }
+
+    #[test]
+    fn a_level_stops_at_its_sweep_bound() {
+        let graph = work_graph(
+            5,
+            &[(0, 1), (0, 3), (1, 2), (1, 3), (1, 4), (2, 3), (3, 4)],
+            1.0,
+        );
+        let after = |sweeps: usize| one_level(&graph, sweeps, Deadline::unbounded()).unwrap();
+        assert_eq!(after(1), (vec![0, 0, 1, 1, 0], 2));
+        assert_eq!(after(2), (vec![0, 0, 1, 0, 0], 2));
+        assert_eq!(after(3), (vec![0, 0, 0, 0, 0], 1));
+        assert_eq!(after(MAX_SWEEPS_PER_LEVEL), after(3));
+    }
+
+    fn sweeps_until_noticed(lead_in: usize, period: usize) -> Option<usize> {
+        let state = |sweep: usize| {
+            if sweep < lead_in {
+                sweep
+            } else {
+                lead_in + (sweep - lead_in) % period
+            }
+        };
+        let mut earlier = EarlierSweep::starting_from(&[state(0)], &[0.0]);
+        (1..=1000).find(|&sweep| earlier.ended_like(&[state(sweep)], &[0.0]))
+    }
+
+    #[test]
+    fn a_repeating_sweep_is_noticed_within_three_times_its_lead_in_or_period() {
+        for lead_in in 0..24 {
+            for period in 1..24 {
+                let noticed = sweeps_until_noticed(lead_in, period)
+                    .unwrap_or_else(|| panic!("lead-in {lead_in}, period {period}"));
+                assert!(
+                    (lead_in + period..=3 * period.max(lead_in + 1)).contains(&noticed),
+                    "lead-in {lead_in}, period {period}: noticed after {noticed} sweeps"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn the_same_communities_with_other_totals_are_not_a_repeat() {
+        let mut earlier = EarlierSweep::starting_from(&[0, 0], &[1.0, 2.0]);
+        assert!(!earlier.ended_like(&[0, 0], &[1.0, 2.5]));
+        assert!(earlier.ended_like(&[0, 0], &[1.0, 2.5]));
+    }
+
+    #[test]
+    fn every_small_random_graph_ends_in_one_deterministic_partition() {
+        const GRAPHS: usize = 3000;
+        let mut rng = SplitMix64(0x1294);
+        for graph in 0..GRAPHS {
+            let nodes = 4 + (rng.next() % 9) as usize;
+            let pairs = random_pairs(&mut rng, nodes);
+            let context = numbered_graph(nodes, &pairs, 0.9);
+            let analysis = context
+                .communities(Deadline::after(HANG_GUARD))
+                .unwrap_or_else(|_| panic!("graph {graph} must end: {pairs:?}"));
+            let leaves = leaf_ids(&analysis);
+            let mut members = leaves.concat();
+            members.sort();
+            let mut connected: Vec<String> = pairs
+                .iter()
+                .flat_map(|&(a, b)| [format!("n{a:02}"), format!("n{b:02}")])
+                .collect();
+            connected.sort();
+            connected.dedup();
+            assert_eq!(members, connected, "graph {graph}: {pairs:?}");
+            let again = context.communities(Deadline::after(HANG_GUARD)).unwrap();
+            assert_eq!(leaves, leaf_ids(&again), "graph {graph}: {pairs:?}");
+        }
+    }
+
+    fn work_graph(nodes: usize, pairs: &[(usize, usize)], weight: f64) -> WorkGraph {
+        let mut neighbors = vec![Vec::new(); nodes];
+        for &(a, b) in pairs {
+            neighbors[a].push((b, weight));
+            neighbors[b].push((a, weight));
+        }
+        for list in &mut neighbors {
+            list.sort_unstable_by_key(|&(neighbor, _)| neighbor);
+        }
+        WorkGraph {
+            neighbors,
+            self_weight: vec![0.0; nodes],
+        }
     }
 
     #[test]

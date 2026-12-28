@@ -59,6 +59,22 @@ Entries that change an on-disk format or a response shape say so.
 
 ### Fixed
 
+- Community detection now ends on every graph. On some small, ordinary
+  graphs whose weights are not exact in binary, such as 0.8 or 0.9, a
+  concept tied between two communities moved back and forth for ever:
+  rounding made each side look better by one unit in the last place in
+  turn. `GET /contexts/{id}/communities` then used a core until the
+  request deadline and answered 408 on every call, so
+  `taguru communities` could not process the `context`, and writes to it
+  waited meanwhile. Such a graph now answers 200 with one of the tied
+  partitions, the same one on every run; their modularity differs only
+  by rounding. A level stops soon after it returns to a state it was in
+  before, and after 1024 sweeps at the latest. An analysis that
+  ended before gives the same communities, ids and fingerprints as
+  before, so stored community artifacts stay current and the algorithm
+  stamp stays `louvain-cc/1`; only an analysis that needed more than
+  1024 sweeps of one level would differ. No response shape changes
+  (#1294).
 - Passage reads now count against `TAGURU_CACHE_BYTES`. A passage search,
   its explanation, a cross-`context` or community search, a source lookup,
   a citation and the other reads of stored passages loaded a `context`'s

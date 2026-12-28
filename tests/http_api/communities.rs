@@ -65,6 +65,50 @@ fn seed_two_cliques(server: &Server, name: &str) {
 }
 
 #[test]
+fn a_graph_with_a_concept_tied_between_two_communities_is_analyzed() {
+    let server = Server::start_with_env("communities-tie", &[("TAGURU_REQUEST_TIMEOUT_SECS", "5")]);
+    server.ok("POST", "/contexts", Some(json!({"name": "tied"})));
+    let association = |subject: usize, object: usize| {
+        json!({
+            "subject": format!("n{subject}"),
+            "label": "近い",
+            "object": format!("n{object}"),
+            "weight": 0.8,
+        })
+    };
+    let pairs = [
+        (0, 2),
+        (0, 6),
+        (1, 5),
+        (1, 6),
+        (2, 3),
+        (3, 5),
+        (3, 6),
+        (4, 5),
+        (5, 6),
+    ];
+    let ops: Vec<Value> = (0..7)
+        .map(|concept| association(concept, concept))
+        .chain(pairs.iter().map(|&(a, b)| association(a, b)))
+        .collect();
+    server.ok(
+        "POST",
+        &format!("/contexts/{}/associations", server.cx("tied")),
+        Some(Value::Array(ops)),
+    );
+
+    let (status, body) = get_ndjson(
+        &server,
+        &format!("/contexts/{}/communities", server.cx("tied")),
+    );
+    assert_eq!(status, 200, "{body}");
+    let header: Value = serde_json::from_str(body.lines().next().expect("a header line"))
+        .expect("the header must parse");
+    assert_eq!(header["concept_count"], 7);
+    assert_eq!(header["communities"], 2);
+}
+
+#[test]
 fn the_analysis_stream_carries_the_partition_and_its_revision_snapshot() {
     let server = Server::start("communities-analysis");
     seed_two_cliques(&server, "corpus");
