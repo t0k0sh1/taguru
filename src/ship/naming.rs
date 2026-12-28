@@ -123,12 +123,16 @@ impl ReplicationRecord {
             .is_some_and(|pending| pending.url == url && pending.before_serving)
     }
 
+    pub(crate) fn holds_a_hydration(&self) -> bool {
+        self.hydrated_from.is_some() && (self.hydration_landed || self.claimed_generation.is_some())
+    }
+
     pub(crate) fn has_served_unclaimed(&self, url: &str) -> bool {
         self.url == url
             && self
                 .pending_claim
                 .as_ref()
-                .is_some_and(|pending| pending.url == url && !pending.before_serving)
+                .is_some_and(|pending| !pending.before_serving)
     }
 
     pub(crate) fn names_landed_hydration(&self, generation: u64, manifest: &Manifest) -> bool {

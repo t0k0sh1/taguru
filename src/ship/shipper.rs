@@ -245,6 +245,9 @@ impl Shipper {
                      --take-over, which can drop local changes the bucket lacks",
                 );
             }
+            if matches!(verified, Err(ShipError::Fenced { .. })) {
+                retire_generation(&store, &root, generation).await;
+            }
             verified?;
             write_replication_record(&data_dir, &record.with_claim(&url, generation))?;
         }
