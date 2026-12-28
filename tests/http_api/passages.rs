@@ -559,7 +559,7 @@ fn live_answers_unauthenticated_even_with_auth_on() {
 /// on the first axis, みかん queries at cosine 0.28 to them, anything
 /// else orthogonal — so floor arithmetic over the real HTTP transport
 /// is as deterministic as the registry tests' in-process mock.
-fn spawn_fruity_embeddings() -> String {
+pub(crate) fn spawn_fruity_embeddings() -> String {
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let addr = listener.local_addr().unwrap();
     std::thread::spawn(move || {

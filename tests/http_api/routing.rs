@@ -3045,3 +3045,43 @@ fn a_listed_stray_keeps_the_copy_its_id_line_names() {
         );
     }
 }
+
+/// A `semantic_floor` too large for `f32` reaches the shards clamped,
+/// not dropped: the router answers as one instance would (#1289).
+#[test]
+fn an_out_of_range_semantic_floor_through_the_router_is_clamped_not_dropped() {
+    let provider = crate::passages::spawn_fruity_embeddings();
+    let shard = Server::start_with_env(
+        "router-extreme-floor-shard",
+        &[
+            ("TAGURU_EMBED_URL", provider.as_str()),
+            ("TAGURU_EMBED_MODEL", "fruity-model"),
+            ("TAGURU_EMBED_PASSAGES", "1"),
+        ],
+    );
+    let id = shard.create_context("fruit");
+    shard.ok(
+        "POST",
+        &format!("/contexts/{id}/sources"),
+        Some(json!({"passages": {"docs/apple.md": "りんごは真っ赤に実った。"}})),
+    );
+    shard.ok("POST", &format!("/contexts/{id}/embeddings/refresh"), None);
+    let router = Server::start_router(
+        "router-extreme-floor",
+        &format!("fruit = {}\n", shard.base),
+        &[],
+    );
+
+    for (sent, applied) in [(1e39, 1.0), (-1e39, 0.0)] {
+        let page = router.ok(
+            "POST",
+            "/sources/search",
+            Some(json!({"context_ids": [id], "query": "みかん", "semantic_floor": sent})),
+        );
+        assert_eq!(
+            page["plan"]["contexts"][0]["lanes"]["vector"]["floor"],
+            json!(applied),
+            "a floor of {sent}: {page}"
+        );
+    }
+}

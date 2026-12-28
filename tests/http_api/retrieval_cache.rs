@@ -715,3 +715,103 @@ fn cross_passage_search_never_caches_a_response_degraded_by_embedding_failure() 
     );
     assert_eq!(cache_misses(&server, "search_passages"), 2);
 }
+
+fn vector_floor(page: &Value) -> f64 {
+    page["plan"]["contexts"][0]["lanes"]["vector"]["floor"]
+        .as_f64()
+        .unwrap_or_else(|| panic!("the vector lane must have run: {page}"))
+}
+
+fn assert_an_out_of_range_floor_answers_only_its_own_request(
+    server: &Server,
+    path: &str,
+    request: Value,
+) {
+    let search = |floor: Option<f64>| {
+        let mut body = request.clone();
+        if let Some(floor) = floor {
+            body["semantic_floor"] = json!(floor);
+        }
+        server.ok("POST", path, Some(body))
+    };
+
+    let above = search(Some(1e39));
+    assert_eq!(vector_floor(&above), 1.0, "{path}: {above}");
+    assert!(above["hits"].as_array().unwrap().is_empty(), "{above}");
+
+    let plain = search(None);
+    assert!(
+        (vector_floor(&plain) - 0.2).abs() < 1e-6,
+        "{path}: a search without a floor runs under the stored one: {plain}"
+    );
+    assert!(!plain["hits"].as_array().unwrap().is_empty(), "{plain}");
+
+    let below = search(Some(-1e39));
+    assert_eq!(vector_floor(&below), 0.0, "{path}: {below}");
+}
+
+/// A `semantic_floor` too large for `f32` is clamped like any other
+/// out-of-range floor, and its page is never served to a search that
+/// names no floor (#1289).
+#[test]
+fn an_out_of_range_semantic_floor_never_answers_a_search_without_one() {
+    let provider = crate::passages::spawn_fruity_embeddings();
+    let server = Server::start_with_env(
+        "rcache-extreme-floor",
+        &[
+            ("TAGURU_EMBED_URL", provider.as_str()),
+            ("TAGURU_EMBED_MODEL", "fruity-model"),
+            ("TAGURU_EMBED_PASSAGES", "1"),
+        ],
+    );
+    let passage = "りんごは真っ赤に実った。";
+    let source = server.create_context("fruit");
+    let artifact = communities_artifact_id(&source);
+    server.create_with_id(&artifact, json!({"name": "fruit::communities"}));
+    let manifest = json!({
+        "type": "communities_manifest",
+        "algorithm": "louvain-cc/1",
+        "source_context_id": source,
+        "revision": server.ok("GET", &format!("/contexts/{source}"), None)["revision"],
+        "levels": 1,
+        "communities": [
+            {"id": "L0-0", "level": 0, "fingerprint": "00aa00aa00aa00aa", "concept_count": 2},
+        ],
+    });
+    for (id, passages) in [
+        (&source, json!({"docs/apple.md": passage})),
+        (
+            &artifact,
+            json!({"community:L0-0": passage, "communities:manifest": manifest.to_string()}),
+        ),
+    ] {
+        server.ok(
+            "PATCH",
+            &format!("/contexts/{id}"),
+            Some(json!({"semantic_floor": 0.2})),
+        );
+        server.ok(
+            "POST",
+            &format!("/contexts/{id}/sources"),
+            Some(json!({"passages": passages})),
+        );
+        server.ok("POST", &format!("/contexts/{id}/embeddings/refresh"), None);
+    }
+
+    for (path, request) in [
+        (
+            format!("/contexts/{source}/sources/search"),
+            json!({"query": "みかん"}),
+        ),
+        (
+            "/sources/search".to_string(),
+            json!({"query": "みかん", "context_ids": [source]}),
+        ),
+        (
+            format!("/contexts/{source}/communities/search"),
+            json!({"query": "みかん"}),
+        ),
+    ] {
+        assert_an_out_of_range_floor_answers_only_its_own_request(&server, &path, request);
+    }
+}

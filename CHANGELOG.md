@@ -21,6 +21,15 @@ Entries that change an on-disk format or a response shape say so.
   characters, among them non-ASCII text, quotes and backslashes, are
   logged as before, and so is everything under
   `TAGURU_LOG_FORMAT=json` (#1287).
+- One caller's passage or community search can no longer replace the
+  result others get. A `semantic_floor` beyond the range of a 32-bit
+  float, for example `1e39`, was searched as 1.0 (a large negative one as
+  0) but cached under the key of the same search without a floor. Until
+  the next write to the passages or settings, or an eviction, everyone
+  who sent that search without a floor got the other request's result.
+  `taguru router` dropped such a floor instead of forwarding it. The
+  value is now clamped to [0, 1] when the request is read, before it
+  reaches the cache or a shard (#1289).
 
 ### Fixed
 
