@@ -316,6 +316,12 @@ pub(crate) fn schema_digest_of(dir: &Path, stem: &str) -> Option<String> {
     read_meta_file(dir, stem).schema_digest
 }
 
+pub(crate) fn schema_digest_in(sidecar: &[u8]) -> Option<String> {
+    serde_json::from_slice::<MetaFile>(sidecar)
+        .ok()?
+        .schema_digest
+}
+
 /// One `context`'s whole file family, by stem — the delete loop and the
 /// boot-time deletion sweep must never disagree about what "the whole
 /// family" means, so both read this one list.

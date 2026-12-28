@@ -326,6 +326,26 @@ pub(crate) fn parent_snapshot_of(lane_name: &str) -> Option<String> {
         .map(|stem| format!("{stem}.ctx"))
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub(super) struct SchemaPair {
+    pub(super) image: String,
+    pub(super) sidecar: String,
+    pub(super) schema: String,
+}
+
+impl SchemaPair {
+    pub(super) fn containing(name: &str) -> Option<Self> {
+        let stem = name
+            .strip_suffix(".meta.json")
+            .or_else(|| name.strip_suffix(".schema.json"))?;
+        Some(Self {
+            image: format!("{stem}.ctx"),
+            sidecar: format!("{stem}.meta.json"),
+            schema: format!("{stem}.schema.json"),
+        })
+    }
+}
+
 /// The stem a lane's file name derives from — the passage suffix
 /// checked first because both lanes end in `.wal.jsonl`, same as
 /// [`parent_snapshot_of`]. Shared by [`lane_metric_labels`] (which

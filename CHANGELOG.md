@@ -85,6 +85,16 @@ Entries that change an on-disk format or a response shape say so.
   it every change still ships, but replaced objects pile up, and once a
   minute the server warns and counts a `taguru_replication_errors_total`.
   A `file://` bucket is now written with fsync (#1277).
+- A schema update that lands during a shipping cycle no longer leaves a
+  generation in the bucket that restores but cannot be served. The cycle
+  could pair the new `{id}.meta.json` with the old schema file, or the
+  other way round; `taguru restore` then exited 0, and `serve` refused the
+  whole data directory because the schema digest did not match. The two
+  files now ship only together. While they disagree on disk, the bucket
+  keeps the last matching pair, other changes still ship, and the server
+  logs a warning. If a `context` has no matching pair in the bucket yet,
+  the generation's manifest waits for one. A generation that a lost writer
+  already left in this state is not repaired (#1278).
 - Renaming or patching a `context` that a bucket boot has not fetched
   yet is no longer undone on disk when its files arrive (#1291).
 - `langchain-taguru` (Python and TypeScript): an object-storage sync whose

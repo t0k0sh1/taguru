@@ -10,6 +10,11 @@ enum OwedDelete {
     Lane { name: String, series: u64 },
 }
 
+struct LocalFile {
+    sig: FileSig,
+    bytes: Vec<u8>,
+}
+
 #[derive(Default, Clone)]
 struct NamedObjects {
     files: BTreeSet<StorePath>,
@@ -256,18 +261,47 @@ impl Shipper {
     ) -> Result<bool, ShipError> {
         let mut shipped = false;
         if dirty {
+            let mut pairs = BTreeSet::new();
             for name in &scan.vanished {
+                if let Some(pair) = SchemaPair::containing(name) {
+                    pairs.insert(pair);
+                    continue;
+                }
                 self.retire(name);
                 shipped = true;
             }
             for name in &scan.changed {
+                if let Some(pair) = SchemaPair::containing(name) {
+                    pairs.insert(pair);
+                    continue;
+                }
                 // The lane loop below owns log files; `scan` never lists
                 // them here.
                 self.ship_published(name).await?;
                 shipped = true;
             }
+            let mut held_back = Vec::new();
+            for pair in pairs {
+                if self.ship_schema_pair(&pair).await? {
+                    shipped = true;
+                } else {
+                    held_back.push(pair);
+                }
+            }
             for name in &scan.lanes {
                 shipped |= self.ship_lane(name).await?;
+            }
+            let lacks_a_sidecar = held_back.iter().any(|pair| {
+                self.files.contains_key(&pair.image) && !self.files.contains_key(&pair.sidecar)
+            });
+            if scan.hydration_drained && !held_back.is_empty() {
+                tracing::warn!(
+                    sidecars = ?held_back.iter().map(|pair| &pair.sidecar).collect::<Vec<_>>(),
+                    manifest_held_back = lacks_a_sidecar,
+                    "replication held back a context's sidecar and schema file: on disk they do \
+                     not belong together (a schema update or a deletion is under way, or was \
+                     interrupted); will retry"
+                );
             }
             // The manifest (`complete`) follows every batch of uploads
             // so it always describes the bucket's current state — but
@@ -276,7 +310,9 @@ impl Shipper {
             // `manifest_dirty` (not just `shipped`) gates this: a PUT
             // that failed on an earlier cycle must retry here even if
             // THIS cycle uploaded nothing new — see the field's doc.
-            if (!self.baseline_complete || shipped || self.manifest_dirty) && scan.hydration_drained
+            if (!self.baseline_complete || shipped || self.manifest_dirty)
+                && scan.hydration_drained
+                && !lacks_a_sidecar
             {
                 self.put_manifest().await?;
                 self.manifest_dirty = false;
@@ -403,10 +439,75 @@ impl Shipper {
     /// could stamp version N+1's signature on version N's bytes and
     /// never re-ship N+1.
     async fn ship_published(&mut self, name: &str) -> Result<(), ShipError> {
+        let local = self.read_published(name).map_err(ShipError::Io)?;
+        let shipped = self.upload_published(name, local).await?;
+        self.record_published(name, shipped);
+        Ok(())
+    }
+
+    async fn ship_schema_pair(&mut self, pair: &SchemaPair) -> Result<bool, ShipError> {
+        let sidecar = self.read_published_if_present(&pair.sidecar)?;
+        let schema = self.read_published_if_present(&pair.schema)?;
+        let recorded_digest = sidecar
+            .as_ref()
+            .and_then(|file| crate::registry::schema_digest_in(&file.bytes));
+        let digest = schema
+            .as_ref()
+            .map(|file| crate::sha256::sha256_hex(&file.bytes));
+        let sidecar_is_missing = sidecar.is_none() && self.files.contains_key(&pair.image);
+        if recorded_digest != digest || sidecar_is_missing {
+            return Ok(false);
+        }
+
+        let mut uploaded = Vec::new();
+        let mut vanished = Vec::new();
+        for (name, local) in [(&pair.sidecar, sidecar), (&pair.schema, schema)] {
+            let recorded_sig = self.files.get(name).map(|file| file.sig);
+            match local {
+                None if recorded_sig.is_some() => vanished.push(name),
+                Some(local) if recorded_sig != Some(local.sig) => {
+                    match self.upload_published(name, local).await {
+                        Ok(shipped) => uploaded.push((name, shipped)),
+                        Err(error) => {
+                            for (name, shipped) in uploaded {
+                                self.owe_file_delete(name, shipped);
+                            }
+                            return Err(error);
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        for (name, shipped) in uploaded {
+            self.record_published(name, shipped);
+        }
+        for name in vanished {
+            self.retire(name);
+        }
+        Ok(true)
+    }
+
+    fn read_published(&self, name: &str) -> io::Result<LocalFile> {
         let path = self.data_dir.join(name);
-        let metadata = std::fs::metadata(&path).map_err(ShipError::Io)?;
-        let sig = FileSig::of(&metadata);
-        let bytes = std::fs::read(&path).map_err(ShipError::Io)?;
+        let sig = FileSig::of(&std::fs::metadata(&path)?);
+        let bytes = std::fs::read(&path)?;
+        Ok(LocalFile { sig, bytes })
+    }
+
+    fn read_published_if_present(&self, name: &str) -> Result<Option<LocalFile>, ShipError> {
+        match self.read_published(name) {
+            Ok(local) => Ok(Some(local)),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+            Err(error) => Err(ShipError::Io(error)),
+        }
+    }
+
+    async fn upload_published(
+        &mut self,
+        name: &str,
+        LocalFile { sig, bytes }: LocalFile,
+    ) -> Result<ShippedFile, ShipError> {
         let content = ManifestFile {
             upload: Some(self.uploads),
             ..ManifestFile::of(&bytes)
@@ -419,12 +520,14 @@ impl Shipper {
             }
             return Err(error);
         }
-        let shipped = ShippedFile { sig, content };
+        Ok(ShippedFile { sig, content })
+    }
+
+    fn record_published(&mut self, name: &str, shipped: ShippedFile) {
         if let Some(previous) = self.files.insert(name.to_string(), shipped) {
             self.owe_file_delete(name, previous);
         }
         self.manifest_dirty = true;
-        Ok(())
     }
 
     fn published_key(&self, name: &str, content: ManifestFile) -> StorePath {
