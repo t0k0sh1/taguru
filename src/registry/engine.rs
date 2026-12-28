@@ -1,5 +1,27 @@
 use super::*;
 
+#[cfg(test)]
+thread_local! {
+    static FLUSH_STAGED_CHECKPOINT: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(test)]
+fn arm_flush_staged_checkpoint(hook: impl FnOnce() + 'static) {
+    FLUSH_STAGED_CHECKPOINT.with(|cell| *cell.borrow_mut() = Some(Box::new(hook)));
+}
+
+#[cfg(test)]
+fn hit_flush_staged_checkpoint() {
+    if let Some(hook) = FLUSH_STAGED_CHECKPOINT.with(|cell| cell.borrow_mut().take()) {
+        hook();
+    }
+}
+
+#[cfg(not(test))]
+#[mutants::skip] // dead under cfg(test) — mirrors lifecycle.rs's hit_rename_halves_checkpoint
+fn hit_flush_staged_checkpoint() {}
+
 impl AppState {
     /// Persists a dirty resident index. Derived data: a failed save
     /// re-marks and warns — the next tick retries, and the worst case
@@ -88,7 +110,7 @@ impl AppState {
         if !entry.dirty.load(Ordering::Relaxed) {
             return false;
         }
-        let (bytes, meta, stats, watermark, generation, staged_graph_revision) = {
+        let (bytes, stats, watermark, generation, staged_graph_revision) = {
             let mut guard = entry.inner.write();
             let inner = &mut *guard;
             // Claim the flush UNDER the lock. `flushing` gates concurrent
@@ -123,7 +145,6 @@ impl AppState {
             let stats = ContextStats::of(context);
             (
                 context.to_bytes(),
-                inner.meta.clone(),
                 stats,
                 watermark,
                 inner.image_generation,
@@ -170,6 +191,8 @@ impl AppState {
                 return false;
             }
         };
+
+        hit_flush_staged_checkpoint();
 
         // Publication goes back under the lock: files for a name are
         // only ever created while holding its entry lock — the
@@ -224,7 +247,7 @@ impl AppState {
             // rename that landed while the image staged owns the
             // sidecar's name field, and this write must not regress it.
             &inner.name,
-            &meta,
+            &inner.meta,
             &stats,
             &entry.usage.snapshot(),
             // `passages`/`config` snapshot NOW, under the publication
@@ -3442,6 +3465,96 @@ mod tests {
              what the eviction had already made durable"
         );
 
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    fn change_every_sidecar_setting(state: &AppState, id: &str) {
+        state
+            .update_meta(
+                id,
+                Some("changed".to_string()),
+                Some(true),
+                Some(0.6),
+                Some(0.7),
+            )
+            .unwrap()
+            .unwrap();
+        state.rename_context(id, "renamed").unwrap();
+        let document = schema::SchemaDocument {
+            record_type: schema::SchemaType::Schema,
+            version: Some(crate::format::FORMAT_VERSION.to_string()),
+            mode: schema::SchemaMode::Warn,
+            closed_labels: false,
+            types: BTreeMap::new(),
+            relations: BTreeMap::new(),
+        };
+        state
+            .put_schema(id, schema::install(document).unwrap())
+            .unwrap()
+            .unwrap();
+    }
+
+    fn assert_every_sidecar_setting_survives_a_restart(dir: &Path, id: &str) {
+        let reborn = AppState::boot(dir.to_path_buf(), usize::MAX, None).unwrap();
+        let row = reborn.directory_entry_by_id(id).unwrap();
+        assert_eq!(row.description, "changed");
+        assert!(row.pinned);
+        assert_eq!(row.dice_floor, Some(0.6));
+        assert_eq!(row.semantic_floor, Some(0.7));
+        assert_eq!(row.name, "renamed");
+        assert_eq!(row.schema_mode.as_deref(), Some("warn"));
+        assert_eq!(row.revision.config, 2);
+        assert_eq!(
+            reborn
+                .read_context(id, |context| context.association_count())
+                .unwrap(),
+            1
+        );
+    }
+
+    #[test]
+    fn settings_changed_while_a_flush_stages_its_image_survive_a_restart() {
+        let dir = scratch_dir("flush-settings-race");
+        let state = AppState::boot(dir.clone(), usize::MAX, None).unwrap();
+        let id = state.create("sake", ContextMeta::default()).unwrap();
+        dirty_write(&state, &id, "高瀬");
+        let entry = state.lookup_id(&id).unwrap();
+
+        arm_flush_staged_checkpoint({
+            let (state, id) = (state.clone(), id.clone());
+            move || change_every_sidecar_setting(&state, &id)
+        });
+        assert!(state.flush_entry("sake", &entry));
+
+        drop((state, entry));
+        assert_every_sidecar_setting_survives_a_restart(&dir, &id);
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn settings_changed_during_a_flush_survive_when_only_its_sidecar_lands() {
+        let dir = scratch_dir("flush-settings-race-image-lost");
+        let state = AppState::boot(dir.clone(), usize::MAX, None).unwrap();
+        let id = state.create("sake", ContextMeta::default()).unwrap();
+        dirty_write(&state, &id, "高瀬");
+        let entry = state.lookup_id(&id).unwrap();
+        let image_before = fs::read(image_path(&dir, &id)).unwrap();
+
+        arm_flush_staged_checkpoint({
+            let (state, id) = (state.clone(), id.clone());
+            move || {
+                change_every_sidecar_setting(&state, &id);
+                let sidecar_stage_and_commit = 2;
+                crate::storage::fail_persistence_ops_after(sidecar_stage_and_commit);
+            }
+        });
+        assert!(!state.flush_entry("sake", &entry));
+        assert!(!crate::storage::clear_persistence_fault());
+        assert_eq!(fs::read(image_path(&dir, &id)).unwrap(), image_before);
+        assert_eq!(read_meta_file(&dir, &id).stats.associations, 1);
+
+        drop((state, entry));
+        assert_every_sidecar_setting_survives_a_restart(&dir, &id);
         let _ = fs::remove_dir_all(dir);
     }
 
