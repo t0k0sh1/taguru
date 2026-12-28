@@ -20,7 +20,10 @@
  * part's XML document order — the same "trust the format's own
  * structure, never re-sort by position" posture `docx.ts`'s body walk
  * already takes), recursing into a `p:grpSp` group shape's own nested
- * shapes. Each non-empty paragraph (`a:p`) in a text-frame shape (`p:sp`
+ * shapes. Of an `mc:AlternateContent` in a slide's or a group's shape
+ * tree, the shapes of the one alternative PowerPoint shows are read in its
+ * place: the first choice, or the fallback when there is none (issue
+ * #1307). Each non-empty paragraph (`a:p`) in a text-frame shape (`p:sp`
  * with a `p:txBody`) becomes its own paragraph in `text` — the same
  * one-paragraph-per-`<a:p>` granularity `docx.ts` keeps for `<w:p>` — and
  * a table (a `p:graphicFrame` whose `a:graphicData/@uri` names the table
@@ -112,6 +115,11 @@ import {
 import { canonicalNames, countElements } from "./xml-names.js";
 import { resolveReferences } from "./xml-references.js";
 import { xmlText } from "./xml-text.js";
+import {
+  MC_ALTERNATE_CONTENT,
+  replaceWrappersByContent,
+  shownAlternative,
+} from "./xml-wrappers.js";
 
 export const PARSER_NAME = "taguru-pptx-connector";
 // 1.1.0: charts become table-shaped paragraphs (ADR 0059).
@@ -147,7 +155,10 @@ export const PARSER_NAME = "taguru-pptx-connector";
 // Python's `zipfile` finds them, never bytes inside a member; a package
 // that directory, a member's local header, size or CRC-32 contradicts is
 // corrupt (issue #1306).
-export const PARSER_VERSION = "1.14.0";
+// 1.15.0: a shape inside `mc:AlternateContent` in a slide's or a group's
+// shape tree is read, from the one alternative PowerPoint shows (issue
+// #1307).
+export const PARSER_VERSION = "1.15.0";
 
 const SUPPORTED_SUFFIXES: ReadonlySet<string> = new Set([".pptx"]);
 const CONTENT_TYPE =
@@ -208,6 +219,18 @@ const SHAPE_TAGS: ReadonlySet<string> = new Set([
   "p:pic",
   "p:contentPart",
 ]);
+
+const SHAPE_TREE_TAGS: ReadonlySet<string> = new Set(["p:spTree", "p:grpSp"]);
+
+function shownShapes(node: XmlNode, parentTag: string): XmlNode[] | null {
+  return SHAPE_TREE_TAGS.has(parentTag) && xmlTagName(node) === MC_ALTERNATE_CONTENT
+    ? shownAlternative(node)
+    : null;
+}
+
+function showOneAlternativeOfEachShape(partNode: XmlNode): void {
+  replaceWrappersByContent(partNode, shownShapes);
+}
 
 const TABLE_GRAPHIC_DATA_URI =
   "http://schemas.openxmlformats.org/drawingml/2006/table";
@@ -929,7 +952,7 @@ interface BodyResult {
    * tried to read: the one right under each walked chart frame's
    * `a:graphicData`, read or not. The marker scan counts every `c:chart`
    * in the slides, so any excess is a reference never read (one inside
-   * `mc:AlternateContent`, say, inside a frame or not). Counting frames
+   * `mc:AlternateContent` below a frame's `a:graphicData`, say). Counting frames
    * instead would let a frame with no reference cancel out an unread one
    * (issue #1124). */
   chartRefsWalked: number;
@@ -1019,6 +1042,7 @@ function buildSlide(
   if (!slideNode) {
     throw new Error(`${slidePartName} has no p:sld root element`);
   }
+  showOneAlternativeOfEachShape(slideNode);
   countElements(slideRoot, MARKER_NAMES, result.markerCounts);
   const cSld = xmlFirstChildNamed(slideNode, "p:cSld");
   const spTree = cSld ? xmlFirstChildNamed(cSld, "p:spTree") : null;
@@ -1221,6 +1245,9 @@ function buildSlide(
   try {
     const notesRoot = parseXmlPart(deps, notesBytes, notesTarget);
     const notesNode = notesRoot.find((node) => xmlTagName(node) === "p:notes");
+    if (notesNode) {
+      showOneAlternativeOfEachShape(notesNode);
+    }
     const notesCSld = notesNode
       ? xmlFirstChildNamed(notesNode, "p:cSld")
       : null;
@@ -1363,8 +1390,9 @@ function partialMarkerMessage(
   chartRefsWalked: number,
 ): string | null {
   // With chart extraction on, `chart` is named only when the slides hold
-  // more chart references than the walked chart frames do: a chart inside
-  // `mc:AlternateContent`, which the walk does not enter, still gets named.
+  // more chart references than the walked chart frames do: a reference
+  // inside `mc:AlternateContent` below a frame's `a:graphicData`, which the
+  // walk does not enter, still gets named.
   const kinds = PARTIAL_CONTENT_MARKERS.filter(
     ([name, kind]) =>
       (markerCounts.get(name) ?? 0) >

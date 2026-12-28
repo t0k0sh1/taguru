@@ -20,9 +20,9 @@
  *
  * The document body is walked over the document part's own `w:body`
  * children in document order — the same one traversal
- * `document.iter_inner_content()` gives the Python twin, since a `w:body`
- * child is always exactly one `w:p` or one `w:tbl` (`w:sectPr`, the body's
- * final child, is skipped by construction: it matches neither tag).
+ * `document.iter_inner_content()` gives the Python twin: a `w:body` child
+ * is read when it is a `w:p` or a `w:tbl` (`w:sectPr`, the body's final
+ * child, is skipped by construction: it matches neither tag).
  * Headers and footers are never visited: they are separate parts, not
  * children of `w:body`, so nothing needs to filter them out.
  *
@@ -64,6 +64,18 @@
  * leaves the package a normal, readable zip; this connector does not —
  * and should not — treat it as `encrypted`.
  *
+ * The walk reads only what sits directly in the body, a cell, a paragraph
+ * or a hyperlink, so the body's wrappers are first replaced by the content
+ * a reader of the final document sees (issue #1307): a tracked insertion
+ * or move destination (`w:ins`, `w:moveTo`), a content control (`w:sdt`,
+ * around blocks, rows, cells or runs), a simple field's result
+ * (`w:fldSimple`), a smart tag, custom XML, a bidirectional run
+ * (`w:smartTag`, `w:customXml`, `w:dir`, `w:bdo`), and of an
+ * `mc:AlternateContent` the one alternative Word shows: the first choice,
+ * or the fallback when there is none. A tracked deletion and a move's
+ * origin (`w:del`, `w:moveFrom`) are not part of the final document and
+ * are not read.
+ *
  * Footnote/endnote text, comment text, and text-box content are none of
  * them reachable through a paragraph's own run text (a footnote/endnote/
  * comment reference is a marker inside a run, never the referenced text
@@ -71,7 +83,8 @@
  * and text-box content lives in a nested `w:txbxContent` a paragraph's own
  * run walk never descends into) — a document whose body references any of
  * them is named in a single `partial_extraction` diagnostic rather than
- * silently short-changed. Nested `<table>`-in-`<table>` content the reader
+ * silently short-changed, and so is text in markup the walk does not know
+ * (a ruby annotation, for one), as `unrecognized markup`. Nested `<table>`-in-`<table>` content the reader
  * cannot express any other way (a merged cell spanning columns, for
  * instance) is read the way row-major text naturally reads it: this port
  * additionally simplifies `docx.py`'s own `row.cells` (which repeats a
@@ -113,6 +126,11 @@ import {
 import { canonicalNames, countElements } from "./xml-names.js";
 import { resolveReferences } from "./xml-references.js";
 import { xmlText } from "./xml-text.js";
+import {
+  MC_ALTERNATE_CONTENT,
+  replaceWrappersByContent,
+  shownAlternative,
+} from "./xml-wrappers.js";
 
 export const PARSER_NAME = "taguru-docx-connector";
 // 1.1.0: table rows are closed by a pipe at both ends (`| a | b |`), and
@@ -148,7 +166,12 @@ export const PARSER_NAME = "taguru-docx-connector";
 // corrupt (issue #1306).
 // 1.13.0: a paragraph's text includes the visible text of its hyperlinks, as
 // python-docx reads it (issue #1305).
-export const PARSER_VERSION = "1.13.0";
+// 1.14.0: text inside a tracked insertion or move destination, a content
+// control, a simple field, a smart tag, custom XML, a bidirectional run and
+// the shown alternative of `mc:AlternateContent` is read, and text in other
+// markup the walk does not know is named in `partial_extraction` (issue
+// #1307).
+export const PARSER_VERSION = "1.14.0";
 
 const SUPPORTED_SUFFIXES: ReadonlySet<string> = new Set([".docx"]);
 const CONTENT_TYPE =
@@ -210,6 +233,33 @@ const PARTIAL_CONTENT_MARKERS: ReadonlyArray<readonly [string, string]> = [
 const MARKER_NAMES: ReadonlySet<string> = new Set(
   PARTIAL_CONTENT_MARKERS.map(([name]) => name),
 );
+const UNREAD_TEXT_KIND = "unrecognized markup";
+
+const WRAPPER_TAGS: ReadonlySet<string> = new Set([
+  "w:ins",
+  "w:moveTo",
+  "w:fldSimple",
+  "w:smartTag",
+  "w:customXml",
+  "w:dir",
+  "w:bdo",
+]);
+const NOT_IN_THE_FINAL_DOCUMENT_OR_NAMED_BY_A_MARKER: ReadonlySet<string> = new Set([
+  "w:del",
+  "w:moveFrom",
+  "w:txbxContent",
+]);
+const BLOCK_TAGS: ReadonlySet<string> = new Set(["w:p", "w:tbl"]);
+const CHILDREN_THE_WALK_READS: ReadonlyMap<string, ReadonlySet<string>> = new Map([
+  ["w:body", BLOCK_TAGS],
+  ["w:tc", BLOCK_TAGS],
+  ["w:tbl", new Set(["w:tr"])],
+  ["w:tr", new Set(["w:tc"])],
+  ["w:p", new Set(["w:r", "w:hyperlink"])],
+  ["w:hyperlink", new Set(["w:r"])],
+  ["w:r", new Set(["w:t"])],
+]);
+const NOTHING: ReadonlySet<string> = new Set();
 
 // The relationship types python-docx follows to its parts (issue #1125):
 // the document part from the package's own `_rels/.rels`, its styles part
@@ -722,6 +772,40 @@ function runText(run: XmlNode): string {
   return text;
 }
 
+function wrappedContent(node: XmlNode): XmlNode[] | null {
+  const tag = xmlTagName(node);
+  if (tag === "w:sdt") {
+    return xmlChildrenNamed(node, "w:sdtContent").flatMap(xmlChildren);
+  }
+  if (tag === MC_ALTERNATE_CONTENT) {
+    return shownAlternative(node);
+  }
+  return tag !== null && WRAPPER_TAGS.has(tag) ? xmlChildren(node) : null;
+}
+
+function holdsTextTheWalkDoesNotRead(body: XmlNode): boolean {
+  const pending: [XmlNode, boolean][] = [[body, true]];
+  while (pending.length > 0) {
+    const [parent, parentIsRead] = pending.pop()!;
+    const readChildren = CHILDREN_THE_WALK_READS.get(xmlTagName(parent) ?? "") ?? NOTHING;
+    for (const child of xmlChildren(parent)) {
+      const tag = xmlTagName(child);
+      if (tag === null || NOT_IN_THE_FINAL_DOCUMENT_OR_NAMED_BY_A_MARKER.has(tag)) {
+        continue;
+      }
+      const isRead = parentIsRead && readChildren.has(tag);
+      if (tag === "w:t") {
+        if (xmlTextOf(child) !== "" && !isRead) {
+          return true;
+        }
+        continue;
+      }
+      pending.push([child, isRead]);
+    }
+  }
+  return false;
+}
+
 function hyperlinkText(hyperlink: XmlNode): string {
   return xmlChildrenNamed(hyperlink, "w:r").map(runText).join("");
 }
@@ -898,6 +982,7 @@ interface BodyResult {
   locators: LocatorEntry[];
   sections: SectionEntry[];
   firstHeading: string | null;
+  holdsUnreadText: boolean;
 }
 
 function cellText(cell: XmlNode): string {
@@ -919,6 +1004,7 @@ function buildBody(
     locators: [],
     sections: [],
     firstHeading: null,
+    holdsUnreadText: false,
   };
   const headingStack: Array<[number, string]> = [];
 
@@ -1017,6 +1103,7 @@ function buildBody(
     // the Python twin fails it as corrupt rather than empty.
     throw new Error(`${documentPart} has no w:document/w:body root element`);
   }
+  replaceWrappersByContent(bodyNode, wrappedContent);
   let tableCounter = 0;
   for (const item of xmlChildren(bodyNode)) {
     const tag = xmlTagName(item);
@@ -1033,15 +1120,20 @@ function buildBody(
     }
   }
 
+  result.holdsUnreadText = holdsTextTheWalkDoesNotRead(bodyNode);
   return result;
 }
 
 function partialExtractionMessage(
   markerCounts: ReadonlyMap<string, number>,
+  holdsUnreadText: boolean,
 ): string | null {
   const kinds = PARTIAL_CONTENT_MARKERS.filter(
     ([name]) => (markerCounts.get(name) ?? 0) > 0,
   ).map(([, kind]) => kind);
+  if (holdsUnreadText) {
+    kinds.push(UNREAD_TEXT_KIND);
+  }
   if (kinds.length === 0) {
     return null;
   }
@@ -1300,7 +1392,7 @@ export class DocxConnector implements Connector {
     }
 
     const diagnostics: Diagnostic[] = [];
-    const partialMessage = partialExtractionMessage(markerCounts);
+    const partialMessage = partialExtractionMessage(markerCounts, body.holdsUnreadText);
     if (partialMessage !== null) {
       diagnostics.push(
         new Diagnostic({

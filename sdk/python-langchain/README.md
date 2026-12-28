@@ -223,10 +223,15 @@ reading this connector's `locators`. No OCR engine ships: a document left
 with no extractable text (an image-only `.docx`) is `ocr_required` with
 empty `text`. A password-protected `.docx` is recognized by its container's
 own signature and reported `encrypted` before ever being opened as a zip; a
-merely corrupt/truncated package is `corrupt`. Footnote/endnote/comment
+merely corrupt/truncated package is `corrupt`. The text is the final
+document's: a tracked insertion, a content control, a simple field's
+result, a smart tag, custom XML and a bidirectional run are read where they
+stand, a tracked deletion is not, a tracked move is read where it went, and
+of an `mc:AlternateContent` the alternative Word shows. Footnote/endnote/comment
 text and text-box content are each unreachable through this connector's own
 paragraph walk — named in a single `partial_extraction` diagnostic rather
-than silently short-changed. Only `.docx` is read; `.doc` (legacy binary)
+than silently short-changed, as is text in other markup the walk does not
+read (a ruby annotation, named `unrecognized markup`). Only `.docx` is read; `.doc` (legacy binary)
 and `.docm` (macro-enabled) are both `unsupported_format`:
 
 ```python
@@ -242,7 +247,8 @@ outcome = ingest_connector_document(ingester, document)
 "langchain-taguru[pptx]"` for its `python-pptx` dependency, kept out of the
 default install per ADR 0007 §3/§4 for the same reason `DocxConnector`'s
 `python-docx` is. A slide's shapes are walked in document order, recursing
-into a group shape's own nested shapes; every non-empty text-frame
+into a group shape's own nested shapes, and of an `mc:AlternateContent`
+among them the shapes of the alternative PowerPoint shows are read; every non-empty text-frame
 paragraph and every table (rows joined with `\n`, each row written `| a | b |`, one
 paragraph per table) carries a `{"kind": "slide", "value": ...}` locator —
 unlike `DocxConnector` (whose one-locator-per-paragraph budget goes to

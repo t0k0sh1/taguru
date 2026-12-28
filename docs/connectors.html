@@ -190,14 +190,19 @@ print(report.to_dict())  <span class="c"># one JSON object: counts, duration_ms,
         <code>table</code> locator; an ordinary body paragraph never carries a locator, which is
         what makes "this paragraph has a locator" mean "this paragraph is a table." A hyperlink
         that is a direct part of a paragraph gives its visible text where it stands; its target
-        is not kept. A
+        is not kept. The text is the final document's: a tracked insertion, a content control,
+        a simple field's result, a smart tag, custom XML and a bidirectional run are read where
+        they stand, a tracked deletion is not, a tracked move is read where it went, and of an
+        <code>mc:AlternateContent</code> the alternative Word shows. A
         password-protected <code>.docx</code> is recognized by its container's own signature and
         reported <code>encrypted</code> before ever being opened as a zip. Footnotes, endnotes,
-        comments, and text-box content are named in a single <code>partial_extraction</code>
-        diagnostic rather than silently short-changed. Only <code>.docx</code> is read;
+        comments, text-box content, and text in other markup the walk does not read (a ruby
+        annotation, named <code>unrecognized markup</code>) are named in a single
+        <code>partial_extraction</code> diagnostic rather than silently short-changed. Only <code>.docx</code> is read;
         <code>.doc</code> and <code>.docm</code> are both <code>unsupported_format</code>.</li>
       <li><b><code>PptxConnector</code>.</b> A slide's shapes are walked in document order, recursing
-        into group shapes. Every non-empty text-frame paragraph and every table carries a
+        into group shapes; of an <code>mc:AlternateContent</code> among them, the shapes of the
+        alternative PowerPoint shows are read. Every non-empty text-frame paragraph and every table carries a
         <code>slide</code> locator; a slide's speaker notes are read as their own paragraph(s)
         carrying <code>speaker_notes</code> instead. A slide's title becomes the paragraph-anchored
         <code>section</code>. A table becomes one paragraph whose rows are written

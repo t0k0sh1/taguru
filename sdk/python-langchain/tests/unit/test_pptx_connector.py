@@ -411,9 +411,10 @@ def test_a_deck_of_only_unreadable_charts_names_them_in_ocr_required(tmp_path: P
 
 
 def test_a_chart_the_walk_never_reaches_is_still_named(tmp_path: Path) -> None:
-    """A chart inside `mc:AlternateContent` gets no paragraph; the marker
-    scan names it because the slides hold more chart references than the
-    walk reached (ADR 0059 §2.8)."""
+    """A chart reference inside `mc:AlternateContent` below a frame's
+    `a:graphicData` gets no paragraph; the marker scan names it because the
+    slides hold more chart references than the walk reached (ADR 0059
+    §2.8)."""
     raw = _pptx.pptx_bytes(bodies=["Body."], chart=True)
     path = _write(tmp_path, "deck.pptx", _pptx.with_alternate_content_chart(raw))
     document = PptxConnector().read(str(path))
@@ -528,7 +529,7 @@ def test_parser_version_moved_when_walked_charts_began_to_count_by_reference() -
     another prefix (issue #1122); 1.3.0 counts a walked chart frame by the
     chart references it holds (issue #1124). A checkpoint recorded under
     any of them must not skip re-reading the deck."""
-    assert PptxConnector().parser_version == "1.8.0"
+    assert PptxConnector().parser_version == "1.9.0"
 
 
 def _namespace_deck() -> bytes:
@@ -704,8 +705,9 @@ def test_a_chart_read_under_another_prefix_does_not_hide_one_never_reached(
     tmp_path: Path,
 ) -> None:
     # One walked chart is written `ch:chart`, the unwalked one (inside
-    # `mc:AlternateContent`) `c:chart`: counted by namespace, the slide
-    # holds two references against one walked chart.
+    # `mc:AlternateContent` below another frame's `a:graphicData`)
+    # `c:chart`: counted by namespace, the slide holds two references
+    # against one walked chart.
     raw = _pptx.with_alternate_content_chart(_pptx.pptx_bytes(bodies=["Body."], chart=True))
     with zipfile.ZipFile(io.BytesIO(raw)) as archive:
         xml = archive.read("ppt/slides/slide1.xml")
@@ -724,8 +726,9 @@ def test_a_walked_chart_frame_with_no_reference_does_not_hide_one_never_reached(
     tmp_path: Path,
 ) -> None:
     # Issue #1124: the walked frame keeps its chart URI but loses its
-    # `c:chart`, so it cannot be read; the chart inside
-    # `mc:AlternateContent` is still named, because a walked frame counts
+    # `c:chart`, so it cannot be read; the reference inside
+    # `mc:AlternateContent` below another frame's `a:graphicData` is still
+    # named, because a walked frame counts
     # by the chart references it holds, not as one chart. The TypeScript
     # twin pins the same messages.
     raw = _pptx.with_alternate_content_chart(_pptx.pptx_bytes(bodies=["Body."], chart=True))
@@ -1645,3 +1648,164 @@ def test_a_malformed_chart_part_loaded_as_a_plain_part_makes_the_deck_corrupt(
     assert document.diagnostics[0].message.startswith(
         "part ppt/charts/chart1.xml is not well-formed XML: "
     )
+
+
+@pytest.mark.parametrize(
+    ("shapes", "text"),
+    [
+        pytest.param(
+            _pptx.alternate_content(
+                _pptx.text_shape("Shown.", 9101), fallback=_pptx.text_shape("Not shown.", 9101)
+            ),
+            "Body.\n\nShown.",
+            id="a choice and a fallback",
+        ),
+        pytest.param(
+            _pptx.alternate_content(
+                _pptx.text_shape("First.", 9101), _pptx.text_shape("Second.", 9101)
+            ),
+            "Body.\n\nFirst.",
+            id="two choices",
+        ),
+        pytest.param(
+            _pptx.alternate_content(fallback=_pptx.text_shape("Only a fallback.", 9101))
+            + _pptx.alternate_content()
+            + _pptx.text_shape("After.", 9102),
+            "Body.\n\nOnly a fallback.\n\nAfter.",
+            id="no choice",
+        ),
+        pytest.param(
+            _pptx.group_of(
+                _pptx.text_shape("First in the group.", 9111)
+                + _pptx.alternate_content(
+                    _pptx.text_shape("Shown in the group.", 9112),
+                    fallback=_pptx.text_shape("Not shown.", 9112),
+                ),
+                9110,
+            ),
+            "Body.\n\nFirst in the group.\n\nShown in the group.",
+            id="inside a group",
+        ),
+        pytest.param(
+            _pptx.alternate_content(
+                _pptx.group_of(_pptx.alternate_content(_pptx.text_shape("Grouped.", 9121)), 9120),
+                fallback=_pptx.group_of(_pptx.text_shape("Not shown.", 9121), 9120),
+            ),
+            "Body.\n\nGrouped.",
+            id="around a group that holds another",
+        ),
+        pytest.param(
+            _pptx.alternate_content(
+                _pptx.alternate_content(
+                    _pptx.text_shape("Inner choice.", 9131),
+                    fallback=_pptx.text_shape("Inner fallback.", 9131),
+                )
+                + _pptx.text_shape("Beside it.", 9132),
+                fallback=_pptx.text_shape("Outer fallback.", 9131),
+            ),
+            "Body.\n\nInner choice.\n\nBeside it.",
+            id="one right inside another",
+        ),
+    ],
+)
+def test_a_shape_inside_alternate_content_is_read_from_the_shown_alternative(
+    tmp_path: Path, shapes: str, text: str
+) -> None:
+    # Issue #1307: the TypeScript twin has the same cases.
+    raw = _pptx.with_shapes(_pptx.pptx_bytes(bodies=["Body."]), shapes)
+    document = PptxConnector().read(str(_write(tmp_path, "deck.pptx", raw)))
+
+    assert document.diagnostics == ()
+    assert document.text == text
+    assert {entry.locator for entry in document.locators} == {Locator(kind="slide", value="1")}
+
+
+def test_a_title_inside_alternate_content_names_its_slide(tmp_path: Path) -> None:
+    title = _pptx.text_shape("Wrapped title", 9150, placeholder='<p:ph type="title"/>')
+    raw = _pptx.with_shapes(
+        _pptx.pptx_bytes(bodies=["Body."]), _pptx.alternate_content(title, fallback=title)
+    )
+    document = PptxConnector().read(str(_write(tmp_path, "deck.pptx", raw)))
+
+    assert document.text == "Body.\n\nWrapped title"
+    assert [(entry.paragraph, entry.section) for entry in document.sections] == [
+        (1, "Wrapped title")
+    ]
+    assert document.metadata.title == "Wrapped title"
+
+
+@pytest.mark.parametrize(
+    ("deck", "part"),
+    [
+        pytest.param({"table": [["a", "b"], ["c", "d"]]}, "ppt/slides/slide1.xml", id="a table"),
+        pytest.param({"chart": True}, "ppt/slides/slide1.xml", id="a chart"),
+    ],
+)
+def test_a_frame_inside_alternate_content_reads_as_it_does_outside(
+    tmp_path: Path, deck: dict[str, object], part: str
+) -> None:
+    plain = _pptx.pptx_bytes(bodies=["Body."], **deck)  # type: ignore[arg-type]
+    wrapped = _pptx.with_wrapped_in_alternate_content(
+        plain,
+        part,
+        r"<p:graphicFrame>.*</p:graphicFrame>",
+        fallback=_pptx.text_shape("A picture of it.", 9160),
+    )
+    expected = PptxConnector().read(str(_write(tmp_path, "plain.pptx", plain)))
+    document = PptxConnector().read(str(_write(tmp_path, "wrapped.pptx", wrapped)))
+
+    assert len(expected.text.split("\n\n")) == 2
+    assert document.text == expected.text
+    assert document.diagnostics == ()
+
+
+def test_notes_inside_alternate_content_are_read(tmp_path: Path) -> None:
+    plain = _pptx.pptx_bytes(bodies=["Body."], notes=["Say this.", "Then that."])
+    wrapped = _pptx.with_wrapped_in_alternate_content(
+        plain, "ppt/notesSlides/notesSlide1.xml", r"<p:sp>.*</p:sp>"
+    )
+    document = PptxConnector().read(str(_write(tmp_path, "wrapped.pptx", wrapped)))
+
+    assert document.diagnostics == ()
+    assert document.text == "Body.\n\nSay this.\n\nThen that."
+    assert [(entry.paragraph, entry.locator) for entry in document.locators] == [
+        (0, Locator(kind="slide", value="1")),
+        (1, Locator(kind="speaker_notes", value="1")),
+        (2, Locator(kind="speaker_notes", value="1")),
+    ]
+
+
+def test_alternate_content_outside_a_shape_tree_is_left_as_it_is(tmp_path: Path) -> None:
+    paragraph = "<a:p><a:r><a:t>Unseen.</a:t></a:r></a:p>"
+    shape = _pptx.text_shape("Shape.", 9170).replace(
+        "</p:txBody>", _pptx.alternate_content(paragraph, fallback=paragraph) + "</p:txBody>"
+    )
+    raw = _pptx.with_shapes(_pptx.pptx_bytes(bodies=["Body."]), shape)
+    document = PptxConnector().read(str(_write(tmp_path, "deck.pptx", raw)))
+
+    assert document.diagnostics == ()
+    assert document.text == "Body.\n\nShape."
+
+
+def test_many_alternate_contents_deep_and_wide_are_each_read_once(tmp_path: Path) -> None:
+    deep = _pptx.text_shape("Deep.", 9300)
+    for level in range(60):
+        deep = _pptx.alternate_content(
+            _pptx.group_of(deep, 9200 + level), fallback=_pptx.text_shape("Not shown.", 9300)
+        )
+    wide = "".join(
+        _pptx.alternate_content(
+            _pptx.alternate_content(_pptx.text_shape(f"Shape {number}.", 10_000 + number)),
+            fallback=_pptx.text_shape("Not shown.", 10_000 + number),
+        )
+        for number in range(2_000)
+    )
+    raw = _pptx.with_shapes(_pptx.pptx_bytes(bodies=["Body."]), deep + wide)
+    document = PptxConnector().read(str(_write(tmp_path, "deck.pptx", raw)))
+
+    assert document.diagnostics == ()
+    assert document.text.split("\n\n") == [
+        "Body.",
+        "Deep.",
+        *(f"Shape {number}." for number in range(2_000)),
+    ]

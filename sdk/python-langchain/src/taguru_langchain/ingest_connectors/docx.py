@@ -49,12 +49,26 @@ in ``word/settings.xml``) is a different, weaker mechanism that leaves the
 package a normal, readable zip; this connector does not — and should not —
 treat it as `encrypted`.
 
+``python-docx`` reads only what sits directly in the body, a cell, a
+paragraph or a hyperlink, so the body's wrappers are first replaced by the
+content a reader of the final document sees (issue #1307): a tracked
+insertion or move destination (``w:ins``, ``w:moveTo``), a content control
+(``w:sdt``, around blocks, rows, cells or runs), a simple field's result
+(``w:fldSimple``), a smart tag, custom XML, a bidirectional run
+(``w:smartTag``, ``w:customXml``, ``w:dir``, ``w:bdo``), and of an
+``mc:AlternateContent`` the one alternative Word shows: the first choice,
+or the fallback when there is none. A tracked deletion and a move's origin
+(``w:del``, ``w:moveFrom``) are not part of the final document and are not
+read.
+
 Footnote/endnote text, comment text, and text-box content are none of them
 reachable through a paragraph's own ``.text`` (``python-docx`` has no read
 API for the first three at all, and text-box content lives in a nested
 ``w:txbxContent`` a paragraph's own run text never descends into) — a
 document whose body references any of them is named in a single
-`partial_extraction` diagnostic rather than silently short-changed. Nested
+`partial_extraction` diagnostic rather than silently short-changed, and so
+is text in markup the walk does not know (a ruby annotation, for one), as
+``unrecognized markup``. Nested
 ``<table>``-in-``<table>`` content the reader cannot express any other way
 (a merged cell spanning columns, for instance) is read the way row-major
 text naturally reads it: repeated once per spanned position, the same
@@ -72,7 +86,7 @@ import io
 import re
 from collections.abc import Iterator
 from pathlib import Path
-from typing import Final
+from typing import Any, Final
 
 from taguru import Locator
 
@@ -109,6 +123,7 @@ from ._structure import (
     sanitize_paragraph_text,
     table_row,
 )
+from ._wrappers import MC_ALTERNATE_CONTENT, replace_wrappers_by_content, shown_alternative
 from .document import (
     MAX_SECTION_BYTES,
     ConnectorDocument,
@@ -134,7 +149,12 @@ PARSER_NAME: Final = "taguru-docx-connector"
 # 1.5.0: a package whose central directory, a member's local header, size or
 # CRC-32 contradict each other is corrupt, as the TypeScript twin refuses it,
 # also when the member is one no parser reads (issue #1306).
-PARSER_VERSION: Final = "1.5.0"
+# 1.6.0: text inside a tracked insertion or move destination, a content
+# control, a simple field, a smart tag, custom XML, a bidirectional run and
+# the shown alternative of `mc:AlternateContent` is read, and text in other
+# markup the walk does not know is named in `partial_extraction` (issue
+# #1307).
+PARSER_VERSION: Final = "1.6.0"
 
 _SUPPORTED_SUFFIXES: Final = frozenset({".docx"})
 _CONTENT_TYPE: Final = "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
@@ -187,7 +207,71 @@ _PARTIAL_CONTENT_MARKERS: Final = (
     (f"{{{_W_NS}}}txbxContent", "text box"),
 )
 
+_UNREAD_TEXT_KIND: Final = "unrecognized markup"
+
+
+def _w(name: str) -> str:
+    return f"{{{_W_NS}}}{name}"
+
+
+_SDT_TAG: Final = _w("sdt")
+_SDT_CONTENT_TAG: Final = _w("sdtContent")
+_WRAPPER_TAGS: Final = frozenset(
+    {
+        _w("ins"),
+        _w("moveTo"),
+        _w("fldSimple"),
+        _w("smartTag"),
+        _w("customXml"),
+        _w("dir"),
+        _w("bdo"),
+        _SDT_TAG,
+        MC_ALTERNATE_CONTENT,
+    }
+)
+_TEXT_TAG: Final = _w("t")
+_NOT_IN_THE_FINAL_DOCUMENT_OR_NAMED_BY_A_MARKER: Final = frozenset(
+    {_w("del"), _w("moveFrom"), _w("txbxContent")}
+)
+_BLOCK_TAGS: Final = frozenset({_w("p"), _w("tbl")})
+_CHILDREN_THE_WALK_READS: Final = {
+    _w("body"): _BLOCK_TAGS,
+    _w("tc"): _BLOCK_TAGS,
+    _w("tbl"): frozenset({_w("tr")}),
+    _w("tr"): frozenset({_w("tc")}),
+    _w("p"): frozenset({_w("r"), _w("hyperlink")}),
+    _w("hyperlink"): frozenset({_w("r")}),
+    _w("r"): frozenset({_TEXT_TAG}),
+}
+_NOTHING: Final = frozenset[str]()
+
 _EMPTY_SHA256: Final = hashlib.sha256(b"").hexdigest()
+
+
+def _wrapped_content(wrapper: Any, _parent: Any) -> list[Any]:
+    if wrapper.tag == _SDT_TAG:
+        return [child for content in wrapper.iterchildren(_SDT_CONTENT_TAG) for child in content]
+    if wrapper.tag == MC_ALTERNATE_CONTENT:
+        return shown_alternative(wrapper)
+    return list(wrapper)
+
+
+def _holds_text_the_walk_does_not_read(body: Any) -> bool:
+    pending = [(body, True)]
+    while pending:
+        parent, parent_is_read = pending.pop()
+        read_children = _CHILDREN_THE_WALK_READS.get(parent.tag, _NOTHING)
+        for child in parent:
+            tag = child.tag
+            if tag in _NOT_IN_THE_FINAL_DOCUMENT_OR_NAMED_BY_A_MARKER:
+                continue
+            is_read = parent_is_read and tag in read_children
+            if tag == _TEXT_TAG:
+                if child.text and not is_read:
+                    return True
+                continue
+            pending.append((child, is_read))
+    return False
 
 
 def _heading_level(paragraph: _DocxParagraph) -> int | None:
@@ -229,13 +313,14 @@ class _BodyResult:
     pass producing `text` plus paragraph-indexed `locators`/`sections`
     together, so they can never drift out of sync with each other."""
 
-    __slots__ = ("paragraphs", "locators", "sections", "first_heading")
+    __slots__ = ("paragraphs", "locators", "sections", "first_heading", "holds_unread_text")
 
     def __init__(self) -> None:
         self.paragraphs: list[str] = []
         self.locators: list[LocatorEntry] = []
         self.sections: list[SectionEntry] = []
         self.first_heading: str | None = None
+        self.holds_unread_text = False
 
 
 def _build_body(
@@ -247,6 +332,8 @@ def _build_body(
 ) -> _BodyResult:
     result = _BodyResult()
     heading_stack: list[tuple[int, str]] = []
+    body = document.element.body
+    replace_wrappers_by_content(body, _WRAPPER_TAGS, _wrapped_content)
 
     def commit(text: str) -> int | None:
         text = sanitize_paragraph_text(text)
@@ -337,13 +424,17 @@ def _build_body(
             table_counter += 1
             handle_table(item, [table_counter])
 
+    result.holds_unread_text = _holds_text_the_walk_does_not_read(body)
     return result
 
 
-def _partial_extraction_message(document: _DocxDocumentType) -> str | None:
+def _marker_kinds(document: _DocxDocumentType) -> list[str]:
     tags = dict(_PARTIAL_CONTENT_MARKERS)
     found = {tags[element.tag] for element in document.element.iter(*tags)}
-    kinds = [name for _, name in _PARTIAL_CONTENT_MARKERS if name in found]
+    return [name for _, name in _PARTIAL_CONTENT_MARKERS if name in found]
+
+
+def _partial_extraction_message(kinds: list[str]) -> str | None:
     if not kinds:
         return None
     return f"{', '.join(kinds)} content is present but not extracted by this connector"
@@ -564,6 +655,7 @@ class DocxConnector:
             # way; every part it parsed passes the gate both languages share
             # (issue #1171).
             check_loaded_parts(raw, _loaded_parts(raw))
+            unread_kinds = _marker_kinds(document)
             body = _build_body(
                 document,
                 extract_headings=self._extract_headings,
@@ -593,7 +685,9 @@ class DocxConnector:
             )
 
         diagnostics: list[Diagnostic] = []
-        partial_message = _partial_extraction_message(document)
+        if body.holds_unread_text:
+            unread_kinds.append(_UNREAD_TEXT_KIND)
+        partial_message = _partial_extraction_message(unread_kinds)
         if partial_message is not None:
             diagnostics.append(
                 Diagnostic(code="partial_extraction", message=partial_message, source=source)

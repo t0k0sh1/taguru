@@ -116,6 +116,50 @@ def complex_field_link(*texts: str) -> str:
     )
 
 
+def wrapped(name: str, content: str) -> str:
+    return f'<w:{name} w:id="1" w:author="a">{content}</w:{name}>'
+
+
+def tracked_deletion(text: str) -> str:
+    return wrapped("del", f'<w:r><w:delText xml:space="preserve">{_escape(text)}</w:delText></w:r>')
+
+
+def content_control(content: str) -> str:
+    return (
+        '<w:sdt><w:sdtPr><w:alias w:val="control"/></w:sdtPr>'
+        f"<w:sdtContent>{content}</w:sdtContent></w:sdt>"
+    )
+
+
+def alternate_content(choice: str | None, fallback: str | None) -> str:
+    alternatives = "" if choice is None else f'<mc:Choice Requires="w14">{choice}</mc:Choice>'
+    alternatives += "" if fallback is None else f"<mc:Fallback>{fallback}</mc:Fallback>"
+    return (
+        "<mc:AlternateContent "
+        'xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006">'
+        f"{alternatives}</mc:AlternateContent>"
+    )
+
+
+def ruby(base: str, annotation: str) -> str:
+    return (
+        f"<w:r><w:ruby><w:rt>{_run(annotation)}</w:rt>"
+        f"<w:rubyBase>{_run(base)}</w:rubyBase></w:ruby></w:r>"
+    )
+
+
+def cell_of(content: str) -> str:
+    return f"<w:tc><w:tcPr/>{content}</w:tc>"
+
+
+def row_of(cells: str) -> str:
+    return f"<w:tr>{cells}</w:tr>"
+
+
+def table_from(rows: str) -> str:
+    return f"<w:tbl><w:tblPr/><w:tblGrid/>{rows}</w:tbl>"
+
+
 def para_of(inline: str, *, style: str | None = None) -> str:
     ppr = f'<w:pPr><w:pStyle w:val="{style}"/></w:pPr>' if style else ""
     return f"<w:p>{ppr}{inline}</w:p>"

@@ -11,9 +11,12 @@ import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
 import { MAX_PASSAGE_BYTES, splitParagraphs } from "../../src/extract.js";
 import { DocxConnector } from "../../src/ingest-connectors/docx.js";
 import {
+  alternateContent,
   anchorLink,
+  cellOf,
   commentReferencePara,
   complexFieldLink,
+  contentControl,
   corruptDocx,
   docxBytes,
   encryptedDocx,
@@ -25,14 +28,19 @@ import {
   para,
   paraOf,
   realWordStyles,
+  rowOf,
+  ruby,
   runs,
   table,
+  tableFrom,
   tableOf,
   tableWithNestedCell,
   tableWithNestedCells,
   textboxPara,
+  trackedDeletion,
   withRelocatedParts,
   withRewrittenPrefixes,
+  wrapped,
 } from "../docx.js";
 import { GATE_REWRITES, rewritten, withMember, withShadowedCoreProperties } from "../xml-gate.js";
 
@@ -914,7 +922,7 @@ test("the parser version moved when character references began to be decoded", (
   // (issue #1141); 1.8.0 decodes numeric character references and refuses
   // the references XML forbids (issue #1152). A checkpoint recorded under
   // any of them must not skip re-reading the file.
-  expect(new DocxConnector().parserVersion).toBe("1.13.0");
+  expect(new DocxConnector().parserVersion).toBe("1.14.0");
 });
 
 describe("hyperlinks (issue #1305)", () => {
@@ -1111,7 +1119,7 @@ test.each([
   const document = await new DocxConnector().read(await write("doc.docx", docxBytes(body)));
 
   if (reads) {
-    expect(document.text.startsWith("shallow")).toBe(true);
+    expect(document.text).toBe("shallow\n\ndeep");
     expect(document.diagnostics).toEqual([]);
   } else {
     expect(document.diagnostics.map((diagnostic) => diagnostic.code)).toEqual(["corrupt"]);
@@ -1204,4 +1212,246 @@ test("a part loaded under an Id a later relationship reuses fails the shared XML
   expect(document.diagnostics.map((diagnostic) => [diagnostic.code, diagnostic.message])).toEqual([
     ["corrupt", 'Error: malformed XML in docProps/shadowed.xml: declares encoding "utf8"'],
   ]);
+});
+
+describe("text inside wrappers (issue #1307)", () => {
+  // The Python twin has the same cases.
+  test.each([
+    [
+      "the document of issue 1307",
+      paraOf(runs("Total: ") + wrapped("ins", runs("500 yen"))) +
+        contentControl(para("Content control paragraph")) +
+        paraOf(runs("See ") + wrapped("fldSimple", runs("Table 1"))),
+      "Total: 500 yen\n\nContent control paragraph\n\nSee Table 1",
+    ],
+    [
+      "a move is read at its destination only",
+      paraOf(runs("A ") + wrapped("moveFrom", runs("moved ")) + runs("B")) +
+        paraOf(wrapped("moveTo", runs("moved ")) + runs("C")),
+      "A B\n\nmoved C",
+    ],
+    [
+      "a tracked deletion is not read",
+      paraOf(runs("Keep ") + trackedDeletion("gone ") + runs("this.")),
+      "Keep this.",
+    ],
+    [
+      "a deletion inside an insertion is not read",
+      paraOf(wrapped("ins", trackedDeletion("typed, then deleted ")) + runs("stays")),
+      "stays",
+    ],
+    [
+      "a content control around runs",
+      paraOf(runs("Name: ") + contentControl(runs("Alice Example")) + runs(".")),
+      "Name: Alice Example.",
+    ],
+    [
+      "a field inside a field, with a link",
+      paraOf(
+        wrapped("fldSimple", wrapped("fldSimple", runs("inner ")) + anchorLink("link")) +
+          runs(" tail"),
+      ),
+      "inner link tail",
+    ],
+    [
+      "a link inside an insertion",
+      paraOf(anchorLink("old ") + wrapped("ins", anchorLink("new link"))),
+      "old new link",
+    ],
+    [
+      "an insertion inside a link",
+      paraOf(
+        '<w:hyperlink w:anchor="chapter_two">' +
+          wrapped("ins", runs("new ")) +
+          runs("old") +
+          "</w:hyperlink>",
+      ),
+      "new old",
+    ],
+    [
+      "a smart tag and custom XML around runs and around a paragraph",
+      paraOf(wrapped("smartTag", runs("smart ")) + wrapped("customXml", runs("custom"))) +
+        wrapped("customXml", para("custom block")),
+      "smart custom\n\ncustom block",
+    ],
+    [
+      "bidirectional runs",
+      paraOf(wrapped("dir", runs("embedded ")) + wrapped("bdo", runs("overridden"))),
+      "embedded overridden",
+    ],
+    [
+      "wrappers inside one another",
+      contentControl(
+        paraOf(
+          wrapped("ins", contentControl(runs("deep ")) + wrapped("fldSimple", runs("field"))),
+        ),
+      ),
+      "deep field",
+    ],
+    [
+      "alternate content gives its first choice",
+      paraOf(runs("x ") + alternateContent(runs("choice"), runs("fallback"))) +
+        alternateContent(para("choice paragraph"), para("fallback paragraph")),
+      "x choice\n\nchoice paragraph",
+    ],
+    [
+      "alternate content without a choice gives its fallback",
+      paraOf(
+        alternateContent(null, runs("only a fallback")) +
+          alternateContent(null, null) +
+          alternateContent(alternateContent(runs(" inner choice"), null), runs("unseen")),
+      ),
+      "only a fallback inner choice",
+    ],
+  ])("%s", async (_name, body, text) => {
+    const document = await new DocxConnector().read(await write("doc.docx", docxBytes(body)));
+
+    expect(document.diagnostics).toEqual([]);
+    expect(document.text).toBe(text);
+  });
+
+  test("wrappers under another prefix are read too", async () => {
+    const body =
+      paraOf(runs("Total: ") + wrapped("ins", runs("500 yen"))) +
+      contentControl(paraOf(wrapped("fldSimple", runs("Table 1"))));
+    const document = await new DocxConnector().read(
+      await write("doc.docx", withRewrittenPrefixes(docxBytes(body))),
+    );
+
+    expect(document.diagnostics).toEqual([]);
+    expect(document.text).toBe("Total: 500 yen\n\nTable 1");
+  });
+
+  test("content controls around tables, rows and cells keep the table whole", async () => {
+    const first = contentControl(
+      tableFrom(
+        rowOf(cellOf(para("h1")) + cellOf(para("h2"))) +
+          contentControl(rowOf(cellOf(para("r1")) + contentControl(cellOf(para("r2"))))),
+      ),
+    );
+    const nested = contentControl(tableOf([[para("inner")]]));
+    const second = tableFrom(
+      rowOf(cellOf(contentControl(para("c1")) + para("c1b")) + cellOf(nested + para(""))),
+    );
+    const document = await new DocxConnector().read(
+      await write("doc.docx", docxBytes(first + para("between") + second)),
+    );
+
+    expect(document.diagnostics).toEqual([]);
+    expect(document.text).toBe(
+      "| h1 | h2 |\n| r1 | r2 |\n\nbetween\n\n| c1\nc1b | |\n\n| inner |",
+    );
+    expect(
+      document.locators.map((entry) => [entry.paragraph, entry.locator]),
+    ).toEqual([
+      [0, { kind: "table", value: "1" }],
+      [2, { kind: "table", value: "2" }],
+      [3, { kind: "table", value: "2.1" }],
+    ]);
+  });
+
+  test("a heading inside a content control names its section and the document", async () => {
+    const body =
+      contentControl(
+        paraOf(wrapped("ins", runs("Chapter ")) + runs("One"), { style: "Heading1" }),
+      ) + para("Body.");
+    const document = await new DocxConnector().read(await write("doc.docx", docxBytes(body)));
+
+    expect(document.text).toBe("Chapter One\n\nBody.");
+    expect(document.sections.map((entry) => [entry.paragraph, entry.section])).toEqual([
+      [0, "Chapter One"],
+    ]);
+    expect(document.metadata.title).toBe("Chapter One");
+  });
+
+  test("a text box in alternate content is named once and its text not read", async () => {
+    const box = textboxPara("Boxed.");
+    const inner = box.slice("<w:p><w:r>".length, -"</w:r></w:p>".length);
+    expect(box).toBe(`<w:p><w:r>${inner}</w:r></w:p>`);
+    const body = paraOf(runs("Anchor.") + `<w:r>${alternateContent(inner, inner)}</w:r>`);
+    const document = await new DocxConnector().read(await write("doc.docx", docxBytes(body)));
+
+    expect(document.text).toBe("Anchor.");
+    expect(document.diagnostics.map((d) => [d.code, d.message])).toEqual([
+      ["partial_extraction", "text box content is present but not extracted by this connector"],
+    ]);
+  });
+
+  test.each([
+    [
+      "a ruby annotation",
+      paraOf(ruby("漢字", "かんじ") + runs("を読む")),
+      "を読む",
+      "unrecognized markup",
+    ],
+    [
+      "a run right under the body, after a footnote",
+      footnoteReferencePara("Noted.") + wrapped("ins", runs("a run outside a paragraph")),
+      "Noted.",
+      "footnote, unrecognized markup",
+    ],
+    [
+      "a paragraph right under a table",
+      para("Kept.") + tableFrom(para("a paragraph right under a table")),
+      "Kept.",
+      "unrecognized markup",
+    ],
+    [
+      "a run inside a run",
+      paraOf(runs("Kept.") + `<w:r>${runs("a run inside a run")}</w:r>`),
+      "Kept.",
+      "unrecognized markup",
+    ],
+    [
+      "unread text in the shown alternative",
+      paraOf(runs("Kept.") + alternateContent(ruby("選", "えら"), runs("unseen"))),
+      "Kept.",
+      "unrecognized markup",
+    ],
+  ])("text in markup the walk does not know is named: %s", async (_name, body, text, kinds) => {
+    const document = await new DocxConnector().read(await write("doc.docx", docxBytes(body)));
+
+    expect(document.text).toBe(text);
+    expect(document.diagnostics.map((d) => [d.code, d.message])).toEqual([
+      ["partial_extraction", `${kinds} content is present but not extracted by this connector`],
+    ]);
+  });
+
+  test.each([
+    [
+      "unread text in the alternative that is not shown",
+      paraOf(runs("Kept.") + alternateContent(runs(""), ruby("選", "えら"))),
+    ],
+    [
+      "unread text in a move's origin",
+      paraOf(runs("Kept.") + wrapped("moveFrom", ruby("選", "えら"))),
+    ],
+    [
+      "markup the walk does not know that holds no text",
+      paraOf(runs("Kept.") + ruby("", "")),
+    ],
+  ])("text a reader of the final document does not see is not named: %s", async (_name, body) => {
+    const document = await new DocxConnector().read(await write("doc.docx", docxBytes(body)));
+
+    expect(document.text).toBe("Kept.");
+    expect(document.diagnostics).toEqual([]);
+  });
+
+  test("many wrappers, deep and wide, are each read once", async () => {
+    const fields = wrapped("fldSimple", wrapped("ins", contentControl(runs("x")))).repeat(10_000);
+    const deep =
+      "<w:ins>".repeat(200) + runs(..."y".repeat(5_000)) + "</w:ins>".repeat(200);
+    const blocks = Array.from({ length: 1_000 }, (_, number) =>
+      contentControl(wrapped("customXml", contentControl(para(`block ${number}`)))),
+    ).join("");
+    const body = paraOf(fields) + paraOf(deep) + blocks;
+    const document = await new DocxConnector().read(await write("doc.docx", docxBytes(body)));
+
+    expect(document.diagnostics).toEqual([]);
+    expect(document.text.split("\n\n")).toEqual([
+      "x".repeat(10_000),
+      "y".repeat(5_000),
+      ...Array.from({ length: 1_000 }, (_, number) => `block ${number}`),
+    ]);
+  });
 });

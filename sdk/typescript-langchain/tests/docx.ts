@@ -141,6 +141,54 @@ export function complexFieldLink(...texts: readonly string[]): string {
   );
 }
 
+export function wrapped(name: string, content: string): string {
+  return `<w:${name} w:id="1" w:author="a">${content}</w:${name}>`;
+}
+
+export function trackedDeletion(text: string): string {
+  return wrapped(
+    "del",
+    `<w:r><w:delText xml:space="preserve">${escapeXml(text)}</w:delText></w:r>`,
+  );
+}
+
+export function contentControl(content: string): string {
+  return (
+    `<w:sdt><w:sdtPr><w:alias w:val="control"/></w:sdtPr>` +
+    `<w:sdtContent>${content}</w:sdtContent></w:sdt>`
+  );
+}
+
+export function alternateContent(choice: string | null, fallback: string | null): string {
+  const alternatives =
+    (choice === null ? "" : `<mc:Choice Requires="w14">${choice}</mc:Choice>`) +
+    (fallback === null ? "" : `<mc:Fallback>${fallback}</mc:Fallback>`);
+  return (
+    `<mc:AlternateContent ` +
+    `xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006">` +
+    `${alternatives}</mc:AlternateContent>`
+  );
+}
+
+export function ruby(base: string, annotation: string): string {
+  return (
+    `<w:r><w:ruby><w:rt>${run(annotation)}</w:rt>` +
+    `<w:rubyBase>${run(base)}</w:rubyBase></w:ruby></w:r>`
+  );
+}
+
+export function cellOf(content: string): string {
+  return `<w:tc><w:tcPr/>${content}</w:tc>`;
+}
+
+export function rowOf(cells: string): string {
+  return `<w:tr>${cells}</w:tr>`;
+}
+
+export function tableFrom(rows: string): string {
+  return `<w:tbl><w:tblPr/><w:tblGrid/>${rows}</w:tbl>`;
+}
+
 export function paraOf(inline: string, options?: { style?: string }): string {
   const ppr = options?.style
     ? `<w:pPr><w:pStyle w:val="${options.style}"/></w:pPr>`

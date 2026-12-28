@@ -264,24 +264,68 @@ def _inject_marker(raw: bytes, marker_xml: bytes, *, slide_number: int) -> bytes
     return buf.getvalue()
 
 
+_MC_NS = "http://schemas.openxmlformats.org/markup-compatibility/2006"
+
 _ALTERNATE_CONTENT_CHART = (
+    b'<p:graphicFrame><p:nvGraphicFramePr><p:cNvPr id="9003" name="Frame"/>'
+    b"<p:cNvGraphicFramePr/><p:nvPr/></p:nvGraphicFramePr>"
+    b'<p:xfrm><a:off x="0" y="0"/><a:ext cx="1" cy="1"/></p:xfrm>'
+    b'<a:graphic><a:graphicData uri="http://example.invalid/another-kind-of-graphic">'
     b'<mc:AlternateContent xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006">'
     b'<mc:Choice Requires="c14" '
     b'xmlns:c14="http://schemas.microsoft.com/office/drawing/2007/8/2/chart">'
-    b'<p:graphicFrame><p:nvGraphicFramePr><p:cNvPr id="9003" name="Chart"/>'
-    b"<p:cNvGraphicFramePr/><p:nvPr/></p:nvGraphicFramePr>"
-    b'<p:xfrm><a:off x="0" y="0"/><a:ext cx="1" cy="1"/></p:xfrm>'
-    b'<a:graphic><a:graphicData uri="http://schemas.openxmlformats.org/drawingml/2006/chart">'
     b'<c:chart xmlns:c="http://schemas.openxmlformats.org/drawingml/2006/chart" r:id="rId9003"/>'
-    b"</a:graphicData></a:graphic></p:graphicFrame></mc:Choice><mc:Fallback/>"
-    b"</mc:AlternateContent>"
+    b"</mc:Choice><mc:Fallback/></mc:AlternateContent>"
+    b"</a:graphicData></a:graphic></p:graphicFrame>"
 )
 
 
 def with_alternate_content_chart(raw: bytes, *, slide_number: int = 1) -> bytes:
-    """A chart graphicFrame wrapped in ``mc:AlternateContent``, which the
-    shape walk does not enter."""
+    """A chart reference inside ``mc:AlternateContent`` below a frame's
+    ``a:graphicData``, which the shape walk does not enter."""
     return _inject_marker(raw, _ALTERNATE_CONTENT_CHART, slide_number=slide_number)
+
+
+def text_shape(text: str, shape_id: int, *, placeholder: str = "") -> str:
+    return (
+        f'<p:sp><p:nvSpPr><p:cNvPr id="{shape_id}" name="Shape {shape_id}"/><p:cNvSpPr/>'
+        f"<p:nvPr>{placeholder}</p:nvPr></p:nvSpPr><p:spPr/>"
+        f"<p:txBody><a:bodyPr/><a:p><a:r><a:t>{text}</a:t></a:r></a:p></p:txBody></p:sp>"
+    )
+
+
+def group_of(shapes: str, shape_id: int) -> str:
+    return (
+        f'<p:grpSp><p:nvGrpSpPr><p:cNvPr id="{shape_id}" name="Group {shape_id}"/>'
+        f"<p:cNvGrpSpPr/><p:nvPr/></p:nvGrpSpPr><p:grpSpPr/>{shapes}</p:grpSp>"
+    )
+
+
+def alternate_content(*choices: str, fallback: str | None = None) -> str:
+    alternatives = "".join(
+        f'<mc:Choice Requires="a14" '
+        f'xmlns:a14="http://schemas.microsoft.com/office/drawing/2010/main">{choice}</mc:Choice>'
+        for choice in choices
+    )
+    alternatives += "" if fallback is None else f"<mc:Fallback>{fallback}</mc:Fallback>"
+    return f'<mc:AlternateContent xmlns:mc="{_MC_NS}">{alternatives}</mc:AlternateContent>'
+
+
+def with_shapes(raw: bytes, shapes: str, *, slide_number: int = 1) -> bytes:
+    return _inject_marker(raw, shapes.encode(), slide_number=slide_number)
+
+
+def with_wrapped_in_alternate_content(
+    raw: bytes, part: str, pattern: str, *, fallback: str | None = None
+) -> bytes:
+    """``raw`` with the first match of ``pattern`` in ``part`` made the one
+    choice of an ``mc:AlternateContent``."""
+    with zipfile.ZipFile(io.BytesIO(raw)) as archive:
+        xml = archive.read(part).decode()
+    match = re.search(pattern, xml, re.DOTALL)
+    assert match is not None, f"{pattern} not in {part}"
+    wrapped = alternate_content(match.group(0), fallback=fallback)
+    return replace_part(raw, part, (xml[: match.start()] + wrapped + xml[match.end() :]).encode())
 
 
 def with_smartart(raw: bytes, *, slide_number: int = 1) -> bytes:

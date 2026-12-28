@@ -10,7 +10,10 @@ never ingests PPTX.
 A slide's shapes are walked in ``slide.shapes``'s own order (the slide
 part's XML document order — the same "trust the format's own structure,
 never re-sort by position" posture ``docx.py``'s ``iter_inner_content()``
-walk already takes), recursing into a group shape's own nested shapes. Each
+walk already takes), recursing into a group shape's own nested shapes. Of
+an ``mc:AlternateContent`` in a slide's or a group's shape tree, the shapes
+of the one alternative PowerPoint shows are read in its place: the first
+choice, or the fallback when there is none (issue #1307). Each
 non-empty paragraph in a text-frame shape becomes its own paragraph in
 ``text`` — the same one-``<a:p>``-per-paragraph granularity ``docx.py``
 keeps for ``<w:p>`` — and a table becomes exactly ONE paragraph, its rows
@@ -79,7 +82,7 @@ import io
 import xml.etree.ElementTree as ET
 from collections.abc import Callable, Iterator
 from pathlib import Path
-from typing import Final
+from typing import Any, Final
 
 from taguru import Locator
 
@@ -122,6 +125,7 @@ from ._structure import (
     table_row,
     xml_text,
 )
+from ._wrappers import MC_ALTERNATE_CONTENT, replace_wrappers_by_content, shown_alternative
 from .document import (
     MAX_SECTION_BYTES,
     ConnectorDocument,
@@ -153,7 +157,9 @@ PARSER_NAME: Final = "taguru-pptx-connector"
 # 1.8.0: a package whose central directory, a member's local header, size or
 # CRC-32 contradict each other is corrupt, as the TypeScript twin refuses it,
 # also when the member is one no parser reads (issue #1306).
-PARSER_VERSION: Final = "1.8.0"
+# 1.9.0: a shape inside `mc:AlternateContent` in a slide's or a group's shape
+# tree is read, from the one alternative PowerPoint shows (issue #1307).
+PARSER_VERSION: Final = "1.9.0"
 
 _SUPPORTED_SUFFIXES: Final = frozenset({".pptx"})
 _CHART_RELATIONSHIP_SUFFIX: Final = "/chart"
@@ -201,7 +207,18 @@ _PARTIAL_CONTENT_MARKERS: Final = (
     ("{http://schemas.openxmlformats.org/presentationml/2006/main}oleObj", "embedded object"),
 )
 
+_P_NS: Final = "http://schemas.openxmlformats.org/presentationml/2006/main"
+_SHAPE_TREE_TAGS: Final = frozenset({f"{{{_P_NS}}}spTree", f"{{{_P_NS}}}grpSp"})
+
 _EMPTY_SHA256: Final = hashlib.sha256(b"").hexdigest()
+
+
+def _shown_shapes(alternate_content: Any, parent: Any) -> list[Any] | None:
+    return shown_alternative(alternate_content) if parent.tag in _SHAPE_TREE_TAGS else None
+
+
+def _show_one_alternative_of_each_shape(part_element: Any) -> None:
+    replace_wrappers_by_content(part_element, (MC_ALTERNATE_CONTENT,), _shown_shapes)
 
 
 class _BodyResult:
@@ -236,7 +253,8 @@ class _BodyResult:
         # and tried to read: the one right under each walked chart frame's
         # `a:graphicData`, read or not. The marker scan counts every
         # `c:chart` in the slides, so any excess is a reference never read
-        # (one inside `mc:AlternateContent`, say, inside a frame or not).
+        # (one inside `mc:AlternateContent` below a frame's `a:graphicData`,
+        # say).
         # Counting frames instead would let a frame with no reference cancel
         # out an unread one (issue #1124).
         self.chart_refs_walked = 0
@@ -332,6 +350,7 @@ def _build_slide(
     max_chart_rows: int,
 ) -> None:
     body_locator = Locator(kind="slide", value=str(slide_number))
+    _show_one_alternative_of_each_shape(slide.element)
 
     def commit(text: str, locator: Locator) -> int | None:
         clean = sanitize_paragraph_text(text)
@@ -446,7 +465,9 @@ def _build_slide(
     if not has_notes:
         return
     try:
-        notes_text_frame = slide.notes_slide.notes_text_frame
+        notes_slide = slide.notes_slide
+        _show_one_alternative_of_each_shape(notes_slide.element)
+        notes_text_frame = notes_slide.notes_text_frame
     except Exception:  # noqa: BLE001 - a malformed notes part degrades to
         # "no notes", never raised.
         notes_text_frame = None
@@ -555,8 +576,9 @@ def _marker_message(
         for element in slide.element.iter(*tags):
             counts[tags[element.tag]] += 1
     # With chart extraction on, `chart` is named only when the slides hold
-    # more chart references than the walked chart frames do: a chart inside
-    # `mc:AlternateContent`, which the walk does not enter, still gets named.
+    # more chart references than the walked chart frames do: a reference
+    # inside `mc:AlternateContent` below a frame's `a:graphicData`, which the
+    # walk does not enter, still gets named.
     kinds = [
         name
         for _, name in _PARTIAL_CONTENT_MARKERS
