@@ -514,3 +514,205 @@ def test_a_hidden_iframe_is_not_reported_as_partial_extraction(tmp_path: Path) -
 
     assert document.text == "Real text."
     assert document.diagnostics == ()
+
+
+def _read_body(tmp_path: Path, body: str) -> str:
+    path = _write(tmp_path, "doc.html", f"<html><body>{body}</body></html>")
+    document = HtmlConnector().read(str(path))
+    assert document.diagnostics == ()
+    return document.text
+
+
+@pytest.mark.parametrize(
+    ("cell", "expected"),
+    [
+        ("100<br>200", "| 100 200 |"),
+        ("100<br/>200", "| 100 200 |"),
+        ("100 <br> 200", "| 100 200 |"),
+        ("100<BR>200<P>300</P>", "| 100 200 300 |"),
+        ("<p>Tokyo</p><p>Osaka</p>", "| Tokyo Osaka |"),
+        ("one<hr>two", "| one two |"),
+        ("<div>a</div><div>b</div>", "| a b |"),
+        ("<ul><li>x<ul><li>y</li></ul></li><li>z</li></ul>", "| x y z |"),
+        ("<ol><li>1</li></ol>tail", "| 1 tail |"),
+        ("<dl><dt>k</dt><dd>v</dd></dl>", "| k v |"),
+        ("<blockquote>q</blockquote>r", "| q r |"),
+        ("<h3>h</h3>t", "| h t |"),
+        ("before<table><tr><td>inner</td></tr></table>after", "| before after |"),
+        ("a<pre>l1\nl2</pre>b", "| a l1 l2 b |"),
+        ("a<nav>menu</nav>b", "| a b |"),
+        ("a<script>s()</script>b", "| ab |"),
+        ("H<sub>2</sub>O", "| H2O |"),
+        ("x<sup>2</sup>", "| x2 |"),
+        ("<b>bo</b>ld", "| bold |"),
+        ("<span>sp</span>an", "| span |"),
+        ('<a href="#">li</a>nk', "| link |"),
+        ("a<wbr>b", "| ab |"),
+        ("a<img alt='x'>b", "| ab |"),
+        ("a&nbsp;b", "| a b |"),
+        (" \n lead and trail \t ", "| lead and trail |"),
+    ],
+)
+def test_a_cell_separates_text_at_breaks_and_blocks_but_not_at_inline_elements(
+    tmp_path: Path, cell: str, expected: str
+) -> None:
+    assert _read_body(tmp_path, f"<table><tr><td>{cell}</td></tr></table>") == expected
+
+
+def test_a_header_cell_separates_text_like_a_data_cell(tmp_path: Path) -> None:
+    body = "<table><tr><th>Unit<br>price</th><th><p>In</p><p>stock</p></th></tr></table>"
+
+    assert _read_body(tmp_path, body) == "| Unit price | In stock |"
+
+
+def test_a_line_break_inside_a_cell_keeps_its_row_on_one_line(tmp_path: Path) -> None:
+    body = (
+        "<table><tr><th>City</th><th>Sales</th></tr>"
+        "<tr><td>Tokyo<br><br>Osaka</td><td><p>100</p>\n<p>200</p></td></tr>"
+        "<tr><td>Nagoya</td><td>300</td></tr></table>"
+    )
+    text = _read_body(tmp_path, body)
+
+    assert text.split("\n") == ["| City | Sales |", "| Tokyo Osaka | 100 200 |", "| Nagoya | 300 |"]
+    assert split_paragraphs(text) == [text]
+
+
+def test_cells_of_white_space_breaks_or_nbsp_are_empty(tmp_path: Path) -> None:
+    body = (
+        "<table><tr><td>&nbsp;</td><td> \n </td><td><br></td><td><p> </p><hr></td><td>x</td></tr>"
+        "<tr><td><br></td><td>&nbsp;</td><td><p></p></td><td></td><td> </td></tr></table>"
+    )
+
+    assert _read_body(tmp_path, body) == "| | | | | x |"
+
+
+@pytest.mark.parametrize(
+    ("heading", "expected"),
+    [
+        ("Title<br>Sub", "Title Sub"),
+        ("<div>Part</div><div>One</div>", "Part One"),
+        ("<p>Part</p>Two", "Part Two"),
+        ("Rule<hr>Below", "Rule Below"),
+        ("H<sub>2</sub>O <a href='#'>li</a>nk<span>s</span>", "H2O links"),
+        ("&nbsp;Padded&nbsp;", "Padded"),
+    ],
+)
+def test_a_heading_is_one_line_separated_at_breaks_and_blocks(
+    tmp_path: Path, heading: str, expected: str
+) -> None:
+    path = _write(tmp_path, "doc.html", f"<html><body><h1>{heading}</h1><p>Body.</p></body></html>")
+    document = HtmlConnector().read(str(path))
+
+    assert document.text == f"{expected}\n\nBody."
+    assert [(s.paragraph, s.section) for s in document.sections] == [(0, expected)]
+    assert document.metadata.title == expected
+
+
+def test_a_heading_without_sections_is_still_one_separated_line(tmp_path: Path) -> None:
+    path = _write(tmp_path, "doc.html", "<html><body><h1>Title<br>Sub</h1></body></html>")
+    document = HtmlConnector(extract_headings=False).read(str(path))
+
+    assert document.text == "Title Sub"
+    assert document.sections == ()
+
+
+def test_a_heading_of_breaks_and_white_space_alone_is_no_paragraph(tmp_path: Path) -> None:
+    assert _read_body(tmp_path, "<h1><br>&nbsp;<p> </p></h1><p>Body.</p>") == "Body."
+
+
+@pytest.mark.parametrize(
+    ("body", "expected"),
+    [
+        ("<p>x</p>one<hr>two", "x\n\none\n\ntwo"),
+        ("<details><summary>Title</summary>Body text</details>", "Title\n\nBody text"),
+        ("<div>Intro<nav>menu</nav>More</div>", "Intro\n\nMore"),
+        ("<div>Intro<aside>note</aside>More</div>", "Intro\n\nMore"),
+        ("<div>Intro<form><input></form>More</div>", "Intro\n\nMore"),
+        ('<div>Intro<div aria-hidden="true">x</div>More</div>', "Intro\n\nMore"),
+        ("<div>Intro<div hidden>x</div>More</div>", "IntroMore"),
+        ("<div>Intro<span hidden>x</span>More</div>", "IntroMore"),
+        ("<div>Intro<script>s()</script>More</div>", "IntroMore"),
+        ("<tr><td>a</td><td>b</td></tr>", "a\n\nb"),
+        ("<ul>lead<li>item</li></ul>tail", "lead\n\nitem\n\ntail"),
+        ("<figure>fig<figcaption>cap<br>tion</figcaption></figure>", "fig\n\ncap\ntion"),
+        ("<address>addr</address>after", "addr\n\nafter"),
+        ('one<br aria-hidden="true">two', "one\ntwo"),
+        ("one<br hidden>two", "onetwo"),
+        ("<p>H<sub>2</sub>O <b>bo</b>ld</p>", "H2O bold"),
+    ],
+)
+def test_body_text_is_split_at_rules_and_block_elements(
+    tmp_path: Path, body: str, expected: str
+) -> None:
+    text = _read_body(tmp_path, body)
+
+    assert text == expected
+    assert split_paragraphs(text) == expected.split("\n\n")
+
+
+def test_an_article_header_is_its_own_paragraph(tmp_path: Path) -> None:
+    body = "<article><header>Byline</header>Lead text<footer>Credits</footer></article>"
+
+    assert _read_body(tmp_path, body) == "Byline\n\nLead text\n\nCredits"
+
+
+@pytest.mark.parametrize(
+    ("pre", "expected"),
+    [
+        ("a<div>b</div>c", "a\nb\nc"),
+        ("a<hr>b", "a\nb"),
+        ("a<br>b", "a\nb"),
+        ("a<p>b</p><p>c</p>", "a\nb\nc"),
+        ("a<span>b</span>c", "abc"),
+        ("a<div hidden>x</div>b", "ab"),
+        ("  keep   spaces\n\tand tabs", "keep   spaces\n\tand tabs"),
+    ],
+)
+def test_pre_puts_a_block_on_its_own_line(tmp_path: Path, pre: str, expected: str) -> None:
+    assert _read_body(tmp_path, f"<pre>{pre}</pre>") == expected
+
+
+@pytest.mark.parametrize("break_tag", ["<br>", "<hr>", "<p></p>", "<div></div>", "<li></li>"])
+def test_very_many_breaks_in_a_cell_and_a_heading_read_as_one_space(
+    tmp_path: Path, break_tag: str
+) -> None:
+    breaks = break_tag * 100_000
+    body = f"<h1>a{breaks}b</h1><table><tr><td>c{breaks}d</td><td>e</td></tr></table>"
+
+    assert _read_body(tmp_path, body) == "a b\n\n| c d | e |"
+
+
+def test_very_many_cells_with_breaks_read_in_one_pass(tmp_path: Path) -> None:
+    rows = 20_000
+    body = "<table>" + "<tr><td>a<br>b</td><td><p>c</p><p>d</p></td></tr>" * rows + "</table>"
+
+    assert _read_body(tmp_path, body) == "\n".join(["| a b | c d |"] * rows)
+
+
+def test_blocks_nested_in_a_cell_and_a_heading_within_the_depth_limit_are_read(
+    tmp_path: Path,
+) -> None:
+    depth = 100
+    nested = "<div>" * depth + "deep" + "</div>" * depth
+    body = f"<h1>top{nested}</h1><table><tr><td>cell{nested}end</td></tr></table>"
+
+    assert _read_body(tmp_path, body) == "top deep\n\n| cell deep end |"
+
+
+@pytest.mark.parametrize("opener", ["<h1>", "<table><tr><td>", "<pre>", "<p>"])
+def test_blocks_nested_past_the_depth_limit_are_corrupt_not_an_exception(
+    tmp_path: Path, opener: str
+) -> None:
+    path = _write(
+        tmp_path, "doc.html", f"<html><body>{opener}{'<div>' * 100_000}deep</body></html>"
+    )
+    document = HtmlConnector().read(str(path))
+
+    assert document.text == ""
+    assert [(d.code, d.message) for d in document.diagnostics] == [
+        ("corrupt", "the markup nests too deeply to extract")
+    ]
+
+
+def test_parser_version_moved_when_separators_changed() -> None:
+    assert HtmlConnector().parser_version == "1.3.0"

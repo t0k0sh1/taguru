@@ -105,6 +105,28 @@ Entries that change an on-disk format or a response shape say so.
 
 ### Fixed
 
+- `HtmlConnector` (Python and TypeScript) no longer runs words together
+  across a line break, a rule or a block element. Inside a table cell and
+  a heading, `<br>`, `<hr>`, `<p>`, `<div>`, list items and other block
+  elements added nothing between the text on either side: `<td>100<br>200</td>`
+  read `| 100200 |`, a number the page does not hold, two paragraphs in a
+  cell read `TokyoOsaka`, and `<h1>Title<br>Sub</h1>` read `TitleSub`, in
+  the paragraph, the `section` breadcrumb and the title. Each now adds
+  one space, so a cell stays on its row's line and a heading on one line
+  (`| 100 200 |`, `Title Sub`); `<sub>`, `<sup>`, `<a>`, `<span>` and
+  other inline elements still add nothing (`H<sub>2</sub>O` reads `H2O`).
+  In the body, `one<hr>two` read `onetwo`; a rule now ends the paragraph,
+  as do `<summary>`, `<details>`, `<address>`, `<figure>`, lists, an
+  article's own `<header>` and `<footer>`, table parts outside a table,
+  and a dropped `<nav>`, `<aside>` or `<form>`, which joined the text
+  before and after them. A block element dropped for `aria-hidden="true"`
+  or a landmark `role` ends the paragraph too, and a `<br>` carrying one
+  of them is a line break; with the `hidden` attribute neither separates
+  anything in the body. Inside `<pre>` a block element starts a new
+  line. A page that relied on these being joined gets more paragraphs, so
+  the paragraph numbers of its locators and sections move. The parser
+  version of both connectors moved to 1.3.0, so a connector checkpoint
+  reads every `.html` file and URL again (#1308).
 - The TypeScript SDK now sends requests under any positive `timeout`. A
   value whose milliseconds are not a whole number in binary, such as
   16.1 or 2.01 (71 of the two-decimal values up to 60), made every call

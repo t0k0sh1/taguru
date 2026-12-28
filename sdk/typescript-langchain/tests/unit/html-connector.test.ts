@@ -520,3 +520,188 @@ test("a hidden iframe is not reported as partial_extraction", async () => {
   expect(document.text).toBe("Real text.");
   expect(document.diagnostics).toEqual([]);
 });
+
+async function readBody(body: string): Promise<string> {
+  const document = await new HtmlConnector().read(
+    write("doc.html", `<html><body>${body}</body></html>`),
+  );
+  expect(document.diagnostics).toEqual([]);
+  return document.text;
+}
+
+test.each([
+  ["100<br>200", "| 100 200 |"],
+  ["100<br/>200", "| 100 200 |"],
+  ["100 <br> 200", "| 100 200 |"],
+  ["100<BR>200<P>300</P>", "| 100 200 300 |"],
+  ["<p>Tokyo</p><p>Osaka</p>", "| Tokyo Osaka |"],
+  ["one<hr>two", "| one two |"],
+  ["<div>a</div><div>b</div>", "| a b |"],
+  ["<ul><li>x<ul><li>y</li></ul></li><li>z</li></ul>", "| x y z |"],
+  ["<ol><li>1</li></ol>tail", "| 1 tail |"],
+  ["<dl><dt>k</dt><dd>v</dd></dl>", "| k v |"],
+  ["<blockquote>q</blockquote>r", "| q r |"],
+  ["<h3>h</h3>t", "| h t |"],
+  ["before<table><tr><td>inner</td></tr></table>after", "| before after |"],
+  ["a<pre>l1\nl2</pre>b", "| a l1 l2 b |"],
+  ["a<nav>menu</nav>b", "| a b |"],
+  ["a<script>s()</script>b", "| ab |"],
+  ["H<sub>2</sub>O", "| H2O |"],
+  ["x<sup>2</sup>", "| x2 |"],
+  ["<b>bo</b>ld", "| bold |"],
+  ["<span>sp</span>an", "| span |"],
+  ['<a href="#">li</a>nk', "| link |"],
+  ["a<wbr>b", "| ab |"],
+  ["a<img alt='x'>b", "| ab |"],
+  ["a&nbsp;b", "| a b |"],
+  [" \n lead and trail \t ", "| lead and trail |"],
+])(
+  "a cell separates text at breaks and blocks but not at inline elements: %j",
+  async (cell, expected) => {
+    expect(await readBody(`<table><tr><td>${cell}</td></tr></table>`)).toBe(expected);
+  },
+);
+
+test("a header cell separates text like a data cell", async () => {
+  const body = "<table><tr><th>Unit<br>price</th><th><p>In</p><p>stock</p></th></tr></table>";
+
+  expect(await readBody(body)).toBe("| Unit price | In stock |");
+});
+
+test("a line break inside a cell keeps its row on one line", async () => {
+  const body =
+    "<table><tr><th>City</th><th>Sales</th></tr>" +
+    "<tr><td>Tokyo<br><br>Osaka</td><td><p>100</p>\n<p>200</p></td></tr>" +
+    "<tr><td>Nagoya</td><td>300</td></tr></table>";
+  const text = await readBody(body);
+
+  expect(text.split("\n")).toEqual([
+    "| City | Sales |",
+    "| Tokyo Osaka | 100 200 |",
+    "| Nagoya | 300 |",
+  ]);
+  expect(splitParagraphs(text)).toEqual([text]);
+});
+
+test("cells of white space, breaks or nbsp are empty", async () => {
+  const body =
+    "<table><tr><td>&nbsp;</td><td> \n </td><td><br></td><td><p> </p><hr></td><td>x</td></tr>" +
+    "<tr><td><br></td><td>&nbsp;</td><td><p></p></td><td></td><td> </td></tr></table>";
+
+  expect(await readBody(body)).toBe("| | | | | x |");
+});
+
+test.each([
+  ["Title<br>Sub", "Title Sub"],
+  ["<div>Part</div><div>One</div>", "Part One"],
+  ["<p>Part</p>Two", "Part Two"],
+  ["Rule<hr>Below", "Rule Below"],
+  ["H<sub>2</sub>O <a href='#'>li</a>nk<span>s</span>", "H2O links"],
+  ["&nbsp;Padded&nbsp;", "Padded"],
+])("a heading is one line separated at breaks and blocks: %j", async (heading, expected) => {
+  const document = await new HtmlConnector().read(
+    write("doc.html", `<html><body><h1>${heading}</h1><p>Body.</p></body></html>`),
+  );
+
+  expect(document.text).toBe(`${expected}\n\nBody.`);
+  expect(document.sections.map((s) => [s.paragraph, s.section])).toEqual([[0, expected]]);
+  expect(document.metadata.title).toBe(expected);
+});
+
+test("a heading without sections is still one separated line", async () => {
+  const document = await new HtmlConnector({ extractHeadings: false }).read(
+    write("doc.html", "<html><body><h1>Title<br>Sub</h1></body></html>"),
+  );
+
+  expect(document.text).toBe("Title Sub");
+  expect(document.sections).toEqual([]);
+});
+
+test("a heading of breaks and white space alone is no paragraph", async () => {
+  expect(await readBody("<h1><br>&nbsp;<p> </p></h1><p>Body.</p>")).toBe("Body.");
+});
+
+test.each([
+  ["<p>x</p>one<hr>two", "x\n\none\n\ntwo"],
+  ["<details><summary>Title</summary>Body text</details>", "Title\n\nBody text"],
+  ["<div>Intro<nav>menu</nav>More</div>", "Intro\n\nMore"],
+  ["<div>Intro<aside>note</aside>More</div>", "Intro\n\nMore"],
+  ["<div>Intro<form><input></form>More</div>", "Intro\n\nMore"],
+  ['<div>Intro<div aria-hidden="true">x</div>More</div>', "Intro\n\nMore"],
+  ["<div>Intro<div hidden>x</div>More</div>", "IntroMore"],
+  ["<div>Intro<span hidden>x</span>More</div>", "IntroMore"],
+  ["<div>Intro<script>s()</script>More</div>", "IntroMore"],
+  ["<tr><td>a</td><td>b</td></tr>", "a\n\nb"],
+  ["<ul>lead<li>item</li></ul>tail", "lead\n\nitem\n\ntail"],
+  ["<figure>fig<figcaption>cap<br>tion</figcaption></figure>", "fig\n\ncap\ntion"],
+  ["<address>addr</address>after", "addr\n\nafter"],
+  ['one<br aria-hidden="true">two', "one\ntwo"],
+  ["one<br hidden>two", "onetwo"],
+  ["<p>H<sub>2</sub>O <b>bo</b>ld</p>", "H2O bold"],
+])("body text is split at rules and block elements: %j", async (body, expected) => {
+  const text = await readBody(body);
+
+  expect(text).toBe(expected);
+  expect(splitParagraphs(text)).toEqual(expected.split("\n\n"));
+});
+
+test("an article header is its own paragraph", async () => {
+  const body = "<article><header>Byline</header>Lead text<footer>Credits</footer></article>";
+
+  expect(await readBody(body)).toBe("Byline\n\nLead text\n\nCredits");
+});
+
+test.each([
+  ["a<div>b</div>c", "a\nb\nc"],
+  ["a<hr>b", "a\nb"],
+  ["a<br>b", "a\nb"],
+  ["a<p>b</p><p>c</p>", "a\nb\nc"],
+  ["a<span>b</span>c", "abc"],
+  ["a<div hidden>x</div>b", "ab"],
+  ["  keep   spaces\n\tand tabs", "keep   spaces\n\tand tabs"],
+])("pre puts a block on its own line: %j", async (pre, expected) => {
+  expect(await readBody(`<pre>${pre}</pre>`)).toBe(expected);
+});
+
+test.each(["<br>", "<hr>", "<p></p>", "<div></div>", "<li></li>"])(
+  "very many breaks in a cell and a heading read as one space: %s",
+  async (breakTag) => {
+    const breaks = breakTag.repeat(100_000);
+    const body = `<h1>a${breaks}b</h1><table><tr><td>c${breaks}d</td><td>e</td></tr></table>`;
+
+    expect(await readBody(body)).toBe("a b\n\n| c d | e |");
+  },
+);
+
+test("very many cells with breaks read in one pass", async () => {
+  const rows = 20_000;
+  const body = `<table>${"<tr><td>a<br>b</td><td><p>c</p><p>d</p></td></tr>".repeat(rows)}</table>`;
+
+  expect(await readBody(body)).toBe(Array(rows).fill("| a b | c d |").join("\n"));
+});
+
+test("blocks nested in a cell and a heading within the depth limit are read", async () => {
+  const depth = 100;
+  const nested = `${"<div>".repeat(depth)}deep${"</div>".repeat(depth)}`;
+  const body = `<h1>top${nested}</h1><table><tr><td>cell${nested}end</td></tr></table>`;
+
+  expect(await readBody(body)).toBe("top deep\n\n| cell deep end |");
+});
+
+test.each(["<h1>", "<table><tr><td>", "<pre>", "<p>"])(
+  "blocks nested past the depth limit are corrupt, not an exception: %s",
+  async (opener) => {
+    const document = await new HtmlConnector().read(
+      write("doc.html", `<html><body>${opener}${"<div>".repeat(100_000)}deep</body></html>`),
+    );
+
+    expect(document.text).toBe("");
+    expect(document.diagnostics.map((d) => [d.code, d.message])).toEqual([
+      ["corrupt", "the markup nests too deeply to extract"],
+    ]);
+  },
+);
+
+test("parser version moved when separators changed", () => {
+  expect(new HtmlConnector().parserVersion).toBe("1.3.0");
+});
