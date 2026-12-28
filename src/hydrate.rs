@@ -147,13 +147,7 @@ pub(crate) async fn prepare(
         // The bucket's newest writer was this very directory: local
         // disk is the lineage's tip (plus any un-shipped tail, which
         // WAL replay recovers) — the warm restart.
-        return resume_hydration(
-            store,
-            root,
-            data_dir,
-            record.and_then(|record| record.hydrated_from),
-        )
-        .await;
+        return resume_hydration(store, root, data_dir, record.as_ref()).await;
     }
 
     if !take_over
@@ -208,7 +202,8 @@ pub(crate) async fn prepare(
         .is_some_and(|record| record.names_landed_hydration(generation, &manifest));
     if landed_here && holds_data_files(data_dir)? {
         let owed = hydrating_stems(data_dir)?;
-        return resume_from(store, root, data_dir, generation, manifest, owed).await;
+        let last = LastShipment::by(store, root, record.as_ref());
+        return resume_from(&last, data_dir, generation, manifest, owed).await;
     }
 
     // From here the directory IS a cache of the lineage: create it if
@@ -232,9 +227,19 @@ pub(crate) async fn prepare(
         LanePolicy::KeepAckedTail,
     ));
     ship::forget_landed_hydration(data_dir)?;
-    hydrator
-        .settle_local_tails(&LastShipment::by(store, root, record.as_ref()))
-        .await?;
+    let last = LastShipment::by(store, root, record.as_ref());
+    hydrator.settle_local_tails(&last).await?;
+    let former_shipment = match hydrator.holds_a_local_log()? {
+        true => last.get().await?,
+        false => None,
+    };
+    let (judged_from, judged_manifest) = match former_shipment {
+        Some(shipment) => (Some(shipment.generation), Some(shipment.manifest.digest())),
+        None => (
+            record.as_ref().and_then(|record| record.hydrated_from),
+            record.as_ref().and_then(|record| record.hydrated_manifest),
+        ),
+    };
     // Written in TWO phases, exactly like `prepare_replica` below: a
     // degraded `serve --replica` boot trusts `hydrated_from.is_some()`
     // as proof this directory finished a verified hydration against
@@ -242,17 +247,19 @@ pub(crate) async fn prepare(
     // runs would let a crash or error mid-hydration leave a record
     // that overclaims a cache no replica may actually trust — phase
     // one only marks the directory as this URL's cache workspace
-    // (carrying forward whatever an EARLIER hydration verified), and
-    // phase two advances `hydrated_from` to this generation only after
-    // the shared hydration actually lands.
+    // (carrying forward whatever an EARLIER hydration verified, or
+    // the shipment the local logs were just judged by, so that a retry
+    // judges them the same way without the claim), and phase two
+    // advances `hydrated_from` to this generation only after the
+    // shared hydration actually lands.
     ship::write_replication_record(
         data_dir,
         &ship::ReplicationRecord {
             url: url.to_string(),
             claimed_generation: None,
             claims_since: None,
-            hydrated_from: record.as_ref().and_then(|record| record.hydrated_from),
-            hydrated_manifest: record.as_ref().and_then(|record| record.hydrated_manifest),
+            hydrated_from: judged_from,
+            hydrated_manifest: judged_manifest,
             hydration_landed: false,
             pending_claim: None,
         },
@@ -337,6 +344,7 @@ fn is_unreadable(error: &io::Error) -> bool {
 }
 
 struct Shipment {
+    generation: u64,
     root: StorePath,
     manifest: Manifest,
 }
@@ -365,6 +373,20 @@ impl<'a> LastShipment<'a> {
     async fn get(&self) -> io::Result<Option<&Shipment>> {
         let found = self.found.get_or_try_init(|| self.find()).await?;
         Ok(found.as_ref())
+    }
+
+    async fn vouches_for_unlisted(&self, log: &str, lineage: &Manifest) -> io::Result<bool> {
+        let Some(shipment) = self.get().await? else {
+            return Ok(false);
+        };
+        let then = &shipment.manifest;
+        let held_without_log =
+            !then.lanes.contains_key(log) && shipped_log_len(then, log) == Some(0);
+        let was_recreated = crate::registry::context_files(ship::lane_stem(log))
+            .iter()
+            .filter(|name| ship::parent_snapshot_of(name).is_some() || log_over(name).is_some())
+            .any(|name| lists(then, name) && !lists(lineage, name));
+        Ok(held_without_log && !was_recreated)
     }
 
     async fn find(&self) -> io::Result<Option<Shipment>> {
@@ -405,9 +427,11 @@ impl<'a> LastShipment<'a> {
     async fn shipment(&self, generation: u64) -> io::Result<Option<Shipment>> {
         let root = ship::gen_root(self.root, generation);
         let manifest = if_readable(ship::read_manifest(self.store.as_ref(), &root).await)?;
-        Ok(manifest
-            .flatten()
-            .map(|manifest| Shipment { root, manifest }))
+        Ok(manifest.flatten().map(|manifest| Shipment {
+            generation,
+            root,
+            manifest,
+        }))
     }
 }
 
@@ -451,13 +475,14 @@ async fn resume_hydration(
     store: &Arc<dyn ObjectStore>,
     root: &StorePath,
     data_dir: &FsPath,
-    hydrated_from: Option<u64>,
+    record: Option<&ship::ReplicationRecord>,
 ) -> io::Result<Option<Arc<Hydrator>>> {
     let owed = hydrating_stems(data_dir)?;
     if owed.is_empty() {
         return Ok(None);
     }
     let unfinished = |reason: String| unfinished_hydration(owed.len(), &reason);
+    let hydrated_from = record.and_then(|record| record.hydrated_from);
     let generation = hydrated_from.ok_or_else(|| {
         unfinished(format!(
             "{} does not name the generation that holds them",
@@ -468,12 +493,12 @@ async fn resume_hydration(
         .await
         .map_err(|error| unfinished(format!("reading generation {generation}: {error}")))?
         .ok_or_else(|| unfinished(format!("generation {generation} has no shipping manifest")))?;
-    resume_from(store, root, data_dir, generation, manifest, owed).await
+    let last = LastShipment::by(store, root, record);
+    resume_from(&last, data_dir, generation, manifest, owed).await
 }
 
 async fn resume_from(
-    store: &Arc<dyn ObjectStore>,
-    root: &StorePath,
+    last: &LastShipment<'_>,
     data_dir: &FsPath,
     generation: u64,
     manifest: Manifest,
@@ -483,9 +508,9 @@ async fn resume_from(
         return Ok(None);
     }
     let hydrator = Hydrator::new(
-        Arc::clone(store),
+        Arc::clone(last.store),
         generation,
-        ship::gen_root(root, generation),
+        ship::gen_root(last.root, generation),
         data_dir.to_path_buf(),
         manifest,
         LanePolicy::KeepAckedTail,
@@ -504,9 +529,7 @@ async fn resume_from(
         );
         clear_hydrating_durably(data_dir, stem)?;
     }
-    hydrator
-        .settle_local_tails(&LastShipment::by(store, root, None))
-        .await?;
+    hydrator.settle_local_tails(last).await?;
     for stem in &pending {
         hydrator.catch_up_owed_family(stem).await?;
     }
@@ -565,6 +588,18 @@ fn log_continues_from(log: &[u8], watermark: u64) -> bool {
 
 fn has_diverged(local: &[u8], shipped: &[u8]) -> bool {
     !shipped.starts_with(local)
+}
+
+fn lists(manifest: &Manifest, name: &str) -> bool {
+    manifest.files.contains_key(name) || manifest.lanes.contains_key(name)
+}
+
+fn shipped_log_len(manifest: &Manifest, name: &str) -> Option<u64> {
+    let image = ship::parent_snapshot_of(name).map(|_| format!("{}.ctx", ship::lane_stem(name)))?;
+    match manifest.lanes.get(name) {
+        Some(lane) => Some(lane.len),
+        None => manifest.files.contains_key(&image).then_some(0),
+    }
 }
 
 fn log_over(snapshot: &str) -> Option<String> {
@@ -1468,8 +1503,10 @@ impl Hydrator {
     /// tailer on every manifest change: land every non-family file
     /// (`groups`, the grant store, crash markers) plus every family's
     /// sidecar meta — everything enumeration and description need —
-    /// and remove local files the manifest does not know, which in
-    /// cache mode are relics of a lineage that moved on (a deleted
+    /// and remove local files the manifest does not know (except a log
+    /// that [`Self::settle_local_tails`] kept, with the markers of the
+    /// imports it may hold half of), which in cache mode
+    /// are relics of a lineage that moved on (a deleted
     /// `context`'s family, a superseded `group`) and would resurrect on
     /// scan if left behind. A no-op until a target is provisioned:
     /// with no manifest there is nothing to verify against, and
@@ -1492,6 +1529,7 @@ impl Hydrator {
             .filter_map(|name| name.strip_suffix(".ctx"))
             .flat_map(crate::registry::context_files)
             .collect();
+        let beside_the_lineage = self.kept_local_tails(&manifest)?;
         for entry in std::fs::read_dir(&self.data_dir)? {
             let entry = entry?;
             if !entry.metadata()?.is_file() {
@@ -1511,8 +1549,8 @@ impl Hydrator {
             };
             if name == ".taguru.lock"
                 || name == ship::REPLICATION_RECORD
-                || manifest.files.contains_key(&name)
-                || manifest.lanes.contains_key(&name)
+                || lists(&manifest, &name)
+                || beside_the_lineage.contains(&name)
             {
                 continue;
             }
@@ -1535,6 +1573,44 @@ impl Hydrator {
         Ok(report)
     }
 
+    fn holds_a_local_log(&self) -> io::Result<bool> {
+        for stem in self.context_stems() {
+            for name in crate::registry::context_files(&stem) {
+                if ship::parent_snapshot_of(&name).is_some()
+                    && local_extent(&self.data_dir.join(&name))?.is_some_and(|log| log.len > 0)
+                {
+                    return Ok(true);
+                }
+            }
+        }
+        Ok(false)
+    }
+
+    fn kept_local_tails(&self, manifest: &Manifest) -> io::Result<BTreeSet<String>> {
+        let mut kept = BTreeSet::new();
+        if matches!(self.lane_policy, LanePolicy::ShippedExact) {
+            return Ok(kept);
+        }
+        for stem in self.context_stems() {
+            for log in crate::registry::context_files(&stem) {
+                if shipped_log_len(manifest, &log) == Some(0)
+                    && local_extent(&self.data_dir.join(&log))?.is_some_and(|log| log.len > 0)
+                {
+                    let unfinished_imports =
+                        crate::registry::import_marker_paths(&self.data_dir, &stem);
+                    kept.extend(
+                        unfinished_imports
+                            .iter()
+                            .filter_map(|path| path.file_name()?.to_str())
+                            .map(str::to_string),
+                    );
+                    kept.insert(log);
+                }
+            }
+        }
+        Ok(kept)
+    }
+
     async fn settle_local_tails(&self, last: &LastShipment<'_>) -> io::Result<()> {
         let (root, manifest) = {
             let inner = self.inner.lock();
@@ -1546,7 +1622,7 @@ impl Hydrator {
         };
         for stem in self.context_stems() {
             for lane in crate::registry::context_files(&stem) {
-                if manifest.lanes.get(&lane).is_some_and(|lane| lane.len == 0)
+                if shipped_log_len(&manifest, &lane) == Some(0)
                     && local_extent(&self.data_dir.join(&lane))?.is_some_and(|log| log.len > 0)
                     && !self.keeps_tail(&root, &manifest, &lane, last).await?
                 {
@@ -1566,6 +1642,10 @@ impl Hydrator {
     ) -> io::Result<bool> {
         let snapshot =
             ship::parent_snapshot_of(lane).expect("lane names always carry a wal suffix");
+        let listed = manifest.lanes.contains_key(lane);
+        if !listed && !last.vouches_for_unlisted(lane, manifest).await? {
+            return Ok(false);
+        }
         let mut published = manifest.files.get(&snapshot).copied();
         let mut round = 0usize;
         loop {
@@ -1574,12 +1654,14 @@ impl Hydrator {
                 .await
             {
                 Err(error) if is_unreadable(&error) => error,
+                Ok(true) if !listed => return self.replays_over_local_snapshot(&snapshot, lane),
                 outcome => return outcome,
             };
             let refreshed = self
                 .refreshed_extent(root, &snapshot, round, error, |manifest| {
-                    let lane = manifest.lanes.get(lane)?;
-                    Some((lane.len, manifest.files.get(&snapshot).copied()))
+                    let len = shipped_log_len(manifest, lane)?;
+                    let still_as_judged = manifest.lanes.contains_key(lane) == listed;
+                    still_as_judged.then(|| (len, manifest.files.get(&snapshot).copied()))
                 })
                 .await;
             match if_readable(refreshed)? {
@@ -1589,6 +1671,16 @@ impl Hydrator {
             }
             round += 1;
         }
+    }
+
+    fn replays_over_local_snapshot(&self, snapshot: &str, log: &str) -> io::Result<bool> {
+        let watermark = match std::fs::read(self.data_dir.join(snapshot)) {
+            Ok(bytes) => snapshot_watermark(snapshot, &bytes),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Some(0),
+            Err(error) => return Err(error),
+        };
+        let log = std::fs::read(self.data_dir.join(log))?;
+        Ok(watermark.is_some_and(|watermark| log_continues_from(&log, watermark)))
     }
 
     async fn continues_lineage(
@@ -1607,12 +1699,7 @@ impl Hydrator {
         let Some(last) = last.get().await? else {
             return Ok(false);
         };
-        if last
-            .manifest
-            .lanes
-            .get(lane)
-            .is_none_or(|lane| lane.len > 0)
-        {
+        if shipped_log_len(&last.manifest, lane) != Some(0) {
             return Ok(false);
         }
         let then = last.manifest.files.get(snapshot).copied();
@@ -1648,10 +1735,12 @@ impl Hydrator {
         let Some(log) = log_over(snapshot) else {
             return Ok(());
         };
-        let shipped_empty = self.inner.lock().target.as_ref().is_some_and(|target| {
-            let lane = target.manifest.lanes.get(&log);
-            lane.is_some_and(|lane| lane.len == 0)
-        });
+        let shipped_empty = self
+            .inner
+            .lock()
+            .target
+            .as_ref()
+            .is_some_and(|target| shipped_log_len(&target.manifest, &log) == Some(0));
         let judged = shipped_empty && matches!(self.lane_policy, LanePolicy::KeepAckedTail);
         if judged
             && local_extent(&self.data_dir.join(&log))?.is_some_and(|log| log.len > 0)
@@ -1709,7 +1798,8 @@ impl Hydrator {
                 {
                     mark_hydrating_durably(&self.data_dir, &[stem.to_string()])?;
                 }
-            } else if !sig.lanes.contains_key(&name) && !landed_by_hydrate_shared(&name) {
+            } else if ship::parent_snapshot_of(&name).is_none() && !landed_by_hydrate_shared(&name)
+            {
                 let relic = self.data_dir.join(&name);
                 if relic.try_exists()? {
                     crate::storage::remove_persisted_file(&relic)?;
@@ -1740,9 +1830,10 @@ impl Hydrator {
                 self.fetch_lane_if_stale(root, &name, *lane).await?
             } else {
                 // Not in the manifest: hydrate_shared already removed
-                // any local relic under this name before boot, and
-                // nothing local can have re-created it before this
-                // family's first load.
+                // any local relic under this name before boot, or kept
+                // a log that continues the lineage, and nothing local
+                // can have re-created it before this family's first
+                // load.
                 continue;
             };
             match landed {
@@ -5617,6 +5708,324 @@ mod tests {
         });
     }
 
+    fn unlist_log(bucket: &FsPath, generation: u64, lane: Lane) {
+        edit_manifest(bucket, generation, |manifest| {
+            manifest.lanes.remove(&lane.log()).unwrap();
+        });
+    }
+
+    fn claim_as_recorded(generation: u64, bucket: &FsPath, target: &FsPath, tag: &str) {
+        let before = ship::read_replication_record(target).unwrap().unwrap();
+        claim_generation(generation, bucket, target, tag, None);
+        ship::write_replication_record(target, &before.with_claim(&url_of(tag), generation))
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_log_the_bucket_never_listed_is_kept_only_when_it_continues_the_lineage() {
+        let base = Some(("base", 3));
+        let ahead = Some(("ahead", 5));
+        for lane in [Lane::Graph, Lane::Passages] {
+            for (name, listed_before, lineage, local, first_tail_seq, kept) in [
+                ("never-written", Some(false), base, base, 4, true),
+                ("same-snapshot-gap", Some(false), base, base, 5, false),
+                ("flushed-unshipped", Some(false), base, ahead, 4, true),
+                ("flushed-gap", Some(false), base, ahead, 5, false),
+                ("foreign", Some(false), Some(("foreign", 4)), base, 4, false),
+                ("context-recreated", Some(true), base, base, 4, false),
+                ("no-proof", None, base, base, 4, false),
+            ] {
+                let tag = format!("unlisted-{lane:?}-{name}");
+                let bucket = scratch(&format!("{tag}-bucket"));
+                let target = scratch(&format!("{tag}-target"));
+                if let Some(listed) = listed_before {
+                    lay_flushed_generation(&bucket, 1, lane, base);
+                    if !listed {
+                        unlist_log(&bucket, 1, lane);
+                    }
+                }
+                lay_flushed_generation(&bucket, 2, lane, lineage);
+                unlist_log(&bucket, 2, lane);
+                let tail = lay_former_writer(&bucket, &target, &tag, lane, local, first_tail_seq);
+
+                prepared(&bucket, &target, &tag).await.expect("hydrates");
+                assert_tail(&target, lane, &tail, kept, &format!("{tag}: hydrated"));
+                prepared(&bucket, &target, &tag).await.expect("resumes");
+                claim_as_recorded(3, &bucket, &target, &tag);
+                let hydrator = prepared(&bucket, &target, &tag).await.expect("resumes");
+                hydrator.ensure_context(CTX_A).unwrap();
+
+                assert_tail(&target, lane, &tail, kept, &tag);
+                assert_eq!(
+                    std::fs::read(target.join(lane.snapshot())).ok(),
+                    lineage.map(|(history, watermark)| lane.snapshot_bytes(history, watermark)),
+                    "{tag}: the snapshot is the lineage's"
+                );
+                for dir in [bucket, target] {
+                    let _ = std::fs::remove_dir_all(dir);
+                }
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn a_first_passage_log_is_kept_unless_another_writer_made_the_context() {
+        for (case, held_before, first_tail_seq, kept) in [
+            ("shipped-here", true, 1, true),
+            ("snapshot-lost", true, 4, false),
+            ("foreign", false, 1, false),
+        ] {
+            let tag = format!("unlisted-first-passages-{case}");
+            let bucket = scratch(&format!("{tag}-bucket"));
+            let target = scratch(&format!("{tag}-target"));
+            for generation in [1, 2] {
+                lay_flushed_generation(&bucket, generation, Lane::Passages, None);
+                unlist_log(&bucket, generation, Lane::Passages);
+            }
+            if !held_before {
+                edit_manifest(&bucket, 1, |manifest| manifest.files.clear());
+            }
+            let tail =
+                lay_former_writer(&bucket, &target, &tag, Lane::Passages, None, first_tail_seq);
+
+            let hydrator = prepared(&bucket, &target, &tag).await.expect("hydrates");
+            hydrator.ensure_context(CTX_A).unwrap();
+
+            assert_tail(&target, Lane::Passages, &tail, kept, &tag);
+            for dir in [bucket, target] {
+                let _ = std::fs::remove_dir_all(dir);
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn a_log_or_snapshot_gone_from_the_lineage_shows_that_the_context_was_recreated() {
+        let base = Some(("base", 3));
+        for (written_here, gone) in [
+            (Lane::Passages, Lane::Graph.log()),
+            (Lane::Graph, Lane::Passages.log()),
+            (Lane::Graph, Lane::Passages.snapshot()),
+        ] {
+            let tag = format!("unlisted-sibling-{gone}");
+            let bucket = scratch(&format!("{tag}-bucket"));
+            let target = scratch(&format!("{tag}-target"));
+            for generation in [1, 2] {
+                lay_flushed_generation(&bucket, generation, Lane::Graph, base);
+                unlist_log(&bucket, generation, Lane::Graph);
+            }
+            edit_manifest(&bucket, 1, |manifest| {
+                if gone.ends_with(".wal.jsonl") {
+                    let lane = ManifestLane {
+                        series: 0,
+                        segments: 0,
+                        len: 0,
+                        crc: 0,
+                        seq: 0,
+                    };
+                    manifest.lanes.insert(gone.clone(), lane);
+                } else {
+                    manifest
+                        .files
+                        .insert(gone.clone(), ManifestFile::of(b"passages"));
+                }
+            });
+            let (local, first_tail_seq) = match written_here {
+                Lane::Graph => (base, 4),
+                Lane::Passages => (None, 1),
+            };
+            let tail =
+                lay_former_writer(&bucket, &target, &tag, written_here, local, first_tail_seq);
+
+            prepared(&bucket, &target, &tag).await.expect("hydrates");
+
+            assert_tail(&target, written_here, &tail, false, &tag);
+            for dir in [bucket, target] {
+                let _ = std::fs::remove_dir_all(dir);
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn an_unfinished_import_stays_reported_beside_the_log_that_holds_its_half() {
+        for (case, first_tail_seq, listed, kept) in [
+            ("unlisted", 4, false, true),
+            ("listed", 4, true, true),
+            ("set-aside", 5, false, false),
+        ] {
+            let tag = format!("import-beside-{case}");
+            let bucket = scratch(&format!("{tag}-bucket"));
+            let target = scratch(&format!("{tag}-target"));
+            for generation in [1, 2] {
+                lay_flushed_generation(&bucket, generation, Lane::Graph, Some(("base", 3)));
+                if !listed {
+                    unlist_log(&bucket, generation, Lane::Graph);
+                }
+            }
+            let ahead = Some(("ahead", 5));
+            lay_former_writer(&bucket, &target, &tag, Lane::Graph, ahead, first_tail_seq);
+            let marker = crate::registry::import_marker_path(&target, CTX_A, "doc-1");
+            std::fs::write(&marker, b"{}").unwrap();
+
+            prepared(&bucket, &target, &tag).await.expect("hydrates");
+
+            assert_eq!(marker.exists(), kept, "{case}");
+            for dir in [bucket, target] {
+                let _ = std::fs::remove_dir_all(dir);
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn a_cut_off_hydration_starts_over_when_the_fence_returns_to_the_former_claim() {
+        let tag = "fence-returned";
+        let bucket = scratch(&format!("{tag}-bucket"));
+        let target = scratch(&format!("{tag}-target"));
+        let base = Some(("base", 3));
+        for generation in [1, 2] {
+            lay_flushed_generation(&bucket, generation, Lane::Graph, base);
+            unlist_log(&bucket, generation, Lane::Graph);
+        }
+        let other_image = format!("{CTX_B}.ctx");
+        let bytes = Lane::Graph.snapshot_bytes("other", 1);
+        let extent = ManifestFile {
+            upload: Some(0),
+            ..ManifestFile::of(&bytes)
+        };
+        let root = ship::gen_root(&StorePath::default(), 1);
+        let object = bucket.join(extent.key(&root, &other_image).as_ref());
+        std::fs::create_dir_all(object.parent().unwrap()).unwrap();
+        std::fs::write(object, &bytes).unwrap();
+        edit_manifest(&bucket, 1, |manifest| {
+            manifest.files.insert(other_image.clone(), extent);
+        });
+        let tail = lay_former_writer(&bucket, &target, tag, Lane::Graph, base, 4);
+        std::fs::write(target.join(&other_image), &bytes).unwrap();
+        let sidecar = published_path(&bucket, 2, &format!("{CTX_A}.meta.json"));
+        std::fs::write(sidecar, b"rotten").unwrap();
+        try_prepared(&bucket, &target, tag)
+            .await
+            .expect_err("a shared file cannot be verified");
+        assert!(!target.join(&other_image).exists());
+
+        std::fs::remove_file(bucket.join("fence").join(format!("{:020}", 2))).unwrap();
+        std::fs::remove_dir_all(bucket.join(format!("gen-{:020}", 2))).unwrap();
+        let hydrator = prepared(&bucket, &target, tag)
+            .await
+            .expect("an interrupted hydration is no warm restart");
+        hydrator.ensure_context(CTX_B).unwrap();
+
+        assert_eq!(std::fs::read(target.join(&other_image)).unwrap(), bytes);
+        assert_tail(&target, Lane::Graph, &tail, true, tag);
+        for dir in [bucket, target] {
+            let _ = std::fs::remove_dir_all(dir);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_retry_judges_a_log_by_the_former_shipment_even_if_the_first_attempt_did_not() {
+        let tag = "retry-former-shipment";
+        let bucket = scratch(&format!("{tag}-bucket"));
+        let target = scratch(&format!("{tag}-target"));
+        let base = Some(("base", 3));
+        for generation in [1, 2, 3, 4] {
+            lay_flushed_generation(&bucket, generation, Lane::Graph, base);
+        }
+        unlist_log(&bucket, 1, Lane::Graph);
+        unlist_log(&bucket, 4, Lane::Graph);
+        edit_manifest(&bucket, 3, |manifest| {
+            manifest.lanes.get_mut(&Lane::Graph.log()).unwrap().len = 1;
+        });
+        let set_aside_generation_4 = [
+            (bucket.join("fence").join(format!("{:020}", 4)), "fence-4"),
+            (bucket.join(format!("gen-{:020}", 4)), "gen-4"),
+        ];
+        for (path, kept) in &set_aside_generation_4 {
+            std::fs::rename(path, bucket.join(kept)).unwrap();
+        }
+        let tail = lay_former_writer(&bucket, &target, tag, Lane::Graph, base, 4);
+        let hydrated: Manifest = serde_json::from_slice(
+            &std::fs::read(bucket.join(format!("gen-{:020}", 1)).join("complete")).unwrap(),
+        )
+        .unwrap();
+        ship::write_replication_record(
+            &target,
+            &ship::ReplicationRecord {
+                claimed_generation: Some(2),
+                hydrated_from: Some(1),
+                hydrated_manifest: Some(hydrated.digest()),
+                ..ship::read_replication_record(&target).unwrap().unwrap()
+            },
+        )
+        .unwrap();
+        let sidecar = published_path(&bucket, 3, &format!("{CTX_A}.meta.json"));
+        std::fs::write(sidecar, b"rotten").unwrap();
+        try_prepared(&bucket, &target, tag)
+            .await
+            .expect_err("a shared file cannot be verified");
+
+        for (path, kept) in &set_aside_generation_4 {
+            std::fs::rename(bucket.join(kept), path).unwrap();
+        }
+        prepared(&bucket, &target, tag).await.expect("hydrates");
+
+        assert_tail(&target, Lane::Graph, &tail, false, tag);
+        for dir in [bucket, target] {
+            let _ = std::fs::remove_dir_all(dir);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_claim_from_before_a_bucket_rollback_does_not_vouch_after_a_cut_off_hydration() {
+        let tag = "rolled-back";
+        let bucket = scratch(&format!("{tag}-bucket"));
+        let target = scratch(&format!("{tag}-target"));
+        lay_flushed_generation(&bucket, 2, Lane::Graph, Some(("base", 3)));
+        lay_former_writer(&bucket, &target, tag, Lane::Graph, None, 4);
+        claim_generation(3, &bucket, &target, tag, Some(0));
+        std::fs::remove_file(bucket.join("fence").join(format!("{:020}", 3))).unwrap();
+        let sidecar = published_path(&bucket, 2, &format!("{CTX_A}.meta.json"));
+        let intact = std::fs::read(&sidecar).unwrap();
+        std::fs::write(&sidecar, b"rotten").unwrap();
+        try_prepared(&bucket, &target, tag)
+            .await
+            .expect_err("a shared file cannot be verified");
+        std::fs::write(&sidecar, intact).unwrap();
+
+        lay_flushed_generation(&bucket, 3, Lane::Graph, Some(("foreign", 4)));
+
+        assert!(
+            prepared(&bucket, &target, tag).await.is_some(),
+            "generation 3 is another writer's, not this directory's own"
+        );
+        for dir in [bucket, target] {
+            let _ = std::fs::remove_dir_all(dir);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_replica_drops_a_log_the_lineage_does_not_list() {
+        let tag = "unlisted-replica";
+        let bucket = scratch(&format!("{tag}-bucket"));
+        let target = scratch(&format!("{tag}-target"));
+        lay_flushed_generation(&bucket, 2, Lane::Graph, Some(("base", 3)));
+        unlist_log(&bucket, 2, Lane::Graph);
+        lay_former_writer(&bucket, &target, tag, Lane::Graph, Some(("base", 3)), 4);
+
+        prepare_replica(
+            &local_store(&bucket),
+            &StorePath::default(),
+            &url_of(tag),
+            &target,
+        )
+        .await
+        .expect("a former writer's directory converts");
+
+        assert!(!target.join(Lane::Graph.log()).exists());
+        for dir in [bucket, target] {
+            let _ = std::fs::remove_dir_all(dir);
+        }
+    }
+
     #[tokio::test]
     async fn a_tail_is_judged_against_snapshots_shipped_without_a_digest() {
         for numbered in [true, false] {
@@ -5745,12 +6154,22 @@ mod tests {
 
     #[tokio::test]
     async fn a_snapshot_that_moves_after_the_judgement_sets_the_log_aside() {
-        for lane in [Lane::Graph, Lane::Passages] {
-            let tag = format!("tail-moved-later-{lane:?}");
+        for (lane, listed) in [
+            (Lane::Graph, true),
+            (Lane::Passages, true),
+            (Lane::Graph, false),
+            (Lane::Passages, false),
+        ] {
+            let tag = format!("tail-moved-later-{lane:?}-{listed}");
             let bucket = scratch(&format!("{tag}-bucket"));
             let target = scratch(&format!("{tag}-target"));
             let base = Some(("base", 3));
-            lay_flushed_generation(&bucket, 2, lane, base);
+            for generation in [1, 2] {
+                lay_flushed_generation(&bucket, generation, lane, base);
+                if !listed {
+                    unlist_log(&bucket, generation, lane);
+                }
+            }
             let tail = lay_former_writer(&bucket, &target, &tag, lane, base, 4);
             let hydrator = prepared(&bucket, &target, &tag).await.expect("hydrates");
             assert_tail(&target, lane, &tail, true, "judged");
@@ -5785,12 +6204,19 @@ mod tests {
 
     #[tokio::test]
     async fn a_boot_that_fails_after_judging_the_tails_does_not_lose_them_on_the_retry() {
-        for (lineage, first_tail_seq) in [(Some(("base", 3)), 4), (None, 1)] {
-            let tag = format!("tail-retry-{first_tail_seq}");
+        let base = Some(("base", 3));
+        for (lineage, first_tail_seq, listed) in
+            [(base, 4, true), (None, 1, true), (base, 4, false)]
+        {
+            let tag = format!("tail-retry-{first_tail_seq}-{listed}");
             let bucket = scratch(&format!("{tag}-bucket"));
             let target = scratch(&format!("{tag}-target"));
-            lay_flushed_generation(&bucket, 1, Lane::Passages, lineage);
-            lay_flushed_generation(&bucket, 2, Lane::Passages, lineage);
+            for generation in [1, 2] {
+                lay_flushed_generation(&bucket, generation, Lane::Passages, lineage);
+                if !listed {
+                    unlist_log(&bucket, generation, Lane::Passages);
+                }
+            }
             let tail = lay_former_writer(
                 &bucket,
                 &target,
@@ -5840,10 +6266,11 @@ mod tests {
 
     #[tokio::test]
     async fn a_snapshot_that_mismatches_during_the_judgement_is_read_again() {
-        for (case, settles_on, log_restarted, kept) in [
-            ("unchanged-after-all", ("base", 3), false, true),
-            ("replaced", ("foreign", 4), false, false),
-            ("log-restarted", ("base", 3), true, false),
+        for (case, settles_on, log_len, kept) in [
+            ("unchanged-after-all", ("base", 3), Some(0), true),
+            ("replaced", ("foreign", 4), Some(0), false),
+            ("log-restarted", ("base", 3), Some(1), false),
+            ("log-unlisted", ("base", 3), None, false),
         ] {
             let tag = format!("tail-reread-{case}");
             let bucket = scratch(&format!("{tag}-bucket"));
@@ -5867,9 +6294,10 @@ mod tests {
                             upload: extent.upload,
                             ..ManifestFile::of(&bytes)
                         };
-                        if log_restarted {
-                            let lane = manifest.lanes.get_mut(&Lane::Graph.log()).unwrap();
-                            lane.len = 1;
+                        let log = Lane::Graph.log();
+                        match log_len {
+                            Some(len) => manifest.lanes.get_mut(&log).unwrap().len = len,
+                            None => drop(manifest.lanes.remove(&log)),
                         }
                     });
                 })

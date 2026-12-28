@@ -38,6 +38,15 @@ Entries that change an on-disk format or a response shape say so.
   directory: delete it in the current writer's own directory, start the
   writer there again, and wait until it logs `replication baseline
   complete` (#1285).
+- A former writer that comes back after another writer took over no longer
+  loses the first passages or associations a `context` ever received. If
+  they were written while the bucket was away, or just before the writer
+  was lost, the bucket listed the `context` without a log for them, and
+  the restart deleted the local log as a file the bucket does not know,
+  although the writes had been acknowledged. Such a log is now judged like
+  any other local log: it is replayed when it provably continues what the
+  bucket holds, and otherwise moved to `set-aside-logs/` with a warning. A
+  replica still serves only what the bucket holds (#1387).
 - `taguru serve` no longer starts without authentication when
   `TAGURU_API_TOKEN` or `TAGURU_API_TOKENS` holds a value that is not
   valid UTF-8. Such a value was read as unset, so every request was

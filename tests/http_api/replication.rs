@@ -1163,6 +1163,78 @@ fn a_crash_between_claiming_and_recording_the_claim_keeps_every_accepted_write()
 }
 
 #[test]
+fn a_first_passage_and_association_written_in_an_outage_survive_a_takeover() {
+    let bucket = scratch("first-log-bucket");
+    let url = bucket_url(&bucket);
+    let env = [
+        ("TAGURU_REPLICATE_URL", url.as_str()),
+        ("TAGURU_REPLICATE_INTERVAL_MS", "100"),
+        ("TAGURU_FLUSH_SECS", "3600"),
+        ("TAGURU_TAKEOVER", "1"),
+    ];
+    let wait_for_image = |generation: u64, stem: &str| {
+        let complete = bucket
+            .join(format!("gen-{generation:020}"))
+            .join("complete");
+        let image = format!("{stem}.ctx");
+        wait_for("a generation that carries the context", || {
+            std::fs::read_to_string(&complete).is_ok_and(|manifest| manifest.contains(&image))
+        });
+    };
+
+    let seed = Server::start_with_env("repl-first-log-seed", &env);
+    seed.ok("POST", "/contexts", Some(json!({"name": "sake"})));
+    let stem = seed.context_stem("sake");
+    wait_for_image(1, &stem);
+    let seed_dir = seed.stop_gracefully();
+
+    let writer = Server::start_with_env("repl-first-log-writer", &env);
+    wait_for_image(2, &stem);
+    let away = bucket.with_extension("away");
+    std::fs::rename(&bucket, &away).unwrap();
+    std::fs::write(&bucket, b"not a directory").unwrap();
+    writer.ok(
+        "POST",
+        &format!("/contexts/{stem}/sources"),
+        Some(json!({"passages": {"doc.md": "first passage"}})),
+    );
+    writer.ok(
+        "POST",
+        &format!("/contexts/{stem}/associations"),
+        Some(json!([{"subject": "s", "label": "l", "object": "o", "weight": 1.0}])),
+    );
+    let writer_dir = writer.stop_hard();
+    std::fs::remove_file(&bucket).unwrap();
+    std::fs::rename(&away, &bucket).unwrap();
+
+    let successor = Server::start_with_env("repl-first-log-successor", &env);
+    wait_for_image(3, &stem);
+    let successor_dir = successor.stop_gracefully();
+
+    let returned = Server::start_on_with_env("repl-first-log-returned", writer_dir, &env);
+    let passages = returned.ok(
+        "POST",
+        &format!("/contexts/{stem}/sources/lookup"),
+        Some(json!({"source_ids": ["doc.md"]})),
+    );
+    assert_eq!(
+        passages["passages"]["doc.md"], "first passage",
+        "{passages}"
+    );
+    let associations = returned.ok(
+        "POST",
+        &format!("/contexts/{stem}/query"),
+        Some(json!({"subject": "s"})),
+    );
+    assert_eq!(associations["total"], json!(1), "{associations}");
+
+    let returned_dir = returned.stop_gracefully();
+    for dir in [bucket, seed_dir, successor_dir, returned_dir] {
+        let _ = std::fs::remove_dir_all(dir);
+    }
+}
+
+#[test]
 fn deposing_a_live_writer_needs_stated_intent_but_a_retired_one_does_not() {
     let bucket = scratch("intent-bucket");
     let first = Server::start_with_env(
