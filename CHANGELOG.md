@@ -186,27 +186,36 @@ Entries that change an on-disk format or a response shape say so.
   warn about or ignore, so nothing was checkpointed for that source
   again: not a document's extracted chunks, not a connector's parsed
   object, not the object inventory of `syncObjectStorage`. A lock file
-  now also records when its holder started and which PID
-  namespace (Linux) or host it ran in, and a run in the same container
-  or on the same host takes it over at once when no process has the PID
-  or the process that has it started at another time. Another store
-  instance in the same process and another live process still get
-  `CheckpointLockedError`. From another host or container the holder's
-  process cannot be seen (two containers that share a volume both run as
-  PID 1), and on Windows its start time cannot be read: there a lock is
-  taken over once it has gone 30 seconds without the refresh that every
-  live store now gives its lock files every 5 seconds, and `save` is
-  still refused until then, for example in a pod that replaces a crashed
-  one within that time. This relies on the hosts' clocks agreeing to
-  within that span, and a holder whose event loop is blocked for more
-  than 30 seconds can lose its lock to a run on another host. Runs that
-  take one leftover lock over at the same moment no longer both get it.
-  The lock file's format changed: the PID is still its first line, so
+  now also records when its holder started and which PID namespace
+  (Linux) or host it ran in, and a run in that namespace or on that host
+  takes it over at once when no running process has the PID or the
+  process that has it started at another time. A restarted container is
+  in the former one's namespace only when the kernel gives it the same
+  namespace number again, which it does unless another container started
+  in between. Another store instance in the same process and another
+  live process still get `CheckpointLockedError`. From another host or
+  container the holder's process cannot be seen (two containers that
+  share a volume both run as PID 1), and on Windows its start time
+  cannot be read. For those cases every store that holds a lock now
+  keeps one `.<id>.alive` file in the checkpoint directory and refreshes
+  it every 5 seconds, and a lock is taken over once neither it nor its
+  holder's `.alive` file has been written for 30 seconds; `save` is still
+  refused until then, for example in a pod that replaces a crashed one
+  within that time. This relies on the hosts' clocks agreeing to within
+  that span, and a holder whose event loop is blocked for more than 30
+  seconds can lose its locks to a run on another host. `close()` removes
+  the `.alive` file, and so does the takeover of a lock its store left
+  behind. Runs that take one leftover lock over at the same moment
+  exclude each other through a `<lock-file>.takeover` file and no longer
+  both get it, except after a crash in the middle of a takeover. The
+  lock file's format changed: the PID is still its first line, so
   earlier releases read it as before, followed by a line of JSON. A lock
-  file of an earlier release (a PID alone) is taken over when no process
-  has the PID or the process that has it started after the file was
-  written; where the start time cannot be read (Windows), a live PID
-  still holds it, and deleting the `.lock` file by hand clears it
+  file of an earlier release (a PID alone) is taken over when no running
+  process has the PID or the process that has it started after the file
+  was written, which also takes it from an earlier release still running
+  as the same PID in another container; where the start time cannot be
+  read (Windows), a live PID still holds it, and deleting the `.lock`
+  file by hand clears it
   (#1304).
 - The TypeScript SDK now sends requests under any positive `timeout`. A
   value whose milliseconds are not a whole number in binary, such as

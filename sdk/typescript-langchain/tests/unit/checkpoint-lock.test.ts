@@ -6,7 +6,7 @@
 import { spawn, type ChildProcess } from "node:child_process";
 import { once } from "node:events";
 import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync } from "node:fs";
-import { mkdir, open, utimes, writeFile } from "node:fs/promises";
+import { mkdir, open, rm, utimes, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
@@ -25,6 +25,8 @@ const SOURCE = "docs/aomine.md";
 const HEARTBEAT_INTERVAL_MS = 5_000;
 const HEARTBEAT_TIMEOUT_MS = 30_000;
 const LONG_AGO_MS = 60 * 60 * 1000;
+const FORMER_HOLDER = "00000000-0000-4000-8000-000000000001";
+const ANOTHER_RUN = "00000000-0000-4000-8000-000000000002";
 
 const encode = (text: string): Uint8Array => new TextEncoder().encode(text);
 const decode = (data: Uint8Array | null): string | null =>
@@ -68,7 +70,11 @@ async function backdate(path: string, ageMs: number): Promise<void> {
 }
 
 const lockOf = (pid: number, details: Partial<HolderDetails> = {}): string =>
-  `${pid}\n${JSON.stringify({ ...own, id: "a-former-holder", ...details })}\n`;
+  `${pid}\n${JSON.stringify({ ...own, id: FORMER_HOLDER, ...details })}\n`;
+
+const alivePathOf = (storeId: string): string => join(dir, `.${storeId}.alive`);
+
+const leftInDirectory = (): string[] => readdirSync(dir).filter((name) => !name.endsWith(".json"));
 
 function spawnIdleProcess(): ChildProcess {
   const child = spawn(process.execPath, ["-e", "setInterval(() => {}, 1000)"], {
@@ -86,9 +92,13 @@ async function pidOfExitedProcess(): Promise<number> {
 
 /** Runs a second process that saves `SOURCE` through its own store and
  * then either exits without `close()` or stays alive holding the lock. */
-async function spawnHolder(afterSave: "exit" | "stay"): Promise<ChildProcess> {
+async function spawnHolder(
+  afterSave: "exit" | "stay",
+  env: NodeJS.ProcessEnv = process.env,
+): Promise<ChildProcess> {
   const child = spawn(process.execPath, [join(childDir, "holder.mjs"), dir, SOURCE, afterSave], {
     stdio: ["ignore", "pipe", "inherit"],
+    env,
   });
   children.push(child);
   const [output] = (await once(child.stdout!, "data")) as [Buffer];
@@ -212,10 +222,32 @@ describe("a lock whose holder is alive still rejects", () => {
     const second = new FilesystemCheckpointStore(dir);
     await first.save(SOURCE, encode("one"));
     await backdate(await lockPathOf(), LONG_AGO_MS);
+    await backdate(alivePathOf(readLock(await lockPathOf()).details.id), LONG_AGO_MS);
     await expect(second.save(SOURCE, encode("two"))).rejects.toThrow(CheckpointLockedError);
     await expect(second.delete(SOURCE)).rejects.toThrow(CheckpointLockedError);
     expect(decode(await first.load(SOURCE))).toBe("one");
     await first.close();
+  });
+
+  it("another process that exited is not reaped yet: it no longer holds", async () => {
+    const script =
+      `"${process.execPath}" "${join(childDir, "holder.mjs")}" "${dir}" "${SOURCE}" exit & ` +
+      `exec "${process.execPath}" -e "setInterval(() => {}, 1000)"`;
+    const parentThatNeverWaits = spawn("sh", ["-c", script], {
+      stdio: ["ignore", "pipe", "inherit"],
+    });
+    children.push(parentThatNeverWaits);
+    await once(parentThatNeverWaits.stdout!, "data");
+    const store = new FilesystemCheckpointStore(dir);
+    await vi.waitFor(() => store.save(SOURCE, encode("next run")), { timeout: 10_000 });
+    expect(decode(await store.load(SOURCE))).toBe("next run");
+    await store.close();
+  });
+
+  it("another process whose time zone differs from this one's", async () => {
+    await spawnHolder("stay", { ...process.env, TZ: "Pacific/Kiritimati" });
+    const store = new FilesystemCheckpointStore(dir);
+    await expect(store.save(SOURCE, encode("two"))).rejects.toThrow(CheckpointLockedError);
   });
 
   it("another process", async () => {
@@ -267,12 +299,28 @@ describe("a lock whose holder this process cannot look up", () => {
     await store.close();
   });
 
-  it("stays held because every instance refreshes its lock files while it lives", async () => {
+  it("rejects while its holder's .alive file is recent, however old the lock is", async () => {
+    await leaveLock(lockOf(process.pid, { scope: "another host or container" }), {
+      ageMs: LONG_AGO_MS,
+    });
+    await writeFile(alivePathOf(FORMER_HOLDER), "");
+    const store = new FilesystemCheckpointStore(dir);
+    await expect(store.save(SOURCE, encode("x"))).rejects.toThrow(CheckpointLockedError);
+    await backdate(alivePathOf(FORMER_HOLDER), HEARTBEAT_TIMEOUT_MS + 1_000);
+    await store.save(SOURCE, encode("next run"));
+    expect(existsSync(alivePathOf(FORMER_HOLDER))).toBe(false);
+    await store.close();
+    expect(leftInDirectory()).toEqual([]);
+  });
+
+  it("stays held because its holder refreshes one .alive file while it lives", async () => {
     vi.useFakeTimers({ toFake: ["setInterval", "clearInterval"] });
     const holder = new FilesystemCheckpointStore(dir);
     await holder.save(SOURCE, encode("one"));
     await holder.save("docs/other.md", encode("one"));
     const lockPaths = [await lockPathOf(), await lockPathOf("docs/other.md")];
+    const alivePath = alivePathOf(readLock(lockPaths[0]!).details.id);
+    expect(readLock(lockPaths[1]!).details.id).toBe(readLock(lockPaths[0]!).details.id);
     for (const lockPath of lockPaths) {
       await writeFile(
         lockPath,
@@ -280,19 +328,37 @@ describe("a lock whose holder this process cannot look up", () => {
       );
       await backdate(lockPath, LONG_AGO_MS);
     }
+    await backdate(alivePath, LONG_AGO_MS);
     const refreshedFrom = Date.now();
     await vi.advanceTimersByTimeAsync(HEARTBEAT_INTERVAL_MS - 1);
-    expect(statSync(lockPaths[0]!).mtimeMs).toBeLessThan(refreshedFrom - LONG_AGO_MS / 2);
+    expect(statSync(alivePath).mtimeMs).toBeLessThan(refreshedFrom - LONG_AGO_MS / 2);
     await vi.advanceTimersByTimeAsync(1);
     await vi.waitFor(() => {
-      for (const lockPath of lockPaths) {
-        expect(statSync(lockPath).mtimeMs).toBeGreaterThanOrEqual(refreshedFrom - 1_000);
-      }
+      expect(statSync(alivePath).mtimeMs).toBeGreaterThanOrEqual(refreshedFrom - 1_000);
     });
     const other = new FilesystemCheckpointStore(dir);
     await expect(other.save(SOURCE, encode("two"))).rejects.toThrow(CheckpointLockedError);
+    await expect(other.save("docs/other.md", encode("two"))).rejects.toThrow(
+      CheckpointLockedError,
+    );
+    expect(statSync(lockPaths[0]!).mtimeMs).toBeLessThan(refreshedFrom - LONG_AGO_MS / 2);
     await holder.close();
     expect(vi.getTimerCount()).toBe(0);
+    expect(leftInDirectory()).toEqual([]);
+  });
+
+  it("gets its .alive file back when something removed it", async () => {
+    vi.useFakeTimers({ toFake: ["setInterval", "clearInterval"] });
+    const holder = new FilesystemCheckpointStore(dir);
+    await holder.save(SOURCE, encode("one"));
+    const alivePath = alivePathOf(readLock(await lockPathOf()).details.id);
+    await rm(alivePath);
+    await vi.advanceTimersByTimeAsync(HEARTBEAT_INTERVAL_MS);
+    await vi.waitFor(() => {
+      expect(existsSync(alivePath)).toBe(true);
+    });
+    await holder.close();
+    expect(leftInDirectory()).toEqual([]);
   });
 });
 
@@ -366,7 +432,7 @@ describe("taking a leftover lock over", () => {
     await Promise.all(stores.filter((_, index) => index !== winner).map((store) => store.close()));
     expect(existsSync(await lockPathOf())).toBe(true);
     await stores[winner]!.close();
-    expect(readdirSync(dir).filter((name) => name.includes(".lock"))).toEqual([]);
+    expect(leftInDirectory()).toEqual([]);
   });
 
   it("rejects when another run took the lock over after this one found it stale", async () => {
@@ -394,12 +460,35 @@ describe("taking a leftover lock over", () => {
     await second.close();
   });
 
+  it("creates the lock when its holder released it in the meantime", async () => {
+    const lockPath = await leaveLock(lockOf(await pidOfExitedProcess()));
+    const store = new FilesystemCheckpointStore(dir);
+    const actual = await vi.importActual<typeof import("node:fs/promises")>("node:fs/promises");
+    let released = false;
+    vi.mocked(open).mockImplementation(async (path, ...rest) => {
+      if (!released && String(path).endsWith(".takeover")) {
+        released = true;
+        await rm(lockPath);
+      }
+      return actual.open(path, ...rest);
+    });
+    try {
+      await store.save(SOURCE, encode("next run"));
+    } finally {
+      vi.mocked(open).mockImplementation(actual.open);
+    }
+    expect(released).toBe(true);
+    expect(readLock(lockPath).pid).toBe(String(process.pid));
+    await store.close();
+    expect(leftInDirectory()).toEqual([]);
+  });
+
   it("rejects while another run is in the middle of it", async () => {
     const lockPath = await leaveLock(lockOf(await pidOfExitedProcess()));
     await writeFile(`${lockPath}.takeover`, "");
     const store = new FilesystemCheckpointStore(dir);
     await expect(store.save(SOURCE, encode("x"))).rejects.toThrow(CheckpointLockedError);
-    expect(readLock(lockPath).details.id).toBe("a-former-holder");
+    expect(readLock(lockPath).details.id).toBe(FORMER_HOLDER);
   });
 
   it("goes ahead when another run abandoned it", async () => {
@@ -412,14 +501,16 @@ describe("taking a leftover lock over", () => {
     await store.close();
   });
 
-  it("leaves no file behind but the lock itself", async () => {
+  it("leaves only the lock and this run's .alive file, and nothing after close()", async () => {
     const lockPath = await leaveLock(lockOf(await pidOfExitedProcess()));
     const store = new FilesystemCheckpointStore(dir);
     await store.save(SOURCE, encode("next run"));
-    expect(readdirSync(dir).filter((name) => name.includes(".lock"))).toEqual([
+    expect(leftInDirectory()).toEqual([
+      alivePathOf(readLock(lockPath).details.id).slice(dir.length + 1),
       lockPath.slice(dir.length + 1),
     ]);
     await store.close();
+    expect(leftInDirectory()).toEqual([]);
   });
 });
 
@@ -429,7 +520,7 @@ describe("releasing", () => {
     await first.save(SOURCE, encode("one"));
     await first.save("docs/other.md", encode("one"));
     await first.close();
-    expect(readdirSync(dir).filter((name) => name.includes(".lock"))).toEqual([]);
+    expect(leftInDirectory()).toEqual([]);
     const second = new FilesystemCheckpointStore(dir);
     await second.save(SOURCE, encode("two"));
     await second.save("docs/other.md", encode("two"));
@@ -440,7 +531,7 @@ describe("releasing", () => {
     const first = new FilesystemCheckpointStore(dir);
     await first.save(SOURCE, encode("one"));
     await first.delete(SOURCE);
-    expect(existsSync(await lockPathOf())).toBe(false);
+    expect(leftInDirectory()).toEqual([]);
     const second = new FilesystemCheckpointStore(dir);
     await second.save(SOURCE, encode("two"));
     await second.close();
@@ -451,18 +542,19 @@ describe("releasing", () => {
     const former = await spawnHolder("exit");
     await once(former, "exit");
     const store = new FilesystemCheckpointStore(dir);
+    expect(leftInDirectory()).toHaveLength(2);
     await store.delete(SOURCE);
     expect(await store.load(SOURCE)).toBeNull();
-    expect(existsSync(await lockPathOf())).toBe(false);
+    expect(leftInDirectory()).toEqual([]);
   });
 
   it("leaves a lock file alone that another run has taken over since", async () => {
     const first = new FilesystemCheckpointStore(dir);
     await first.save(SOURCE, encode("one"));
     const lockPath = await lockPathOf();
-    await writeFile(lockPath, lockOf(process.pid, { id: "the run that took it over" }));
+    await writeFile(lockPath, lockOf(process.pid, { id: ANOTHER_RUN }));
     await first.close();
-    expect(readLock(lockPath).details.id).toBe("the run that took it over");
+    expect(readLock(lockPath).details.id).toBe(ANOTHER_RUN);
   });
 
   it("stops refreshing once nothing is held", async () => {
@@ -475,5 +567,18 @@ describe("releasing", () => {
     expect(vi.getTimerCount()).toBe(1);
     await store.delete("docs/other.md");
     expect(vi.getTimerCount()).toBe(0);
+    expect(leftInDirectory()).toEqual([]);
+  });
+
+  it("a save that was refused leaves neither a timer nor a file behind", async () => {
+    vi.useFakeTimers({ toFake: ["setInterval", "clearInterval"] });
+    const holder = new FilesystemCheckpointStore(dir);
+    await holder.save(SOURCE, encode("one"));
+    const held = leftInDirectory();
+    const refused = new FilesystemCheckpointStore(dir);
+    await expect(refused.save(SOURCE, encode("two"))).rejects.toThrow(CheckpointLockedError);
+    expect(vi.getTimerCount()).toBe(1);
+    expect(leftInDirectory()).toEqual(held);
+    await holder.close();
   });
 });
