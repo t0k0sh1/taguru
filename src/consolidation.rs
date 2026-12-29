@@ -45,6 +45,16 @@ than one page of them is listed page by page, and a listing whose
 count does not come out at the check's total fails the run (exit 1)
 before anything is judged.
 
+Judgments are stored as the run goes, 99 to a request, so a run that is
+interrupted keeps every request it finished. A candidate whose reply
+is not the required JSON, or whose request the provider refuses for
+its content (400, 413, 422), or whose model call fails in another
+way, is reported on stderr by check and fingerprint, is not stored,
+and is asked again on the next run; the other candidates are still
+judged, and the run exits 1. Three candidates in a row whose call
+fails in another way (wrong credentials, a provider that is down, a
+timeout) stop the run there (exit 1): the next run judges the rest.
+
 Judgments are proposals, never applications: an accepted judgment
 names its suggested action (alias / retract / negative weight /
 re-import) and the operator applies it through the ordinary write
@@ -60,8 +70,8 @@ required only when something actually needs judging. Auth rides
 TAGURU_API_TOKEN / TAGURU_API_TOKENS; --url and the positional URL are
 aliases, defaulting to TAGURU_ADDR after --config applies.
 
-exit codes: 0 judgments up to date (or dry-run report) · 1 failed ·
-2 usage error
+exit codes: 0 judgments up to date (or dry-run report) · 1 failed, or
+some candidates were not judged · 2 usage error
 ";
 
 /// The `type` of the judgment artifact's manifest (ADR 0042). Judged
@@ -185,11 +195,18 @@ pub fn run(args: &[String]) -> i32 {
     if let Err(message) = crate::remote::reject_unusable_base(&base) {
         return usage(&message);
     }
-    match drive(&base, &context, into.as_deref(), &checks, dry_run) {
-        Ok(report) => {
-            print!("{report}");
-            0
-        }
+    let mut report = String::new();
+    let outcome = drive(
+        &base,
+        &context,
+        into.as_deref(),
+        &checks,
+        dry_run,
+        &mut report,
+    );
+    print!("{report}");
+    match outcome {
+        Ok(()) => 0,
         Err(error) => {
             eprintln!("taguru: consolidation: {error}");
             1
@@ -203,7 +220,8 @@ fn drive(
     into: Option<&str>,
     checks: &str,
     dry_run: bool,
-) -> Result<String, String> {
+    report: &mut String,
+) -> Result<(), String> {
     crate::remote::reject_userinfo(base)?;
     let api = Api::new(base.to_string());
     eprintln!("consolidation → {base}");
@@ -259,9 +277,9 @@ fn drive(
             comparable && judged.contains(&judgment_source(&candidate.fingerprint))
         });
 
-    let mut report = String::new();
+    let mut listing = String::new();
     for candidate in &fresh {
-        report.push_str(&format!(
+        listing.push_str(&format!(
             "{} {}: {}\n",
             if dry_run { "would judge" } else { "judging" },
             candidate.kind,
@@ -269,88 +287,181 @@ fn drive(
         ));
     }
     if dry_run {
+        report.push_str(&listing);
         report.push_str(&format!(
             "dry run: {} to judge, {} reused, nothing written\n",
             fresh.len(),
             reusable.len()
         ));
-        return Ok(report);
+        return Ok(());
     }
     if fresh.is_empty() {
         report.push_str(&format!(
             "judgments up to date ({} reused, no LLM calls)\n",
             reusable.len()
         ));
-        return Ok(report);
+        return Ok(());
     }
 
     let chat = crate::extract::ChatClient::from_env()
         .map_err(|error| format!("{error} (only --dry-run works without it)"))?;
     // An incomparable manifest (another detector, an earlier format
     // revision) taints every judgment stored under it, not just this
-    // run's checks: a judgment of a check this run did not ask for
-    // would otherwise survive under the CURRENT manifest written below
-    // and be reused as comparable next time. Withdraw them first — a
-    // crash after this leaves fewer judgments (re-judged later), never
-    // a stale one under a new stamp.
+    // run's checks: one left in place would be reused as comparable
+    // once a CURRENT manifest lands, which the first import request
+    // below already carries. Withdraw them all first — a crash after
+    // this leaves fewer judgments (re-judged later), never a stale one
+    // under a new stamp.
+    let mut withdrawn = String::new();
     if !comparable {
-        let rewritten: BTreeSet<String> = fresh
+        let asked: BTreeSet<String> = fresh
             .iter()
             .map(|candidate| judgment_source(&candidate.fingerprint))
             .collect();
-        let stale = stale_judgments(&api, &artifact_id, &rewritten)?;
-        for source in &stale {
+        let incomparable = every_stored_judgment(&api, &artifact_id)?;
+        for source in &incomparable {
             api.post_envelope(
                 &["contexts", artifact_id.as_str(), "sources", "retract"],
                 &json!({"source_id": source}),
             )
             .map_err(|failure| failure.into_message())?;
         }
-        if !stale.is_empty() {
-            report.push_str(&format!(
-                "withdrew {} incomparable judgment(s) of checks this run did not ask for\n",
-                stale.len()
-            ));
+        let unasked = incomparable
+            .iter()
+            .filter(|source| !asked.contains(*source))
+            .count();
+        if unasked > 0 {
+            withdrawn = format!(
+                "withdrew {unasked} incomparable judgment(s) of checks this run did not ask for\n"
+            );
         }
     }
-    let mut batches: Vec<String> = Vec::new();
-    let mut applied = 0usize;
-    let mut dismissed = 0usize;
-    for candidate in &fresh {
-        let judgment = judge(&chat, candidate)?;
-        if judgment["verdict"] == json!("apply") {
-            applied += 1;
-        } else {
-            dismissed += 1;
+    report.push_str(&listing);
+    report.push_str(&withdrawn);
+    let source = format!("'{source_name}' ({context})");
+    let mut stored = Tally::default();
+    let mut failed = 0usize;
+    let mut provider_failures_in_a_row = 0u32;
+    let mut import_failure: Option<String> = None;
+    for group in fresh.chunks(JUDGMENTS_PER_REQUEST) {
+        let mut batches: Vec<String> = Vec::new();
+        let mut judged = Tally::default();
+        for candidate in group {
+            match judge(&chat, candidate) {
+                Ok(judgment) => {
+                    provider_failures_in_a_row = 0;
+                    if judgment["verdict"] == json!("apply") {
+                        judged.applied += 1;
+                    } else {
+                        judged.dismissed += 1;
+                    }
+                    report.push_str(&format!(
+                        "  → {} ({})\n",
+                        judgment["verdict"].as_str().unwrap_or("?"),
+                        judgment["action"].as_str().unwrap_or("-"),
+                    ));
+                    batches.push(judgment_batch(
+                        &artifact_id,
+                        &artifact,
+                        &source,
+                        candidate,
+                        &judgment,
+                        stored.total() == 0 && batches.is_empty(),
+                    ));
+                }
+                Err(unjudged) => {
+                    failed += 1;
+                    let reason = match unjudged {
+                        Unjudged::ModelAnswered(reason) => {
+                            provider_failures_in_a_row = 0;
+                            reason
+                        }
+                        Unjudged::RejectedThisInput(reason) => reason,
+                        Unjudged::ProviderFailed(reason) => {
+                            provider_failures_in_a_row += 1;
+                            reason
+                        }
+                    };
+                    eprintln!(
+                        "consolidation: {} {} was not judged: {reason}",
+                        candidate.kind, candidate.fingerprint
+                    );
+                    report.push_str("  → failed\n");
+                    if provider_failures_in_a_row == crate::breaker::DEFAULT_THRESHOLD {
+                        break;
+                    }
+                }
+            }
         }
-        report.push_str(&format!(
-            "  → {} ({})\n",
-            judgment["verdict"].as_str().unwrap_or("?"),
-            judgment["action"].as_str().unwrap_or("-"),
-        ));
-        batches.push(judgment_batch(
-            &artifact_id,
-            &artifact,
-            &format!("'{source_name}' ({context})"),
-            candidate,
-            &judgment,
-            batches.is_empty(),
-        ));
+        if !batches.is_empty() {
+            // The manifest closes every group: its presence at the
+            // current stamp means the judgments before it landed, and
+            // a group cut short leaves the stamp where it was.
+            batches.push(manifest_batch(&artifact_id, context));
+            match import_chunks(&batches)
+                .iter()
+                .try_for_each(|chunk| api.import(chunk))
+            {
+                Ok(()) => stored.add(&judged),
+                Err(error) => import_failure = Some(error),
+            }
+        }
+        if import_failure.is_some()
+            || provider_failures_in_a_row == crate::breaker::DEFAULT_THRESHOLD
+        {
+            break;
+        }
     }
-    // The manifest travels LAST, the communities ordering: its
-    // presence at the new stamp means every judgment before it landed.
-    batches.push(manifest_batch(&artifact_id, context));
-    for chunk in import_chunks(&batches) {
-        api.import(&chunk)?;
+    let left = fresh.len() - stored.total() - failed;
+    let mut unfinished = String::new();
+    if failed > 0 {
+        unfinished.push_str(&format!(", {failed} failed"));
+    }
+    if left > 0 {
+        unfinished.push_str(&format!(", {left} left unjudged"));
     }
     report.push_str(&format!(
-        "judged {} ({} apply, {} dismiss), {} reused → '{artifact}' ({artifact_id})\n",
-        fresh.len(),
-        applied,
-        dismissed,
+        "judged {} ({} apply, {} dismiss), {} reused{unfinished} → '{artifact}' ({artifact_id})\n",
+        stored.total(),
+        stored.applied,
+        stored.dismissed,
         reusable.len()
     ));
-    Ok(report)
+    match (import_failure, failed) {
+        (Some(error), _) => Err(error),
+        (None, 0) => Ok(()),
+        (None, failed) if left > 0 => Err(format!(
+            "stopped after the model call failed for {provider_failures_in_a_row} candidates \
+             in a row; {failed} candidate(s) could not be judged and {left} were not asked \
+             for — the next run asks for them again"
+        )),
+        (None, failed) => Err(format!(
+            "{failed} candidate(s) could not be judged; the next run asks for them again"
+        )),
+    }
+}
+
+#[derive(Default)]
+struct Tally {
+    applied: usize,
+    dismissed: usize,
+}
+
+impl Tally {
+    fn total(&self) -> usize {
+        self.applied + self.dismissed
+    }
+
+    fn add(&mut self, other: &Tally) {
+        self.applied += other.applied;
+        self.dismissed += other.dismissed;
+    }
+}
+
+enum Unjudged {
+    ModelAnswered(String),
+    RejectedThisInput(String),
+    ProviderFailed(String),
 }
 
 /// The server applies one `POST /import` inside a single request
@@ -358,6 +469,8 @@ fn drive(
 /// file: 1,000 judgments in one request ran past the default 30 s
 /// (issue #1326).
 const IMPORT_BATCHES_PER_REQUEST: usize = 100;
+
+const JUDGMENTS_PER_REQUEST: usize = IMPORT_BATCHES_PER_REQUEST - 1;
 
 fn import_chunks(batches: &[String]) -> Vec<String> {
     batches
@@ -551,14 +664,10 @@ enum StoredManifest {
     Earlier,
 }
 
-/// Every `judgment:*` source stored in the artifact except `keep` —
-/// keyset-walked over `GET /contexts/{id}/sources`.
-fn stale_judgments(
-    api: &Api,
-    artifact_id: &str,
-    keep: &BTreeSet<String>,
-) -> Result<Vec<String>, String> {
-    let mut stale = Vec::new();
+/// Every `judgment:*` source stored in the artifact — keyset-walked
+/// over `GET /contexts/{id}/sources`.
+fn every_stored_judgment(api: &Api, artifact_id: &str) -> Result<Vec<String>, String> {
+    let mut stored = Vec::new();
     let mut after: Option<String> = None;
     loop {
         let mut query = vec![("limit", "1000")];
@@ -573,12 +682,9 @@ fn stale_judgments(
             .filter_map(|entry| entry["id"].as_str().map(str::to_string))
             .collect();
         let Some(last) = ids.last().cloned() else {
-            return Ok(stale);
+            return Ok(stored);
         };
-        stale.extend(
-            ids.into_iter()
-                .filter(|id| id.starts_with("judgment:") && !keep.contains(id)),
-        );
+        stored.extend(ids.into_iter().filter(|id| id.starts_with("judgment:")));
         after = Some(last);
     }
 }
@@ -640,7 +746,7 @@ fn stored_judgments(
 /// One candidate through the LLM: strict-JSON verdict, leniently
 /// unwrapped (models decorate), then re-serialized normalized so the
 /// artifact stores one canonical shape.
-fn judge(chat: &crate::extract::ChatClient, candidate: &Candidate) -> Result<Value, String> {
+fn judge(chat: &crate::extract::ChatClient, candidate: &Candidate) -> Result<Value, Unjudged> {
     let system = "You judge one consolidation candidate of a knowledge graph: is it a \
                   real problem worth acting on, or benign? Answer STRICT JSON only, no \
                   prose around it: {\"verdict\": \"apply\" | \"dismiss\", \"action\": \
@@ -654,21 +760,31 @@ fn judge(chat: &crate::extract::ChatClient, candidate: &Candidate) -> Result<Val
         candidate.kind,
         serde_json::to_string_pretty(&candidate.payload).unwrap_or_default(),
     );
-    let response = chat.complete(
-        &[
-            json!({"role": "system", "content": system}),
-            json!({"role": "user", "content": user}),
-        ],
-        &crate::extract::RequestOptions::default(),
-    )?;
-    let verdict = parse_judgment(&response.content).ok_or_else(|| {
-        format!(
+    let response = chat
+        .complete(
+            &[
+                json!({"role": "system", "content": system}),
+                json!({"role": "user", "content": user}),
+            ],
+            &crate::extract::RequestOptions::default(),
+        )
+        .map_err(|error| {
+            if error
+                .unretried_status
+                .is_some_and(crate::breaker::rejects_this_input)
+            {
+                Unjudged::RejectedThisInput(error.into())
+            } else {
+                Unjudged::ProviderFailed(error.into())
+            }
+        })?;
+    parse_judgment(&response.content).ok_or_else(|| {
+        Unjudged::ModelAnswered(format!(
             "the model's judgment for {} was not the required JSON shape: {}",
             candidate.headline,
             response.content.trim()
-        )
-    })?;
-    Ok(verdict)
+        ))
+    })
 }
 
 /// Pulls the judgment object out of a model reply that may decorate it
@@ -792,11 +908,10 @@ fn judge_manifest(manifest: &Value) -> Result<Stamp, String> {
     }
 }
 
-/// The manifest batch — written LAST so its stamp attests a complete
-/// artifact, never a torn one. No create block: at least one judgment
-/// batch always precedes it in the same run (`fresh.is_empty()`
-/// returns before any import), so the artifact `context` exists by the
-/// time this lands.
+/// The manifest batch — written LAST in a group of judgments so its
+/// stamp attests the judgments before it, never a torn group. No
+/// create block: at least one judgment batch of the same group always
+/// lands before it, so the artifact `context` exists by then.
 fn manifest_batch(artifact_id: &str, context_id: &str) -> String {
     let header = crate::format::source_header_line(MANIFEST_SOURCE, artifact_id, None);
     let manifest = json!({

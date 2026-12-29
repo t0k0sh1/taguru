@@ -70,6 +70,7 @@ pub(crate) struct ChatError {
     /// `None` at every other construction site, all of them
     /// [`ChatError::new`].
     pub(crate) replayed_from: Option<AttemptRef>,
+    pub(crate) unretried_status: Option<u16>,
 }
 
 impl ChatError {
@@ -79,6 +80,7 @@ impl ChatError {
             message,
             transport_retries: 0,
             replayed_from: None,
+            unretried_status: None,
         }
     }
 }
@@ -299,6 +301,7 @@ impl ChatClient {
                     if code != 429 && code < 500 {
                         let mut error = error;
                         error.transport_retries = attempt;
+                        error.unretried_status = Some(code);
                         return Err(error);
                     }
                     last = Some(error);
