@@ -1034,6 +1034,18 @@ Entries that change an on-disk format or a response shape say so.
   read as a name line. One mark at the start of the file is now skipped,
   at boot and on a reload, as it already is in a `--config` file. A
   U+FEFF anywhere else is still part of the line it is in (#1336).
+- `serve --replica` no longer deletes writes that exist only in a
+  writer's data directory. Started on such a directory while the bucket
+  was unreachable, it served the directory and, once the bucket was back,
+  replaced its files with the bucket's without checking whether the
+  directory belonged to the bucket's newest writer. Started while the
+  bucket held no claim at all, for example after it was emptied, it
+  dropped the record of the claim and deleted the data as soon as another
+  writer shipped. It now refuses to start in both cases and changes
+  nothing. **During an outage, a directory last used by a writer can no
+  longer be started as a replica**; once the bucket is reachable, a former
+  writer's directory becomes a replica as before. A replica's own cache
+  still starts during an outage (#1399).
 
 ### Changed
 

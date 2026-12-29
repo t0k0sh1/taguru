@@ -1074,11 +1074,13 @@ fn clear_hydrating_durably(data_dir: &FsPath, stem: &str) -> io::Result<()> {
 ///   would discard its un-shipped tail — data with no other home. A
 ///   FORMER writer (its claim deposed by a newer one) demotes freely;
 ///   its divergent tail is already lost to the lineage, and truncating
-///   it merely says so.
-/// - An unreachable bucket degrades a cache to serving its last
-///   watermark (the tailer keeps trying), refuses an empty directory
-///   (nothing to serve), and a virgin bucket serves empty until its
-///   first complete generation appears — the tailer provisions the
+///   it merely says so. A bucket that is unreachable, or that holds no
+///   claim at all, cannot show that a newer writer exists, so any
+///   recorded claim is refused there.
+/// - An unreachable bucket degrades a replica's own cache to serving
+///   its last watermark (the tailer keeps trying) and refuses an empty
+///   directory (nothing to serve). A virgin bucket serves empty until
+///   its first complete generation appears — the tailer provisions the
 ///   target the moment one does.
 pub(crate) async fn prepare_replica(
     store: &Arc<dyn ObjectStore>,
@@ -1113,6 +1115,11 @@ pub(crate) async fn prepare_replica(
         false => Ok(()),
     };
 
+    let recorded_claim = record
+        .as_ref()
+        .and_then(|record| record.claimed_generation)
+        .filter(|_| !empty);
+
     let unprovisioned = || {
         Arc::new(Hydrator::unprovisioned(
             Arc::clone(store),
@@ -1125,6 +1132,15 @@ pub(crate) async fn prepare_replica(
         Ok(fence) => fence,
         Err(error) => {
             refuse_unshipped_writes()?;
+            if let Some(claimed) = recorded_claim {
+                return Err(io::Error::other(format!(
+                    "cannot reach the replication bucket, and this directory claimed it as a \
+                     writer (generation {claimed}): without the bucket a replica cannot tell \
+                     whether another writer has taken over since, and could delete writes that \
+                     exist nowhere else. Start it again once the bucket is reachable, or point \
+                     the replica at a different directory: {error}"
+                )));
+            }
             // Degraded boot serves only a VERIFIED cache: a directory
             // whose record carries `hydrated_from` completed a shared
             // hydration against that generation once (the second half
@@ -1180,6 +1196,14 @@ pub(crate) async fn prepare_replica(
         )));
     }
     refuse_unshipped_writes()?;
+    if let (None, Some(claimed)) = (fence, recorded_claim) {
+        return Err(io::Error::other(format!(
+            "this directory claimed the bucket as a writer (generation {claimed}), and the \
+             bucket no longer holds any claim: no other writer has replaced this one, so a \
+             replica could delete data that exists nowhere else. Start it with `serve` (as \
+             the writer), or point the replica at an empty directory"
+        )));
+    }
 
     let generation = match ship::newest_complete_generation(store.as_ref(), root).await {
         Ok(generation) => generation,
@@ -6382,6 +6406,68 @@ mod tests {
         assert_eq!(std::fs::read(&created).unwrap(), b"local only");
         let _ = std::fs::remove_file(gone);
         for dir in [bucket, writer, target] {
+            let _ = std::fs::remove_dir_all(dir);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_replica_refuses_a_writers_directory_until_the_bucket_shows_a_newer_writer() {
+        for hydrated_from in [None, Some(1)] {
+            let tag = format!("replica-writers-directory-{hydrated_from:?}");
+            let (bucket, writer) = shipped_bucket(&tag, true).await;
+            let target = scratch(&format!("{tag}-target"));
+            prepared(&bucket, &target, &tag).await.unwrap();
+            claim_generation(2, &bucket, &target, &tag, hydrated_from);
+            let created = target.join("created-since.ctx");
+            std::fs::write(&created, b"local only").unwrap();
+            let record_file = target.join(ship::REPLICATION_RECORD);
+            let record = std::fs::read(&record_file).unwrap();
+            let (unreachable, gone) = unreachable_store(&format!("{tag}-gone"));
+            let emptied = scratch(&format!("{tag}-emptied"));
+
+            for (store, reason) in [
+                (unreachable, "cannot reach the replication bucket"),
+                (local_store(&emptied), "no longer holds any claim"),
+                (local_store(&bucket), "newest writer"),
+            ] {
+                let error = prepare_replica(&store, &StorePath::default(), &url_of(&tag), &target)
+                    .await
+                    .unwrap_err();
+                assert!(error.to_string().contains(reason), "{error}");
+                assert_eq!(std::fs::read(&created).unwrap(), b"local only", "{reason}");
+                assert_eq!(std::fs::read(&record_file).unwrap(), record, "{reason}");
+            }
+
+            std::fs::write(bucket.join("fence").join(format!("{:020}", 3)), b"{}").unwrap();
+            let store = local_store(&bucket);
+            prepare_replica(&store, &StorePath::default(), &url_of(&tag), &target)
+                .await
+                .expect("a former writer's directory becomes a replica");
+            assert_eq!(recorded(&target).claimed_generation, None);
+
+            let _ = std::fs::remove_file(gone);
+            for dir in [bucket, writer, target, emptied] {
+                let _ = std::fs::remove_dir_all(dir);
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn a_replica_starts_on_a_former_writers_emptied_directory_beside_an_empty_bucket() {
+        let tag = "replica-emptied-directory";
+        let bucket = scratch(&format!("{tag}-bucket"));
+        let target = scratch(&format!("{tag}-target"));
+        std::fs::create_dir_all(bucket.join("fence")).unwrap();
+        claim_generation(1, &bucket, &target, tag, None);
+        std::fs::remove_dir_all(bucket.join("fence")).unwrap();
+
+        let store = local_store(&bucket);
+        prepare_replica(&store, &StorePath::default(), &url_of(tag), &target)
+            .await
+            .expect("an emptied directory holds nothing to lose");
+
+        assert_eq!(recorded(&target).claimed_generation, None);
+        for dir in [bucket, target] {
             let _ = std::fs::remove_dir_all(dir);
         }
     }
