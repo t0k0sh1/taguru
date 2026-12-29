@@ -132,6 +132,7 @@ pub(super) fn inject_current_trace(forwarded: &mut HeaderMap) {
 pub(super) struct Unanswered {
     pub(super) error: String,
     pub(super) timed_out: bool,
+    pub(super) probe_silent: bool,
 }
 
 impl Unanswered {
@@ -139,6 +140,7 @@ impl Unanswered {
         Self {
             error: "gave an earlier probe no answer, not asked again yet".to_string(),
             timed_out: false,
+            probe_silent: true,
         }
     }
 }
@@ -252,6 +254,7 @@ impl RouterState {
                         None => error.to_string(),
                     },
                     timed_out,
+                    probe_silent: false,
                 })
             }
         }

@@ -165,7 +165,13 @@ Entries that change an on-disk format or a response shape say so.
   does not know, and that only the silent shard could hold, answers `502
   shard_unreachable` and is sent nowhere, and a group write that finds a
   shard in that state is refused the same way before any shard applies
-  it. `GET /contexts`, `GET /groups` and `POST /flush` through the router
+  it. The router remembers which shard holds a context only when every
+  shard answered the question. When one shard says it holds a context
+  the map has no id line for and another gave no answer, only a search
+  is sent to the holder; every other request answers `502
+  shard_unreachable` and is sent nowhere, because the shard that gave no
+  answer may hold a copy; an id the map pins to the holder is routed
+  there as before. `GET /contexts`, `GET /groups` and `POST /flush` through the router
   give each shard nine tenths of the budget too, and answer when it is
   spent. A shard that refuses connections is handled as before. No
   response shape changed (#1333).

@@ -81,6 +81,8 @@ pub(super) async fn plan_scatter(
             // send the id to them, where it surfaces as the labeled
             // `unreached` partial (the shard that can answer for it is
             // down) instead of refusing every other target's results.
+            // Or one shard holds it and another gave the probe no
+            // answer: `shards` is then the holder alone.
             Located::Unreached { shards, .. } => {
                 for shard in shards {
                     per_shard.entry(shard).or_default().push(id.clone());

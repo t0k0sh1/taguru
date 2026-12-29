@@ -38,7 +38,8 @@
 //! ([`proxy::locate_owner`]; a single-shard map skips it). Each probe
 //! is a request every shard's rate limiter charges to the caller's
 //! key, so the verdict is cached per map snapshot (seeded with the
-//! map's id lines, filled by a probe or by a router create, forgotten
+//! map's id lines, filled by a probe every shard answered or by a
+//! router create, forgotten
 //! on the owner's 404/409, on a router DELETE, and with every reload):
 //! a steady-state call costs the owner one request, as on a single
 //! instance, and only the first touch of an unpinned id costs one

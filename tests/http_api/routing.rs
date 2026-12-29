@@ -3148,12 +3148,13 @@ fn healthy_shard_beside_a_mute_one(tag: &str) -> (Server, MuteShard, Server, Str
     let healthy = Server::start(&format!("{tag}-healthy"));
     let mute = MuteShard::start();
     let on_mute = fixed_id(&format!("{tag}-on-mute"));
+    let sake = fixed_id(&format!("{tag}-on-healthy"));
+    healthy.create_with_id(&sake, json!({"name": "sake"}));
     let router = Server::start_router(
         tag,
-        &format!("sake = {}\n{on_mute} = {}\n", healthy.base, mute.endpoint),
+        &format!("{sake} = {}\n{on_mute} = {}\n", healthy.base, mute.endpoint),
         MUTE_SHARD_BUDGET_ENV,
     );
-    let sake = router.create_context("sake");
     router.ok(
         "POST",
         &format!("/contexts/{sake}/associations"),
@@ -3298,6 +3299,88 @@ fn a_group_write_that_finds_a_mute_shard_is_refused_before_any_shard_applies_it(
     assert!(elapsed < MUTE_SHARD_BUDGET / 2, "{elapsed:?}");
     let listed = healthy.ok("GET", "/groups", None);
     assert_eq!(listed["total"], 0, "{listed}");
+}
+
+#[test]
+fn a_stray_copy_on_a_shard_that_missed_the_probe_is_reported_once_that_shard_answers() {
+    let holder = Server::start("mute-stray-holder");
+    let mute = MuteShard::start();
+    let router = Server::start_router(
+        "mute-stray",
+        &format!("sake = {}\n* = {}\n", holder.base, mute.endpoint),
+        MUTE_SHARD_BUDGET_ENV,
+    );
+    let held_twice = fixed_id("mute-stray-context");
+    holder.create_with_id(&held_twice, json!({"name": "sake"}));
+    let write = format!("/contexts/{held_twice}/associations");
+
+    let (status, body) = router.call("POST", &write, Some(koji_edge("酒")));
+    assert_eq!(status, 502, "{body}");
+    assert_eq!(body["code"], "shard_unreachable", "{body}");
+    assert!(
+        body["error"].as_str().unwrap().contains(&mute.endpoint),
+        "{body}"
+    );
+
+    mute.answer_every_request_with(json!({
+        "status": "ok", "time": 0.0, "result": {"id": held_twice, "name": "sake"},
+    }));
+    let mut refusal = Value::Null;
+    eventually(
+        Duration::from_secs(20),
+        "the stray copy to be reported",
+        || {
+            let (status, body) = router.call("POST", &write, Some(koji_edge("味噌")));
+            refusal = body;
+            status == 409
+        },
+    );
+    assert_eq!(refusal["code"], "conflict", "{refusal}");
+    assert!(
+        refusal["error"].as_str().unwrap().contains(&mute.endpoint),
+        "{refusal}"
+    );
+    let landed = holder.ok(
+        "POST",
+        &format!("/contexts/{held_twice}/query"),
+        Some(json!({"subject": "麹"})),
+    );
+    assert_eq!(landed["total"], 0, "{landed}");
+}
+
+#[test]
+fn a_search_reads_a_context_from_its_one_answering_holder_while_another_shard_is_mute() {
+    let holder = Server::start("mute-unpinned-holder");
+    let mute = MuteShard::start();
+    let router = Server::start_router(
+        "mute-unpinned",
+        &format!("sake = {}\n* = {}\n", holder.base, mute.endpoint),
+        MUTE_SHARD_BUDGET_ENV,
+    );
+    let unpinned = fixed_id("mute-unpinned-context");
+    holder.create_with_id(&unpinned, json!({"name": "sake"}));
+    holder.ok(
+        "POST",
+        &format!("/contexts/{unpinned}/associations"),
+        Some(koji_edge("酒")),
+    );
+    let mut took = Vec::new();
+    for round in 0..10 {
+        let ((status, body), elapsed) = timed(|| {
+            router.call(
+                "POST",
+                "/recall",
+                Some(json!({"context_ids": [unpinned], "cue": "麹"})),
+            )
+        });
+        assert_eq!(status, 200, "search {round}: {body}");
+        assert_eq!(body["result"]["total"], 1, "search {round}: {body}");
+        took.push(elapsed);
+    }
+    assert!(
+        took.iter().all(|each| *each < MUTE_SHARD_BUDGET / 2),
+        "{took:?}"
+    );
 }
 
 #[test]

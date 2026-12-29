@@ -207,7 +207,8 @@ async fn create_refused_by_a_shard(
 /// `*` line naming it) pay nothing. Each probe is a request the
 /// shard's rate limiter charges to the caller's key, so the verdict
 /// is cached per map snapshot ([`config::OwnerCache`]): only the first
-/// touch of an id (per router, per map reload) pays the probes.
+/// touch of an id (per router, per map reload) pays the probes. A
+/// verdict reached while a shard could not be asked is not cached.
 enum Owner {
     Shard(usize),
     Answered(Response),
@@ -216,12 +217,15 @@ enum Owner {
 /// [`locate_owner`]'s verdict: the owning shard, a clean "no shard
 /// holds it" (every shard answered 404), a response that already is
 /// the answer (a refusal passed through, a mid-move stray held by
-/// several), or — no reachable shard holds it but some could not be
-/// asked — `Unreached`: the ready-made `shard_unreachable` refusal
-/// beside the shards it names. Most callers just answer with the
-/// refusal; a fan-out search instead sends the id to those shards, so
+/// several), or `Unreached`: the ready-made `shard_unreachable` refusal
+/// beside the shards a fan-out search sends the id to. Those are the
+/// shards that could not be asked when no reachable shard holds it, so
 /// a dead shard degrades to a labeled partial exactly as it did when
-/// the route map placed contexts statically.
+/// the route map placed contexts statically; or the one shard that
+/// holds it when another gave the probe no answer (timed out, or under
+/// [`config::ProbeSilence`]) and the map does not pin the id to the
+/// holder — that shard may hold a copy, so nothing but a search is
+/// sent. Every other caller answers with the refusal.
 pub(super) enum Located {
     Shard(usize),
     Missing,
@@ -401,6 +405,7 @@ pub(super) async fn ask_shards(
     let mut refused: Option<ShardAnswer> = None;
     let mut unreached: Vec<String> = Vec::new();
     let mut unreached_shards: Vec<usize> = Vec::new();
+    let mut a_shard_gave_no_answer = false;
     for (shard, outcome) in outcomes {
         match outcome {
             Ok(answer) if answer.status.is_success() => owners.push(shard),
@@ -413,6 +418,7 @@ pub(super) async fn ask_shards(
                 if unanswered.timed_out {
                     map.probe_silence.keep_for(shard, waited);
                 }
+                a_shard_gave_no_answer |= unanswered.timed_out || unanswered.probe_silent;
                 unreached.push(format!("{}: {}", map.url(shard), unanswered.error));
                 unreached_shards.push(shard);
             }
@@ -420,8 +426,25 @@ pub(super) async fn ask_shards(
     }
     match owners.as_slice() {
         [owner] => {
-            map.owners.remember(id, *owner);
-            Located::Shard(*owner)
+            if unreached.is_empty() {
+                map.owners.remember(id, *owner);
+            }
+            if !a_shard_gave_no_answer || map.pinned(id) == Some(*owner) {
+                return Located::Shard(*owner);
+            }
+            Located::Unreached {
+                shards: vec![*owner],
+                refusal: api::error(
+                    ErrorCode::ShardUnreachable,
+                    format!(
+                        "context '{id}' is held by shard {}, but these gave no answer and \
+                         may hold a copy of it: {}; nothing was sent",
+                        map.url(*owner),
+                        unreached.join("; ")
+                    ),
+                    started_at,
+                ),
+            }
         }
         [] => {
             if let Some(answer) = refused {
