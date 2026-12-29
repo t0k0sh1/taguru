@@ -3291,8 +3291,10 @@ impl AppState {
         if quarantined(&entry.passage_vectors_load_failure) {
             return Err(refusal());
         }
-        if self.hydrated(stem).is_err() {
-            *entry.passage_vectors_load_failure.lock() = Some(std::time::Instant::now());
+        if let Err(error) = self.hydrated(stem) {
+            if !crate::hydrate::is_waiting_for_the_registry(&error) {
+                *entry.passage_vectors_load_failure.lock() = Some(std::time::Instant::now());
+            }
             return Err(refusal());
         }
         let mut cached = entry.passage_vectors.lock();
@@ -3313,9 +3315,9 @@ impl AppState {
         }
     }
 
-    fn hydrated(&self, stem: &str) -> Result<(), ()> {
+    fn hydrated(&self, stem: &str) -> io::Result<()> {
         match &self.0.hydrator {
-            Some(hydrator) => hydrator.ensure_landed_once(stem).map_err(|_| ()),
+            Some(hydrator) => hydrator.ensure_landed_once(stem),
             None => Ok(()),
         }
     }

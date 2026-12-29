@@ -113,7 +113,32 @@ impl AppState {
         }
     }
 
+    pub(crate) fn retried_after_a_reread(
+        &self,
+        hydrator: &crate::hydrate::Hydrator,
+        stem: &str,
+        fetched: io::Result<()>,
+    ) -> io::Result<()> {
+        match fetched {
+            Err(error) if crate::hydrate::is_waiting_for_the_registry(&error) => self
+                .reread_moved_sidecar(stem)
+                .and_then(|()| hydrator.ensure_context(stem)),
+            settled => settled,
+        }
+    }
+
     pub(crate) fn reread_moved_sidecar(&self, stem: &str) -> io::Result<()> {
+        self.take_over_moved_sidecar(stem).inspect_err(|error| {
+            tracing::warn!(
+                stem,
+                %error,
+                "could not take over the newer sidecar of a context that moved while it was \
+                 hydrated; the context stays refused until a retry succeeds"
+            );
+        })
+    }
+
+    fn take_over_moved_sidecar(&self, stem: &str) -> io::Result<()> {
         let (Some(entry), Some(hydrator)) = (self.lookup_id(stem), &self.0.hydrator) else {
             return Ok(());
         };

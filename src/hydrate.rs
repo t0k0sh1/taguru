@@ -1648,8 +1648,26 @@ pub(crate) struct Hydrator {
     file_cache: Mutex<HashMap<String, SettledFile>>,
 }
 
-const AWAITS_THE_REGISTRY: &str = "the writer shipped newer files of this context meanwhile, \
-     and its new sidecar has not been read yet; it is hydrated again in the background";
+#[derive(Debug)]
+struct AwaitsTheRegistry;
+
+impl std::fmt::Display for AwaitsTheRegistry {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "the writer shipped newer files of this context meanwhile, and its new sidecar \
+             has not been read yet; it is hydrated again in the background"
+        )
+    }
+}
+
+impl std::error::Error for AwaitsTheRegistry {}
+
+pub(crate) fn is_waiting_for_the_registry(error: &io::Error) -> bool {
+    error
+        .get_ref()
+        .is_some_and(|inner| inner.is::<AwaitsTheRegistry>())
+}
 
 const KEEPS_MOVING: &str =
     "the writer shipped newer files of this context each time it was hydrated";
@@ -1902,7 +1920,7 @@ impl Hydrator {
             }
         }
         if self.waits_for_the_registry(&inner, stem) {
-            return Err(io::Error::other(AWAITS_THE_REGISTRY));
+            return Err(io::Error::other(AwaitsTheRegistry));
         }
         inner.states.insert(stem.to_string(), StemState::InFlight);
         drop(inner);
@@ -1991,7 +2009,7 @@ impl Hydrator {
                 let mut inner = self.inner.lock();
                 inner.moved_under_the_registry.insert(stem.to_string());
                 if self.waits_for_the_registry(&inner, stem) {
-                    return Err(io::Error::other(AWAITS_THE_REGISTRY));
+                    return Err(io::Error::other(AwaitsTheRegistry));
                 }
             }
         }
@@ -2204,10 +2222,11 @@ impl Hydrator {
                         .map(|n| n.get())
                         .unwrap_or(1);
                     let failed = crate::registry::parallel_map(pending, workers, |stem| {
-                        let landed = hydrator.ensure_context(&stem);
-                        match hydrator.awaits_the_registry(&stem) {
-                            true => reread_sidecar(&stem).is_err(),
-                            false => landed.is_err(),
+                        match hydrator.ensure_context(&stem) {
+                            Err(error) if is_waiting_for_the_registry(&error) => {
+                                reread_sidecar(&stem).is_err()
+                            }
+                            landed => landed.is_err(),
                         }
                     })
                     .into_iter()
@@ -2221,7 +2240,7 @@ impl Hydrator {
                     }
                     // Not drained: retries pending after a failure, or
                     // another caller is mid-family. Errors were logged
-                    // per family by ensure_context.
+                    // per family by ensure_context or the sidecar re-read.
                     std::thread::sleep(if failed {
                         Duration::from_secs(30)
                     } else {
@@ -9614,6 +9633,74 @@ mod tests {
         std::fs::copy(&sidecar, crate::registry::meta_path(&target, CTX_A)).unwrap();
 
         assert_eq!(installed_type(&state).as_deref(), Ok("A"));
+        writer.clean_up(&target);
+    }
+
+    #[tokio::test]
+    async fn a_moved_family_that_another_caller_took_over_is_fetched_not_refused() {
+        let mut writer = LiveWriter::shipping_schema_a("taken-over-elsewhere").await;
+        let target = scratch("taken-over-elsewhere-target");
+        let policy = LanePolicy::KeepAckedTail;
+        let hydrator = reader_of(&writer, writer.manifest().await, &target, policy);
+        land_shared(&hydrator).await;
+        let state = boot_hydrating(&target, Arc::clone(&hydrator)).unwrap();
+        writer.install_schema("B");
+        writer.ship().await;
+        let outdated = hydrator.ensure_context(CTX_A);
+        assert!(is_waiting_for_the_registry(outdated.as_ref().unwrap_err()));
+        state.reread_moved_sidecar(CTX_A).unwrap();
+        assert!(!hydrator.is_settled(CTX_A));
+
+        let fetched = state.retried_after_a_reread(&hydrator, CTX_A, outdated);
+
+        assert!(fetched.is_ok());
+        assert!(hydrator.is_settled(CTX_A));
+        writer.clean_up(&target);
+    }
+
+    #[tokio::test]
+    async fn vectors_asked_for_while_a_family_waits_are_retried_at_once() {
+        let mut writer = LiveWriter::shipping_schema_a("vectors-while-waiting").await;
+        plant_vectors(&writer.dir);
+        writer.ship().await;
+        let target = scratch("vectors-while-waiting-target");
+        let policy = LanePolicy::KeepAckedTail;
+        let hydrator = reader_of(&writer, writer.manifest().await, &target, policy);
+        land_shared(&hydrator).await;
+        let state = boot_hydrating(&target, Arc::clone(&hydrator)).unwrap();
+        writer.install_schema("B");
+        writer.ship().await;
+        let waiting = state.embeddings_status(CTX_A).unwrap();
+        assert!(waiting.glosses.is_none() && waiting.passages.is_none());
+
+        hydrator.inner.lock().moved_under_the_registry.clear();
+
+        let status = state.embeddings_status(CTX_A).unwrap();
+        assert_eq!(status.glosses.map(|stored| stored.concepts), Some(1));
+        assert_eq!(status.passages.map(|stored| stored.rows), Some(1));
+        writer.clean_up(&target);
+    }
+
+    #[tokio::test]
+    async fn a_sidecar_that_cannot_be_taken_over_is_named_in_the_log() {
+        let mut writer = LiveWriter::shipping_schema_a("unreadable-takeover").await;
+        let target = scratch("unreadable-takeover-target");
+        let policy = LanePolicy::KeepAckedTail;
+        let hydrator = reader_of(&writer, writer.manifest().await, &target, policy);
+        land_shared(&hydrator).await;
+        let state = boot_hydrating(&target, Arc::clone(&hydrator)).unwrap();
+        writer.install_schema("B");
+        writer.ship().await;
+        hydrator.ensure_context(CTX_A).unwrap_err();
+        let sidecar = published_path(&writer.bucket, 1, &sidecar_name(CTX_A));
+        std::fs::write(sidecar, b"rotten").unwrap();
+
+        let logs = crate::registry::test_support::capture_logs(tracing::Level::WARN);
+        let error = state.reread_moved_sidecar(CTX_A).unwrap_err();
+
+        let logged = logs.text();
+        assert!(logged.contains(CTX_A), "{logged}");
+        assert!(logged.contains(&error.to_string()), "{logged}");
         writer.clean_up(&target);
     }
 }
