@@ -575,7 +575,10 @@ impl AppState {
                 // truncates after a successful image save, so a
                 // persistently failing flush would grow it forever.
                 // Past the cap, refuse writes — loudly — instead.
-                if self.0.wal_max_bytes > 0 && inner.wal_bytes >= self.0.wal_max_bytes as u64 {
+                if self.wal_is_at_its_cap(&inner) {
+                    self.empty_capped_log_of_clean_entry(&entry, &mut inner);
+                }
+                if self.wal_is_at_its_cap(&inner) {
                     tracing::warn!(
                         context = %id,
                         wal_bytes = inner.wal_bytes,
@@ -963,6 +966,48 @@ impl AppState {
         self.0.budget_saturated.load(Ordering::Relaxed)
     }
 
+    fn save_hot_image(&self, name: &str, entry: &Entry, inner: &mut EntryInner) -> io::Result<()> {
+        let watermark = inner.wal_seq.saturating_sub(1);
+        hot_context_mut(inner).set_applied_seq(watermark);
+        let stats = ContextStats::of(hot_context(inner));
+        save_files(
+            &self.0.data_dir,
+            &entry.id,
+            &inner.name,
+            &inner.meta,
+            &stats,
+            &entry.usage.snapshot(),
+            entry.revision_snapshot(inner),
+            inner.schema_digest.as_deref(),
+            hot_context(inner),
+        )?;
+        inner.stats = stats;
+        inner.published_graph_revision = inner.graph_revision;
+        inner.publish_unsynced = false;
+        entry.dirty.store(false, Ordering::Relaxed);
+        self.truncate_wal(name, entry, inner);
+        Ok(())
+    }
+
+    fn wal_is_at_its_cap(&self, inner: &EntryInner) -> bool {
+        self.0.wal_max_bytes > 0 && inner.wal_bytes >= self.0.wal_max_bytes as u64
+    }
+
+    fn empty_capped_log_of_clean_entry(&self, entry: &Entry, inner: &mut EntryInner) {
+        if entry.dirty.load(Ordering::Relaxed) || entry.flushing.load(Ordering::Relaxed) {
+            return;
+        }
+        let name = inner.name.clone();
+        let saved = self.save_hot_image(&name, entry, inner);
+        self.0.metrics.record_flush(&entry.id, saved.is_ok());
+        if let Err(error) = saved {
+            tracing::warn!("flush of context '{name}' failed (will retry): {error}");
+        }
+        if self.wal_is_at_its_cap(inner) {
+            entry.dirty.store(true, Ordering::Relaxed);
+        }
+    }
+
     /// One entry's eviction: persist if dirty, drop the graph, clear
     /// the cached vectors. `false` means nothing was freed — the entry
     /// got pinned since the caller's sweep, its save failed (it stays
@@ -1006,8 +1051,7 @@ impl AppState {
             return false;
         }
         let mut freed = false;
-        let watermark = inner.wal_seq.saturating_sub(1);
-        if let Slot::Hot(context) = &mut inner.slot {
+        if matches!(inner.slot, Slot::Hot(_)) {
             // Still dirty/flushing after the attempt above: either a
             // rival flush was already mid-flight (its own claim swap
             // made `flush_entry` above a no-op) or `flush_entry` itself
@@ -1018,36 +1062,15 @@ impl AppState {
             // path where flush and eviction land on the same entry at
             // the same instant.
             if entry.dirty.load(Ordering::Relaxed) || entry.flushing.load(Ordering::Relaxed) {
-                context.set_applied_seq(watermark);
-                let stats = ContextStats::of(context);
-                if let Err(error) = save_files(
-                    &self.0.data_dir,
-                    &entry.id,
-                    &inner.name,
-                    &inner.meta,
-                    &stats,
-                    &entry.usage.snapshot(),
-                    ContextRevision {
-                        graph: inner.graph_revision,
-                        passages: entry.passage_revision.load(Ordering::Relaxed),
-                        config: inner.config_revision,
-                    },
-                    inner.schema_digest.as_deref(),
-                    context,
-                ) {
+                if let Err(error) = self.save_hot_image(name, entry, inner) {
                     tracing::warn!(
                         "context '{name}' stays resident, eviction save failed: {error}"
                     );
                     self.0.metrics.record_eviction(false);
                     return false;
                 }
-                inner.stats = stats;
-                inner.published_graph_revision = inner.graph_revision;
-                inner.publish_unsynced = false;
-                entry.dirty.store(false, Ordering::Relaxed);
-                self.truncate_wal(name, entry, inner);
             } else {
-                inner.stats = ContextStats::of(context);
+                inner.stats = ContextStats::of(hot_context(inner));
             }
             inner.slot = Slot::Cold;
             // Bump so a flush that staged its image before this
@@ -4177,6 +4200,95 @@ mod tests {
         assert_eq!(objects, BTreeSet::from(["1907年", "灘"]));
 
         let _ = fs::remove_dir_all(dir);
+    }
+
+    fn boot_capped(dir: &std::path::Path, wal_max_bytes: usize) -> AppState {
+        AppState::boot_with(
+            dir.to_path_buf(),
+            usize::MAX,
+            None,
+            BootOptions {
+                wal_max_bytes,
+                ..BootOptions::default()
+            },
+        )
+        .unwrap()
+    }
+
+    fn leave_an_unflushed_log(dir: &std::path::Path) -> String {
+        let state = boot_capped(dir, 0);
+        state.create("sake", ContextMeta::default()).unwrap();
+        let id = state.id_of("sake");
+        dirty_write(&state, &id, "高瀬");
+        id
+    }
+
+    fn objects(state: &AppState, id: &str) -> Vec<String> {
+        let mut objects: Vec<String> = state
+            .read_context(id, |context| {
+                context
+                    .query_any(&[], &[], &[])
+                    .into_iter()
+                    .map(|association| association.object)
+                    .collect()
+            })
+            .map_err(|_| "read")
+            .unwrap();
+        objects.sort();
+        objects
+    }
+
+    #[test]
+    fn a_restart_over_the_wal_cap_takes_the_first_write() {
+        let dir = scratch_dir("wal-cap-restart");
+        let id = leave_an_unflushed_log(&dir);
+
+        let state = boot_capped(&dir, 1);
+        dirty_write(&state, &id, "佐藤");
+        assert_eq!(objects(&state, &id), ["佐藤", "高瀬"]);
+        assert!(state.metrics().flush_is_healthy());
+        drop(state);
+
+        let state = boot_capped(&dir, 1);
+        assert_eq!(objects(&state, &id), ["佐藤", "高瀬"]);
+        assert!(
+            state.retract_source(&id, "absent.md").is_ok(),
+            "a retraction must be taken too"
+        );
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_restart_over_the_wal_cap_recovers_once_the_log_can_be_emptied() {
+        const OPS_BEFORE_THE_IMAGE_IS_SAVED: u32 = 0;
+        const OPS_BEFORE_THE_LOG_IS_TRUNCATED: u32 = 4;
+        for (ops_before_the_failure, image_saved) in [
+            (OPS_BEFORE_THE_IMAGE_IS_SAVED, false),
+            (OPS_BEFORE_THE_LOG_IS_TRUNCATED, true),
+        ] {
+            let dir = scratch_dir("wal-cap-restart-failing");
+            let id = leave_an_unflushed_log(&dir);
+            let state = boot_capped(&dir, 1);
+
+            crate::storage::fail_persistence_ops_after(ops_before_the_failure);
+            let refused = state.add_associations(
+                &id,
+                vec![assoc_op("青嶺酒造", "杜氏", "佐藤", 1.0, None)],
+                Deadline::unbounded(),
+            );
+            assert!(!crate::storage::clear_persistence_fault());
+            assert!(
+                matches!(refused, Err(AccessError::Unpersisted(_))),
+                "{refused:?}"
+            );
+            assert_eq!(state.metrics().flush_is_healthy(), image_saved);
+
+            assert_eq!(state.flush_dirty(), ["sake"]);
+            assert!(state.metrics().flush_is_healthy());
+            dirty_write(&state, &id, "佐藤");
+            assert_eq!(objects(&state, &id), ["佐藤", "高瀬"]);
+            let _ = fs::remove_dir_all(dir);
+        }
     }
 
     /// `wal_max_bytes == 0` means the cap is OFF — the guard must read
