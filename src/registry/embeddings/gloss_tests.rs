@@ -2992,6 +2992,10 @@ mod tests {
         let fruit = vec![(state.id_of("fruit"), "fruit".to_string())];
         assert_eq!(state.gloss_refresh_candidates(Vec::new()), fruit);
         assert_eq!(state.gloss_refresh_candidates(fruit.clone()), fruit);
+        provider.fail_after(0);
+        assert!(refresh_fruit(&state).unwrap_err().contains("provider down"));
+        assert_eq!(state.gloss_refresh_candidates(Vec::new()), fruit);
+        provider.fail_after(usize::MAX);
         assert_eq!(refresh_fruit(&state).unwrap(), (0, 3));
         assert!(state.gloss_refresh_candidates(Vec::new()).is_empty());
         assert_eq!(state.gloss_refresh_candidates(fruit.clone()), fruit);

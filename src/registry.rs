@@ -509,8 +509,7 @@ pub struct Entry {
     /// retries (`AppState::entry_vectors`) instead of caching an empty
     /// store into `vectors` above for the rest of this residency
     /// (issue #677 item 3). Only ever locked while `vectors` is held
-    /// (or alone by the test aging helper), so it adds no lock-order
-    /// edge.
+    /// (or alone), so it adds no lock-order edge.
     vectors_load_failure: Mutex<Option<std::time::Instant>>,
     /// Serializes whole gloss-embedding refreshes — the same reason as
     /// `passage_refresh` below: a diff computed outside the entry lock
@@ -3281,25 +3280,23 @@ impl AppState {
         entry: &Entry,
         stem: &str,
     ) -> Result<Arc<PassageVectorStore>, String> {
+        if let Some(store) = &*entry.passage_vectors.lock() {
+            return Ok(Arc::clone(store));
+        }
+        let refusal = || vectors_unreadable("passage", &pvectors_path(&self.0.data_dir, stem));
+        if matches!(&*entry.passage_vectors_load_failure.lock(), Some(failed_at) if still_quarantined(failed_at))
+        {
+            return Err(refusal());
+        }
+        if self.hydrated(stem).is_err() {
+            *entry.passage_vectors_load_failure.lock() = Some(std::time::Instant::now());
+            return Err(refusal());
+        }
         let mut cached = entry.passage_vectors.lock();
         if let Some(store) = &*cached {
             return Ok(Arc::clone(store));
         }
-        {
-            let failure = entry.passage_vectors_load_failure.lock();
-            if let Some(failed_at) = &*failure
-                && still_quarantined(failed_at)
-            {
-                return Err(vectors_unreadable(
-                    "passage",
-                    &pvectors_path(&self.0.data_dir, stem),
-                ));
-            }
-        }
-        let loaded = self.hydrated(stem).and_then(|()| {
-            PassageVectorStore::load_checked(&pvectors_path(&self.0.data_dir, stem))
-        });
-        match loaded {
+        match PassageVectorStore::load_checked(&pvectors_path(&self.0.data_dir, stem)) {
             Ok(store) => {
                 *entry.passage_vectors_load_failure.lock() = None;
                 let store = Arc::new(store);
@@ -3308,10 +3305,7 @@ impl AppState {
             }
             Err(()) => {
                 *entry.passage_vectors_load_failure.lock() = Some(std::time::Instant::now());
-                Err(vectors_unreadable(
-                    "passage",
-                    &pvectors_path(&self.0.data_dir, stem),
-                ))
+                Err(refusal())
             }
         }
     }

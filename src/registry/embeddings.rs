@@ -323,7 +323,6 @@ impl AppState {
                 return Some(Err(error));
             }
         };
-        entry.glosses_embed_owed.store(false, Ordering::Relaxed);
         // Claim the save-pending flag up front: it only ever reflects a
         // prior pass's save failure (this pass owns the whole write
         // side via `_serial`, so nothing else can set it mid-flight),
@@ -569,7 +568,10 @@ impl AppState {
         // skipped stay stale for the next refresh to retry.
         match failure {
             Some(error) => Some(Err(error)),
-            None => Some(Ok((newly_embedded, total))),
+            None => {
+                entry.glosses_embed_owed.store(false, Ordering::Relaxed);
+                Some(Ok((newly_embedded, total)))
+            }
         }
     }
 
@@ -1258,25 +1260,23 @@ impl AppState {
     /// semantic search silently found nothing for the rest of that
     /// residency even after the disk recovered.
     fn entry_vectors(&self, entry: &Entry, stem: &str) -> Result<Arc<VectorStore>, String> {
+        if let Some(store) = &*entry.vectors.lock() {
+            return Ok(Arc::clone(store));
+        }
+        let refusal = || vectors_unreadable("gloss", &vectors_path(&self.0.data_dir, stem));
+        if matches!(&*entry.vectors_load_failure.lock(), Some(failed_at) if still_quarantined(failed_at))
+        {
+            return Err(refusal());
+        }
+        if self.hydrated(stem).is_err() {
+            *entry.vectors_load_failure.lock() = Some(std::time::Instant::now());
+            return Err(refusal());
+        }
         let mut cached = entry.vectors.lock();
         if let Some(store) = &*cached {
             return Ok(Arc::clone(store));
         }
-        {
-            let failure = entry.vectors_load_failure.lock();
-            if let Some(failed_at) = &*failure
-                && still_quarantined(failed_at)
-            {
-                return Err(vectors_unreadable(
-                    "gloss",
-                    &vectors_path(&self.0.data_dir, stem),
-                ));
-            }
-        }
-        let loaded = self
-            .hydrated(stem)
-            .and_then(|()| VectorStore::load_checked(&vectors_path(&self.0.data_dir, stem)));
-        match loaded {
+        match VectorStore::load_checked(&vectors_path(&self.0.data_dir, stem)) {
             Ok(store) => {
                 *entry.vectors_load_failure.lock() = None;
                 let store = Arc::new(store);
@@ -1285,10 +1285,7 @@ impl AppState {
             }
             Err(()) => {
                 *entry.vectors_load_failure.lock() = Some(std::time::Instant::now());
-                Err(vectors_unreadable(
-                    "gloss",
-                    &vectors_path(&self.0.data_dir, stem),
-                ))
+                Err(refusal())
             }
         }
     }
