@@ -1270,6 +1270,27 @@ mod tests {
         found.contains_key(source)
     }
 
+    fn sources_found_by_search(state: &AppState, id: &str) -> Vec<String> {
+        state
+            .search_passages(id, "杜氏", 1000, None, None, Deadline::unbounded())
+            .unwrap()
+            .unwrap()
+            .hits
+            .into_iter()
+            .map(|hit| hit.source)
+            .collect()
+    }
+
+    fn passage_search_key(state: &AppState, id: &str) -> crate::registry::RetrievalKey {
+        state
+            .retrieval_key(
+                crate::metrics::RetrievalCacheOp::SearchPassages,
+                &[id.to_string()],
+                Some("params".to_string()),
+            )
+            .unwrap()
+    }
+
     fn store_passage(state: &AppState, id: &str, source: &str) {
         state
             .store_passages(
@@ -1305,6 +1326,7 @@ mod tests {
         let id = state.id_of("sake");
         add_edge_from(&state, &id, "doc");
         store_passage(&state, &id, "doc");
+        assert_eq!(sources_found_by_search(&state, &id), ["doc"]);
         let cursor = feed_cursor(&state, &id);
 
         let seen_before_removal = Rc::new(RefCell::new(None));
@@ -1339,6 +1361,7 @@ mod tests {
         );
         assert_eq!(retractions_since(&state, &id, &cursor), ["doc"]);
         assert!(!passage_is_readable(&state, &id, "doc"));
+        assert_eq!(sources_found_by_search(&state, &id), Vec::<String>::new());
 
         let _ = fs::remove_dir_all(&dir);
     }
@@ -1359,8 +1382,10 @@ mod tests {
             }
             store_passage(&state, &id, source);
         }
+        assert_eq!(sources_found_by_search(&state, &id).len(), SOURCES);
         let cursor = feed_cursor(&state, &id);
         let done = AtomicBool::new(false);
+        let search_key_before_retracting = parking_lot::Mutex::new(BTreeMap::new());
 
         let followed = std::thread::scope(|scope| {
             let followers: Vec<_> = (0..3)
@@ -1382,6 +1407,16 @@ mod tests {
                                         !passage_is_readable(&state, &id, &source_id),
                                         "'{source_id}' was announced while still readable"
                                     );
+                                    assert!(
+                                        !sources_found_by_search(&state, &id).contains(&source_id),
+                                        "'{source_id}' was announced while a search still found it"
+                                    );
+                                    assert_ne!(
+                                        search_key_before_retracting.lock().get(&source_id),
+                                        Some(&passage_search_key(&state, &id)),
+                                        "'{source_id}' was announced while a cached search page \
+                                         holding it could still be served"
+                                    );
                                     announced.push(source_id);
                                 }
                             }
@@ -1393,6 +1428,9 @@ mod tests {
                 })
                 .collect();
             for source in &sources {
+                search_key_before_retracting
+                    .lock()
+                    .insert(source.clone(), passage_search_key(&state, &id));
                 state.retract_source(&id, source).unwrap();
             }
             done.store(true, Ordering::Relaxed);

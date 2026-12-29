@@ -125,8 +125,9 @@ pub enum ChangeKind {
         source_id: String,
     },
     /// A source's contributions were withdrawn (graph side; its
-    /// passage, when one existed, went with it, before this event
-    /// became readable).
+    /// passage, when one existed, went with it before this event
+    /// became readable, unless its removal failed or an import is
+    /// about to replace it).
     SourceRetracted {
         source_id: String,
     },

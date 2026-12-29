@@ -342,9 +342,14 @@ Entries that change an on-disk format or a response shape say so.
   When the passage cannot be removed after the associations were
   withdrawn, the event is still reported, the passage stays readable,
   and the retraction that removes it later reports `source_retracted`
-  again. An import that replaces a source reports `source_retracted`
-  while the old passage is still stored and `source_stored` once the new
-  one has replaced it. No response shape or status code changes (#1318).
+  again. An import that replaces a source that had associations reports
+  `source_retracted` while the old passage is still stored and
+  `source_stored` once the new one has replaced it; if that store fails,
+  the old passage stays until the import is retried. A client that asks
+  for `/changes` only after a `revision` counter in `GET /contexts` moved
+  should know that `revision.graph` moves when the associations are
+  withdrawn, which is now shortly before the event appears. No response
+  shape or status code changes (#1318).
 - Paging no longer repeats or skips matches that share a weight. The
   server read some numbers one unit in the last place away from their
   text, about one in ten of those with seventeen significant digits, such

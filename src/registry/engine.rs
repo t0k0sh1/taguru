@@ -678,7 +678,8 @@ impl AppState {
             // revision just counted — never the refused tail (#422).
             // Inside `inner` so a concurrent reader can never observe
             // the revision moved but the feed silent, unless the caller
-            // announces the write itself (see [`Announcer`]).
+            // announces the write itself (`Announcer::Caller`), which
+            // leaves every event of the batch to it.
             if announcer == Announcer::Write {
                 entry
                     .changes
