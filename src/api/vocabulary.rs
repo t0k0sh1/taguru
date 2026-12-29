@@ -95,7 +95,7 @@ pub(super) fn vocabulary_audit(
     // context (the common case) pays one extra lock probe and no extra
     // graph read at all: `declared_types` stays empty and the sweep
     // below never runs `type_name_concepts`.
-    let schema = state.schema_of(name);
+    let schema = state.schema_to_judge_by(name);
     let declared_types: BTreeSet<String> = match &schema {
         Some(Ok(Some(installed))) => installed.document().types.keys().cloned().collect(),
         _ => BTreeSet::new(),

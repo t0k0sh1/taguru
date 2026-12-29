@@ -563,7 +563,7 @@ fn refuse_cross_window(
 /// case is already resolved without touching disk (a read lock plus an
 /// `Arc` clone — see its own doc), so the usual per-target cost this
 /// loop pays is cheap and parallelizing it would buy nothing. Only the
-/// rare slow path (a replica mid-hydration, or a rename's freshly
+/// rare slow path (a context mid-hydration, or a rename's freshly
 /// registered entry) falls through to `ensure_hot`, and that path
 /// takes THAT target's own write lock — running it from a fan-out
 /// would only manufacture contention on a lock nothing else here needs
@@ -575,7 +575,7 @@ fn resolve_cross_type_schemas(
 ) -> Result<BTreeMap<String, Arc<InstalledSchema>>, Box<Response>> {
     let mut schemas = BTreeMap::new();
     for (name, id) in targets.names.iter().zip(targets.ids.iter()) {
-        match tokio::task::block_in_place(|| state.schema_of(id)) {
+        match tokio::task::block_in_place(|| state.schema_to_judge_by(id)) {
             None | Some(Ok(None)) => {}
             Some(Ok(Some(schema))) => {
                 schemas.insert(id.clone(), schema);
@@ -890,7 +890,7 @@ pub async fn query(
     // which a `read_context` closure already holds the read side of.
     // Skipped entirely when neither filter was asked for.
     let schema = if has_type_filter(&request.subject_types, &request.object_types) {
-        match tokio::task::block_in_place(|| state.schema_of(&id)) {
+        match tokio::task::block_in_place(|| state.schema_to_judge_by(&id)) {
             None => return not_found(&id, started_at),
             Some(Ok(schema)) => schema,
             Some(Err(message)) => {
