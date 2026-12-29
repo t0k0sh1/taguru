@@ -29,6 +29,7 @@ import {
   MODEL_OUTPUT_JSON_SCHEMA,
   parseModelOutput,
   renderBatch,
+  reparseBatch,
   SCHEMA_TYPE_LABEL,
   schemaOutputIssues,
   splitParagraphs,
@@ -217,6 +218,13 @@ describe("chunking and paragraph split", () => {
     expect(pieces.join("")).toBe(wall);
 
     expect(chunk("   \n\n  ", 100)).toEqual([]);
+  });
+
+  it("keeps a chunk of only information separators, as the server keeps it", () => {
+    for (const separator of ["\x1c", "\x1d", "\x1e", "\x1f"]) {
+      expect(chunk(separator, 100)).toEqual([separator]);
+      expect(chunk(`a\n\n${separator}\n\nb`, 1)).toEqual(["a", separator, "b"]);
+    }
   });
 
   it("never splits a surrogate pair across pieces, even under a cap smaller than one codepoint", () => {
@@ -1051,6 +1059,55 @@ describe("batch rendering", () => {
     expect(lines[2]).toEqual({ paragraph: 1, question: "二行目には何が書いてある?" });
     expect(lines[3]).toEqual({ subject: "青嶺酒造", label: "杜氏", object: "高瀬", weight: 2.0 });
     expect(lines[4]).toEqual({ alias: "Aomine", canonical: "青嶺酒造", kind: "concept" });
+  });
+
+  it("reparses with what Python alone calls a line break", () => {
+    const pythonOnlyLineBreaks = ["\u2028", "\u2029", "\x85", "\x0b", "\x0c", "\x1c", "\x1d", "\x1e"];
+    const passage = pythonOnlyLineBreaks.map((char) => `Alice${char}works at Acme.`).join("");
+    const name = "Alice\u2028\u2029\x85Acme";
+    const extraction = merge(
+      [
+        output({
+          associations: [association(name, "works at", "Acme", 1.0)],
+          questions: [{ paragraph: 0, question: "Who\u2028works\x85at\u2029Acme?" }],
+        }),
+      ],
+      1,
+      1,
+    );
+    const body = renderBatch(
+      "cef2e28b-43f0-4b6c-8201-abab0785399f",
+      null,
+      "docs/a.md",
+      null,
+      extraction,
+      passage,
+    );
+
+    expect(() => reparseBatch(body)).not.toThrow();
+
+    const lines = body.replace(/\n$/, "").split("\n").map((line) => JSON.parse(line));
+    expect(lines).toHaveLength(4);
+    expect(lines[1]).toEqual({ passage });
+    expect(lines[2].question).toBe("Who\u2028works\x85at\u2029Acme?");
+    expect(lines[3].subject).toBe(name);
+  });
+
+  it("numbers the lines of a batch by line feeds alone", () => {
+    const header = '{"type":"source"}';
+    expect(() =>
+      reparseBatch(`${header}\n{"passage":"a\u2028b\x85c\u2029d"}\n{"broken"\n`),
+    ).toThrow(/^line 3: /);
+    expect(() => reparseBatch(`${header}\n\n${header}\n`)).toThrow(
+      /^line 2: blank line inside a source file$/,
+    );
+    expect(() => reparseBatch(`${header}\n\n`)).toThrow(
+      /^line 2: blank line inside a source file$/,
+    );
+    expect(() => reparseBatch("")).toThrow(/^line 1: blank line inside a source file$/);
+    expect(() => reparseBatch(`${header}\n[1]\n`)).toThrow(/^line 2: not a JSON object$/);
+    expect(() => reparseBatch(`${header}\n${header}`)).not.toThrow();
+    expect(() => reparseBatch(`${header}\r\n${header}\r\n`)).not.toThrow();
   });
 
   it("strips paragraph locators without a passage", () => {

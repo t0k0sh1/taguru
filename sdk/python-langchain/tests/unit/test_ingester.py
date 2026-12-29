@@ -382,6 +382,29 @@ def test_dry_run_renders_but_never_sends(
     assert outcome.associations == 0  # nothing applied
 
 
+@pytest.mark.parametrize(
+    "separator",
+    ["\u2028", "\u2029", "\x85", "\x0b", "\x0c", "\x1c", "\x1d", "\x1e", "\x1f"],
+)
+def test_a_document_holding_what_python_alone_calls_a_line_break_is_ingested_as_one_paragraph(
+    sync_client: Taguru, async_client: AsyncTaguru, fake_server: FakeServer, separator: str
+) -> None:
+    text = f"青嶺酒造は{separator}1907年創業。\n\n青嶺酒造の杜氏は高瀬。"
+    ingester, llm = make_ingester(sync_client, async_client, [MODEL_ANSWER, MODEL_ANSWER])
+
+    dry = ingester.ingest_text(text, source="docs/aomine.md", dry_run=True)
+    outcome = ingester.ingest_text(text, source="docs/aomine.md")
+
+    assert dry.ok and outcome.ok and outcome.passage_stored
+    assert dry.ndjson == fake_server.imported[0]
+    lines = [json.loads(line) for line in fake_server.imported[0].removesuffix("\n").split("\n")]
+    assert lines[1] == {"passage": text}
+    assert len(lines) == 6
+    assert llm.seen_prompts[1][1].content.endswith(
+        f"[0] 青嶺酒造は{separator}1907年創業。\n\n[1] 青嶺酒造の杜氏は高瀬。"
+    )
+
+
 def test_malformed_answer_gets_one_corrective_turn(
     sync_client: Taguru, async_client: AsyncTaguru
 ) -> None:
