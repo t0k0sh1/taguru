@@ -268,12 +268,57 @@ pub(crate) struct Manifest {
     /// Log lanes: name → the newest series and its concatenated
     /// extent (every segment in order, as one byte string).
     pub(crate) lanes: BTreeMap<String, ManifestLane>,
+    /// The stems of contexts the writer cannot ship at the moment, and
+    /// since when (seconds since the epoch, writer's clock). What `files`
+    /// and `lanes` hold of them is an older state, or nothing.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub(crate) held_back: BTreeMap<String, u64>,
 }
 
 impl Manifest {
+    /// Identifies what a restore yields. `held_back` is left out: it does
+    /// not change those bytes, and versions that do not know the field
+    /// have to arrive at the same digest.
     pub(crate) fn digest(&self) -> ContentDigest {
-        let bytes = serde_json::to_vec(self).expect("no unserializable field");
+        let content = Self {
+            held_back: BTreeMap::new(),
+            ..self.clone()
+        };
+        let bytes = serde_json::to_vec(&content).expect("no unserializable field");
         ContentDigest(crate::sha256::sha256(&bytes))
+    }
+
+    /// What the manifest holds of the given stems.
+    pub(super) fn only(&self, is_wanted: impl Fn(&str) -> bool) -> Self {
+        let of_wanted = |name: &String| is_wanted(family_stem(name));
+        Self {
+            generation: self.generation,
+            files: (self.files.iter())
+                .filter(|(name, _)| of_wanted(name))
+                .map(|(name, file)| (name.clone(), *file))
+                .collect(),
+            lanes: (self.lanes.iter())
+                .filter(|(name, _)| of_wanted(name))
+                .map(|(name, lane)| (name.clone(), *lane))
+                .collect(),
+            held_back: (self.held_back.iter())
+                .filter(|(stem, _)| is_wanted(stem))
+                .map(|(stem, since)| (stem.clone(), *since))
+                .collect(),
+        }
+    }
+
+    pub(crate) fn warn_of_held_back_contexts(&self) {
+        for (stem, since) in &self.held_back {
+            let left_out = !self.files.keys().any(|name| family_stem(name) == stem);
+            tracing::warn!(
+                context_id = stem,
+                since_epoch_secs = since,
+                left_out,
+                "the writer could not ship this context: the bucket holds an older state of \
+                 it, or nothing if left_out"
+            );
+        }
     }
 }
 

@@ -12,6 +12,8 @@ pub(crate) struct RestoreReport {
     pub(crate) files: usize,
     pub(crate) lanes: usize,
     pub(crate) records: usize,
+    pub(crate) held_back: Vec<String>,
+    pub(crate) left_out: Vec<String>,
 }
 
 const RESTORE_USAGE: &str = "\
@@ -199,6 +201,17 @@ pub(crate) fn run(args: &[String]) -> i32 {
                 report.records,
                 out.display()
             );
+            for (stems, state) in [
+                (&report.held_back, "is older than the rest"),
+                (&report.left_out, "is missing"),
+            ] {
+                for stem in stems {
+                    eprintln!(
+                        "taguru: restore: warning: context {stem} {state}: the writer could \
+                         not ship it"
+                    );
+                }
+            }
             println!("verify with: taguru inspect {}", out.display());
             0
         }
@@ -315,6 +328,10 @@ pub(crate) async fn restore_into(
         crate::storage::write_atomic(&out.join(name), &assembled)?;
         report.lanes += 1;
     }
+    (report.left_out, report.held_back) = manifest
+        .held_back
+        .into_keys()
+        .partition(|stem| !manifest.files.keys().any(|name| family_stem(name) == stem));
     Ok(report)
 }
 
@@ -453,6 +470,31 @@ pub(crate) async fn newest_complete_generation_below(
     root: &StorePath,
     bound: u64,
 ) -> io::Result<u64> {
+    for generation in claimed_generations_below(store, root, bound).await? {
+        let marker = gen_root(root, generation).join(COMPLETE_MARKER);
+        match store.head(&marker).await {
+            Ok(_) => return Ok(generation),
+            Err(object_store::Error::NotFound { .. }) => continue,
+            Err(error) => {
+                return Err(io::Error::other(format!(
+                    "checking generation {generation}: {error}"
+                )));
+            }
+        }
+    }
+    Err(io::Error::new(
+        io::ErrorKind::NotFound,
+        "no complete generation in the bucket — every claimant died before finishing \
+         its baseline sync; nothing here can restore a whole directory",
+    ))
+}
+
+/// Newest first, complete or not.
+pub(super) async fn claimed_generations_below(
+    store: &dyn ObjectStore,
+    root: &StorePath,
+    bound: u64,
+) -> io::Result<Vec<u64>> {
     let fence_prefix = root.clone().join(FENCE_PREFIX);
     let mut generations = Vec::new();
     let mut listing = store.list(Some(&fence_prefix));
@@ -472,23 +514,8 @@ pub(crate) async fn newest_complete_generation_below(
         ));
     }
     generations.sort_unstable_by(|a, b| b.cmp(a));
-    for generation in generations.into_iter().filter(|&newest| newest < bound) {
-        let marker = gen_root(root, generation).join(COMPLETE_MARKER);
-        match store.head(&marker).await {
-            Ok(_) => return Ok(generation),
-            Err(object_store::Error::NotFound { .. }) => continue,
-            Err(error) => {
-                return Err(io::Error::other(format!(
-                    "checking generation {generation}: {error}"
-                )));
-            }
-        }
-    }
-    Err(io::Error::new(
-        io::ErrorKind::NotFound,
-        "no complete generation in the bucket — every claimant died before finishing \
-         its baseline sync; nothing here can restore a whole directory",
-    ))
+    generations.retain(|&generation| generation < bound);
+    Ok(generations)
 }
 
 pub(crate) async fn fetch(store: &dyn ObjectStore, key: &StorePath) -> io::Result<Vec<u8>> {

@@ -8,6 +8,12 @@ use std::io::Read;
 
 const PAIR_PATIENCE: Duration = Duration::from_secs(60);
 
+fn epoch_secs() -> u64 {
+    SystemTime::now()
+        .duration_since(SystemTime::UNIX_EPOCH)
+        .map_or(0, |since| since.as_secs())
+}
+
 enum OwedDelete {
     File(StorePath),
     Lane { name: String, series: u64 },
@@ -56,6 +62,10 @@ struct Cycle {
     held_stems: BTreeSet<String>,
     held_back: Vec<SchemaPair>,
     failure: Option<ShipError>,
+    store_answered: bool,
+    damaged_stems: BTreeSet<String>,
+    retried: bool,
+    refused_stem: Option<String>,
 }
 
 impl Cycle {
@@ -157,6 +167,11 @@ pub(crate) struct Shipper {
     held_lanes: BTreeMap<String, HeldLane>,
     held_back: Vec<SchemaPair>,
     manifest_withheld_since: Option<Instant>,
+    /// Stems known not to ship, unlike those that only wait for their
+    /// retry or for an unreachable store.
+    unshippable_since: BTreeMap<String, Instant>,
+    /// How long a first manifest waits for a sidecar and schema file that
+    /// do not belong together, or for a `context` that cannot ship.
     pub(super) pair_patience: Duration,
 }
 
@@ -297,6 +312,7 @@ impl Shipper {
             held_lanes: BTreeMap::new(),
             held_back: Vec::new(),
             manifest_withheld_since: None,
+            unshippable_since: BTreeMap::new(),
             pair_patience: PAIR_PATIENCE,
         }
     }
@@ -454,11 +470,14 @@ impl Shipper {
     }
 
     async fn retry_refused(&mut self, cycle: &mut Cycle) {
+        cycle.retried = true;
         while let Some(group) = cycle.untried.pop_front() {
             self.refused.pop_front();
             for unit in group {
+                let refused_stem = unit.context_stem().map(str::to_string);
                 if let Err(error) = self.ship_unit(unit, cycle).await {
                     cycle.record_failure(error);
+                    cycle.refused_stem = refused_stem;
                     return;
                 }
             }
@@ -491,6 +510,7 @@ impl Shipper {
         let error = match outcome {
             Ok(shipped) => {
                 cycle.shipped |= shipped;
+                cycle.store_answered |= shipped || unit == Unit::Heartbeat;
                 return Ok(());
             }
             Err(error) => error,
@@ -508,6 +528,8 @@ impl Shipper {
         }
         let vanished = matches!(&error, ShipError::Local(error) if vanished_mid_cycle(error));
         if !vanished {
+            let stem = unit.context_stem().map(str::to_string);
+            cycle.damaged_stems.extend(stem);
             self.state.metrics().record_replication_error();
             cycle.record_failure(error);
         }
@@ -590,6 +612,7 @@ impl Shipper {
         }
         self.held_back.clone_from(&cycle.held_back);
         self.release_shipped_logs(cycle);
+        self.note_unshippable(cycle);
         // The manifest (`complete`) follows every batch of uploads
         // so it always describes the bucket's current state — but
         // never before a lazy hydration has drained (the field doc
@@ -599,21 +622,49 @@ impl Shipper {
         // THIS cycle uploaded nothing new — see the field's doc.
         if !scan.hydration_drained
             || manifest_withheld
-            || (self.baseline_complete && !self.manifest_dirty)
+            || (self.baseline_complete && !self.manifest_dirty && self.names_all_unshippable())
         {
             return Ok(());
         }
         let kept_as_published = cycle.stems_kept_as_published();
-        if self.manifest.is_none() && !kept_as_published.is_empty() {
-            return Ok(());
-        }
         let nothing_kept = kept_as_published.is_empty();
-        let manifest = self.manifest_keeping(&kept_as_published);
+        let published = match &self.manifest {
+            Some(manifest) => manifest.clone(),
+            None if nothing_kept => Manifest::default(),
+            None => {
+                let waited_for_each = kept_as_published.iter().all(|stem| {
+                    let since = self.unshippable_since.get(*stem);
+                    since.is_some_and(|since| since.elapsed() >= self.pair_patience)
+                });
+                let awaits_a_retry = !cycle.untried.is_empty() && !cycle.retried;
+                if awaits_a_retry || (!waited_for_each && !self.is_stopping()) {
+                    return Ok(());
+                }
+                let carried = self.carry_over(&kept_as_published).await;
+                if carried.is_err() {
+                    self.unshippable_since.clear();
+                } else {
+                    for stem in &kept_as_published {
+                        let since = self.unshippable_since.entry(stem.to_string());
+                        since.or_insert_with(Instant::now);
+                    }
+                }
+                carried?
+            }
+        };
+        let mut manifest = self.manifest_keeping(&kept_as_published, &published);
+        let named = self.manifest.as_ref().map(|it| &it.held_back);
+        for stem in self.unshippable_contexts() {
+            let since = named.and_then(|named| named.get(stem)).copied();
+            let held_back = manifest.held_back.entry(stem.clone());
+            held_back.or_insert_with(|| since.unwrap_or_else(epoch_secs));
+        }
+        let names_a_context = !manifest.held_back.is_empty();
         if !self.manifest_landed || self.manifest.as_ref() != Some(&manifest) {
             self.put_manifest(manifest).await?;
             cycle.shipped = true;
         }
-        self.manifest_dirty = !nothing_kept;
+        self.manifest_dirty = !nothing_kept || names_a_context;
         self.manifest_withheld_since = None;
         if !self.baseline_complete {
             self.baseline_complete = true;
@@ -636,46 +687,194 @@ impl Shipper {
         }
     }
 
-    fn manifest_keeping(&self, stems_kept_as_published: &BTreeSet<&str>) -> Manifest {
-        let is_kept = |name: &String| stems_kept_as_published.contains(family_stem(name));
-        let shipped_files = self
-            .files
-            .iter()
-            .map(|(name, file)| (name.clone(), file.content));
-        let shipped_lanes = self.lanes.iter().map(|(name, lane)| {
-            (
-                name.clone(),
-                ManifestLane {
-                    series: lane.series,
-                    segments: lane.next_seg,
-                    len: lane.shipped_offset,
-                    crc: lane.shipped_crc,
-                    seq: lane.shipped_seq,
-                },
-            )
-        });
-        let published = self.manifest.clone().unwrap_or_default();
-        Manifest {
-            generation: self.generation,
-            files: shipped_files
-                .filter(|(name, _)| !is_kept(name))
-                .chain(
-                    published
-                        .files
-                        .into_iter()
-                        .filter(|(name, _)| is_kept(name)),
-                )
-                .collect(),
-            lanes: shipped_lanes
-                .filter(|(name, _)| !is_kept(name))
-                .chain(
-                    published
-                        .lanes
-                        .into_iter()
-                        .filter(|(name, _)| is_kept(name)),
-                )
-                .collect(),
+    fn is_stopping(&self) -> bool {
+        self.pair_patience.is_zero()
+    }
+
+    fn note_unshippable(&mut self, cycle: &Cycle) {
+        let kept = cycle.stems_kept_as_published();
+        let damaged = &cycle.damaged_stems;
+        self.unshippable_since
+            .retain(|stem, _| kept.contains(stem.as_str()) || damaged.contains(stem));
+        let store_works = cycle.store_answered || self.is_stopping();
+        let refused = cycle.refused_stem.iter().filter(|_| store_works);
+        for stem in damaged.iter().chain(refused) {
+            self.unshippable_since
+                .entry(stem.clone())
+                .or_insert_with(Instant::now);
         }
+    }
+
+    fn unshippable_contexts(&self) -> impl Iterator<Item = &String> {
+        let stems = self.unshippable_since.keys();
+        stems.filter(|stem| self.is_context(stem))
+    }
+
+    fn names_all_unshippable(&self) -> bool {
+        self.manifest.as_ref().is_none_or(|manifest| {
+            self.unshippable_contexts()
+                .all(|stem| manifest.held_back.contains_key(stem))
+        })
+    }
+
+    fn is_context(&self, stem: &str) -> bool {
+        ["ctx", "meta.json", "wal.jsonl"]
+            .iter()
+            .any(|suffix| self.data_dir.join(format!("{stem}.{suffix}")).exists())
+    }
+
+    fn manifest_keeping(&self, kept_stems: &BTreeSet<&str>, published: &Manifest) -> Manifest {
+        let is_kept = |stem: &str| kept_stems.contains(stem);
+        let mut manifest = published.only(is_kept);
+        manifest.generation = self.generation;
+        let shipped_files = self.files.iter();
+        manifest.files.extend(
+            shipped_files
+                .filter(|(name, _)| !is_kept(family_stem(name)))
+                .map(|(name, file)| (name.clone(), file.content)),
+        );
+        let shipped_lanes = self.lanes.iter();
+        manifest.lanes.extend(
+            shipped_lanes
+                .filter(|(name, _)| !is_kept(family_stem(name)))
+                .map(|(name, lane)| {
+                    let shipped = ManifestLane {
+                        series: lane.series,
+                        segments: lane.next_seg,
+                        len: lane.shipped_offset,
+                        crc: lane.shipped_crc,
+                        seq: lane.shipped_seq,
+                    };
+                    (name.clone(), shipped)
+                }),
+        );
+        manifest
+    }
+
+    /// Copies what the bucket last held of `stems` into this generation,
+    /// each from the newest older generation that has it whole. One that a
+    /// newer complete generation lacks was deleted there, or never shipped:
+    /// it is left out.
+    async fn carry_over(&mut self, stems: &BTreeSet<&str>) -> Result<Manifest, ShipError> {
+        let store = Arc::clone(&self.store);
+        let mut carried = Manifest::default();
+        let mut missing = stems.clone();
+        let older = claimed_generations_below(store.as_ref(), &self.root, self.generation).await?;
+        for generation in older {
+            if missing.is_empty() {
+                break;
+            }
+            let generation_root = gen_root(&self.root, generation);
+            let manifest = match read_manifest(store.as_ref(), &generation_root).await {
+                Ok(Some(manifest)) => manifest,
+                Ok(None) => continue,
+                Err(error) if is_not_whole(&error) => continue,
+                Err(error) => return Err(error.into()),
+            };
+            for stem in missing.clone() {
+                let family = manifest.only(|it| it == stem);
+                if family.files.is_empty() && family.lanes.is_empty() {
+                    missing.remove(stem);
+                    self.warn_of_left_out(stem);
+                    continue;
+                }
+                match self.copy_family(&generation_root, &family).await {
+                    Ok(copy) => {
+                        carried.files.extend(copy.files);
+                        carried.lanes.extend(copy.lanes);
+                        carried.held_back.extend(copy.held_back);
+                        missing.remove(stem);
+                        tracing::warn!(
+                            stem,
+                            from_generation = generation,
+                            "these files cannot ship; the new generation keeps the state an \
+                             older one holds, so a restore yields that state until they are \
+                             repaired"
+                        );
+                    }
+                    Err(ShipError::Io(error)) if is_not_whole(&error) => {
+                        tracing::warn!(stem, generation, %error, "an older copy is not usable");
+                    }
+                    Err(error) => return Err(error),
+                }
+            }
+        }
+        for stem in missing {
+            self.warn_of_left_out(stem);
+        }
+        Ok(carried)
+    }
+
+    fn warn_of_left_out(&self, stem: &str) {
+        tracing::warn!(
+            stem,
+            generation = self.generation,
+            "these files cannot ship and no older generation holds them; a restore lacks them \
+             until they are repaired"
+        );
+    }
+
+    async fn copy_family(
+        &mut self,
+        from: &StorePath,
+        family: &Manifest,
+    ) -> Result<Manifest, ShipError> {
+        let store = Arc::clone(&self.store);
+        let mut copy = Manifest {
+            held_back: family.held_back.clone(),
+            ..Manifest::default()
+        };
+        for (name, file) in &family.files {
+            let fetched = fetch(store.as_ref(), &file.key(from, name)).await;
+            let fetched = fetched.and_then(|bytes| {
+                verify_file_bytes(name, &bytes, *file)?;
+                Ok(bytes)
+            });
+            let bytes = match fetched {
+                Ok(bytes) => bytes,
+                Err(error) if is_rebuildable(name) && is_not_whole(&error) => continue,
+                Err(error) => return Err(error.into()),
+            };
+            let content = self.upload_content(name, bytes).await?;
+            // Deleted once no manifest names it any more.
+            let key = self.published_key(name, content);
+            self.owed_deletes.push_back(OwedDelete::File(key));
+            copy.files.insert(name.clone(), content);
+        }
+        for (name, lane) in &family.lanes {
+            let bytes = fetch_lane(store.as_ref(), from, name, *lane).await?;
+            let lane = self.upload_lane_copy(name, *lane, bytes).await?;
+            copy.lanes.insert(name.clone(), lane);
+        }
+        Ok(copy)
+    }
+
+    async fn upload_lane_copy(
+        &mut self,
+        name: &str,
+        lane: ManifestLane,
+        bytes: Vec<u8>,
+    ) -> Result<ManifestLane, ShipError> {
+        let after_the_live_one = self.live_series(name).map_or(0, |live| live + 1);
+        let series = after_the_live_one.max(self.series_after_every_owed_one());
+        self.owed_deletes.push_back(OwedDelete::Lane {
+            name: name.to_string(),
+            series,
+        });
+        if let Some(live) = self.lanes.get_mut(name) {
+            *live = LaneState::fresh(series + 1);
+        }
+        let segments = u64::from(!bytes.is_empty());
+        if segments > 0 {
+            let key = lane_prefix(&gen_root(&self.root, self.generation), name)
+                .join(segment_name(series, 0));
+            self.put(&key, bytes).await?;
+        }
+        Ok(ManifestLane {
+            series,
+            segments,
+            ..lane
+        })
     }
 
     /// Uploads the manifest under the `complete` key: the state a
@@ -688,6 +887,7 @@ impl Shipper {
         let bytes = serde_json::to_vec(&manifest).expect("no unserializable field");
         self.manifest = Some(manifest);
         self.manifest_landed = false;
+        self.manifest_dirty = true;
         self.put(&generation_root.join(COMPLETE_MARKER), bytes)
             .await?;
         self.manifest_landed = true;
@@ -843,6 +1043,15 @@ impl Shipper {
         name: &str,
         LocalFile { sig, bytes }: LocalFile,
     ) -> Result<ShippedFile, ShipError> {
+        let content = self.upload_content(name, bytes).await?;
+        Ok(ShippedFile { sig, content })
+    }
+
+    async fn upload_content(
+        &mut self,
+        name: &str,
+        bytes: Vec<u8>,
+    ) -> Result<ManifestFile, ShipError> {
         let content = ManifestFile {
             upload: Some(self.uploads),
             ..ManifestFile::of(&bytes)
@@ -855,7 +1064,7 @@ impl Shipper {
             }
             return Err(error.about(name));
         }
-        Ok(ShippedFile { sig, content })
+        Ok(content)
     }
 
     fn record_published(&mut self, name: &str, shipped: ShippedFile) {
@@ -1162,6 +1371,13 @@ pub(crate) async fn retire_generation(
     if let Err(error) = store.put(&key, PutPayload::default()).await {
         tracing::warn!(%error, "could not mark the replication generation retired");
     }
+}
+
+fn is_not_whole(error: &io::Error) -> bool {
+    matches!(
+        error.kind(),
+        io::ErrorKind::NotFound | io::ErrorKind::InvalidData
+    )
 }
 
 /// Whether a local fs error means that the name vanished after the

@@ -306,6 +306,7 @@ struct RationedWriter {
     refused: Refusals,
     state: AppState,
     progress: Arc<ShipProgress>,
+    shipper_store: Arc<dyn ObjectStore>,
     shipper: Shipper,
 }
 
@@ -321,13 +322,13 @@ impl RationedWriter {
         let bucket = Arc::new(InMemory::new());
         let writes_left = Arc::new(Mutex::new(usize::MAX));
         let refused = Refusals::default();
-        let store = Arc::new(FlakyStore {
+        let store: Arc<dyn ObjectStore> = Arc::new(FlakyStore {
             writes_left: Arc::clone(&writes_left),
             refused: refused.clone(),
             ..FlakyStore::over(&bucket)
         });
         let progress = Arc::new(ShipProgress::new(crate::registry::DEFAULT_WAL_MAX_BYTES));
-        let mut shipper = claimed_dyn(store, &dir, &state, &progress).await;
+        let mut shipper = claimed_dyn(Arc::clone(&store), &dir, &state, &progress).await;
         shipper.cycle().await.unwrap();
         Self {
             dir,
@@ -336,6 +337,7 @@ impl RationedWriter {
             refused,
             state,
             progress,
+            shipper_store: store,
             shipper,
         }
     }
@@ -904,6 +906,338 @@ async fn a_generation_missing_a_file_is_alive_but_not_restorable() {
     let restored = restored_contents(&bucket, "damaged-baseline-out").await;
     assert_eq!(restored, contents(&dir));
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+async fn manifest_of(bucket: &Arc<InMemory>, generation: u64) -> Manifest {
+    let root = gen_root(&StorePath::default(), generation);
+    read_manifest(bucket.as_ref(), &root)
+        .await
+        .unwrap()
+        .unwrap()
+}
+
+async fn restarted(writer: &mut RationedWriter) {
+    writer.shipper = claimed_dyn(
+        Arc::clone(&writer.shipper_store),
+        &writer.dir,
+        &writer.state,
+        &writer.progress,
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn a_restart_beside_a_damaged_context_keeps_the_others_restorable() {
+    let mut writer = RationedWriter::with_two_shipped_contexts("carried").await;
+    let before = contents(&writer.dir);
+    let log = writer.dir.join("ctx_a.wal.jsonl");
+    let healthy_log = std::fs::read(&log).unwrap();
+    std::fs::write(writer.dir.join("ctx_a.ctx"), b"image-v2").unwrap();
+    append_corrupt_line(&log);
+    std::fs::write(writer.dir.join("ctx_b.ctx"), b"image-v2").unwrap();
+    restarted(&mut writer).await;
+
+    writer.cycle_with(usize::MAX).await.unwrap_err();
+    assert_eq!(count_objects(&writer.bucket, "/complete").await, 1);
+    assert_eq!(writer.restored().await, before);
+
+    writer.shipper.pair_patience = Duration::ZERO;
+    writer.cycle_with(usize::MAX).await.unwrap_err();
+    let mut expected = before.clone();
+    expected.insert("ctx_b.ctx".to_string(), b"image-v2".to_vec());
+    assert_eq!(writer.restored().await, expected);
+    let held_back = manifest_of(&writer.bucket, 2).await.held_back;
+    assert_eq!(held_back.keys().collect::<Vec<_>>(), ["ctx_a"]);
+
+    std::fs::write(writer.dir.join("ctx_b.ctx"), b"image-v3").unwrap();
+    expected.insert("ctx_b.ctx".to_string(), b"image-v3".to_vec());
+    for _ in 0..3 {
+        writer.cycle_with(usize::MAX).await.unwrap_err();
+        assert_eq!(writer.restored().await, expected);
+    }
+    assert_eq!(manifest_of(&writer.bucket, 2).await.held_back, held_back);
+
+    std::fs::write(&log, healthy_log).unwrap();
+    writer.cycle_with(usize::MAX).await.unwrap();
+    assert_eq!(writer.restored().await, contents(&writer.dir));
+    let manifest = manifest_of(&writer.bucket, 2).await;
+    assert!(manifest.held_back.is_empty());
+    let root = gen_root(&StorePath::default(), 2);
+    let mut named: Vec<_> = (manifest.files.iter())
+        .map(|(name, file)| file.key(&root, name).to_string())
+        .collect();
+    named.sort();
+    let mut published = object_names(&writer.bucket).await;
+    published.retain(|name| name.starts_with(&format!("{root}/files/")));
+    assert_eq!(published, named);
+    wal::append_batch(&log, 2, &[associate("after the repair")]).unwrap();
+    writer.cycle_with(usize::MAX).await.unwrap();
+    assert_eq!(writer.restored().await, contents(&writer.dir));
+}
+
+#[tokio::test]
+async fn a_carried_context_survives_the_next_restarts() {
+    let mut writer = RationedWriter::with_two_shipped_contexts("carried-twice").await;
+    let expected = contents(&writer.dir);
+    append_corrupt_line(&writer.dir.join("ctx_a.wal.jsonl"));
+    let mut since = None;
+    for generation in 2..4 {
+        restarted(&mut writer).await;
+        writer.shipper.pair_patience = Duration::ZERO;
+        writer.cycle_with(usize::MAX).await.unwrap_err();
+        let manifest = manifest_of(&writer.bucket, generation).await;
+        assert_eq!(writer.restored().await, expected);
+        let held_since = manifest.held_back["ctx_a"];
+        assert_eq!(*since.get_or_insert(held_since), held_since);
+    }
+}
+
+#[tokio::test]
+async fn a_carried_context_keeps_one_state_across_both_logs() {
+    let mut writer = RationedWriter::with_two_shipped_contexts("carried-lanes").await;
+    let passages = writer.dir.join("ctx_a.passages.wal.jsonl");
+    wal::append_batch(&passages, 1, &[associate("passage")]).unwrap();
+    writer.cycle_with(usize::MAX).await.unwrap();
+    let expected = contents(&writer.dir);
+    wal::append_batch(&passages, 2, &[associate("newer passage")]).unwrap();
+    let log = writer.dir.join("ctx_a.wal.jsonl");
+    let healthy_log = std::fs::read(&log).unwrap();
+    append_corrupt_line(&log);
+    restarted(&mut writer).await;
+    writer.shipper.pair_patience = Duration::ZERO;
+    for _ in 0..3 {
+        writer.cycle_with(usize::MAX).await.unwrap_err();
+        assert_eq!(writer.restored().await, expected);
+    }
+
+    std::fs::write(&log, healthy_log).unwrap();
+    writer.cycle_with(usize::MAX).await.unwrap();
+    wal::append_batch(&passages, 3, &[associate("newest passage")]).unwrap();
+    writer.cycle_with(usize::MAX).await.unwrap();
+    assert_eq!(writer.restored().await, contents(&writer.dir));
+}
+
+#[tokio::test]
+async fn a_context_deleted_since_is_not_carried_over() {
+    let mut writer = RationedWriter::with_two_shipped_contexts("carried-deleted").await;
+    restarted(&mut writer).await;
+    writer.delete_b();
+    writer.cycle_with(usize::MAX).await.unwrap();
+    let expected = contents(&writer.dir);
+
+    std::fs::write(writer.dir.join("ctx_b.ctx"), b"reborn").unwrap();
+    append_corrupt_line(&writer.dir.join("ctx_b.wal.jsonl"));
+    restarted(&mut writer).await;
+    writer.shipper.pair_patience = Duration::ZERO;
+    writer.cycle_with(usize::MAX).await.unwrap_err();
+    assert_eq!(writer.restored().await, expected);
+    let held_back = manifest_of(&writer.bucket, 3).await.held_back;
+    assert_eq!(held_back.keys().collect::<Vec<_>>(), ["ctx_b"]);
+}
+
+#[tokio::test]
+async fn a_context_recreated_in_the_generation_that_deleted_it_does_not_get_its_old_state_back() {
+    let mut writer = RationedWriter::with_two_shipped_contexts("carried-reborn").await;
+    restarted(&mut writer).await;
+    writer.delete_b();
+    writer.cycle_with(usize::MAX).await.unwrap();
+    let expected = contents(&writer.dir);
+    std::fs::write(writer.dir.join("ctx_b.ctx"), b"reborn").unwrap();
+    append_corrupt_line(&writer.dir.join("ctx_b.wal.jsonl"));
+    writer.cycle_with(usize::MAX).await.unwrap_err();
+    assert_eq!(manifest_of(&writer.bucket, 2).await.held_back.len(), 1);
+
+    restarted(&mut writer).await;
+    writer.shipper.pair_patience = Duration::ZERO;
+    writer.cycle_with(usize::MAX).await.unwrap_err();
+    assert_eq!(count_objects(&writer.bucket, "/complete").await, 3);
+    assert_eq!(writer.restored().await, expected);
+}
+
+#[tokio::test]
+async fn damage_on_an_idle_writer_is_named_once_and_unnamed_after_the_repair() {
+    for damaged in ["ctx_a.wal.jsonl", "ctx_a.meta.json"] {
+        let tag = format!("idle-{damaged}");
+        let mut writer = RationedWriter::with_two_shipped_contexts(&tag).await;
+        let path = writer.dir.join(damaged);
+        if !path.exists() {
+            std::fs::write(&path, b"{}").unwrap();
+            writer.cycle_with(usize::MAX).await.unwrap();
+        }
+        let expected = contents(&writer.dir);
+        let healthy = std::fs::read(&path).unwrap();
+        match damaged.ends_with(".wal.jsonl") {
+            true => append_corrupt_line(&path),
+            false => replace_with_directory(&path),
+        }
+        writer.cycle_with(0).await.unwrap_err();
+        assert!(manifest_of(&writer.bucket, 1).await.held_back.is_empty());
+        writer.cycle_with(usize::MAX).await.unwrap_err();
+        let named = manifest_of(&writer.bucket, 1).await.held_back;
+        assert_eq!(named.keys().collect::<Vec<_>>(), ["ctx_a"], "{damaged}");
+        assert_eq!(writer.restored().await, expected, "{damaged}");
+        for _ in 0..2 {
+            writer.cycle_with(0).await.unwrap_err();
+            assert_eq!(manifest_of(&writer.bucket, 1).await.held_back, named);
+        }
+
+        if path.is_dir() {
+            std::fs::remove_dir(&path).unwrap();
+        }
+        std::fs::write(&path, healthy).unwrap();
+        writer.cycle_with(usize::MAX).await.unwrap();
+        assert!(manifest_of(&writer.bucket, 1).await.held_back.is_empty());
+        assert_eq!(writer.restored().await, contents(&writer.dir));
+    }
+}
+
+#[tokio::test]
+async fn a_shutdown_names_every_context_it_carries() {
+    let mut writer = RationedWriter::with_two_shipped_contexts("carry-shutdown").await;
+    let expected = contents(&writer.dir);
+    for stem in ["ctx_a", "ctx_b"] {
+        std::fs::write(writer.dir.join(format!("{stem}.vectors.json")), b"{}").unwrap();
+    }
+    writer
+        .refused
+        .set(&["ctx_a.vectors.json", "ctx_b.vectors.json"]);
+    restarted(&mut writer).await;
+    for _ in 0..3 {
+        writer.cycle_with(usize::MAX).await.unwrap_err();
+    }
+    assert_eq!(count_objects(&writer.bucket, "/complete").await, 1);
+    writer.shipper.pair_patience = Duration::ZERO;
+    writer.cycle_with(usize::MAX).await.unwrap_err();
+    assert_eq!(count_objects(&writer.bucket, "/complete").await, 2);
+    assert_eq!(writer.restored().await, expected);
+    let held_back = manifest_of(&writer.bucket, 2).await.held_back;
+    assert_eq!(held_back.keys().collect::<Vec<_>>(), ["ctx_a", "ctx_b"]);
+}
+
+#[tokio::test]
+async fn an_object_refused_by_name_keeps_the_older_generation_until_it_is_accepted() {
+    let mut writer = RationedWriter::with_two_shipped_contexts("carry-refused").await;
+    let before = contents(&writer.dir);
+    std::fs::write(writer.dir.join("ctx_b.ctx"), b"image-v2").unwrap();
+    writer.refused.set(&["files/ctx_a.ctx"]);
+    restarted(&mut writer).await;
+    for _ in 0..3 {
+        writer.cycle_with(usize::MAX).await.unwrap_err();
+    }
+    writer.shipper.pair_patience = Duration::ZERO;
+    writer.cycle_with(usize::MAX).await.unwrap_err();
+    assert_eq!(writer.restored().await, before);
+
+    writer.refused.set(&[]);
+    writer.cycle_with(usize::MAX).await.unwrap();
+    assert_eq!(writer.restored().await, contents(&writer.dir));
+}
+
+#[tokio::test]
+async fn each_context_that_cannot_ship_gets_its_own_wait() {
+    let mut writer = RationedWriter::with_two_shipped_contexts("own-wait").await;
+    append_corrupt_line(&writer.dir.join("ctx_a.wal.jsonl"));
+    restarted(&mut writer).await;
+    let patience = Duration::from_secs(2);
+    writer.shipper.pair_patience = patience;
+    writer.cycle_with(usize::MAX).await.unwrap_err();
+    tokio::time::sleep(patience).await;
+    append_corrupt_line(&writer.dir.join("ctx_b.wal.jsonl"));
+    writer.cycle_with(usize::MAX).await.unwrap_err();
+    assert_eq!(count_objects(&writer.bucket, "/complete").await, 1);
+    tokio::time::sleep(patience).await;
+    writer.cycle_with(usize::MAX).await.unwrap_err();
+    assert_eq!(count_objects(&writer.bucket, "/complete").await, 2);
+}
+
+#[tokio::test]
+async fn a_copy_that_rotted_is_taken_from_the_generation_before() {
+    let mut writer = RationedWriter::with_two_shipped_contexts("carried-rot").await;
+    let expected = contents(&writer.dir);
+    restarted(&mut writer).await;
+    writer.cycle_with(usize::MAX).await.unwrap();
+    let manifest = manifest_of(&writer.bucket, 2).await;
+    let image = manifest.files["ctx_a.ctx"].key(&gen_root(&StorePath::default(), 2), "ctx_a.ctx");
+    writer.bucket.put(&image, "rot".into()).await.unwrap();
+
+    append_corrupt_line(&writer.dir.join("ctx_a.wal.jsonl"));
+    restarted(&mut writer).await;
+    writer.shipper.pair_patience = Duration::ZERO;
+    writer.cycle_with(usize::MAX).await.unwrap_err();
+    assert_eq!(writer.restored().await, expected);
+}
+
+#[tokio::test]
+async fn a_damaged_context_no_generation_holds_is_left_out_and_named() {
+    let mut writer = RationedWriter::with_two_shipped_contexts("left-out").await;
+    let expected = contents(&writer.dir);
+    std::fs::write(writer.dir.join("ctx_c.ctx"), b"image-v1").unwrap();
+    append_corrupt_line(&writer.dir.join("ctx_c.wal.jsonl"));
+    std::fs::create_dir(writer.dir.join("not-a-file.ctx")).unwrap();
+    restarted(&mut writer).await;
+    writer.shipper.pair_patience = Duration::ZERO;
+    writer.cycle_with(usize::MAX).await.unwrap_err();
+
+    let out = scratch_dir("left-out-out");
+    let report = restore_into(writer.bucket.as_ref(), &StorePath::default(), &out)
+        .await
+        .unwrap();
+    assert_eq!(contents(&out), expected);
+    assert_eq!(report.left_out, ["ctx_c"]);
+    assert!(report.held_back.is_empty());
+    let _ = std::fs::remove_dir_all(&out);
+}
+
+#[tokio::test]
+async fn an_interrupted_copy_is_not_published_and_starts_again() {
+    for writes in 0..6 {
+        let tag = format!("carry-cut-{writes}");
+        let mut writer = RationedWriter::with_two_shipped_contexts(&tag).await;
+        let expected = contents(&writer.dir);
+        append_corrupt_line(&writer.dir.join("ctx_a.wal.jsonl"));
+        restarted(&mut writer).await;
+        writer.cycle_with(usize::MAX).await.unwrap_err();
+        writer.shipper.pair_patience = Duration::ZERO;
+        writer.cycle_with(writes).await.unwrap_err();
+        assert_eq!(writer.restored().await, expected, "{writes}");
+        writer.cycle_with(usize::MAX).await.unwrap_err();
+        assert_eq!(writer.restored().await, expected, "{writes}");
+        let manifest = manifest_of(&writer.bucket, 2).await;
+        assert_eq!(manifest.held_back.len(), 1, "{writes}");
+    }
+}
+
+#[tokio::test]
+async fn an_unreachable_store_is_not_taken_for_a_context_that_cannot_ship() {
+    let mut writer = RationedWriter::with_two_shipped_contexts("outage-marks").await;
+    writer.flush_a();
+    writer.cycle_with(0).await.unwrap_err();
+    writer.cycle_with(0).await.unwrap_err();
+    writer.cycle_with(usize::MAX).await.unwrap();
+    writer.refused.set(&["ctx_a.ctx"]);
+    std::fs::write(writer.dir.join("ctx_a.ctx"), b"image-v3").unwrap();
+    writer.cycle_with(usize::MAX).await.unwrap_err();
+    writer.cycle_with(usize::MAX).await.unwrap_err();
+    assert!(manifest_of(&writer.bucket, 1).await.held_back.is_empty());
+
+    std::fs::write(writer.dir.join("ctx_b.ctx"), b"image-v3").unwrap();
+    writer.cycle_with(usize::MAX).await.unwrap_err();
+    let held_back = manifest_of(&writer.bucket, 1).await.held_back;
+    assert_eq!(held_back.keys().collect::<Vec<_>>(), ["ctx_a"]);
+}
+
+#[test]
+fn naming_a_held_back_context_does_not_change_what_a_manifest_identifies() {
+    let plain = Manifest::default();
+    let bytes = serde_json::to_string(&plain).unwrap();
+    assert!(!bytes.contains("held_back"));
+    let named = Manifest {
+        held_back: BTreeMap::from([("ctx_a".to_string(), 7)]),
+        ..plain.clone()
+    };
+    assert_eq!(named.digest(), plain.digest());
+    let read: Manifest = serde_json::from_slice(&serde_json::to_vec(&named).unwrap()).unwrap();
+    assert_eq!(read, named);
 }
 
 #[tokio::test]

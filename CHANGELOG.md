@@ -604,13 +604,19 @@ Entries that change an on-disk format or a response shape say so.
   checks now count in `taguru_replication_errors_total`, records that
   cannot ship show in the lag metrics, and
   `taguru_replication_last_success_timestamp_seconds` advances only when
-  a cycle held nothing back. A read replica cannot tell such a `context`
-  from an idle one, so check these metrics on the writer before a
-  promotion. Files that cannot be inspected are no longer taken for
-  deleted and dropped from the bucket. Still open: a new generation does
-  not become restorable while a file it has never shipped cannot ship
-  (derived search indexes excepted), so after a restart with such a file
-  the older generation remains the newest restorable one (#1298).
+  a cycle held nothing back. Files that cannot be inspected are no
+  longer taken for deleted and dropped from the bucket. After a restart
+  with such a file, the new generation used to stay unrestorable until
+  someone repaired it, so a restore or failover yielded the state from
+  before the restart for every `context`. It now waits 60 seconds (or
+  until the shutdown) and then takes over the affected `context` from the
+  newest older generation that holds it whole; one no generation holds is
+  left out. The writer's log says which. The bucket's manifest names such
+  contexts in the new optional field `held_back`, which older versions
+  ignore. A read replica reports them as behind in
+  `taguru_replica_behind_seconds` until the writer can ship them again,
+  and `taguru restore` and a writer that takes over warn about them
+  (#1298).
 - A writer that boots on an empty directory from the bucket, for example
   after a failover, now accepts the OAuth clients the former writer had
   connected. It read `oauth.json` before the bucket's copy had landed, so
