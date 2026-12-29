@@ -480,7 +480,10 @@ taguru import --refuse-sensitive --redact-rules rules.tsv sources/
         also judged against it: <code>strict</code> refuses the whole source alongside the checks
         above (before anything mutates), <code>warn</code> applies it and reports the violations
         in the response's <code>issues</code>. <code>?dry_run=true</code> runs the identical
-        schema check, so a preview can never disagree with the real apply.</li>
+        schema check, and judges each source against what the sources before it in the same
+        request would leave behind — the types they assert, the aliases they declare, the
+        sources they replace — so within one request the preview's schema verdict is the real
+        apply's.</li>
     </ul>
     <p>
       The operational procedure for a marker left by an interrupted bulk load — diagnosing it,
@@ -592,6 +595,16 @@ taguru import --url "$TAGURU_URL" --dry-run backups/   <span class="c"># preview
         assumed halves that request (never crossing a source boundary) and resends, halving again on
         every further <code>413</code> until the request lands or hits a single source — safe to
         automate since the server refuses a <code>413</code> before applying anything.
+      </li>
+      <li>
+        <code>--dry-run</code> sends the same requests with <code>?dry_run=true</code>. Nothing is
+        written, so a request after the one that would create a <code>context</code> states that
+        <code>create</code> block again on its own sources of that <code>context</code>, and the
+        report still counts the <code>context</code> as created once. Only the
+        <code>create</code> block travels between requests: a later request is not judged against
+        the types an earlier request's sources assert under a <code>strict</code> or
+        <code>warn</code> schema, nor against the names they intern, so across a request
+        boundary the preview of such a source can differ from the real import.
       </li>
       <li>
         <code>schema</code> records ride after every request of source files, and

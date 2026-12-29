@@ -10,7 +10,7 @@
 //! independent). The associations endpoint's own pre-write arm is
 //! S5/#383; `src/schema/check.rs` unit-tests `schema_issues` itself.
 
-use serde_json::json;
+use serde_json::{Value, json};
 
 use crate::support::*;
 
@@ -320,5 +320,274 @@ fn a_batch_label_alias_resolving_to_the_reserved_label_refuses_in_every_mode() {
         associations_count(&server),
         json!(1),
         "only the pre-seeded association — the refused batch wrote nothing: {body}"
+    );
+}
+
+const SAKE: &str = "cef2e28b-43f0-4b6c-8201-abab0785399f";
+
+fn source(id: &str, lines: &[Value]) -> String {
+    let mut text = format!(
+        "{}\n",
+        json!({"type": "source", "context_id": SAKE, "id": id})
+    );
+    for line in lines {
+        text.push_str(&format!("{line}\n"));
+    }
+    text
+}
+
+fn edge(subject: &str, label: &str, object: &str) -> Value {
+    json!({"subject": subject, "label": label, "object": object, "weight": 1.0})
+}
+
+fn refusal_of(status: u16, body: &Value) -> Value {
+    json!({
+        "status": status,
+        "code": body["code"],
+        "issues": body["issues"],
+        "issues_total": body["issues_total"],
+    })
+}
+
+fn dry_run_then_import(server: &Server, stream: &str) -> ((u16, Value), (u16, Value)) {
+    let previewed = post_import_dry_run(server, stream, None);
+    let applied = post_import(server, stream, None);
+    (previewed, applied)
+}
+
+#[test]
+fn a_dry_run_refuses_a_fact_an_earlier_source_of_the_stream_types_out_of_the_domain() {
+    let server = Server::start("schema-import-stream-type-refused");
+    seed(&server, "strict");
+    let stream = format!(
+        "{}{}",
+        source("types.md", &[edge("田中", "schema:type", "Person")]),
+        source("facts.md", &[edge("田中", "杜氏", "高瀬")]),
+    );
+
+    let ((previewed_status, previewed), (applied_status, applied)) =
+        dry_run_then_import(&server, &stream);
+
+    assert_eq!(applied_status, 400, "{applied}");
+    assert_eq!(
+        applied["issues"][0]["path"],
+        json!("batches[1].associations[0].subject"),
+        "{applied}"
+    );
+    assert_eq!(
+        refusal_of(previewed_status, &previewed),
+        refusal_of(applied_status, &applied),
+        "dry run: {previewed}\nimport: {applied}"
+    );
+    assert_eq!(
+        previewed["integrity"],
+        json!("nothing_written"),
+        "{previewed}"
+    );
+    assert_eq!(applied["integrity"], json!("durable_prefix"), "{applied}");
+    assert_eq!(applied["durable_batches"], json!(1), "{applied}");
+}
+
+#[test]
+fn a_dry_run_accepts_a_fact_an_earlier_source_of_the_stream_types_into_the_domain() {
+    let server = Server::start("schema-import-stream-type-accepted");
+    seed(&server, "strict");
+    let stream = format!(
+        "{}{}",
+        source("types.md", &[edge("青嶺酒造", "schema:type", "Brewery")]),
+        source("facts.md", &[edge("青嶺酒造", "杜氏", "高瀬")]),
+    );
+
+    let ((previewed_status, previewed), (applied_status, applied)) =
+        dry_run_then_import(&server, &stream);
+
+    assert_eq!(applied_status, 200, "{applied}");
+    assert_eq!(previewed_status, 200, "{previewed}");
+    assert_eq!(
+        previewed["result"]["batches"], applied["result"]["batches"],
+        "dry run: {previewed}\nimport: {applied}"
+    );
+}
+
+#[test]
+fn a_dry_run_accepts_a_fact_once_an_earlier_source_of_the_stream_corrects_the_type() {
+    let server = Server::start("schema-import-stream-type-corrected");
+    seed(&server, "strict");
+    let (status, body) = post_import(
+        &server,
+        &source("types.md", &[edge("青嶺酒造", "schema:type", "Person")]),
+        None,
+    );
+    assert_eq!(status, 200, "{body}");
+    let stream = format!(
+        "{}{}",
+        source("types.md", &[edge("青嶺酒造", "schema:type", "Brewery")]),
+        source("facts.md", &[edge("青嶺酒造", "杜氏", "高瀬")]),
+    );
+
+    let ((previewed_status, previewed), (applied_status, applied)) =
+        dry_run_then_import(&server, &stream);
+
+    assert_eq!(applied_status, 200, "{applied}");
+    assert_eq!(previewed_status, 200, "{previewed}");
+    assert_eq!(
+        previewed["result"]["batches"], applied["result"]["batches"],
+        "dry run: {previewed}\nimport: {applied}"
+    );
+}
+
+#[test]
+fn a_dry_run_keeps_a_type_another_source_still_asserts_after_the_stream_replaces_one() {
+    let server = Server::start("schema-import-stream-type-kept");
+    seed(&server, "strict");
+    for id in ["types.md", "other.md"] {
+        let (status, body) = post_import(
+            &server,
+            &source(id, &[edge("田中", "schema:type", "Person")]),
+            None,
+        );
+        assert_eq!(status, 200, "{body}");
+    }
+    let stream = format!(
+        "{}{}",
+        source("types.md", &[]),
+        source("facts.md", &[edge("田中", "杜氏", "高瀬")]),
+    );
+
+    let ((previewed_status, previewed), (applied_status, applied)) =
+        dry_run_then_import(&server, &stream);
+
+    assert_eq!(applied_status, 400, "{applied}");
+    assert_eq!(
+        refusal_of(previewed_status, &previewed),
+        refusal_of(applied_status, &applied),
+        "dry run: {previewed}\nimport: {applied}"
+    );
+}
+
+#[test]
+fn a_dry_run_judges_a_fact_through_the_aliases_earlier_sources_of_the_stream_declare() {
+    let server = Server::start("schema-import-stream-aliases");
+    seed(&server, "strict");
+    let stream = format!(
+        "{}{}{}",
+        source(
+            "types.md",
+            &[
+                edge("田中", "schema:type", "Person"),
+                edge("蔵", "杜氏", "高瀬"),
+                json!({"alias": "タナカ", "canonical": "田中", "kind": "concept"}),
+                json!({"alias": "とうじ", "canonical": "杜氏", "kind": "label"}),
+            ]
+        ),
+        source("more.md", &[edge("佐藤", "schema:type", "Person")]),
+        source(
+            "facts.md",
+            &[
+                edge("タナカ", "杜氏", "高瀬"),
+                edge("佐藤", "とうじ", "高瀬"),
+            ]
+        ),
+    );
+
+    let ((previewed_status, previewed), (applied_status, applied)) =
+        dry_run_then_import(&server, &stream);
+
+    assert_eq!(applied_status, 400, "{applied}");
+    assert_eq!(applied["issues_total"], json!(2), "{applied}");
+    assert_eq!(
+        refusal_of(previewed_status, &previewed),
+        refusal_of(applied_status, &applied),
+        "dry run: {previewed}\nimport: {applied}"
+    );
+}
+
+#[test]
+fn a_warn_dry_run_counts_the_violations_an_earlier_source_of_the_stream_causes() {
+    let server = Server::start("schema-import-stream-type-warn");
+    seed(&server, "warn");
+    let stream = format!(
+        "{}{}",
+        source("types.md", &[edge("田中", "schema:type", "Person")]),
+        source("facts.md", &[edge("田中", "杜氏", "高瀬")]),
+    );
+
+    let ((previewed_status, previewed), (applied_status, applied)) =
+        dry_run_then_import(&server, &stream);
+
+    assert_eq!(applied_status, 200, "{applied}");
+    assert_eq!(
+        applied["result"]["batches"][1]["schema_violations"],
+        json!(1),
+        "{applied}"
+    );
+    assert_eq!(previewed_status, 200, "{previewed}");
+    assert_eq!(
+        previewed["result"]["batches"], applied["result"]["batches"],
+        "dry run: {previewed}\nimport: {applied}"
+    );
+    assert_eq!(previewed["issues"], applied["issues"], "{previewed}");
+}
+
+#[test]
+fn a_dry_run_does_not_let_a_sibling_contexts_earlier_source_type_a_concept() {
+    let server = Server::start("schema-import-stream-type-sibling");
+    seed(&server, "strict");
+    let sibling = "0b0b7f4e-6f6f-4c0a-9d53-2f5c8b1f6a10";
+    let stream = format!(
+        "{}\n{}\n{}",
+        json!({"type": "source", "context_id": sibling, "id": "types.md", "create": {"name": "other"}}),
+        edge("田中", "schema:type", "Person"),
+        source("facts.md", &[edge("田中", "杜氏", "高瀬")]),
+    );
+
+    let ((previewed_status, previewed), (applied_status, applied)) =
+        dry_run_then_import(&server, &stream);
+
+    assert_eq!(applied_status, 200, "{applied}");
+    assert_eq!(previewed_status, 200, "{previewed}");
+}
+
+fn alias_chain(kind: &str, prefix: &str, onto: &str, hops: usize) -> Vec<Value> {
+    (1..=hops)
+        .map(|hop| {
+            let canonical = if hop == 1 {
+                onto.to_string()
+            } else {
+                format!("{prefix}{}", hop - 1)
+            };
+            json!({"alias": format!("{prefix}{hop}"), "canonical": canonical, "kind": kind})
+        })
+        .collect()
+}
+
+#[test]
+fn a_dry_run_follows_a_long_chain_of_aliases_an_earlier_source_of_the_stream_declares() {
+    let server = Server::start("schema-import-stream-alias-chain");
+    seed(&server, "strict");
+    let mut declaring = vec![
+        edge("田中", "schema:type", "Person"),
+        edge("蔵", "杜氏", "高瀬"),
+    ];
+    declaring.extend(alias_chain("concept", "c", "田中", 6));
+    declaring.extend(alias_chain("label", "l", "杜氏", 6));
+    let stream = format!(
+        "{}{}",
+        source("types.md", &declaring),
+        source(
+            "facts.md",
+            &[edge("c6", "杜氏", "高瀬"), edge("田中", "l6", "高瀬")]
+        ),
+    );
+
+    let ((previewed_status, previewed), (applied_status, applied)) =
+        dry_run_then_import(&server, &stream);
+
+    assert_eq!(applied_status, 400, "{applied}");
+    assert_eq!(applied["issues_total"], json!(2), "{applied}");
+    assert_eq!(
+        refusal_of(previewed_status, &previewed),
+        refusal_of(applied_status, &applied),
+        "dry run: {previewed}\nimport: {applied}"
     );
 }

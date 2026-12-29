@@ -277,6 +277,7 @@ pub async fn add_associations(
                     ops: &associations,
                     declared_labels: &declared_labels,
                     retracted_source: None,
+                    earlier: None,
                 },
             )
         }) {

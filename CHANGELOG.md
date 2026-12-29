@@ -105,6 +105,27 @@ Entries that change an on-disk format or a response shape say so.
 
 ### Fixed
 
+- A dry run of an import or a promotion (`POST /import?dry_run=true`,
+  `POST /contexts/{id}/promote?dry_run=true`, `taguru import --url
+  --dry-run`) judges each source against what the sources before it in
+  the same request would leave behind. Under a `strict` schema it judged
+  every source against the stored graph alone: a stream whose first
+  source types a concept and whose second states a fact that type does
+  not allow previewed clean, and the real import was refused at the
+  second source with the first one applied; a stream whose first source
+  corrects a stored type was refused by the preview and accepted by the
+  import. The schema check of a preview now sees the types earlier
+  sources assert, the aliases they declare and the sources they replace,
+  and a `warn` schema counts the same violations in both. `taguru import --url --dry-run`
+  over more than one request also failed with 404 on every request after
+  the one that creates a context, where the real import succeeds; later
+  requests of a dry run now state that context's `create` block again
+  and the report counts it as created once. No request or response shape
+  changed. Still open: across the requests of one `import --url
+  --dry-run` the types and the names an earlier request's sources would
+  add are not carried to a later request, and within one request a
+  preview does not see that two sources declare the same alias for
+  different names (#1329).
 - Compacting a context (`POST /contexts/{id}/compact`, `taguru compact`)
   no longer changes the weight sums of its associations. The rebuild
   wrote each association's mean weight times its count where the context
