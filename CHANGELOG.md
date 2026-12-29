@@ -172,7 +172,9 @@ Entries that change an on-disk format or a response shape say so.
   then requests go to the one shard that said it holds the context, as
   they did for a shard that refuses connections; a second copy on a
   shard that takes longer than a quarter of the budget to say so is
-  therefore not seen while it is that slow. `GET /contexts`, `GET
+  therefore not seen while it is that slow, and a write that was
+  refused with `409` when the shard answered within the whole budget
+  lands on the other copy. `GET /contexts`, `GET
   /groups` and `POST /flush` through the router
   give each shard nine tenths of the budget too, and answer when it is
   spent. A shard that refuses connections is handled as before. No
