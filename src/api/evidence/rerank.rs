@@ -37,7 +37,7 @@ use serde::{Deserialize, Serialize};
 
 use taguru::deadline::Deadline;
 
-use crate::breaker::ProviderBreaker;
+use crate::breaker::{AttemptFailure, ProviderBreaker, rejects_this_input};
 
 use super::{AssociationOut, CandidatePayload, FusedCandidate};
 
@@ -121,11 +121,20 @@ pub(crate) struct RerankCandidate {
 pub(crate) struct RerankFailure {
     pub(crate) reason: &'static str,
     retryable: bool,
+    why: AttemptFailure,
 }
 
 impl RerankFailure {
     fn new(reason: &'static str, retryable: bool) -> Self {
-        Self { reason, retryable }
+        Self {
+            reason,
+            retryable,
+            why: AttemptFailure::ProviderFailed,
+        }
+    }
+
+    fn because(self, why: AttemptFailure) -> Self {
+        Self { why, ..self }
     }
 }
 
@@ -265,6 +274,10 @@ impl HttpReranker {
         let response = request.send(body.as_str()).map_err(|error| match &error {
             // Overload and server-side failure answer differently in a
             // moment; a 4xx refusal does not.
+            ureq::Error::StatusCode(code) if rejects_this_input(*code) => {
+                RerankFailure::new(REASON_PROVIDER_ERROR, false)
+                    .because(AttemptFailure::RejectedThisInput)
+            }
             ureq::Error::StatusCode(code) => {
                 RerankFailure::new(REASON_PROVIDER_ERROR, *code == 429 || *code >= 500)
             }
@@ -277,7 +290,7 @@ impl HttpReranker {
             // the top of the loop) rather than the generic
             // `provider_error` a real transport failure gets.
             ureq::Error::Timeout(_) if deadline.expired() => {
-                RerankFailure::new(REASON_TIMEOUT, false)
+                RerankFailure::new(REASON_TIMEOUT, false).because(AttemptFailure::CutByOurDeadline)
             }
             // Dropped connections and every other transport-level
             // failure (including a timeout that fired before the
@@ -316,13 +329,15 @@ impl EvidenceReranker for HttpReranker {
                 .breaker
                 .admit()
                 .map_err(|_refusal| RerankFailure::new(REASON_CIRCUIT_OPEN, false))?;
+            let waiting_since = Instant::now();
             match self.attempt(query, candidates, deadline) {
                 Ok(order) => {
                     self.breaker.record(admission, true);
                     return Ok(order);
                 }
                 Err(failure) => {
-                    self.breaker.record(admission, false);
+                    self.breaker
+                        .record_failure(admission, waiting_since, failure.why);
                     if failure.retryable && attempt < RETRY_ATTEMPTS && !deadline.expired() {
                         attempt += 1;
                         tracing::warn!(
@@ -1070,6 +1085,122 @@ mod tests {
             2,
             "no third round trip once the breaker is open"
         );
+    }
+
+    #[test]
+    fn a_status_about_one_request_leaves_the_breaker_closed() {
+        for status_line in [
+            "400 Bad Request",
+            "413 Content Too Large",
+            "422 Unprocessable Entity",
+        ] {
+            let provider = stub_reranker(respond_with(status_line, b""), Duration::from_secs(5));
+            let candidates = build_candidates(&fuse(pool(3)).0);
+            for _ in 0..4 {
+                let error = provider
+                    .rerank("q", &candidates, Deadline::unbounded())
+                    .unwrap_err();
+                assert_eq!(error.reason, REASON_PROVIDER_ERROR, "{status_line}");
+            }
+            let snapshot = provider.breaker.snapshot();
+            assert_eq!(snapshot.state, 0, "{status_line}");
+            assert_eq!(snapshot.consecutive_failures, 0, "{status_line}");
+        }
+    }
+
+    #[test]
+    fn every_other_refusal_status_still_opens_the_breaker() {
+        for status_line in ["401 Unauthorized", "404 Not Found"] {
+            let provider = stub_reranker(respond_with(status_line, b""), Duration::from_secs(5));
+            let candidates = build_candidates(&fuse(pool(3)).0);
+            for _ in 0..3 {
+                let error = provider
+                    .rerank("q", &candidates, Deadline::unbounded())
+                    .unwrap_err();
+                assert_eq!(error.reason, REASON_PROVIDER_ERROR, "{status_line}");
+            }
+            let error = provider
+                .rerank("q", &candidates, Deadline::unbounded())
+                .unwrap_err();
+            assert_eq!(error.reason, REASON_CIRCUIT_OPEN, "{status_line}");
+        }
+    }
+
+    fn hangs_on_the_first_request_then_answers() -> (
+        std::net::SocketAddr,
+        std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    ) {
+        use std::io::Write;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let hits = std::sync::Arc::new(AtomicUsize::new(0));
+        let counted = std::sync::Arc::clone(&hits);
+        std::thread::spawn(move || {
+            while let Ok((mut stream, _)) = listener.accept() {
+                let counted = std::sync::Arc::clone(&counted);
+                std::thread::spawn(move || {
+                    let _ = read_full_request(&mut stream);
+                    if counted.fetch_add(1, Ordering::SeqCst) == 0 {
+                        std::thread::sleep(Duration::from_secs(120));
+                        return;
+                    }
+                    let body = br#"{"results":[{"index":1},{"index":0},{"index":2}]}"#;
+                    let head = format!(
+                        "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\n\
+                         content-length: {}\r\nconnection: close\r\n\r\n",
+                        body.len()
+                    );
+                    let _ = stream.write_all(head.as_bytes());
+                    let _ = stream.write_all(body);
+                });
+            }
+        });
+        (addr, hits)
+    }
+
+    #[test]
+    fn a_call_our_deadline_cuts_counts_unless_the_provider_answered_another_meanwhile() {
+        let (addr, _hits) = hangs_on_the_first_request_then_answers();
+        let mut provider = stub_reranker(addr, Duration::from_secs(60));
+        provider.breaker =
+            ProviderBreaker::with_policy("reranker provider", 1, Duration::from_secs(1000));
+        let candidates = build_candidates(&fuse(pool(3)).0);
+        let error = provider
+            .rerank(
+                "q",
+                &candidates,
+                Deadline::after(Duration::from_millis(100)),
+            )
+            .unwrap_err();
+        assert_eq!(error.reason, REASON_TIMEOUT);
+        assert_eq!(provider.breaker.snapshot().state, 1);
+
+        let (addr, hits) = hangs_on_the_first_request_then_answers();
+        let mut provider = stub_reranker(addr, Duration::from_secs(60));
+        provider.breaker =
+            ProviderBreaker::with_policy("reranker provider", 1, Duration::from_secs(1000));
+        std::thread::scope(|scope| {
+            let cut = scope.spawn(|| {
+                provider
+                    .rerank("q", &candidates, Deadline::after(Duration::from_secs(2)))
+                    .map(|_| ())
+                    .map_err(|failure| failure.reason)
+            });
+            let patience = Instant::now();
+            while hits.load(std::sync::atomic::Ordering::SeqCst) == 0 {
+                assert!(patience.elapsed() < Duration::from_secs(20));
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            assert!(
+                provider
+                    .rerank("q", &candidates, Deadline::unbounded())
+                    .is_ok()
+            );
+            assert_eq!(cut.join().unwrap(), Err(REASON_TIMEOUT));
+        });
+        assert_eq!(provider.breaker.snapshot().state, 0);
     }
 
     /// `HttpReranker::rerank` checks its own deadline before ever

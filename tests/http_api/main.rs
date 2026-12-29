@@ -22,6 +22,7 @@ mod contract;
 mod coverage;
 mod directory;
 mod directory_labels_compact;
+mod embed_breaker;
 mod errors;
 mod evaluate;
 mod evaluate_assembly;

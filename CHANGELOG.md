@@ -105,6 +105,22 @@ Entries that change an on-disk format or a response shape say so.
 
 ### Fixed
 
+- The circuit breaker in front of the embedding provider, and the one in
+  front of the reranker, no longer open on outcomes that say nothing about
+  the provider. An answer that refuses one request's content (HTTP 400, 413
+  or 422, for example a query longer than the provider accepts) counted as
+  a failed provider call, so three such queries in a row took the vector
+  lane and the semantic resolve tier away from every context and key for
+  30 seconds. A call that the request's own budget cut short counted too,
+  so with `TAGURU_EMBED_PARALLEL` of 3 or more one embedding refresh that
+  ran out of budget opened the breaker by itself. A 400, 413 or 422 now
+  leaves the breaker as it was: it neither counts as a failure nor clears
+  the failures counted before it. A call cut by the request's budget counts
+  only when the provider answered no other call while it was waiting, so a
+  provider that answers nobody is still found, also when the request budget
+  is shorter than `TAGURU_EMBED_TIMEOUT_SECS`. Every other failure counts
+  as before: a connection that fails, the provider's own timeout, a 5xx, a
+  429, a 401, 403, 404 or 408, and a 200 whose body cannot be used (#1315).
 - `sync_object_storage`, `sync_references` and `watch_directory` (Python
   and TypeScript) no longer stop at the first document that cannot be
   ingested. A document the model would not extract (its attempts ran out, a
