@@ -1266,8 +1266,10 @@ impl AppState {
         if quarantined(&entry.vectors_load_failure) {
             return Err(refusal());
         }
-        if self.hydrated(stem).is_err() {
-            *entry.vectors_load_failure.lock() = Some(std::time::Instant::now());
+        if let Err(error) = self.hydrated(stem) {
+            if !crate::hydrate::is_waiting_for_the_registry(&error) {
+                *entry.vectors_load_failure.lock() = Some(std::time::Instant::now());
+            }
             return Err(refusal());
         }
         let mut cached = entry.vectors.lock();
