@@ -844,6 +844,16 @@ Entries that change an on-disk format or a response shape say so.
   leaves the server at 22 MB. The response is unchanged: the same items,
   `contradicts` lists, `bytes`, `estimated_tokens`, budget usage and
   omissions (#1314).
+- `taguru router` no longer loses the first line of a route map
+  (`TAGURU_ROUTE_MAP`) that was saved as UTF-8 with a byte order mark,
+  as Notepad and other Windows editors do. The mark stayed on the first
+  key, so the line was taken for a name no context has: contexts created
+  under the name on that line went to the `*` fallback shard, an id on
+  that line was not pinned to its shard, a `*` on that line was not the
+  fallback, and a comment on that line refused the whole map. One mark
+  at the start of the file is now skipped, at boot and on a reload, as
+  it already is in a `--config` file. A U+FEFF anywhere else is still
+  part of the line it is in (#1336).
 
 ### Changed
 
