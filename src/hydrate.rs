@@ -2265,7 +2265,7 @@ impl Hydrator {
             "taguru-hydrate",
             Box::new(move |hydrator| {
                 let started = Instant::now();
-                let is_fetchable = |has_moved| !has_moved;
+                let is_fetchable = |has_moved: bool| !has_moved;
                 hydrator.work_until_drained(is_fetchable, |stem| {
                     match hydrator.ensure_context(stem) {
                         Err(error) if is_waiting_for_the_registry(&error) => Ok(()),
