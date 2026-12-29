@@ -104,12 +104,31 @@ impl AppState {
     /// replay), and reloads immediately when pinned — pinned means
     /// resident, on a replica as anywhere.
     pub(crate) fn replica_refresh(&self, stem: &str) {
-        let Some(entry) = self.0.registry.read().get_id(stem).cloned() else {
+        let Some(entry) = self.lookup_id(stem) else {
             return;
         };
-        let Some(mut inner) = entry.lock_unless_deleted() else {
-            return;
+        if let Some(inner) = entry.lock_unless_deleted() {
+            self.reread_sidecar(&entry, inner);
+        }
+    }
+
+    pub(crate) fn reread_moved_sidecar(&self, stem: &str) -> io::Result<()> {
+        let (Some(entry), Some(hydrator)) = (self.lookup_id(stem), &self.0.hydrator) else {
+            return Ok(());
         };
+        if let Some(inner) = entry.lock_unless_deleted() {
+            hydrator.land_moved_sidecar_under_entry_lock(stem)?;
+            self.reread_sidecar(&entry, inner);
+        }
+        Ok(())
+    }
+
+    fn reread_sidecar(
+        &self,
+        entry: &Entry,
+        mut inner: parking_lot::RwLockWriteGuard<'_, EntryInner>,
+    ) {
+        let stem = entry.id.as_str();
         let MetaFile {
             id: _,
             name: tailed_name,
@@ -171,7 +190,7 @@ impl AppState {
             &passages_wal_path(&self.0.data_dir, stem),
             inner.passages_wal_bytes,
         );
-        self.refresh_entry_disk_usage(&inner.name, &entry);
+        self.refresh_entry_disk_usage(&inner.name, entry);
         if matches!(inner.slot, Slot::Hot(_)) {
             inner.slot = Slot::Cold;
             // The same bump eviction does: a flush that staged this

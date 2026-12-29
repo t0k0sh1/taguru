@@ -522,7 +522,8 @@ async fn serve(
     // the predecessor's. A replica has no fill thread: its tailer's
     // first pass does exactly this job, and keeps doing it forever.
     if !replica_mode && let Some(hydrator) = &hydrator {
-        hydrator.spawn_background_fill();
+        let registry = state.clone();
+        hydrator.spawn_background_fill(move |stem| registry.reread_moved_sidecar(stem));
     }
 
     // Key rotation without a restart (issue #134): SIGHUP and the

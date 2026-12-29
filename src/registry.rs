@@ -136,7 +136,7 @@ pub(crate) use concurrency::{Semaphore, dispatch_chunks_concurrently, parallel_m
 pub(crate) use meta_io::stems_named;
 use meta_io::{MetaFile, read_meta_file, save_files, write_meta};
 pub(crate) use meta_io::{ScannedMeta, read_scanned_meta};
-pub(crate) use meta_io::{context_files, schema_digest_in, schema_digest_of};
+pub(crate) use meta_io::{adopt_schema_digest, context_files, schema_digest_in, schema_digest_of};
 use paths::wal_lane_bytes;
 #[cfg(test)]
 pub(crate) use wal_replay::force_write_rejection_at_op;
@@ -3769,6 +3769,9 @@ fn ensure_hot(
         metrics.record_cache_load(false);
         inner.load_failure = Some((std::time::Instant::now(), error.clone()));
         return Err(error);
+    }
+    if hydrator.is_some_and(|hydrator| hydrator.owns_sidecars()) {
+        inner.schema_digest = schema_digest_of(data_dir, stem);
     }
     // ADR 0009 §5.2's boot-time consistency check, run here rather than
     // only at `scan_data_dir`: a hydrated (replica) family has no local

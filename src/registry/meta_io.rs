@@ -322,6 +322,27 @@ pub(crate) fn schema_digest_in(sidecar: &[u8]) -> Option<String> {
         .schema_digest
 }
 
+pub(crate) fn adopt_schema_digest(dir: &Path, stem: &str, shipped: &[u8]) -> io::Result<()> {
+    let path = meta_path(dir, stem);
+    let local = match fs::read(&path) {
+        Ok(local) => local,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(error),
+    };
+    let parsed = (
+        serde_json::from_slice::<MetaFile>(&local),
+        serde_json::from_slice::<MetaFile>(shipped),
+    );
+    let (Ok(mut local), Ok(shipped)) = parsed else {
+        return Ok(());
+    };
+    if local.schema_digest == shipped.schema_digest {
+        return Ok(());
+    }
+    local.schema_digest = shipped.schema_digest;
+    write_atomic(&path, &serde_json::to_vec_pretty(&local)?)
+}
+
 /// One `context`'s whole file family, by stem — the delete loop and the
 /// boot-time deletion sweep must never disagree about what "the whole
 /// family" means, so both read this one list.

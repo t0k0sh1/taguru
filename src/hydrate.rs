@@ -1008,11 +1008,16 @@ fn set_log_aside(data_dir: &FsPath, name: &str) -> io::Result<()> {
     Ok(())
 }
 
+fn recorded_sidecar(data_dir: &FsPath, stem: &str) -> Option<Option<ManifestFile>> {
+    let marker = std::fs::read(hydrating_marker_path(data_dir, stem)).ok()?;
+    serde_json::from_slice(&marker).ok()
+}
+
 fn sidecar_is_as_landed(data_dir: &FsPath, stem: &str) -> bool {
-    let landed = std::fs::read(hydrating_marker_path(data_dir, stem))
-        .ok()
-        .and_then(|bytes| serde_json::from_slice::<Option<ManifestFile>>(&bytes).ok());
-    match (landed, sidecar_extent(data_dir, stem)) {
+    match (
+        recorded_sidecar(data_dir, stem),
+        sidecar_extent(data_dir, stem),
+    ) {
         (Some(Some(landed)), Some(local)) => landed.is_consistent_with(&local),
         (Some(None), None) => true,
         _ => false,
@@ -1435,7 +1440,8 @@ pub(crate) struct SharedReport {
 #[derive(Debug, Default)]
 pub(crate) struct RetargetReport {
     /// Families whose local materialization no longer matches the new
-    /// manifest (new families included): re-hydrate, then drop any
+    /// manifest (new families included), or that a reader already took
+    /// past the previous manifest: re-hydrate, then drop any
     /// loaded copy so the next read serves the new bytes.
     pub(crate) stale: Vec<String>,
     /// Families the new manifest no longer carries: their files are
@@ -1484,6 +1490,30 @@ impl FamilySig {
 
 type SettledFile = (ManifestFile, FileSig, Option<ObjectStamp>);
 
+#[derive(Debug)]
+struct FamilyMoved {
+    refreshed: Manifest,
+}
+
+impl std::fmt::Display for FamilyMoved {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "the writer shipped newer files of this context meanwhile"
+        )
+    }
+}
+
+impl std::error::Error for FamilyMoved {}
+
+fn image_name(stem: &str) -> String {
+    format!("{stem}.ctx")
+}
+
+fn sidecar_name(stem: &str) -> String {
+    format!("{stem}.meta.json")
+}
+
 /// Where one `context` family stands in this hydrator's current target.
 #[derive(Debug, Clone, PartialEq)]
 enum StemState {
@@ -1521,11 +1551,26 @@ struct Target {
     manifest: Manifest,
 }
 
+impl Target {
+    fn follow_family(&mut self, stem: &str, refreshed: &Manifest) {
+        for name in crate::registry::context_files(stem) {
+            self.manifest.files.remove(&name);
+            self.manifest.lanes.remove(&name);
+            if let Some(file) = refreshed.files.get(&name) {
+                self.manifest.files.insert(name, *file);
+            } else if let Some(lane) = refreshed.lanes.get(&name) {
+                self.manifest.lanes.insert(name, *lane);
+            }
+        }
+    }
+}
+
 #[derive(Debug)]
 struct HydratorInner {
     target: Option<Target>,
     states: BTreeMap<String, StemState>,
     landed: BTreeSet<String>,
+    moved_under_the_registry: BTreeSet<String>,
 }
 
 /// The lazy half of a bucket boot, shared by the registry (first
@@ -1560,6 +1605,36 @@ pub(crate) struct Hydrator {
     file_cache: Mutex<HashMap<String, SettledFile>>,
 }
 
+const AWAITS_THE_REGISTRY: &str = "the writer shipped newer files of this context meanwhile, \
+     and its new sidecar has not been read yet; it is hydrated again in the background";
+
+const KEEPS_MOVING: &str =
+    "the writer shipped newer files of this context each time it was hydrated";
+
+fn on_a_worker<T: Send, F: Future<Output = io::Result<T>>>(
+    task: impl FnOnce() -> F + Send,
+) -> io::Result<T> {
+    std::thread::scope(|scope| {
+        scope
+            .spawn(|| {
+                let runtime = tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()?;
+                runtime.block_on(task())
+            })
+            .join()
+            // A worker panic must land in the caller's ordinary error arm
+            // — re-panicking here would strand the stem InFlight forever,
+            // deadlocking every thread parked on `settled` (a veto, a
+            // coalescing touch, the fill).
+            .unwrap_or_else(|_| {
+                Err(io::Error::other(
+                    "the hydration worker panicked; the family will be retried",
+                ))
+            })
+    })
+}
+
 fn landed_by_hydrate_shared(family_file: &str) -> bool {
     family_file.ends_with(".meta.json")
 }
@@ -1591,6 +1666,7 @@ impl Hydrator {
                 }),
                 states,
                 landed: BTreeSet::new(),
+                moved_under_the_registry: BTreeSet::new(),
             }),
             settled: Condvar::new(),
             lane_cache: Mutex::new(HashMap::new()),
@@ -1617,6 +1693,7 @@ impl Hydrator {
                 target: None,
                 states: BTreeMap::new(),
                 landed: BTreeSet::new(),
+                moved_under_the_registry: BTreeSet::new(),
             }),
             settled: Condvar::new(),
             lane_cache: Mutex::new(HashMap::new()),
@@ -1685,6 +1762,7 @@ impl Hydrator {
         if inner.states.contains_key(stem) {
             inner.states.insert(stem.to_string(), StemState::Vetoed);
             inner.landed.remove(stem);
+            inner.moved_under_the_registry.remove(stem);
             return clear_hydrating_durably(&self.data_dir, stem);
         }
         Ok(())
@@ -1728,7 +1806,9 @@ impl Hydrator {
                 inner.landed.insert(stem.clone());
             }
             let sig = FamilySig::of(&manifest, stem);
-            let fresh = matches!(inner.states.get(stem), Some(StemState::Done(have)) if *have == sig)
+            let registry_is_behind = inner.moved_under_the_registry.remove(stem);
+            let fresh = !registry_is_behind
+                && matches!(inner.states.get(stem), Some(StemState::Done(have)) if *have == sig)
                 && (same_generation || sig.identifies_content());
             if !fresh {
                 inner.states.insert(stem.clone(), StemState::Pending);
@@ -1741,6 +1821,7 @@ impl Hydrator {
                 *state = StemState::Vetoed;
                 report.vanished.push(stem.clone());
                 inner.landed.remove(stem);
+                inner.moved_under_the_registry.remove(stem);
             }
         }
         // Every cached name came from some manifest's `files`/`lanes`
@@ -1769,82 +1850,204 @@ impl Hydrator {
     /// manifest does not know (created after this boot) return
     /// immediately; concurrent callers of the same stem coalesce.
     pub(crate) fn ensure_context(&self, stem: &str) -> io::Result<()> {
-        let (root, sig) = {
-            let mut inner = self.inner.lock();
-            loop {
-                match inner.states.get(stem) {
-                    None | Some(StemState::Done(_) | StemState::Vetoed) => return Ok(()),
-                    Some(StemState::InFlight) => self.settled.wait(&mut inner),
-                    Some(StemState::Pending) => break,
-                }
+        let mut inner = self.inner.lock();
+        loop {
+            match inner.states.get(stem) {
+                None | Some(StemState::Done(_) | StemState::Vetoed) => return Ok(()),
+                Some(StemState::InFlight) => self.settled.wait(&mut inner),
+                Some(StemState::Pending) => break,
             }
-            // Snapshot the target under the same lock that grants
-            // InFlight: the fetch below runs against exactly this
-            // slice even if a retarget swaps the manifest meanwhile.
-            let target = inner
-                .target
-                .as_ref()
-                .expect("a pending stem implies a provisioned target");
-            let snapshot = (target.root.clone(), FamilySig::of(&target.manifest, stem));
-            inner.states.insert(stem.to_string(), StemState::InFlight);
-            snapshot
-        };
+        }
+        if self.waits_for_the_registry(&inner, stem) {
+            return Err(io::Error::other(AWAITS_THE_REGISTRY));
+        }
+        inner.states.insert(stem.to_string(), StemState::InFlight);
+        drop(inner);
 
-        let outcome = std::thread::scope(|scope| {
-            scope
-                .spawn(|| -> io::Result<(usize, usize)> {
-                    let runtime = tokio::runtime::Builder::new_current_thread()
-                        .enable_all()
-                        .build()?;
-                    runtime.block_on(self.hydrate_family(stem, &root, &sig))
-                })
-                .join()
-                // A worker panic must land in the ordinary error arm
-                // below — re-panicking here would strand the stem
-                // InFlight forever, deadlocking every thread parked on
-                // `settled` (a veto, a coalescing touch, the fill).
-                .unwrap_or_else(|_| {
-                    Err(io::Error::other(
-                        "the hydration worker panicked; the family will be retried",
-                    ))
-                })
-        })
-        .and_then(|counts| clear_hydrating_durably(&self.data_dir, stem).map(|()| counts));
+        let outcome = on_a_worker(|| self.land_family(stem))
+            .and_then(|landed| clear_hydrating_durably(&self.data_dir, stem).map(|()| landed));
 
         let mut inner = self.inner.lock();
-        match &outcome {
-            Ok((fetched, reused)) => {
-                // A veto cannot have landed meanwhile — veto() waits
-                // for InFlight to settle — so this InFlight is ours.
-                // What landed is the SNAPSHOT's slice: Done only while
-                // that is still the current one (retarget waits out
-                // in-flight fetches, so a drift here is belt to its
-                // suspenders — but a fetch that raced a swap must
-                // re-run, not masquerade as the successor's bytes).
-                let current = inner
-                    .target
-                    .as_ref()
-                    .map(|target| FamilySig::of(&target.manifest, stem));
-                let state = if current.as_ref() == Some(&sig) {
-                    StemState::Done(sig.clone())
-                } else {
-                    StemState::Pending
-                };
-                inner.states.insert(stem.to_string(), state);
+        let state = match &outcome {
+            Ok((sig, (fetched, reused))) => {
                 inner.landed.insert(stem.to_string());
                 tracing::info!(stem, fetched, reused, "context family hydrated");
+                StemState::Done(sig.clone())
             }
             Err(error) => {
                 // Back to Pending: the next touch (or fill pass)
                 // retries. The caller surfaces the error through the
                 // same quarantine a failed local load uses.
-                inner.states.insert(stem.to_string(), StemState::Pending);
                 tracing::warn!(stem, %error, "context family hydration failed");
+                StemState::Pending
             }
-        }
+        };
+        inner.states.insert(stem.to_string(), state);
         drop(inner);
         self.settled.notify_all();
         outcome.map(|_| ())
+    }
+
+    fn waits_for_the_registry(&self, inner: &HydratorInner, stem: &str) -> bool {
+        self.registry_owns_sidecars() && inner.moved_under_the_registry.contains(stem)
+    }
+
+    fn registry_owns_sidecars(&self) -> bool {
+        matches!(self.lane_policy, LanePolicy::KeepAckedTail)
+    }
+
+    pub(crate) fn owns_sidecars(&self) -> bool {
+        !self.registry_owns_sidecars()
+    }
+
+    fn lineage_lists(&self, name: &str) -> bool {
+        let inner = self.inner.lock();
+        let target = inner.target.as_ref();
+        target.is_some_and(|target| lists(&target.manifest, name))
+    }
+
+    fn slice_of(&self, stem: &str) -> (StorePath, FamilySig) {
+        let inner = self.inner.lock();
+        let target = inner
+            .target
+            .as_ref()
+            .expect("a pending stem implies a provisioned target");
+        (target.root.clone(), FamilySig::of(&target.manifest, stem))
+    }
+
+    fn follow_family(&self, stem: &str, refreshed: &Manifest) {
+        let mut inner = self.inner.lock();
+        if let Some(target) = &mut inner.target {
+            target.follow_family(stem, refreshed);
+        }
+    }
+
+    async fn land_family(&self, stem: &str) -> io::Result<(FamilySig, (usize, usize))> {
+        for _ in 0..=FETCH_REFRESH_ROUNDS {
+            let (root, sig) = self.slice_of(stem);
+            let landed = async {
+                if self.owns_sidecars() {
+                    self.fetch_sidecar(stem, &root, &sig).await?;
+                }
+                self.hydrate_family(stem, &root, &sig).await
+            };
+            let FamilyMoved { refreshed } = match landed.await {
+                Ok(counts) => return Ok((sig, counts)),
+                Err(error) => error.downcast()?,
+            };
+            self.follow_family(stem, &refreshed);
+            let sidecar = sidecar_name(stem);
+            let sidecar_moved = !is_same_snapshot(
+                sig.files.get(&sidecar).copied(),
+                refreshed.files.get(&sidecar).copied(),
+            );
+            if sidecar_moved || self.owns_sidecars() {
+                let mut inner = self.inner.lock();
+                inner.moved_under_the_registry.insert(stem.to_string());
+                if self.waits_for_the_registry(&inner, stem) {
+                    return Err(io::Error::other(AWAITS_THE_REGISTRY));
+                }
+            }
+        }
+        Err(io::Error::other(KEEPS_MOVING))
+    }
+
+    async fn fetch_sidecar(
+        &self,
+        stem: &str,
+        root: &StorePath,
+        sig: &FamilySig,
+    ) -> io::Result<bool> {
+        let name = sidecar_name(stem);
+        match sig.files.get(&name) {
+            Some(expect) => self.fetch_published_if_stale(root, &name, *expect).await,
+            None => Ok(false),
+        }
+    }
+
+    async fn land_sidecar(&self, stem: &str) -> io::Result<bool> {
+        for _ in 0..=FETCH_REFRESH_ROUNDS {
+            let (root, sig) = self.slice_of(stem);
+            let FamilyMoved { refreshed } = match self.fetch_sidecar(stem, &root, &sig).await {
+                Ok(fetched) => return Ok(fetched),
+                Err(error) => error.downcast()?,
+            };
+            self.follow_family(stem, &refreshed);
+        }
+        Err(io::Error::other(KEEPS_MOVING))
+    }
+
+    async fn land_shared_sidecar(&self, stem: &str) -> io::Result<bool> {
+        let held = {
+            let mut inner = self.inner.lock();
+            while matches!(inner.states.get(stem), Some(StemState::InFlight)) {
+                self.settled.wait(&mut inner);
+            }
+            let held = inner.states.insert(stem.to_string(), StemState::InFlight);
+            held.unwrap_or(StemState::Pending)
+        };
+        let landed = self.land_sidecar(stem).await;
+        let (_, sig) = self.slice_of(stem);
+        let state = match held {
+            StemState::Done(have) if have != sig => StemState::Pending,
+            held => held,
+        };
+        self.inner.lock().states.insert(stem.to_string(), state);
+        self.settled.notify_all();
+        landed
+    }
+
+    async fn land_sidecar_under_local_edits(&self, stem: &str) -> io::Result<()> {
+        if sidecar_is_as_landed(&self.data_dir, stem) {
+            if self.land_sidecar(stem).await? {
+                mark_hydrating_durably(&self.data_dir, &[stem.to_string()])?;
+            }
+            return Ok(());
+        }
+        let name = sidecar_name(stem);
+        let mut round = 0usize;
+        loop {
+            let (root, sig) = self.slice_of(stem);
+            let Some(expect) = sig.files.get(&name) else {
+                return Ok(());
+            };
+            if recorded_sidecar(&self.data_dir, stem)
+                .flatten()
+                .is_some_and(|landed| landed.is_same_content(expect))
+            {
+                return Ok(());
+            }
+            let error = match self.published_bytes(&root, &name, *expect).await {
+                Ok(shipped) => {
+                    return crate::registry::adopt_schema_digest(&self.data_dir, stem, &shipped);
+                }
+                Err(error) if is_unreadable(&error) => error,
+                Err(error) => return Err(error),
+            };
+            let refreshed = self
+                .refreshed_extent(&root, &name, round, error, |manifest| {
+                    let still_ships = manifest.files.contains_key(&image_name(stem));
+                    still_ships.then(|| manifest.clone())
+                })
+                .await?;
+            if let Some(refreshed) = refreshed {
+                self.follow_family(stem, &refreshed);
+            }
+            round += 1;
+        }
+    }
+
+    pub(crate) fn awaits_the_registry(&self, stem: &str) -> bool {
+        self.waits_for_the_registry(&self.inner.lock(), stem)
+    }
+
+    pub(crate) fn land_moved_sidecar_under_entry_lock(&self, stem: &str) -> io::Result<()> {
+        if !self.awaits_the_registry(stem) {
+            return Ok(());
+        }
+        on_a_worker(|| self.land_sidecar_under_local_edits(stem))?;
+        self.inner.lock().moved_under_the_registry.remove(stem);
+        Ok(())
     }
 
     pub(crate) fn ensure_landed_once(&self, stem: &str) -> io::Result<()> {
@@ -1869,7 +2072,10 @@ impl Hydrator {
     /// the predecessor closes on its own, not only under traffic.
     /// Failures retry forever (a bucket outage ends someday); the
     /// thread exits when nothing is left to do.
-    pub(crate) fn spawn_background_fill(self: &Arc<Self>) {
+    pub(crate) fn spawn_background_fill(
+        self: &Arc<Self>,
+        reread_sidecar: impl Fn(&str) -> io::Result<()> + Send + Sync + 'static,
+    ) {
         let hydrator = Arc::clone(self);
         std::thread::Builder::new()
             .name("taguru-hydrate".into())
@@ -1897,7 +2103,11 @@ impl Hydrator {
                         .map(|n| n.get())
                         .unwrap_or(1);
                     let failed = crate::registry::parallel_map(pending, workers, |stem| {
-                        hydrator.ensure_context(&stem).is_err()
+                        let landed = hydrator.ensure_context(&stem);
+                        match hydrator.awaits_the_registry(&stem) {
+                            true => reread_sidecar(&stem).is_err(),
+                            false => landed.is_err(),
+                        }
                     })
                     .into_iter()
                     .any(|failed| failed);
@@ -1971,7 +2181,7 @@ impl Hydrator {
             };
             if name == ".taguru.lock"
                 || name == ship::REPLICATION_RECORD
-                || lists(&manifest, &name)
+                || self.lineage_lists(&name)
                 || beside_the_lineage.contains(&name)
             {
                 continue;
@@ -1987,7 +2197,11 @@ impl Hydrator {
             if family.contains(name) && !landed_by_hydrate_shared(name) {
                 continue;
             }
-            match self.fetch_published_if_stale(&root, name, *expect).await? {
+            let fetched = match name.strip_suffix(".meta.json") {
+                Some(stem) if family.contains(name) => self.land_shared_sidecar(stem).await?,
+                _ => self.fetch_published_if_stale(&root, name, *expect).await?,
+            };
+            match fetched {
                 true => report.fetched += 1,
                 false => report.reused += 1,
             }
@@ -2168,7 +2382,7 @@ impl Hydrator {
             && local_extent(&self.data_dir.join(&log))?.is_some_and(|log| log.len > 0)
             && !std::fs::read(self.data_dir.join(snapshot)).is_ok_and(|local| local == replacement)
         {
-            set_log_aside(&self.data_dir, &log)?;
+            self.clear_log_for_replacement(&log)?;
         }
         Ok(())
     }
@@ -2204,31 +2418,40 @@ impl Hydrator {
     }
 
     async fn catch_up_owed_family(&self, stem: &str) -> io::Result<()> {
-        let (root, sig) = {
-            let inner = self.inner.lock();
-            let target = inner
-                .target
-                .as_ref()
-                .expect("a pending stem implies a provisioned target");
-            (target.root.clone(), FamilySig::of(&target.manifest, stem))
-        };
+        self.land_sidecar_under_local_edits(stem).await?;
+        let (_, sig) = self.slice_of(stem);
+        self.remove_files_beside(stem, &sig)
+    }
+
+    fn remove_files_beside(&self, stem: &str, sig: &FamilySig) -> io::Result<()> {
         for name in crate::registry::context_files(stem) {
-            if let Some(expect) = sig.files.get(&name) {
-                if landed_by_hydrate_shared(&name)
-                    && sidecar_is_as_landed(&self.data_dir, stem)
-                    && self.fetch_published_if_stale(&root, &name, *expect).await?
-                {
-                    mark_hydrating_durably(&self.data_dir, &[stem.to_string()])?;
-                }
-            } else if ship::parent_snapshot_of(&name).is_none() && !landed_by_hydrate_shared(&name)
-            {
-                let relic = self.data_dir.join(&name);
-                if relic.try_exists()? {
-                    crate::storage::remove_persisted_file(&relic)?;
-                }
+            let listed = sig.files.contains_key(&name) || sig.lanes.contains_key(&name);
+            let may_hold_local_work = landed_by_hydrate_shared(&name)
+                || ship::parent_snapshot_of(&name).is_some() && !self.is_shipped_copy(&name);
+            if listed || may_hold_local_work {
+                continue;
+            }
+            let relic = self.data_dir.join(&name);
+            if relic.try_exists()? {
+                crate::storage::remove_persisted_file(&relic)?;
             }
         }
         Ok(())
+    }
+
+    fn is_shipped_copy(&self, log: &str) -> bool {
+        let Ok(on_disk) = std::fs::metadata(self.data_dir.join(log)) else {
+            return false;
+        };
+        let landed = self.lane_cache.lock().get(log).copied();
+        landed.is_some_and(|(lane, sig)| sig == FileSig::of(&on_disk) && lane.len == on_disk.len())
+    }
+
+    fn clear_log_for_replacement(&self, name: &str) -> io::Result<()> {
+        match self.is_shipped_copy(name) {
+            true => crate::storage::remove_persisted_file(self.data_dir.join(name)),
+            false => set_log_aside(&self.data_dir, name),
+        }
     }
 
     /// One family, verified file by file against the snapshot's slice:
@@ -2251,11 +2474,6 @@ impl Hydrator {
             } else if let Some(lane) = sig.lanes.get(&name) {
                 self.fetch_lane_if_stale(root, &name, *lane).await?
             } else {
-                // Not in the manifest: hydrate_shared already removed
-                // any local relic under this name before boot, or kept
-                // a log that continues the lineage, and nothing local
-                // can have re-created it before this family's first
-                // load.
                 continue;
             };
             match landed {
@@ -2263,6 +2481,7 @@ impl Hydrator {
                 false => reused += 1,
             }
         }
+        self.remove_files_beside(stem, sig)?;
         Ok((fetched, reused))
     }
 
@@ -2341,11 +2560,11 @@ impl Hydrator {
                 {
                     if let Some(refreshed) = self
                         .refreshed_extent(root, name, round, error, |manifest| {
-                            manifest.files.get(name).copied()
+                            self.refreshed_entry(name, manifest, manifest.files.get(name))
                         })
                         .await?
                     {
-                        expect = refreshed;
+                        expect = refreshed.map_err(io::Error::other)?;
                     }
                     round += 1;
                 }
@@ -2357,6 +2576,29 @@ impl Hydrator {
                 // re-reads (~600ms) before surfacing.
                 Err(error) => return Err(error),
             }
+        }
+    }
+
+    fn refreshed_entry<T: Copy>(
+        &self,
+        name: &str,
+        refreshed: &Manifest,
+        entry: Option<&T>,
+    ) -> Option<Result<T, FamilyMoved>> {
+        let stem = ship::family_stem(name);
+        let image = image_name(stem);
+        let (_, sig) = self.slice_of(stem);
+        if !sig.files.contains_key(&image) {
+            return entry.copied().map(Ok);
+        }
+        if !refreshed.files.contains_key(&image) {
+            return None;
+        }
+        match entry {
+            Some(entry) if FamilySig::of(refreshed, stem) == sig => Some(Ok(*entry)),
+            _ => Some(Err(FamilyMoved {
+                refreshed: refreshed.clone(),
+            })),
         }
     }
 
@@ -2412,7 +2654,9 @@ impl Hydrator {
     /// WAL replay as ever), a replica truncates it to the shipped
     /// extent. A diverged or shorter file is refetched whole; a
     /// writer-side cache first moves a diverged one to
-    /// [`SET_ASIDE_LOGS`], because its tail exists nowhere else.
+    /// [`SET_ASIDE_LOGS`], because its tail exists nowhere else
+    /// (an exact copy of what the bucket shipped earlier has none, and is
+    /// replaced).
     async fn fetch_lane_if_stale(
         &self,
         root: &StorePath,
@@ -2515,7 +2759,7 @@ impl Hydrator {
                     if matches!(self.lane_policy, LanePolicy::KeepAckedTail)
                         && has_diverged(&local, &assembled)
                     {
-                        set_log_aside(&self.data_dir, name)?;
+                        self.clear_log_for_replacement(name)?;
                     }
                     crate::storage::write_atomic(&path, &assembled)?;
                     // Post-write stat, not the pre-read one above: the
@@ -2534,11 +2778,11 @@ impl Hydrator {
                 {
                     if let Some(refreshed) = self
                         .refreshed_extent(root, name, round, error, |manifest| {
-                            manifest.lanes.get(name).copied()
+                            self.refreshed_entry(name, manifest, manifest.lanes.get(name))
                         })
                         .await?
                     {
-                        lane = refreshed;
+                        lane = refreshed.map_err(io::Error::other)?;
                     }
                     round += 1;
                 }
@@ -3697,7 +3941,7 @@ mod tests {
         .expect("an empty directory against a complete generation hydrates");
         assert!(!hydrator.drained());
 
-        hydrator.spawn_background_fill();
+        hydrator.spawn_background_fill(|_| Ok(()));
         for _ in 0..150 {
             if hydrator.drained() {
                 break;
@@ -3776,7 +4020,7 @@ mod tests {
         .expect("an empty directory against a complete generation hydrates");
         assert!(!hydrator.drained());
 
-        hydrator.spawn_background_fill();
+        hydrator.spawn_background_fill(|_| Ok(()));
         for _ in 0..300 {
             if hydrator.drained() {
                 break;
@@ -3825,7 +4069,7 @@ mod tests {
             manifest,
             LanePolicy::ShippedExact,
         ));
-        hydrator.spawn_background_fill();
+        hydrator.spawn_background_fill(|_| Ok(()));
         tokio::time::sleep(Duration::from_millis(1_500)).await;
         let seen = attempts.load(std::sync::atomic::Ordering::SeqCst);
         assert!(
@@ -8706,5 +8950,331 @@ mod tests {
         for dir in [empty_bucket, target, bucket, local] {
             let _ = std::fs::remove_dir_all(dir);
         }
+    }
+
+    struct LiveWriter {
+        dir: PathBuf,
+        bucket: PathBuf,
+        state: AppState,
+        shipper: Shipper,
+    }
+
+    impl LiveWriter {
+        async fn shipping_schema_a(tag: &str) -> Self {
+            let dir = scratch(&format!("{tag}-writer"));
+            let bucket = scratch(&format!("{tag}-bucket"));
+            let state = AppState::boot(dir.clone(), 64 * 1024 * 1024, None).unwrap();
+            let created =
+                state.create_if_absent(CTX_A, "sake", crate::registry::ContextMeta::default());
+            assert!(matches!(created, Ok(true)));
+            let shipper = Shipper::claim(
+                local_store(&bucket),
+                StorePath::default(),
+                url_of(tag),
+                dir.clone(),
+                Arc::new(ShipProgress::new(crate::registry::DEFAULT_WAL_MAX_BYTES)),
+                state.clone(),
+                None,
+                true,
+            )
+            .await
+            .unwrap();
+            let mut writer = Self {
+                dir,
+                bucket,
+                state,
+                shipper,
+            };
+            writer.record("青嶺");
+            writer.state.flush_dirty();
+            writer.record("高瀬");
+            writer.install_schema("A");
+            writer.ship().await;
+            writer
+        }
+
+        fn record(&self, object: &str) {
+            assert!(matches!(associate_one(&self.state, object), Ok(Ok(1))));
+        }
+
+        fn install_schema(&self, type_name: &str) {
+            let schema = crate::schema::install(schema_of_type(type_name)).unwrap();
+            assert!(matches!(self.state.put_schema(CTX_A, schema), Some(Ok(_))));
+        }
+
+        async fn ship(&mut self) {
+            assert!(self.shipper.cycle().await.unwrap());
+        }
+
+        async fn manifest(&self) -> Manifest {
+            let root = ship::gen_root(&StorePath::default(), 1);
+            let store = local_store(&self.bucket);
+            let manifest = ship::read_manifest(store.as_ref(), &root).await.unwrap();
+            manifest.unwrap()
+        }
+
+        async fn ship_but_fail_to_delete(&mut self, suffixes: &[&str]) {
+            let undeleted: Vec<_> = suffixes
+                .iter()
+                .map(|suffix| published_path(&self.bucket, 1, &format!("{CTX_A}{suffix}")))
+                .map(|object| (std::fs::read(&object).unwrap(), object))
+                .collect();
+            self.ship().await;
+            for (bytes, object) in undeleted {
+                assert!(!object.exists());
+                std::fs::create_dir_all(object.parent().unwrap()).unwrap();
+                std::fs::write(object, bytes).unwrap();
+            }
+        }
+
+        fn clean_up(self, target: &FsPath) {
+            for dir in [&self.dir, &self.bucket, target] {
+                let _ = std::fs::remove_dir_all(dir);
+            }
+        }
+    }
+
+    fn schema_of_type(name: &str) -> crate::schema::SchemaDocument {
+        crate::schema::SchemaDocument {
+            types: BTreeMap::from([(name.to_string(), crate::schema::TypeDef::default())]),
+            ..crate::schema::SchemaDocument::default()
+        }
+    }
+
+    fn reader_of(
+        writer: &LiveWriter,
+        manifest: Manifest,
+        target: &FsPath,
+        policy: LanePolicy,
+    ) -> Arc<Hydrator> {
+        Arc::new(Hydrator::new(
+            local_store(&writer.bucket),
+            1,
+            ship::gen_root(&StorePath::default(), 1),
+            target.to_path_buf(),
+            manifest,
+            policy,
+        ))
+    }
+
+    async fn land_shared(hydrator: &Hydrator) {
+        hydrator.hydrate_shared().await.unwrap();
+        if hydrator.registry_owns_sidecars() {
+            mark_hydrating_durably(&hydrator.data_dir, &hydrator.context_stems()).unwrap();
+        }
+    }
+
+    fn land_all(hydrator: &Arc<Hydrator>, state: &AppState) {
+        if hydrator.owns_sidecars() {
+            return;
+        }
+        let registry = state.clone();
+        hydrator.spawn_background_fill(move |stem| registry.reread_moved_sidecar(stem));
+        let deadline = Instant::now() + Duration::from_secs(20);
+        while !hydrator.drained() {
+            assert!(Instant::now() < deadline, "the fill never drained");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+
+    fn installed_type(state: &AppState) -> Result<String, String> {
+        let schema = state.schema_of(CTX_A).unwrap()?.unwrap();
+        Ok(schema.document().types.keys().next().unwrap().clone())
+    }
+
+    fn recorded_objects(state: &AppState) -> Vec<String> {
+        let mut objects = state
+            .read_context(CTX_A, |context| {
+                context
+                    .recall("蔵")
+                    .into_iter()
+                    .map(|found| found.object.to_string())
+                    .collect::<Vec<_>>()
+            })
+            .unwrap();
+        objects.sort();
+        objects
+    }
+
+    #[tokio::test]
+    async fn a_schema_replaced_after_the_shared_files_landed_loads_with_its_sidecar() {
+        for policy in [LanePolicy::KeepAckedTail, LanePolicy::ShippedExact] {
+            let tag = format!("schema-after-shared-{policy:?}");
+            let mut writer = LiveWriter::shipping_schema_a(&tag).await;
+            let target = scratch(&format!("{tag}-target"));
+            let hydrator = reader_of(&writer, writer.manifest().await, &target, policy);
+            land_shared(&hydrator).await;
+            let state = boot_hydrating(&target, Arc::clone(&hydrator)).unwrap();
+            writer.install_schema("B");
+            writer.ship().await;
+
+            land_all(&hydrator, &state);
+
+            assert_eq!(installed_type(&state).as_deref(), Ok("B"), "{policy:?}");
+            drop((state, hydrator));
+            let restarted = AppState::boot(target.clone(), usize::MAX, None).unwrap();
+            assert_eq!(installed_type(&restarted).as_deref(), Ok("B"), "{policy:?}");
+            writer.clean_up(&target);
+        }
+    }
+
+    #[tokio::test]
+    async fn an_old_schema_still_in_the_bucket_is_not_combined_with_a_newer_sidecar() {
+        for policy in [LanePolicy::KeepAckedTail, LanePolicy::ShippedExact] {
+            let tag = format!("schema-undeleted-{policy:?}");
+            let mut writer = LiveWriter::shipping_schema_a(&tag).await;
+            let target = scratch(&format!("{tag}-target"));
+            let hydrator = reader_of(&writer, writer.manifest().await, &target, policy);
+            writer.install_schema("B");
+            writer.ship_but_fail_to_delete(&[".schema.json"]).await;
+            land_shared(&hydrator).await;
+            let state = boot_hydrating(&target, Arc::clone(&hydrator)).unwrap();
+
+            land_all(&hydrator, &state);
+
+            assert_eq!(installed_type(&state).as_deref(), Ok("B"), "{policy:?}");
+            writer.clean_up(&target);
+        }
+    }
+
+    #[tokio::test]
+    async fn an_image_replaced_by_a_flush_lands_with_the_log_that_follows_it() {
+        for policy in [LanePolicy::KeepAckedTail, LanePolicy::ShippedExact] {
+            let tag = format!("image-and-its-log-{policy:?}");
+            let mut writer = LiveWriter::shipping_schema_a(&tag).await;
+            let target = scratch(&format!("{tag}-target"));
+            let hydrator = reader_of(&writer, writer.manifest().await, &target, policy);
+            land_shared(&hydrator).await;
+            let state = boot_hydrating(&target, Arc::clone(&hydrator)).unwrap();
+            writer.state.flush_dirty();
+            writer.record("白鷹");
+            writer.ship().await;
+
+            land_all(&hydrator, &state);
+
+            let written = recorded_objects(&writer.state);
+            assert_eq!(written.len(), 3);
+            assert_eq!(recorded_objects(&state), written, "{policy:?}");
+            writer.clean_up(&target);
+        }
+    }
+
+    #[tokio::test]
+    async fn what_landed_before_the_family_moved_is_replaced_without_a_trace() {
+        for policy in [LanePolicy::KeepAckedTail, LanePolicy::ShippedExact] {
+            let tag = format!("moved-midway-{policy:?}");
+            let mut writer = LiveWriter::shipping_schema_a(&tag).await;
+            plant_vectors(&writer.dir);
+            writer.ship().await;
+            let target = scratch(&format!("{tag}-target"));
+            let hydrator = reader_of(&writer, writer.manifest().await, &target, policy);
+            land_shared(&hydrator).await;
+            let state = boot_hydrating(&target, Arc::clone(&hydrator)).unwrap();
+            for suffix in [".vectors.bin", ".pvectors.bin"] {
+                std::fs::remove_file(writer.dir.join(format!("{CTX_A}{suffix}"))).unwrap();
+            }
+            writer.state.flush_dirty();
+            writer.record("白鷹");
+            writer.install_schema("B");
+            writer
+                .ship_but_fail_to_delete(&[".meta.json", ".ctx", ".vectors.bin", ".pvectors.bin"])
+                .await;
+
+            land_all(&hydrator, &state);
+
+            assert_eq!(installed_type(&state).as_deref(), Ok("B"), "{policy:?}");
+            assert_eq!(recorded_objects(&state), recorded_objects(&writer.state));
+            assert!(!target.join(format!("{CTX_A}.vectors.bin")).exists());
+            assert!(!target.join(SET_ASIDE_LOGS).exists(), "{policy:?}");
+            writer.clean_up(&target);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_rename_and_a_description_shipped_with_the_newer_family_are_served() {
+        let mut writer = LiveWriter::shipping_schema_a("moved-meta").await;
+        let target = scratch("moved-meta-target");
+        let policy = LanePolicy::KeepAckedTail;
+        let hydrator = reader_of(&writer, writer.manifest().await, &target, policy);
+        land_shared(&hydrator).await;
+        let state = boot_hydrating(&target, Arc::clone(&hydrator)).unwrap();
+        writer.state.rename_context(CTX_A, "shochu").ok().unwrap();
+        let described = Some("moved on".to_string());
+        let updated = writer.state.update_meta(CTX_A, described, None, None, None);
+        updated.unwrap().unwrap();
+        writer.install_schema("B");
+        writer.ship().await;
+
+        land_all(&hydrator, &state);
+
+        assert_eq!(state.name_of_stem(CTX_A), "shochu");
+        let unchanged = state.update_meta(CTX_A, None, None, None, None);
+        assert_eq!(unchanged.unwrap().unwrap().description, "moved on");
+        writer.clean_up(&target);
+    }
+
+    #[tokio::test]
+    async fn a_local_edit_survives_a_family_that_moves_while_serving_or_across_a_restart() {
+        for restart in [false, true] {
+            let tag = format!("moved-under-edit-{restart}");
+            let mut writer = LiveWriter::shipping_schema_a(&tag).await;
+            let target = scratch(&format!("{tag}-target"));
+            let bucket = writer.bucket.clone();
+            let boot = async || {
+                let store = local_store(&bucket);
+                let prepared =
+                    prepare(&store, &StorePath::default(), &url_of(&tag), &target, true).await;
+                let hydrator = prepared.unwrap().unwrap();
+                let state = boot_hydrating(&target, Arc::clone(&hydrator)).unwrap();
+                (hydrator, state)
+            };
+            let (hydrator, state) = boot().await;
+            let patched = Some("patched".to_string());
+            let updated = state.update_meta(CTX_A, patched, None, None, None);
+            updated.unwrap().unwrap();
+            let (hydrator, state) = if restart {
+                drop((hydrator, state));
+                writer.install_schema("B");
+                writer.ship().await;
+                claim_generation(2, &bucket, &target, &tag, Some(1));
+                boot().await
+            } else {
+                writer.install_schema("B");
+                writer.ship().await;
+                (hydrator, state)
+            };
+
+            land_all(&hydrator, &state);
+
+            assert_eq!(installed_type(&state).as_deref(), Ok("B"), "{restart}");
+            let kept = state.update_meta(CTX_A, None, None, None, None);
+            assert_eq!(kept.unwrap().unwrap().description, "patched", "{restart}");
+            writer.clean_up(&target);
+        }
+    }
+
+    #[tokio::test]
+    async fn the_next_poll_refreshes_a_family_a_reader_took_past_the_manifest() {
+        let mut writer = LiveWriter::shipping_schema_a("reader-ahead").await;
+        let target = scratch("reader-ahead-target");
+        let policy = LanePolicy::ShippedExact;
+        let hydrator = reader_of(&writer, writer.manifest().await, &target, policy);
+        land_shared(&hydrator).await;
+        let state = boot_hydrating(&target, Arc::clone(&hydrator)).unwrap();
+        writer.state.rename_context(CTX_A, "shochu").ok().unwrap();
+        writer.install_schema("B");
+        writer.ship().await;
+        assert_eq!(installed_type(&state).as_deref(), Ok("B"));
+
+        let root = ship::gen_root(&StorePath::default(), 1);
+        let first = hydrator.retarget(1, root.clone(), writer.manifest().await);
+        assert_eq!(first.stale, [CTX_A]);
+        hydrator.ensure_context(CTX_A).unwrap();
+        state.replica_refresh(CTX_A);
+        assert_eq!(state.name_of_stem(CTX_A), "shochu");
+
+        let second = hydrator.retarget(1, root, writer.manifest().await);
+        assert!(second.stale.is_empty());
+        writer.clean_up(&target);
     }
 }

@@ -105,6 +105,17 @@ Entries that change an on-disk format or a response shape say so.
 
 ### Fixed
 
+- A server that hydrates from the bucket while another writer still ships to
+  it no longer combines files of one context from two states of the bucket.
+  After a schema change in that moment, every load of the context was refused
+  with `digest does not match what its context recorded`, and a writer refused
+  to start again on that directory. After a flush, a writer could keep the
+  newer graph without the log that follows it, and so miss writes the bucket
+  held. When a file turns out to be replaced, the server now takes the whole
+  context, its sidecar included, from the newer state; a description, name or
+  other setting changed locally in the meantime is kept. On a writer, such a
+  context can refuse requests until the background hydration has taken it over
+  (#1392).
 - A context whose write-ahead log is at or over `TAGURU_WAL_MAX_BYTES`
   when the server starts takes writes again. After a period of failing
   flushes, or when the cap was lowered, every write to it, retractions
