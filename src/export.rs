@@ -92,8 +92,9 @@ in any order). A full export owns DIR's *.jsonl files: one left by a
 previous export whose context or group no longer exists is removed,
 so importing DIR never resurrects a deleted entity; with --url, a file
 whose context the key's grant may be hiding is kept and named, and so is
-a group file that lists such a context; only the contexts and child
-groups it lists that are confirmed to be deleted are taken out of it.
+a group file that lists such a context; only the contexts it lists that
+are confirmed to be deleted are taken out of it, and its child groups
+become the group's current ones.
 Without an older group file, the record a key gets lists only the member
 contexts its grant covers.
 Naming context IDs exports just those, groups omitted and nothing
@@ -1178,15 +1179,6 @@ fn run_remote(base: &str, out: &std::path::Path, names: Vec<String>) -> i32 {
                     true => Ok(ContextPresence::Exists),
                     false => presence(Some(id)),
                 };
-                let is_deleted_group = |id: &str| {
-                    if listed_group_ids.contains(id) {
-                        return Ok(false);
-                    }
-                    match api.group_exists(id)? {
-                        true => Err(format!("group '{id}' exists, but the listing left it out")),
-                        false => Ok(true),
-                    }
-                };
                 for row in &group_rows {
                     let (id, name) = (&row.id, &row.name);
                     match remote_export_group(
@@ -1194,8 +1186,8 @@ fn run_remote(base: &str, out: &std::path::Path, names: Vec<String>) -> i32 {
                         id,
                         name,
                         out,
+                        &listed_group_ids,
                         member_presence,
-                        is_deleted_group,
                     ) {
                         Ok(GroupExport::Written(report)) => println!("{report}"),
                         Ok(GroupExport::Kept(report)) => {
@@ -1566,16 +1558,18 @@ fn remote_export_one(
 /// which the record line must carry; `name` labels the report. An older
 /// file that lists a `context` the key's grant hides stays: the fetched
 /// record leaves such members out, and importing it would drop them
-/// from the `group` (#1396). It loses only the entries that are confirmed
-/// to be deleted, because one of them makes an import into an empty
-/// server refuse every `group` (#1470).
+/// from the `group` (#1396). It loses the members that are confirmed to
+/// be deleted and takes over the fetched child `groups`, which no grant
+/// filters: a deleted member (#1470) or a nesting older than the other
+/// files' (#1473) makes an import into an empty server refuse every
+/// `group`.
 fn remote_export_group(
     api: &Api,
     id: &str,
     name: &str,
     out: &std::path::Path,
+    listed_group_ids: &BTreeSet<&str>,
     member_presence: impl Fn(&str) -> Result<ContextPresence, String>,
-    is_deleted_group: impl Fn(&str) -> Result<bool, String>,
 ) -> Result<GroupExport, String> {
     let stream = api.get_raw(&["groups", id, "export"])?;
     // Validated before it touches disk: write_atomic's whole point is
@@ -1621,24 +1615,42 @@ fn remote_export_group(
         deleted_beside_hidden(listed_ids(&older, "context_ids"), member_presence)
             .map_err(unsettled)?
     {
-        let mut deleted_groups = BTreeSet::new();
-        for child in listed_ids(&older, "group_ids") {
-            if is_deleted_group(child).map_err(unsettled)? {
-                deleted_groups.insert(child);
-            }
+        if let Some(child) = record
+            .group_ids
+            .iter()
+            .find(|child| !listed_group_ids.contains(child.as_str()))
+        {
+            return Err(format!(
+                "its child group '{child}' exists, but the listing left it out, so {} stays",
+                path.display()
+            ));
         }
         let mut report = format!(
             "{}: kept — it lists a context this key cannot see, so the record this key gets \
              of group '{name}' may be incomplete",
             path.display()
         );
-        if !deleted_contexts.is_empty() || !deleted_groups.is_empty() {
-            remove_deleted_entries(&path, id, &deleted_contexts, &deleted_groups)?;
-            let deleted: Vec<&str> = deleted_contexts.union(&deleted_groups).copied().collect();
+        let older_groups: BTreeSet<&str> = listed_ids(&older, "group_ids").collect();
+        let has_newer_groups = !record.group_ids.iter().eq(older_groups);
+        if !deleted_contexts.is_empty() || has_newer_groups {
+            update_kept_record(&path, id, &deleted_contexts, &record.group_ids)?;
+        }
+        if !deleted_contexts.is_empty() {
+            let deleted: Vec<&str> = deleted_contexts.into_iter().collect();
             report += &format!(
-                "; removed from its lists, no longer at the source: {}",
+                "; removed from its members, no longer at the source: {}",
                 deleted.join(", ")
             );
+        }
+        if has_newer_groups {
+            let current: Vec<&str> = record.group_ids.iter().map(String::as_str).collect();
+            report += &match current.as_slice() {
+                [] => "; its child groups were removed, the group has none now".to_string(),
+                ids => format!(
+                    "; its child groups are now the current ones: {}",
+                    ids.join(", ")
+                ),
+            };
         }
         return Ok(GroupExport::Kept(report));
     }
@@ -1683,16 +1695,16 @@ fn deleted_beside_hidden<'a>(
     Ok(any_hidden.then_some(deleted))
 }
 
-fn remove_deleted_entries(
+fn update_kept_record(
     path: &std::path::Path,
     group_id: &str,
     deleted_contexts: &BTreeSet<&str>,
-    deleted_groups: &BTreeSet<&str>,
+    current_groups: &BTreeSet<String>,
 ) -> Result<(), String> {
     let stays = |reason: String| {
         format!(
-            "{} lists a deleted context or group that cannot be removed from it, so it stays: \
-             {reason}",
+            "{} lists deleted contexts or outdated child groups and cannot be updated, so it \
+             stays: {reason}",
             path.display()
         )
     };
@@ -1710,11 +1722,9 @@ fn remove_deleted_entries(
     record
         .context_ids
         .retain(|id| !deleted_contexts.contains(id.as_str()));
-    record
-        .group_ids
-        .retain(|id| !deleted_groups.contains(id.as_str()));
+    record.group_ids.clone_from(current_groups);
     crate::storage::write_atomic(path, render_group(record).as_bytes())
-        .map_err(|error| stays(error.to_string()))
+        .map_err(|error| format!("cannot write {}: {error}", path.display()))
 }
 
 /// (batches, lines) counted back out of a fetched `context` stream — the

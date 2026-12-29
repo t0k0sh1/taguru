@@ -747,13 +747,16 @@ Entries that change an on-disk format or a response shape say so.
   run. A script that reads `{name}.jsonl` after such an export gets the
   other `context` (#1396).
 - A group file that `taguru export --url` keeps, because it lists a
-  `context` the key cannot see, no longer lists `contexts` and child
-  `groups` that the server confirms to be deleted. The same export removed
-  their own files, so an import of the directory into an empty server
-  refused every `group`. The other members, the name and the description
-  stay as they were, and the removed ids are reported. If the server gives
-  no clear answer about an entry, or the file cannot be edited safely, it
-  stays unchanged and the export exits 1 (#1470).
+  `context` the key cannot see, no longer lists `contexts` that the server
+  confirms to be deleted, and its child `groups` become the current ones.
+  The same export removed the files of deleted entries, and older child
+  `groups` could close a cycle with the newer records, so an import of the
+  directory into an empty server refused every `group`. The other members,
+  the name and the description stay as they were, and the changes are
+  reported. If the server gives no clear answer about a member, its listing
+  left out a current child `group`, or the file cannot be edited safely, it
+  stays unchanged and the export exits 1
+  (#1470, #1473).
 - A full `taguru export --url` with a key whose grant lists `contexts` no
   longer deletes the backups of `contexts` outside that grant. It took
   every `context` missing from its listing for deleted, removed the file
