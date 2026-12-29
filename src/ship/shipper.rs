@@ -63,7 +63,8 @@ struct Cycle {
     held_back: Vec<SchemaPair>,
     failure: Option<ShipError>,
     store_answered: bool,
-    refused_again: bool,
+    damaged_stems: BTreeSet<String>,
+    refused_stem: Option<String>,
 }
 
 impl Cycle {
@@ -83,15 +84,6 @@ impl Cycle {
         let held = self.held_stems.iter().map(String::as_str);
         let untried = self.untried.iter().flatten();
         held.chain(untried.filter_map(Unit::context_stem)).collect()
-    }
-
-    /// Whether the contexts kept as published are known not to ship, and
-    /// not merely waiting for their retry or for an unreachable store.
-    fn tells_what_cannot_ship(&self) -> bool {
-        match self.refused_again {
-            true => self.store_answered,
-            false => self.untried.is_empty(),
-        }
     }
 }
 
@@ -174,7 +166,9 @@ pub(crate) struct Shipper {
     held_lanes: BTreeMap<String, HeldLane>,
     held_back: Vec<SchemaPair>,
     manifest_withheld_since: Option<Instant>,
-    unshippable_since: Option<Instant>,
+    /// Stems known not to ship, unlike those that only wait for their
+    /// retry or for an unreachable store.
+    unshippable_since: BTreeMap<String, Instant>,
     /// How long a first manifest waits for a sidecar and schema file that
     /// do not belong together, or for a `context` that cannot ship.
     pub(super) pair_patience: Duration,
@@ -317,7 +311,7 @@ impl Shipper {
             held_lanes: BTreeMap::new(),
             held_back: Vec::new(),
             manifest_withheld_since: None,
-            unshippable_since: None,
+            unshippable_since: BTreeMap::new(),
             pair_patience: PAIR_PATIENCE,
         }
     }
@@ -478,9 +472,10 @@ impl Shipper {
         while let Some(group) = cycle.untried.pop_front() {
             self.refused.pop_front();
             for unit in group {
+                let refused_stem = unit.context_stem().map(str::to_string);
                 if let Err(error) = self.ship_unit(unit, cycle).await {
                     cycle.record_failure(error);
-                    cycle.refused_again = true;
+                    cycle.refused_stem = refused_stem;
                     return;
                 }
             }
@@ -531,6 +526,8 @@ impl Shipper {
         }
         let vanished = matches!(&error, ShipError::Local(error) if vanished_mid_cycle(error));
         if !vanished {
+            let stem = unit.context_stem().map(str::to_string);
+            cycle.damaged_stems.extend(stem);
             self.state.metrics().record_replication_error();
             cycle.record_failure(error);
         }
@@ -613,6 +610,7 @@ impl Shipper {
         }
         self.held_back.clone_from(&cycle.held_back);
         self.release_shipped_logs(cycle);
+        self.note_unshippable(cycle);
         // The manifest (`complete`) follows every batch of uploads
         // so it always describes the bucket's current state — but
         // never before a lazy hydration has drained (the field doc
@@ -632,20 +630,25 @@ impl Shipper {
             Some(manifest) => manifest.clone(),
             None if nothing_kept => Manifest::default(),
             None => {
-                let since = *self.unshippable_since.get_or_insert_with(Instant::now);
-                if !cycle.tells_what_cannot_ship() || since.elapsed() < self.pair_patience {
+                let waited_for_each = kept_as_published.iter().all(|stem| {
+                    let since = self.unshippable_since.get(*stem);
+                    since.is_some_and(|since| since.elapsed() >= self.pair_patience)
+                });
+                if !waited_for_each && !self.is_stopping() {
                     return Ok(());
                 }
-                self.carry_over(&kept_as_published).await?
+                let carried = self.carry_over(&kept_as_published).await;
+                if carried.is_err() {
+                    self.unshippable_since.clear();
+                }
+                carried?
             }
         };
         let mut manifest = self.manifest_keeping(&kept_as_published, &published);
-        if cycle.tells_what_cannot_ship() {
-            for stem in &kept_as_published {
-                if self.is_context(stem) {
-                    let held_back = manifest.held_back.entry(stem.to_string());
-                    held_back.or_insert_with(epoch_secs);
-                }
+        for stem in self.unshippable_since.keys() {
+            if self.is_context(stem) {
+                let held_back = manifest.held_back.entry(stem.clone());
+                held_back.or_insert_with(epoch_secs);
             }
         }
         if !self.manifest_landed || self.manifest.as_ref() != Some(&manifest) {
@@ -654,7 +657,6 @@ impl Shipper {
         }
         self.manifest_dirty = !nothing_kept;
         self.manifest_withheld_since = None;
-        self.unshippable_since = None;
         if !self.baseline_complete {
             self.baseline_complete = true;
             tracing::info!(
@@ -673,6 +675,24 @@ impl Shipper {
                 self.progress
                     .note_shipped(&self.data_dir.join(name), lane.shipped_seq);
             }
+        }
+    }
+
+    fn is_stopping(&self) -> bool {
+        self.pair_patience.is_zero()
+    }
+
+    fn note_unshippable(&mut self, cycle: &Cycle) {
+        let kept = cycle.stems_kept_as_published();
+        self.unshippable_since
+            .retain(|stem, _| kept.contains(stem.as_str()));
+        let store_works = cycle.store_answered || self.is_stopping();
+        let refused = cycle.refused_stem.iter().filter(|_| store_works);
+        let known = cycle.damaged_stems.iter().chain(refused);
+        for stem in known.filter(|stem| kept.contains(stem.as_str())) {
+            self.unshippable_since
+                .entry(stem.clone())
+                .or_insert_with(Instant::now);
         }
     }
 
@@ -711,8 +731,9 @@ impl Shipper {
     }
 
     /// Copies what the bucket last held of `stems` into this generation,
-    /// each from the newest older generation that has it whole. A stem no
-    /// generation has is left out.
+    /// each from the newest older generation that has it whole. One that a
+    /// newer complete generation lacks was deleted there: it is left out,
+    /// like one no generation has.
     async fn carry_over(&mut self, stems: &BTreeSet<&str>) -> Result<Manifest, ShipError> {
         let store = Arc::clone(&self.store);
         let mut carried = Manifest::default();
@@ -732,6 +753,11 @@ impl Shipper {
             for stem in missing.clone() {
                 let family = manifest.only(|it| it == stem);
                 if family.files.is_empty() && family.lanes.is_empty() {
+                    let was_deleted_there = !manifest.held_back.contains_key(stem);
+                    if was_deleted_there {
+                        missing.remove(stem);
+                        self.warn_of_left_out(stem);
+                    }
                     continue;
                 }
                 match self.copy_family(&generation_root, &family).await {
@@ -756,13 +782,18 @@ impl Shipper {
             }
         }
         for stem in missing {
-            tracing::warn!(
-                stem,
-                "these files cannot ship and no older generation holds them; a restore lacks \
-                 them until they are repaired"
-            );
+            self.warn_of_left_out(stem);
         }
         Ok(carried)
+    }
+
+    fn warn_of_left_out(&self, stem: &str) {
+        tracing::warn!(
+            stem,
+            generation = self.generation,
+            "these files cannot ship and no older generation holds them; a restore lacks them \
+             until they are repaired"
+        );
     }
 
     async fn copy_family(
@@ -1323,9 +1354,6 @@ pub(crate) async fn retire_generation(
     }
 }
 
-/// Whether a local fs error means that the name vanished after the
-/// directory scan found it (the next scan retires it), vs. any other
-/// local error.
 fn is_not_whole(error: &io::Error) -> bool {
     matches!(
         error.kind(),
@@ -1333,6 +1361,9 @@ fn is_not_whole(error: &io::Error) -> bool {
     )
 }
 
+/// Whether a local fs error means that the name vanished after the
+/// directory scan found it (the next scan retires it), vs. any other
+/// local error.
 fn vanished_mid_cycle(error: &io::Error) -> bool {
     error.kind() == io::ErrorKind::NotFound
 }

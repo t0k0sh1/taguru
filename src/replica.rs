@@ -515,6 +515,11 @@ impl Tailer {
         if switched {
             self.state.metrics().reset_replica_lanes();
         }
+        for stem in self.held_back.keys() {
+            if !failed.contains(stem.as_str()) {
+                self.state.metrics().forget_replica_context(stem);
+            }
+        }
         // Lag rows for every lane the manifest carries. A family that
         // landed (this pass or any earlier one — retarget reported
         // only the moved ones) is applied AT the shipped seq; one that
@@ -534,30 +539,21 @@ impl Tailer {
                     .note_replica_lane(stem, &context, lane_label, lane.seq, lane.seq);
             }
         }
-        for stem in self.held_back.keys() {
-            let is_shipped = manifest
-                .lanes
-                .keys()
-                .any(|name| ship::lane_stem(name) == stem);
-            if !is_shipped {
-                self.state.metrics().forget_replica_context(stem);
-            }
-        }
         for (stem, since) in &manifest.held_back {
             let context = self.state.name_of_stem(stem);
             self.state
                 .metrics()
                 .note_replica_held_back(stem, &context, *since);
         }
-        if self.held_back != manifest.held_back {
-            manifest.warn_of_held_back_contexts();
-            self.held_back.clone_from(&manifest.held_back);
-        }
         if !failed.is_empty() {
             return Err(std::io::Error::other(format!(
                 "{} context families could not be tailed; retrying next poll",
                 failed.len()
             )));
+        }
+        if self.held_back != manifest.held_back {
+            manifest.warn_of_held_back_contexts();
+            self.held_back.clone_from(&manifest.held_back);
         }
         if switched {
             // The record's `hydrated_from` is a VERIFIED watermark —
