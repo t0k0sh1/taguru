@@ -144,6 +144,7 @@ pub(crate) async fn prepare_and_claim(
         crate::storage::fsync_parent_dir(data_dir)?;
     }
     let dir_lock = crate::storage::lock_data_dir(data_dir)?;
+    remove_leftover_staging_files(data_dir)?;
     let former = ship::read_replication_record(data_dir)?;
     let hydrator = prepare(store, root, url, data_dir, take_over).await?;
     let mut prepared = Prepared {
@@ -1193,6 +1194,7 @@ pub(crate) async fn prepare_replica(
             );
             std::fs::create_dir_all(data_dir)?;
             crate::storage::fsync_parent_dir(data_dir)?;
+            remove_leftover_staging_files_unless_in_use(data_dir)?;
             ship::write_replication_record(
                 data_dir,
                 &ship::ReplicationRecord {
@@ -1236,6 +1238,7 @@ pub(crate) async fn prepare_replica(
     // tail cannot leak through a half-converted directory.
     std::fs::create_dir_all(data_dir)?;
     crate::storage::fsync_parent_dir(data_dir)?;
+    remove_leftover_staging_files_unless_in_use(data_dir)?;
     ship::write_replication_record(
         data_dir,
         &ship::ReplicationRecord {
@@ -1352,8 +1355,9 @@ pub(crate) async fn head_stamp(
 }
 
 /// Whether the directory holds nothing but the bookkeeping files a
-/// boot may leave behind (`.taguru.lock`, the replication record). A
-/// missing directory is empty; anything else — one real file — is not.
+/// boot may leave behind (`.taguru.lock`, the replication record, a
+/// staging file no rename published). A missing directory is empty;
+/// anything else — one real file — is not.
 fn essentially_empty(data_dir: &FsPath) -> io::Result<bool> {
     match std::fs::read_dir(data_dir) {
         Ok(entries) => {
@@ -1363,6 +1367,7 @@ fn essentially_empty(data_dir: &FsPath) -> io::Result<bool> {
                 if name != ".taguru.lock"
                     && name != ship::REPLICATION_RECORD
                     && name != SET_ASIDE_LOGS
+                    && !is_staging_file(&entry)?
                 {
                     return Ok(false);
                 }
@@ -1378,13 +1383,8 @@ pub(crate) fn holds_data_files(data_dir: &FsPath) -> io::Result<bool> {
     for entry in std::fs::read_dir(data_dir)? {
         let entry = entry?;
         let name = entry.file_name();
-        let staged = entry
-            .path()
-            .extension()
-            .and_then(|extension| extension.to_str())
-            .is_some_and(crate::storage::is_staging_extension);
         if entry.file_type()?.is_file()
-            && !staged
+            && !is_staging_file(&entry)?
             && name != ".taguru.lock"
             && name != ship::REPLICATION_RECORD
         {
@@ -1392,6 +1392,34 @@ pub(crate) fn holds_data_files(data_dir: &FsPath) -> io::Result<bool> {
         }
     }
     Ok(false)
+}
+
+fn remove_leftover_staging_files(data_dir: &FsPath) -> io::Result<()> {
+    for entry in std::fs::read_dir(data_dir)? {
+        let entry = entry?;
+        if is_staging_file(&entry)?
+            && let Err(error) = std::fs::remove_file(entry.path())
+        {
+            tracing::warn!(%error, file = %entry.path().display(), "could not remove a leftover staging file");
+        }
+    }
+    Ok(())
+}
+
+fn remove_leftover_staging_files_unless_in_use(data_dir: &FsPath) -> io::Result<()> {
+    match crate::storage::lock_data_dir(data_dir) {
+        Ok(_held) => remove_leftover_staging_files(data_dir),
+        Err(_) => Ok(()),
+    }
+}
+
+fn is_staging_file(entry: &std::fs::DirEntry) -> io::Result<bool> {
+    let named_as_staged = entry
+        .path()
+        .extension()
+        .and_then(|extension| extension.to_str())
+        .is_some_and(crate::storage::is_staging_extension);
+    Ok(named_as_staged && entry.file_type()?.is_file())
 }
 
 /// What one shared-hydration pass did, for the boot log.
@@ -3803,6 +3831,106 @@ mod tests {
         std::fs::write(dir.join("ctx_a.ctx"), b"real data").unwrap();
         assert!(!essentially_empty(&dir).unwrap());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_directory_named_like_a_staging_file_is_not_empty() {
+        let dir = scratch("essentially-empty-staging-directory");
+        std::fs::create_dir(dir.join("backup.tmp1-1")).unwrap();
+        assert!(!essentially_empty(&dir).unwrap());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn a_start_cut_off_before_its_first_record_still_hydrates() {
+        let tag = "staged-first-record";
+        let (bucket, _writer) = shipped_bucket(tag, true).await;
+        for replica in [false, true] {
+            let target = scratch(&format!("{tag}-{replica}"));
+            std::fs::write(target.join(".taguru.tmp1-1"), b"").unwrap();
+
+            let hydrator = if replica {
+                let store = local_store(&bucket);
+                prepare_replica(&store, &StorePath::default(), &url_of(tag), &target)
+                    .await
+                    .unwrap()
+            } else {
+                prepared(&bucket, &target, tag)
+                    .await
+                    .expect("the directory holds nothing of its own")
+            };
+
+            assert_eq!(hydrator.context_stems(), [CTX_A], "replica: {replica}");
+            let _ = std::fs::remove_dir_all(target);
+        }
+        let _ = std::fs::remove_dir_all(bucket);
+    }
+
+    fn occupy_the_next_staging_names(dir: &FsPath) {
+        let record = dir.join(ship::REPLICATION_RECORD);
+        let staged = crate::storage::stage_bytes(&record, b"", false).unwrap();
+        let name = staged.to_str().unwrap();
+        let (process, nonce) = name.rsplit_once('-').unwrap();
+        let next: u64 = nonce.parse::<u64>().unwrap() + 1;
+        for nonce in next..next + 100 {
+            std::fs::write(format!("{process}-{nonce}"), b"").unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn starts_cut_off_again_and_again_do_not_use_up_the_staging_names() {
+        let tag = "staged-names-used-up";
+        let (shipped, _writer) = shipped_bucket(tag, true).await;
+        let virgin = scratch(&format!("{tag}-virgin"));
+        for (bucket, contexts) in [(&shipped, vec![CTX_A.to_string()]), (&virgin, vec![])] {
+            let store = local_store(bucket);
+
+            let writer = scratch(&format!("{tag}-writer"));
+            occupy_the_next_staging_names(&writer);
+            let (hydrator, claimed) = claimed_at_boot(&store, &writer, tag, false).await.unwrap();
+            let hydrated = hydrator.map(|hydrator| hydrator.context_stems());
+            assert_eq!(hydrated.unwrap_or_default(), contexts);
+            assert!(claimed.is_some());
+
+            let replica = scratch(&format!("{tag}-replica"));
+            occupy_the_next_staging_names(&replica);
+            let hydrator = prepare_replica(&store, &StorePath::default(), &url_of(tag), &replica)
+                .await
+                .unwrap();
+            assert_eq!(hydrator.context_stems(), contexts);
+            for dir in [writer, replica] {
+                let _ = std::fs::remove_dir_all(dir);
+            }
+        }
+        for dir in [shipped, virgin] {
+            let _ = std::fs::remove_dir_all(dir);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_replica_start_leaves_the_staging_files_of_a_running_server() {
+        let tag = "staged-by-a-running-server";
+        let virgin = scratch(&format!("{tag}-bucket"));
+        let target = scratch(&format!("{tag}-target"));
+        let staged = target.join(".taguru.tmp1-1");
+        std::fs::write(&staged, b"").unwrap();
+        let store = local_store(&virgin);
+        let start = async || {
+            prepare_replica(&store, &StorePath::default(), &url_of(tag), &target)
+                .await
+                .unwrap()
+        };
+
+        let running = crate::storage::lock_data_dir(&target).unwrap();
+        start().await;
+        assert!(staged.exists());
+
+        drop(running);
+        start().await;
+        assert!(!staged.exists());
+        for dir in [virgin, target] {
+            let _ = std::fs::remove_dir_all(dir);
+        }
     }
 
     #[test]
