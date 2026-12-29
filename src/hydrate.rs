@@ -1180,6 +1180,18 @@ pub(crate) async fn prepare_replica(
         }
     };
 
+    if let Some(claimed) = recorded_claim
+        && fence.is_none_or(|fence| fence.generation < claimed)
+    {
+        return Err(io::Error::other(format!(
+            "this directory claimed the bucket as a writer (generation {claimed}), and the \
+             bucket holds neither that claim nor a newer one (it was emptied, recreated or \
+             rolled back): a replica could delete data that exists nowhere else. Point the \
+             replica at an empty directory, and save what the bucket lacks with \
+             `taguru export` before you start this one again"
+        )));
+    }
+
     let record = match fence {
         Some(fence) => own_landed_claim(store, root, url, on_disk.as_ref(), fence).await?,
         None => None,
@@ -1197,17 +1209,6 @@ pub(crate) async fn prepare_replica(
         )));
     }
     refuse_unshipped_writes()?;
-    if let Some(claimed) = recorded_claim
-        && fence.is_none_or(|fence| fence.generation < claimed)
-    {
-        return Err(io::Error::other(format!(
-            "this directory claimed the bucket as a writer (generation {claimed}), and the \
-             bucket holds neither that claim nor a newer one (it was emptied, recreated or \
-             rolled back): a replica could delete data that exists nowhere else. Point the \
-             replica at an empty directory, and save what the bucket lacks with \
-             `taguru export` before you start this one again"
-        )));
-    }
 
     let generation = match ship::newest_complete_generation(store.as_ref(), root).await {
         Ok(generation) => generation,
