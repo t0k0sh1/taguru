@@ -111,6 +111,51 @@ fn a_body_over_the_configured_limit_is_rejected_with_413() {
     assert_eq!(body["code"], json!("payload_too_large"), "{body}");
 }
 
+fn answer_to_an_import_head_declaring(server: &Server, body_bytes: usize) -> String {
+    use std::io::{Read as _, Write as _};
+
+    let address = server.base.trim_start_matches("http://");
+    let mut stream = std::net::TcpStream::connect(address).expect("the server accepts");
+    stream
+        .set_read_timeout(Some(std::time::Duration::from_secs(10)))
+        .unwrap();
+    write!(
+        stream,
+        "POST /import HTTP/1.1\r\nHost: {address}\r\nContent-Type: application/x-ndjson\r\n\
+         Content-Length: {body_bytes}\r\nExpect: 100-continue\r\n\r\n"
+    )
+    .unwrap();
+    let mut answer = Vec::new();
+    let mut byte = [0u8; 1];
+    while !answer.ends_with(b"\r\n\r\n") {
+        let read = stream.read(&mut byte).expect("the server answers the head");
+        assert_eq!(read, 1, "the answer ended inside its head");
+        answer.push(byte[0]);
+    }
+    let head = String::from_utf8_lossy(&answer).into_owned();
+    let body_bytes = head
+        .lines()
+        .find_map(|line| line.strip_prefix("content-length: "))
+        .map_or(0, |length| length.parse().expect("a numeric length"));
+    let mut body = vec![0u8; body_bytes];
+    stream
+        .read_exact(&mut body)
+        .expect("the server sends the body it declared");
+    head + &String::from_utf8_lossy(&body)
+}
+
+#[test]
+fn an_import_declaring_a_body_over_the_cap_is_refused_before_the_body_is_invited() {
+    let server = Server::start_with_env("bodycap-head", &[("TAGURU_MAX_BODY_BYTES", "1000")]);
+
+    let over = answer_to_an_import_head_declaring(&server, 1001);
+    assert!(over.starts_with("HTTP/1.1 413 "), "{over}");
+    assert!(over.contains(r#""code":"payload_too_large""#), "{over}");
+
+    let at = answer_to_an_import_head_declaring(&server, 1000);
+    assert!(at.starts_with("HTTP/1.1 100 Continue"), "{at}");
+}
+
 #[test]
 fn a_custom_request_timeout_does_not_disturb_fast_requests() {
     // The deadline actually firing is unit-tested in limits.rs; this

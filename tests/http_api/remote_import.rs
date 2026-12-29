@@ -2164,3 +2164,265 @@ fn numbered_group_id(name: &str) -> String {
     let digits: String = name.chars().filter(char::is_ascii_digit).collect();
     format!("00000000-0000-4000-9000-{digits:0>12}")
 }
+
+#[derive(Clone, Copy, PartialEq)]
+enum OverTheCap {
+    Answers413ThenCloses,
+    ClosesWithoutAnAnswer,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum UnderTheCap {
+    Lands,
+    ClosesWithoutAnAnswer,
+}
+
+struct BodyReadingStub {
+    base: String,
+    import_sizes: std::sync::Arc<std::sync::Mutex<Vec<usize>>>,
+}
+
+impl BodyReadingStub {
+    fn import_sizes(&self) -> Vec<usize> {
+        self.import_sizes.lock().unwrap().clone()
+    }
+}
+
+const STUB_CAP: usize = 64 * 1024;
+const STUB_CONTEXT: &str = "cef2e28b-43f0-4b6c-8201-abab0785399f";
+
+fn read_head(stream: &mut std::net::TcpStream) -> String {
+    let mut head = Vec::new();
+    let mut byte = [0u8; 1];
+    while !head.ends_with(b"\r\n\r\n") {
+        if stream.read(&mut byte).unwrap_or(0) == 0 {
+            break;
+        }
+        head.push(byte[0]);
+    }
+    String::from_utf8_lossy(&head).into_owned()
+}
+
+fn answer(stream: &mut std::net::TcpStream, status_line: &str, body: &str) {
+    let response = format!(
+        "{status_line}\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+        body.len()
+    );
+    let _ = stream.write_all(response.as_bytes());
+}
+
+/// A server as taguru was before #1454: it invites the body of every
+/// `POST /import` with `100 Continue`, and for one over [`STUB_CAP`]
+/// stops reading after the first kilobyte and closes on the rest.
+fn spawn_body_reading_stub(over: OverTheCap, under: UnderTheCap) -> BodyReadingStub {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let import_sizes = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let seen = import_sizes.clone();
+    std::thread::spawn(move || {
+        while let Ok((mut stream, _)) = listener.accept() {
+            let head = read_head(&mut stream);
+            if head.starts_with("GET /health") {
+                let body = json!({"status": "ok", "version": env!("CARGO_PKG_VERSION")});
+                answer(&mut stream, "HTTP/1.1 200 OK", &body.to_string());
+                continue;
+            }
+            if head.starts_with("GET /version") {
+                answer(
+                    &mut stream,
+                    "HTTP/1.1 200 OK",
+                    r#"{"record_formats":["2026-11-13"]}"#,
+                );
+                continue;
+            }
+            let size: usize = head
+                .lines()
+                .find_map(|line| {
+                    let (name, value) = line.split_once(':')?;
+                    name.eq_ignore_ascii_case("content-length")
+                        .then(|| value.trim().parse().ok())?
+                })
+                .expect("an import request declares its length");
+            seen.lock().unwrap().push(size);
+            let _ = stream.write_all(b"HTTP/1.1 100 Continue\r\n\r\n");
+            if size > STUB_CAP {
+                let mut start_of_body = [0u8; 1024];
+                let _ = stream.read_exact(&mut start_of_body);
+                if over == OverTheCap::Answers413ThenCloses {
+                    answer(
+                        &mut stream,
+                        "HTTP/1.1 413 Payload Too Large",
+                        r#"{"status":"error","code":"payload_too_large","error":"stub: too large"}"#,
+                    );
+                }
+                continue;
+            }
+            let mut body = vec![0u8; size];
+            if stream.read_exact(&mut body).is_err() || under == UnderTheCap::ClosesWithoutAnAnswer
+            {
+                continue;
+            }
+            let sources = String::from_utf8_lossy(&body)
+                .lines()
+                .filter(|line| line.contains(r#""type":"source""#))
+                .count();
+            let outcome = json!({"context_id": STUB_CONTEXT, "source_id": "s", "created": false,
+                "retracted": 0, "associations": 0, "aliases": 0, "passage_stored": true});
+            let landed = json!({"status": "ok", "result": {"batches": vec![outcome; sources]}});
+            answer(&mut stream, "HTTP/1.1 200 OK", &landed.to_string());
+        }
+    });
+    BodyReadingStub {
+        base: format!("http://{addr}"),
+        import_sizes,
+    }
+}
+
+fn sources_with_passages(count: usize, passage_bytes: usize) -> String {
+    (0..count)
+        .map(|index| {
+            format!(
+                "{}\n{}\n",
+                json!({"type": "source", "context_id": STUB_CONTEXT, "id": format!("s{index}"),
+                    "create": {"name": "sake", "description": "d"}}),
+                json!({"passage": "z".repeat(passage_bytes)}),
+            )
+        })
+        .collect()
+}
+
+const SOURCES_FAR_OVER_THE_STUB_CAP: usize = 800;
+const SOURCES_JUST_OVER_THE_STUB_CAP: usize = 17;
+
+#[test]
+fn a_413_from_a_server_that_closes_on_the_unread_body_is_halved_until_every_source_lands() {
+    for sources in [
+        SOURCES_FAR_OVER_THE_STUB_CAP,
+        SOURCES_JUST_OVER_THE_STUB_CAP,
+    ] {
+        let stub = spawn_body_reading_stub(OverTheCap::Answers413ThenCloses, UnderTheCap::Lands);
+        let content = sources_with_passages(sources, 4_000);
+        let file = stream_file("remote-import-413-then-close", &content);
+
+        let (code, stdout, stderr) = run_cli(
+            &["import", "--url", &stub.base, file.to_str().unwrap()],
+            &[],
+        );
+
+        assert_eq!(code, 0, "stdout: {stdout}\nstderr: {stderr}");
+        assert!(
+            stdout.contains(&format!("import: {sources} source(s) applied")),
+            "{stdout}"
+        );
+        let sizes = stub.import_sizes();
+        assert!(sizes[0] > STUB_CAP, "{sizes:?}");
+        assert_eq!(
+            sizes
+                .iter()
+                .filter(|size| **size <= STUB_CAP)
+                .sum::<usize>(),
+            content.len(),
+            "every source is sent once in a request the server takes: {sizes:?}"
+        );
+    }
+}
+
+#[test]
+fn a_single_source_a_closing_server_answers_413_for_is_the_hard_error_and_is_sent_once() {
+    let stub = spawn_body_reading_stub(OverTheCap::Answers413ThenCloses, UnderTheCap::Lands);
+    let file = stream_file(
+        "remote-import-lone-413-then-close",
+        &sources_with_passages(1, 3_000_000),
+    );
+
+    let (code, stdout, stderr) = run_cli(
+        &["import", "--url", &stub.base, file.to_str().unwrap()],
+        &[],
+    );
+
+    assert_eq!(code, 1, "stdout: {stdout}\nstderr: {stderr}");
+    assert!(
+        stderr.contains("was refused by the server as too large, and cannot be split further"),
+        "{stderr}"
+    );
+    assert_eq!(stub.import_sizes().len(), 1);
+}
+
+#[test]
+fn a_connection_closed_during_the_upload_without_an_answer_is_reported_and_not_resent() {
+    for sources in [
+        SOURCES_FAR_OVER_THE_STUB_CAP,
+        SOURCES_JUST_OVER_THE_STUB_CAP,
+    ] {
+        let stub = spawn_body_reading_stub(OverTheCap::ClosesWithoutAnAnswer, UnderTheCap::Lands);
+        let file = stream_file(
+            "remote-import-close-during-upload",
+            &sources_with_passages(sources, 4_000),
+        );
+
+        let (code, stdout, stderr) = run_cli(
+            &["import", "--url", &stub.base, file.to_str().unwrap()],
+            &[],
+        );
+
+        assert_eq!(code, 1, "stdout: {stdout}\nstderr: {stderr}");
+        assert!(
+            stderr.contains("connection lost after request 0/1"),
+            "{stderr}"
+        );
+        assert!(
+            stderr.contains(&format!(
+                "not confirmed — this request carried {sources} records"
+            )),
+            "{stderr}"
+        );
+        assert_eq!(stub.import_sizes().len(), 1, "{stderr}");
+    }
+}
+
+#[test]
+fn a_connection_lost_after_a_whole_request_is_not_confirmed_and_not_resent() {
+    let stub = spawn_body_reading_stub(
+        OverTheCap::Answers413ThenCloses,
+        UnderTheCap::ClosesWithoutAnAnswer,
+    );
+    let file = stream_file(
+        "remote-import-close-after-whole-request",
+        &sources_with_passages(4, 4_000),
+    );
+
+    let (code, stdout, stderr) = run_cli(
+        &["import", "--url", &stub.base, file.to_str().unwrap()],
+        &[],
+    );
+
+    assert_eq!(code, 1, "stdout: {stdout}\nstderr: {stderr}");
+    assert!(
+        stderr.contains("connection lost after request 0/1"),
+        "{stderr}"
+    );
+    assert!(
+        stderr.contains("not confirmed — this request carried 4 records"),
+        "{stderr}"
+    );
+    assert_eq!(stub.import_sizes().len(), 1, "{stderr}");
+}
+
+#[test]
+fn sources_far_over_and_just_over_the_servers_body_cap_are_halved_and_land() {
+    for (sources, tag) in [
+        (30, "remote-import-far-over-cap"),
+        (10, "remote-import-just-over-cap"),
+    ] {
+        let server = Server::start_with_env(tag, &[("TAGURU_MAX_BODY_BYTES", "1048576")]);
+        let file = stream_file(tag, &sources_with_passages(sources, 120_000));
+
+        let (code, stdout, stderr) = remote_import(&server, &file);
+
+        assert_eq!(code, 0, "stdout: {stdout}\nstderr: {stderr}");
+        assert!(
+            stdout.contains(&format!("import: {sources} source(s) applied")),
+            "{stdout}"
+        );
+    }
+}

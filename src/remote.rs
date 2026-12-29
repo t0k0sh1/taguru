@@ -17,6 +17,10 @@
 use std::time::Duration;
 
 use serde_json::Value;
+use ureq::unversioned::resolver::DefaultResolver;
+use ureq::unversioned::transport::{
+    Buffers, ConnectionDetails, Connector, DefaultConnector, NextTimeout, Transport,
+};
 
 use crate::config::usage_error;
 use crate::env::env_text;
@@ -196,6 +200,89 @@ pub(crate) struct GroupRow {
     pub(crate) description: String,
 }
 
+#[derive(Debug)]
+struct AnswerAfterFailedSendConnector;
+
+impl<In: Transport> Connector<In> for AnswerAfterFailedSendConnector {
+    type Out = AnswerAfterFailedSend<In>;
+
+    fn connect(
+        &self,
+        _: &ConnectionDetails,
+        chained: Option<In>,
+    ) -> Result<Option<Self::Out>, ureq::Error> {
+        Ok(chained.map(AnswerAfterFailedSend::over))
+    }
+}
+
+/// A server that refuses a request by its head (a 413 for a body over
+/// its cap) answers and closes while the body is still being written,
+/// so the write fails although the answer is already there to read.
+/// This transport keeps the request going after a failed write: the
+/// answer is read when one arrived, and the write's own error is
+/// reported when none did.
+#[derive(Debug)]
+struct AnswerAfterFailedSend<T> {
+    transport: T,
+    send_failed: bool,
+    unanswered_send_failure: Option<std::io::Error>,
+}
+
+impl<T> AnswerAfterFailedSend<T> {
+    fn over(transport: T) -> Self {
+        Self {
+            transport,
+            send_failed: false,
+            unanswered_send_failure: None,
+        }
+    }
+}
+
+impl<T: Transport> Transport for AnswerAfterFailedSend<T> {
+    fn buffers(&mut self) -> &mut dyn Buffers {
+        self.transport.buffers()
+    }
+
+    fn transmit_output(&mut self, amount: usize, timeout: NextTimeout) -> Result<(), ureq::Error> {
+        if self.send_failed {
+            return Ok(());
+        }
+        match self.transport.transmit_output(amount, timeout) {
+            Err(ureq::Error::Io(failure)) => {
+                self.send_failed = true;
+                let answer_began = !self.transport.buffers().input().is_empty();
+                self.unanswered_send_failure = (!answer_began).then_some(failure);
+                Ok(())
+            }
+            sent => sent,
+        }
+    }
+
+    fn await_input(&mut self, timeout: NextTimeout) -> Result<bool, ureq::Error> {
+        match self.transport.await_input(timeout) {
+            Ok(true) => {
+                self.unanswered_send_failure = None;
+                Ok(true)
+            }
+            unanswered @ (Ok(false) | Err(ureq::Error::Io(_))) => {
+                match self.unanswered_send_failure.take() {
+                    Some(send_failure) => Err(ureq::Error::Io(send_failure)),
+                    None => unanswered,
+                }
+            }
+            read => read,
+        }
+    }
+
+    fn is_open(&mut self) -> bool {
+        !self.send_failed && self.transport.is_open()
+    }
+
+    fn is_tls(&self) -> bool {
+        self.transport.is_tls()
+    }
+}
+
 /// The one HTTP door: bearer attached when the environment holds one,
 /// 200 unwrapped to `result`, anything else an error message carrying
 /// the server's own words.
@@ -213,12 +300,15 @@ impl Api {
             // Above the server's default 30s request budget, so a
             // server-side timeout answers as itself (a 408 body with
             // words) instead of a client-side cut.
-            agent: ureq::Agent::config_builder()
-                .timeout_global(Some(Duration::from_secs(35)))
-                .http_status_as_error(false)
-                .max_redirects(0)
-                .build()
-                .into(),
+            agent: ureq::Agent::with_parts(
+                ureq::Agent::config_builder()
+                    .timeout_global(Some(Duration::from_secs(35)))
+                    .http_status_as_error(false)
+                    .max_redirects(0)
+                    .build(),
+                DefaultConnector::new().chain(AnswerAfterFailedSendConnector),
+                DefaultResolver::default(),
+            ),
             base,
             token: bearer_token().unwrap_or_else(|message| usage_error(&message)),
         }
@@ -558,10 +648,11 @@ impl Api {
         // which is exactly what makes the 413 safe to adapt to (ADR 0002
         // §9). Without this header the write races the front door's
         // rejection: the body starts flowing immediately, the 413 lands
-        // mid-write, and the client sees a bare connection reset instead
-        // of the 413 it was always going to get. A server that ignores
+        // mid-write, and reading it is left to [`AnswerAfterFailedSend`],
+        // after an upload nobody reads. A server that ignores
         // the header (or answers 100-continue right away, as this
-        // server's own axum stack does) costs at most that 1s wait, once
+        // server's own axum stack does for a body within its cap) costs
+        // at most that 1s wait, once
         // per chunk — `import --url` is a deliberate, infrequent CLI
         // invocation, not a hot path.
         let request = self.bearer(
@@ -575,14 +666,20 @@ impl Api {
             .map_err(|error| ImportFailure::Transport(format!("{url}: {error}")))?;
         let status = response.status().as_u16();
         let retry_after = retry_after_header(&response);
-        let text = response
+        let text = match response
             .body_mut()
             .with_config()
             .limit(REMOTE_RESPONSE_CAP_BYTES)
             .read_to_string()
-            .map_err(|error| {
-                ImportFailure::Transport(format!("{url}: unreadable response: {error}"))
-            })?;
+        {
+            Ok(text) => text,
+            Err(error) if status == 413 => format!("the answer's body was unreadable: {error}"),
+            Err(error) => {
+                return Err(ImportFailure::Transport(format!(
+                    "{url}: unreadable response: {error}"
+                )));
+            }
+        };
         let parsed: Value = serde_json::from_str(&text).unwrap_or(Value::Null);
         if status == 413 {
             return Err(ImportFailure::TooLarge(status_error(
@@ -988,10 +1085,12 @@ mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::{Arc, Mutex};
 
+    use ureq::unversioned::transport::{Buffers, LazyBuffers, NextTimeout, Transport};
+
     use super::{
-        Api, GroupRow, IMPORT_CHUNK_BYTES, ImportFailure, REMOTE_RESPONSE_CAP_BYTES, RecordFormats,
-        base_url_for, loopback_of, pack_import_chunks, reject_unusable_base, reject_userinfo,
-        skew_warning, token_from_ring,
+        AnswerAfterFailedSend, Api, GroupRow, IMPORT_CHUNK_BYTES, ImportFailure,
+        REMOTE_RESPONSE_CAP_BYTES, RecordFormats, base_url_for, loopback_of, pack_import_chunks,
+        reject_unusable_base, reject_userinfo, skew_warning, token_from_ring,
     };
 
     #[test]
@@ -1916,6 +2015,283 @@ mod tests {
                 0,
                 "no request may reach the redirect's target ({status})"
             );
+        }
+    }
+
+    #[derive(Debug)]
+    struct ScriptedTransport {
+        buffers: LazyBuffers,
+        sends: Vec<Result<(), ureq::Error>>,
+        reads: Vec<Result<bool, ureq::Error>>,
+        sends_attempted: usize,
+        open: bool,
+        tls: bool,
+    }
+
+    impl ScriptedTransport {
+        fn new(
+            sends: Vec<Result<(), ureq::Error>>,
+            reads: Vec<Result<bool, ureq::Error>>,
+        ) -> AnswerAfterFailedSend<Self> {
+            AnswerAfterFailedSend::over(Self {
+                buffers: LazyBuffers::new(64, 64),
+                sends,
+                reads,
+                sends_attempted: 0,
+                open: true,
+                tls: false,
+            })
+        }
+    }
+
+    impl Transport for ScriptedTransport {
+        fn buffers(&mut self) -> &mut dyn Buffers {
+            &mut self.buffers
+        }
+
+        fn transmit_output(&mut self, _: usize, _: NextTimeout) -> Result<(), ureq::Error> {
+            self.sends_attempted += 1;
+            self.sends.remove(0)
+        }
+
+        fn await_input(&mut self, _: NextTimeout) -> Result<bool, ureq::Error> {
+            self.reads.remove(0)
+        }
+
+        fn is_open(&mut self) -> bool {
+            self.open
+        }
+
+        fn is_tls(&self) -> bool {
+            self.tls
+        }
+    }
+
+    fn io_failure(kind: std::io::ErrorKind) -> ureq::Error {
+        ureq::Error::Io(std::io::Error::from(kind))
+    }
+
+    fn io_kind_of(outcome: Result<bool, ureq::Error>) -> std::io::ErrorKind {
+        match outcome {
+            Err(ureq::Error::Io(failure)) => failure.kind(),
+            other => panic!("expected an I/O failure, got {other:?}"),
+        }
+    }
+
+    fn any_timeout() -> NextTimeout {
+        NextTimeout::default()
+    }
+
+    #[test]
+    fn an_answer_that_arrived_is_read_after_the_send_failed() {
+        let mut transport = ScriptedTransport::new(
+            vec![Err(io_failure(std::io::ErrorKind::BrokenPipe))],
+            vec![Ok(true), Ok(false)],
+        );
+        transport
+            .transmit_output(1, any_timeout())
+            .expect("the failed send is held back until the answer is looked for");
+        transport
+            .transmit_output(1, any_timeout())
+            .expect("the rest of the request is dropped");
+        assert_eq!(transport.transport.sends_attempted, 1);
+        assert!(matches!(transport.await_input(any_timeout()), Ok(true)));
+        assert!(
+            matches!(transport.await_input(any_timeout()), Ok(false)),
+            "the end of an answer that began is the end, not the send's failure"
+        );
+        assert!(
+            !transport.is_open(),
+            "a connection with a half-sent request is not reused"
+        );
+    }
+
+    #[test]
+    fn an_answer_already_buffered_when_the_send_fails_ends_where_the_connection_ends() {
+        let mut transport = ScriptedTransport::new(
+            vec![Err(io_failure(std::io::ErrorKind::BrokenPipe))],
+            vec![Ok(false)],
+        );
+        transport.buffers().input_append_buf()[..4].copy_from_slice(b"HTTP");
+        transport.buffers().input_appended(4);
+        transport.transmit_output(1, any_timeout()).unwrap();
+        assert!(matches!(transport.await_input(any_timeout()), Ok(false)));
+        assert!(!transport.is_open());
+    }
+
+    #[test]
+    fn a_send_that_failed_without_an_answer_reports_its_own_failure() {
+        for unanswered in [
+            Ok(false),
+            Err(io_failure(std::io::ErrorKind::ConnectionReset)),
+        ] {
+            let mut transport = ScriptedTransport::new(
+                vec![Err(io_failure(std::io::ErrorKind::BrokenPipe))],
+                vec![unanswered],
+            );
+            transport.transmit_output(1, any_timeout()).unwrap();
+            assert_eq!(
+                io_kind_of(transport.await_input(any_timeout())),
+                std::io::ErrorKind::BrokenPipe
+            );
+        }
+    }
+
+    #[test]
+    fn a_read_that_times_out_after_a_failed_send_is_a_timeout() {
+        let mut transport = ScriptedTransport::new(
+            vec![Err(io_failure(std::io::ErrorKind::BrokenPipe))],
+            vec![Err(ureq::Error::Timeout(ureq::Timeout::RecvResponse))],
+        );
+        transport.transmit_output(1, any_timeout()).unwrap();
+        assert!(matches!(
+            transport.await_input(any_timeout()),
+            Err(ureq::Error::Timeout(ureq::Timeout::RecvResponse))
+        ));
+    }
+
+    #[test]
+    fn a_send_that_succeeds_changes_nothing() {
+        let mut transport = ScriptedTransport::new(
+            vec![Ok(()), Ok(())],
+            vec![
+                Ok(false),
+                Err(io_failure(std::io::ErrorKind::ConnectionReset)),
+            ],
+        );
+        transport.transmit_output(1, any_timeout()).unwrap();
+        transport.transmit_output(1, any_timeout()).unwrap();
+        assert_eq!(transport.transport.sends_attempted, 2);
+        assert!(matches!(transport.await_input(any_timeout()), Ok(false)));
+        assert_eq!(
+            io_kind_of(transport.await_input(any_timeout())),
+            std::io::ErrorKind::ConnectionReset
+        );
+        assert!(transport.is_open());
+        transport.transport.open = false;
+        assert!(!transport.is_open());
+        assert!(!transport.is_tls());
+        transport.transport.tls = true;
+        assert!(transport.is_tls());
+    }
+
+    #[test]
+    fn a_send_that_timed_out_is_a_timeout_and_is_not_held_back() {
+        let mut transport = ScriptedTransport::new(
+            vec![Err(ureq::Error::Timeout(ureq::Timeout::SendBody)), Ok(())],
+            vec![],
+        );
+        assert!(matches!(
+            transport.transmit_output(1, any_timeout()),
+            Err(ureq::Error::Timeout(ureq::Timeout::SendBody))
+        ));
+        transport.transmit_output(1, any_timeout()).unwrap();
+        assert_eq!(transport.transport.sends_attempted, 2);
+    }
+
+    const BODY_NO_SOCKET_BUFFER_HOLDS: usize = 24 * 1024 * 1024;
+    const BODY_A_SOCKET_BUFFER_HOLDS: usize = 16 * 1024;
+
+    fn read_request_head(stream: &mut TcpStream) {
+        let mut head = Vec::new();
+        let mut byte = [0u8; 1];
+        while !head.ends_with(b"\r\n\r\n") {
+            if stream.read(&mut byte).unwrap_or(0) == 0 {
+                return;
+            }
+            head.push(byte[0]);
+        }
+    }
+
+    fn invites_the_body_then_closes_on_it(answer: Option<&'static str>) -> String {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        std::thread::spawn(move || {
+            let Ok((mut stream, _)) = listener.accept() else {
+                return;
+            };
+            read_request_head(&mut stream);
+            let _ = stream.write_all(b"HTTP/1.1 100 Continue\r\n\r\n");
+            let mut start_of_body = [0u8; 1024];
+            let _ = stream.read_exact(&mut start_of_body);
+            if let Some(body) = answer {
+                let response = format!(
+                    "HTTP/1.1 413 Payload Too Large\r\ncontent-type: application/json\r\ncontent-length: {}\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = stream.write_all(response.as_bytes());
+            }
+        });
+        format!("http://{addr}")
+    }
+
+    #[test]
+    fn a_413_followed_by_a_close_during_the_upload_is_read_as_too_large() {
+        for size in [BODY_NO_SOCKET_BUFFER_HOLDS, BODY_A_SOCKET_BUFFER_HOLDS] {
+            let base = invites_the_body_then_closes_on_it(Some(
+                r#"{"status":"error","code":"payload_too_large","error":"too big"}"#,
+            ));
+            match Api::new(base).import_chunk(&"z".repeat(size), false) {
+                Err(ImportFailure::TooLarge(message)) => {
+                    assert!(message.contains("too big"), "{message}")
+                }
+                other => panic!("expected TooLarge for {size} byte(s), got {other:?}"),
+            }
+        }
+    }
+
+    fn answers_with_a_body_cut_short(status_line: &'static str) -> String {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        std::thread::spawn(move || {
+            let Ok((mut stream, _)) = listener.accept() else {
+                return;
+            };
+            read_request_head(&mut stream);
+            let _ = stream.write_all(
+                format!("{status_line}\r\ncontent-length: 500\r\n\r\n{{\"status\"").as_bytes(),
+            );
+        });
+        format!("http://{addr}")
+    }
+
+    #[test]
+    fn a_413_whose_body_is_cut_short_is_still_too_large() {
+        let base = answers_with_a_body_cut_short("HTTP/1.1 413 Payload Too Large");
+        match Api::new(base).import_chunk("{}\n", false) {
+            Err(ImportFailure::TooLarge(message)) => {
+                assert!(
+                    message.contains("answered 413: the answer's body was unreadable"),
+                    "{message}"
+                )
+            }
+            other => panic!("expected TooLarge, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn any_other_answer_whose_body_is_cut_short_is_a_transport_failure() {
+        for status_line in ["HTTP/1.1 200 OK", "HTTP/1.1 400 Bad Request"] {
+            let base = answers_with_a_body_cut_short(status_line);
+            match Api::new(base).import_chunk("{}\n", false) {
+                Err(ImportFailure::Transport(message)) => {
+                    assert!(message.contains("unreadable response"), "{message}")
+                }
+                other => panic!("expected Transport for {status_line}, got {other:?}"),
+            }
+        }
+    }
+
+    #[test]
+    fn a_close_during_the_upload_without_an_answer_is_a_transport_failure() {
+        for size in [BODY_NO_SOCKET_BUFFER_HOLDS, BODY_A_SOCKET_BUFFER_HOLDS] {
+            let base = invites_the_body_then_closes_on_it(None);
+            match Api::new(base).import_chunk(&"z".repeat(size), false) {
+                Err(ImportFailure::Transport(message)) => {
+                    assert!(message.contains("/import: "), "{message}")
+                }
+                other => panic!("expected Transport for {size} byte(s), got {other:?}"),
+            }
         }
     }
 }

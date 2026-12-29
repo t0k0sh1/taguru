@@ -8,6 +8,8 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use axum::Json;
+use axum::RequestExt as _;
+use axum::body::HttpBody as _;
 use axum::extract::rejection::JsonRejection;
 use axum::extract::{FromRequest, Request};
 use axum::http::{Method, StatusCode, Uri};
@@ -1138,6 +1140,21 @@ where
     type Rejection = Response;
 
     async fn from_request(request: Request, state: &S) -> Result<Self, Self::Rejection> {
+        let awaits_continue = request
+            .headers()
+            .get(axum::http::header::EXPECT)
+            .is_some_and(|expect| expect.as_bytes().eq_ignore_ascii_case(b"100-continue"));
+        let declared = request.body().size_hint().lower();
+        let request = request.with_limited_body();
+        let admitted = request.body().size_hint().upper();
+        if refused_before_its_body_is_invited(awaits_continue, declared, admitted) {
+            return Err(coded(
+                StatusCode::PAYLOAD_TOO_LARGE,
+                ErrorCode::PayloadTooLarge,
+                "Failed to buffer the request body: length limit exceeded",
+                Instant::now(),
+            ));
+        }
         match axum::body::Bytes::from_request(request, state).await {
             Ok(bytes) => Ok(Self(bytes)),
             Err(rejection) => Err(coded(
@@ -1148,6 +1165,19 @@ where
             )),
         }
     }
+}
+
+/// A client that sent `Expect: 100-continue` holds its body back until
+/// it is invited or answered (RFC 9110 §10.1.1), so a 413 that comes
+/// before the body is read spares it the upload. A client that sent no
+/// `Expect` is already writing, and reads the 413 more reliably when
+/// the server has taken the body up to the cap first.
+fn refused_before_its_body_is_invited(
+    awaits_continue: bool,
+    declared: u64,
+    admitted: Option<u64>,
+) -> bool {
+    awaits_continue && admitted.is_some_and(|admitted| declared > admitted)
 }
 
 /// axum's Query extractor with rejections reshaped into the
@@ -2537,6 +2567,15 @@ mod tests {
             .expect("trailer carries a fenced json block");
         let parsed: serde_json::Value = serde_json::from_str(fenced).unwrap();
         assert_eq!(&parsed, version_facts());
+    }
+
+    #[test]
+    fn only_a_body_still_held_back_and_over_the_cap_is_refused_before_it_is_invited() {
+        assert!(refused_before_its_body_is_invited(true, 1001, Some(1000)));
+        assert!(!refused_before_its_body_is_invited(true, 1000, Some(1000)));
+        assert!(!refused_before_its_body_is_invited(true, 999, Some(1000)));
+        assert!(!refused_before_its_body_is_invited(false, 1001, Some(1000)));
+        assert!(!refused_before_its_body_is_invited(true, 1001, None));
     }
 
     /// A percent-encoded path segment that decodes to invalid UTF-8 is

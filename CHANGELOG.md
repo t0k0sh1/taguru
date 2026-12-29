@@ -105,6 +105,30 @@ Entries that change an on-disk format or a response shape say so.
 
 ### Fixed
 
+- `taguru import --url` no longer fails with `Broken pipe` where it
+  should halve a request the server's body cap refuses. The server
+  invited the body of every import (`100 Continue`), read it up to
+  `TAGURU_MAX_BODY_BYTES`, answered 413 and closed the connection on the
+  rest. A request far over the cap was then still being written when the
+  connection closed, the command took the failed write for a lost
+  connection without reading the answer, printed `connection lost after
+  request 0/1` and exited 1, although every source would have fitted a
+  smaller request; a request only a little over the cap was halved as
+  documented. Whether the write failed depended on how much of the
+  request the operating system buffered, so the same import could
+  succeed on one run and fail on the next. Both sides changed. The
+  server now answers 413 to a `POST /import` that waits for
+  `100 Continue`, as `taguru import --url` sends it, as soon as its
+  `Content-Length` is over the cap, so the body is not invited and a
+  client that waits for the answer does not upload it; a request sent
+  without `Expect` is read up to the cap as before. The commands that
+  talk to a
+  running server now read the answer the server sent when writing a
+  request fails, so the 413 of an older server is halved as well, also
+  when the connection closes inside the 413's body; when no answer
+  arrived the failed write is reported as before and nothing is sent
+  again. Over HTTPS the answer cannot be read after a failed write, so
+  there the fix is the server's (#1454).
 - `taguru import --url` no longer fails on a group that comes before
   the child group it names. The group records were packed into requests
   in file order, and the server judges the groups of each request as a
