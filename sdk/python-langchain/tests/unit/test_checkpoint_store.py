@@ -4,13 +4,21 @@ TaguruIngester."""
 
 from __future__ import annotations
 
-import fcntl
+import copy
+import gc
 import json
 import os
+import pickle
+import subprocess
+import sys
+import threading
+from collections.abc import Iterator
+from contextlib import contextmanager
 from pathlib import Path
 
 import pytest
 
+from taguru_langchain import checkpoints as checkpoints_module
 from taguru_langchain._extract import ModelOutput
 from taguru_langchain.checkpoints import (
     CheckpointLockedError,
@@ -81,11 +89,8 @@ def test_checkpoint_file_name_truncation_keeps_distinct_sources_distinct() -> No
 def test_atomic_write_leaves_no_tmp_litter(tmp_path: Path) -> None:
     store = FilesystemCheckpointStore(tmp_path)
     store.save("docs/aomine.md", b"{}")
-    # The checkpoint file itself, plus the sidecar advisory-lock file
-    # `save` creates on a source's first write (issue #<concurrent-run
-    # clobber>) — no OTHER litter (staged temp files, ...) survives.
     checkpoint_name = _checkpoint_file_name("docs/aomine.md")
-    assert set(os.listdir(tmp_path)) == {checkpoint_name, f"{checkpoint_name}.lock"}
+    assert set(os.listdir(tmp_path)) == {checkpoint_name, ".checkpoints.lock"}
 
 
 def test_a_failed_replace_keeps_the_old_file_and_cleans_up_staging(
@@ -103,7 +108,7 @@ def test_a_failed_replace_keeps_the_old_file_and_cleans_up_staging(
 
     assert store.load("docs/aomine.md") == b"original"
     checkpoint_name = _checkpoint_file_name("docs/aomine.md")
-    assert set(os.listdir(tmp_path)) == {checkpoint_name, f"{checkpoint_name}.lock"}
+    assert set(os.listdir(tmp_path)) == {checkpoint_name, ".checkpoints.lock"}
 
 
 def test_load_never_creates_the_directory_and_save_creates_it_on_demand(tmp_path: Path) -> None:
@@ -281,34 +286,216 @@ def test_filesystem_store_append_adds_only_the_new_record_not_a_full_rewrite(
     assert set(restored.pieces) == {"h1", "h2"}
 
 
-def test_filesystem_store_save_raises_when_another_holder_already_locked_the_source(
+_HOLD_SOURCES = """
+import sys
+from taguru_langchain.checkpoints import FilesystemCheckpointStore
+
+store = FilesystemCheckpointStore(sys.argv[1])
+for source in sys.argv[2:]:
+    store.save(source, b"held by the other process")
+print("holding", flush=True)
+sys.stdin.read()
+"""
+
+_TRY_SAVE = """
+import sys
+from taguru_langchain.checkpoints import CheckpointLockedError, FilesystemCheckpointStore
+
+store = FilesystemCheckpointStore(sys.argv[1])
+for source in sys.argv[2:]:
+    try:
+        store.save(source, b"written by the other process")
+        print("saved")
+    except CheckpointLockedError:
+        print("locked")
+"""
+
+
+@contextmanager
+def _another_process_holding(directory: Path, *sources: str) -> Iterator[subprocess.Popen[str]]:
+    holder = subprocess.Popen(
+        [sys.executable, "-c", _HOLD_SOURCES, str(directory), *sources],
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        text=True,
+    )
+    try:
+        assert holder.stdout is not None
+        assert holder.stdout.readline() == "holding\n"
+        yield holder
+    finally:
+        holder.kill()
+        holder.wait()
+        for stream in (holder.stdin, holder.stdout):
+            if stream is not None:
+                stream.close()
+
+
+def _saves_from_another_process(directory: Path, *sources: str) -> list[str]:
+    attempt = subprocess.run(
+        [sys.executable, "-c", _TRY_SAVE, str(directory), *sources],
+        capture_output=True,
+        text=True,
+        check=True,
+        timeout=60,
+    )
+    return attempt.stdout.split()
+
+
+def _open_descriptors() -> int:
+    return len(os.listdir("/dev/fd"))
+
+
+def test_filesystem_store_keeps_one_descriptor_however_many_sources_it_holds(
+    tmp_path: Path,
+) -> None:
+    before = _open_descriptors()
+    store = FilesystemCheckpointStore(tmp_path)
+
+    for n in range(300):
+        store.save(f"bucket/object-{n}", b"{}")
+        store.append(f"bucket/object-{n}", b'{"piece": "h1"}\n')
+
+    assert _open_descriptors() == before + 1
+    assert _saves_from_another_process(tmp_path, "bucket/object-0", "bucket/object-299") == [
+        "locked",
+        "locked",
+    ]
+    store.close()
+    assert _open_descriptors() == before
+
+
+def test_filesystem_store_two_stores_on_one_directory_share_the_descriptor(
+    tmp_path: Path,
+) -> None:
+    before = _open_descriptors()
+    first = FilesystemCheckpointStore(tmp_path)
+    second = FilesystemCheckpointStore(tmp_path)
+
+    first.save("a.md", b"{}")
+    second.save("b.md", b"{}")
+
+    assert _open_descriptors() == before + 1
+    first.close()
+    assert _open_descriptors() == before + 1
+    second.close()
+    assert _open_descriptors() == before
+
+
+def test_filesystem_store_save_raises_when_another_process_holds_the_source(
     tmp_path: Path,
 ) -> None:
     store = FilesystemCheckpointStore(tmp_path)
-    lock_path = Path(f"{store.path_for('docs/aomine.md')}.lock")
-    lock_path.parent.mkdir(parents=True, exist_ok=True)
-    external = open(lock_path, "a+b")
-    fcntl.flock(external.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
-    try:
+    with _another_process_holding(tmp_path, "docs/aomine.md"):
         with pytest.raises(CheckpointLockedError, match="docs/aomine.md"):
             store.save("docs/aomine.md", b"{}")
-    finally:
-        external.close()
+        store.save("docs/other.md", b"{}")
+
+    assert store.load("docs/aomine.md") == b"held by the other process"
 
 
-def test_filesystem_store_append_raises_when_another_holder_already_locked_the_source(
+def test_filesystem_store_append_raises_when_another_process_holds_the_source(
     tmp_path: Path,
 ) -> None:
     store = FilesystemCheckpointStore(tmp_path)
-    lock_path = Path(f"{store.path_for('docs/aomine.md')}.lock")
-    lock_path.parent.mkdir(parents=True, exist_ok=True)
-    external = open(lock_path, "a+b")
-    fcntl.flock(external.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
-    try:
+    with _another_process_holding(tmp_path, "docs/aomine.md"):
         with pytest.raises(CheckpointLockedError, match="docs/aomine.md"):
             store.append("docs/aomine.md", b'{"piece": "h1"}\n')
-    finally:
-        external.close()
+
+    assert store.load("docs/aomine.md") == b"held by the other process"
+
+
+def test_filesystem_store_a_killed_holder_never_wedges_the_next_run(tmp_path: Path) -> None:
+    store = FilesystemCheckpointStore(tmp_path)
+    with _another_process_holding(tmp_path, "docs/aomine.md"):
+        with pytest.raises(CheckpointLockedError):
+            store.save("docs/aomine.md", b"{}")
+
+    store.save("docs/aomine.md", b"mine now")
+
+    assert store.load("docs/aomine.md") == b"mine now"
+
+
+def test_filesystem_store_a_refused_save_or_append_leaves_no_descriptor_open(
+    tmp_path: Path,
+) -> None:
+    store = FilesystemCheckpointStore(tmp_path)
+    with _another_process_holding(tmp_path, "docs/aomine.md"):
+        before = _open_descriptors()
+        with pytest.raises(CheckpointLockedError):
+            store.save("docs/aomine.md", b"{}")
+        with pytest.raises(CheckpointLockedError):
+            store.append("docs/aomine.md", b'{"piece": "h1"}\n')
+        assert _open_descriptors() == before
+
+
+def test_filesystem_store_a_refused_save_keeps_the_locks_it_already_holds(
+    tmp_path: Path,
+) -> None:
+    store = FilesystemCheckpointStore(tmp_path)
+    store.save("docs/mine.md", b"{}")
+    with _another_process_holding(tmp_path, "docs/aomine.md"):
+        with pytest.raises(CheckpointLockedError):
+            store.save("docs/aomine.md", b"{}")
+
+        assert _saves_from_another_process(tmp_path, "docs/mine.md") == ["locked"]
+
+
+def test_filesystem_store_a_failed_write_closes_its_file_and_keeps_the_source_locked(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    store = FilesystemCheckpointStore(tmp_path)
+    other_run = FilesystemCheckpointStore(tmp_path)
+    before = _open_descriptors()
+
+    def failing_fsync(fd: int) -> None:
+        raise OSError("simulated fsync failure")
+
+    with monkeypatch.context() as patched:
+        patched.setattr(os, "fsync", failing_fsync)
+        with pytest.raises(OSError, match="simulated fsync failure"):
+            store.save("docs/aomine.md", b"{}")
+        with pytest.raises(OSError, match="simulated fsync failure"):
+            store.append("docs/aomine.md", b'{"piece": "h1"}\n')
+
+    assert _open_descriptors() == before + 1
+    with pytest.raises(CheckpointLockedError):
+        other_run.save("docs/aomine.md", b"{}")
+    store.save("docs/aomine.md", b"{}")
+
+
+def test_filesystem_store_save_and_append_raise_when_another_store_in_this_process_holds_the_source(
+    tmp_path: Path,
+) -> None:
+    holder = FilesystemCheckpointStore(tmp_path)
+    store = FilesystemCheckpointStore(tmp_path)
+    holder.save("docs/aomine.md", b"held")
+
+    with pytest.raises(CheckpointLockedError, match="docs/aomine.md"):
+        store.save("docs/aomine.md", b"{}")
+    with pytest.raises(CheckpointLockedError, match="docs/aomine.md"):
+        store.append("docs/aomine.md", b'{"piece": "h1"}\n')
+
+    assert holder.load("docs/aomine.md") == b"held"
+    store.save("docs/other.md", b"{}")
+
+
+def test_filesystem_store_a_store_reached_through_a_symlink_shares_the_directory_locks(
+    tmp_path: Path,
+) -> None:
+    directory = tmp_path / "checkpoints"
+    alias = tmp_path / "alias"
+    alias.symlink_to(directory, target_is_directory=True)
+    direct = FilesystemCheckpointStore(directory)
+    through_alias = FilesystemCheckpointStore(alias)
+    direct.save("a.md", b"{}")
+
+    with pytest.raises(CheckpointLockedError):
+        through_alias.save("a.md", b"{}")
+    through_alias.save("b.md", b"{}")
+    through_alias.close()
+
+    assert _saves_from_another_process(directory, "a.md", "b.md") == ["locked", "saved"]
 
 
 def test_filesystem_store_a_second_save_for_a_source_it_already_locked_is_not_a_re_acquisition(
@@ -320,24 +507,36 @@ def test_filesystem_store_a_second_save_for_a_source_it_already_locked_is_not_a_
     store = FilesystemCheckpointStore(tmp_path)
     store.save("docs/aomine.md", b"{}")
     store.save("docs/aomine.md", b"{}")  # must not raise CheckpointLockedError
+    store.append("docs/aomine.md", b'{"piece": "h1"}\n')
 
 
 def test_filesystem_store_delete_releases_the_held_lock(tmp_path: Path) -> None:
     store = FilesystemCheckpointStore(tmp_path)
+    other_run = FilesystemCheckpointStore(tmp_path)
     store.save("docs/aomine.md", b"{}")
-    lock_path = Path(f"{store.path_for('docs/aomine.md')}.lock")
+    store.save("docs/kept.md", b"{}")
+    with pytest.raises(CheckpointLockedError):
+        other_run.save("docs/aomine.md", b"{}")
 
-    external = open(lock_path, "a+b")
-    try:
-        with pytest.raises(OSError):
-            fcntl.flock(external.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+    store.delete("docs/aomine.md")
 
-        store.delete("docs/aomine.md")
+    assert _saves_from_another_process(tmp_path, "docs/aomine.md", "docs/kept.md") == [
+        "saved",
+        "locked",
+    ]
+    other_run.save("docs/aomine.md", b"{}")
 
-        fcntl.flock(external.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)  # must not raise now
-        fcntl.flock(external.fileno(), fcntl.LOCK_UN)
-    finally:
-        external.close()
+
+def test_filesystem_store_delete_of_a_source_another_store_holds_leaves_its_lock_alone(
+    tmp_path: Path,
+) -> None:
+    holder = FilesystemCheckpointStore(tmp_path)
+    store = FilesystemCheckpointStore(tmp_path)
+    holder.save("docs/aomine.md", b"{}")
+
+    store.delete("docs/aomine.md")
+
+    assert _saves_from_another_process(tmp_path, "docs/aomine.md") == ["locked"]
 
 
 def test_filesystem_store_close_releases_every_held_lock(tmp_path: Path) -> None:
@@ -347,25 +546,163 @@ def test_filesystem_store_close_releases_every_held_lock(tmp_path: Path) -> None
 
     store.close()
 
-    for source in ("a.md", "b.md"):
-        lock_path = Path(f"{store.path_for(source)}.lock")
-        external = open(lock_path, "a+b")
+    assert store.load("a.md") == b"{}"
+    assert _saves_from_another_process(tmp_path, "a.md", "b.md") == ["saved", "saved"]
+    store.save("a.md", b"again")
+
+
+def test_filesystem_store_a_store_dropped_without_close_releases_its_locks(
+    tmp_path: Path,
+) -> None:
+    before = _open_descriptors()
+    store = FilesystemCheckpointStore(tmp_path)
+    store.save("a.md", b"{}")
+
+    del store
+    gc.collect()
+
+    assert _open_descriptors() == before
+    FilesystemCheckpointStore(tmp_path).save("a.md", b"{}")
+
+
+def test_filesystem_store_a_store_collected_while_the_lock_table_is_busy_still_releases(
+    tmp_path: Path,
+) -> None:
+    before = _open_descriptors()
+    store = FilesystemCheckpointStore(tmp_path)
+    store.save("a.md", b"{}")
+
+    with checkpoints_module._lock_files_guarded():
+        del store
+        gc.collect()
+        assert _open_descriptors() == before + 1
+
+    assert _open_descriptors() == before
+    assert _saves_from_another_process(tmp_path, "a.md") == ["saved"]
+
+
+def test_filesystem_store_holding_a_lock_refuses_to_be_copied_or_pickled(tmp_path: Path) -> None:
+    store = FilesystemCheckpointStore(tmp_path)
+    store.save("a.md", b"{}")
+
+    with pytest.raises(TypeError):
+        copy.deepcopy(store)
+    with pytest.raises(TypeError):
+        copy.copy(store)
+    with pytest.raises(TypeError):
+        pickle.dumps(store)
+
+
+def test_filesystem_store_a_copy_of_an_idle_store_takes_and_releases_its_own_locks(
+    tmp_path: Path,
+) -> None:
+    before = _open_descriptors()
+    store = FilesystemCheckpointStore(tmp_path)
+    duplicate = pickle.loads(pickle.dumps(store))
+    duplicate.save("a.md", b"{}")
+
+    with pytest.raises(CheckpointLockedError):
+        store.save("a.md", b"{}")
+    del duplicate
+    gc.collect()
+
+    assert _open_descriptors() == before
+    store.save("a.md", b"{}")
+
+
+class _LabelledStore(FilesystemCheckpointStore):
+    def __init__(self, *, root: Path, label: str) -> None:
+        super().__init__(root)
+        self.label = label
+
+
+def test_filesystem_store_a_copy_of_an_idle_subclass_keeps_its_own_attributes(
+    tmp_path: Path,
+) -> None:
+    store = _LabelledStore(root=tmp_path, label="nightly")
+    store.save("a.md", b"{}")
+    store.close()
+
+    for duplicate in (copy.copy(store), copy.deepcopy(store), pickle.loads(pickle.dumps(store))):
+        assert type(duplicate) is _LabelledStore
+        assert duplicate.label == "nightly"
+        assert duplicate.load("a.md") == b"{}"
+        duplicate.save("a.md", b"{}")
+        with pytest.raises(CheckpointLockedError):
+            store.save("a.md", b"{}")
+        duplicate.close()
+
+
+def test_filesystem_store_a_lock_file_it_cannot_inspect_is_not_left_open(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    store = FilesystemCheckpointStore(tmp_path)
+    before = _open_descriptors()
+
+    def failing_fstat(fd: int) -> os.stat_result:
+        raise OSError("simulated fstat failure")
+
+    with monkeypatch.context() as patched:
+        patched.setattr(os, "fstat", failing_fstat)
+        with pytest.raises(OSError, match="simulated fstat failure"):
+            store.save("a.md", b"{}")
+
+    assert _open_descriptors() == before
+    store.save("a.md", b"{}")
+
+
+def test_filesystem_store_threads_racing_for_one_source_let_exactly_one_store_win(
+    tmp_path: Path,
+) -> None:
+    stores = [FilesystemCheckpointStore(tmp_path) for _ in range(8)]
+    start = threading.Barrier(len(stores))
+    outcomes: list[str] = []
+
+    def contend(store: FilesystemCheckpointStore) -> None:
+        start.wait()
         try:
-            fcntl.flock(external.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)  # must not raise
-            fcntl.flock(external.fileno(), fcntl.LOCK_UN)
-        finally:
-            external.close()
+            store.save("docs/aomine.md", b"{}")
+            outcomes.append("saved")
+        except CheckpointLockedError:
+            outcomes.append("locked")
+
+    threads = [threading.Thread(target=contend, args=(store,)) for store in stores]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join()
+
+    assert sorted(outcomes) == ["locked"] * 7 + ["saved"]
+
+
+def test_filesystem_store_without_fcntl_skips_locking_and_still_stores(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(checkpoints_module, "fcntl", None)
+    first = FilesystemCheckpointStore(tmp_path)
+    second = FilesystemCheckpointStore(tmp_path)
+
+    first.save("docs/aomine.md", b"first")
+    second.save("docs/aomine.md", b"second")
+    second.append("docs/aomine.md", b"+appended")
+
+    assert first.load("docs/aomine.md") == b"second+appended"
+    assert os.listdir(tmp_path) == [_checkpoint_file_name("docs/aomine.md")]
+    first.delete("docs/aomine.md")
+    first.close()
+    second.close()
+    assert os.listdir(tmp_path) == []
 
 
 def test_filesystem_store_a_forked_child_still_conflicts_on_an_inherited_source(
     tmp_path: Path,
 ) -> None:
-    """The lock and its `_locks` entry are both inherited across `os.fork()`
-    (same open file description → same kernel lock). A child that trusted
-    `source in self._locks` alone would think it held a lock it merely
-    inherited and clobber the parent's source with no conflict check. It
-    must instead re-acquire and hit `CheckpointLockedError`, while a
-    DIFFERENT source the parent never locked still succeeds."""
+    """The store's `_locks` entry is inherited across `os.fork()`, the
+    kernel lock it records is not. A child that trusted
+    `source in self._locks` alone would think it held the parent's lock
+    and clobber the parent's source with no conflict check. It must
+    instead re-acquire and hit `CheckpointLockedError`, while a DIFFERENT
+    source the parent never locked still succeeds."""
     store = FilesystemCheckpointStore(tmp_path)
     store.save("parent.md", b"{}")  # parent holds the lock on this source
 

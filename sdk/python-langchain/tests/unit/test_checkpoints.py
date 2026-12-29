@@ -4,7 +4,6 @@ durable per-chunk checkpoints, cooperative stop, and resume."""
 from __future__ import annotations
 
 import asyncio
-import fcntl
 import gc
 import json
 from pathlib import Path
@@ -1087,10 +1086,8 @@ def test_a_concurrent_run_holding_the_lock_warns_and_this_run_skips_checkpointin
     store.close()  # release ingester0's own hold, like a real process exit
     prior_state = store.path_for(source).read_bytes()
 
-    lock_path = Path(f"{store.path_for(source)}.lock")
-    lock_path.parent.mkdir(parents=True, exist_ok=True)
-    external = open(lock_path, "a+b")
-    fcntl.flock(external.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+    other_run = FilesystemCheckpointStore(tmp_path)
+    other_run.save(source, prior_state)
     try:
         # Chunk 1 is reused from the prior run's checkpoint, so the one
         # model call answers chunk 2.
@@ -1109,7 +1106,7 @@ def test_a_concurrent_run_holding_the_lock_warns_and_this_run_skips_checkpointin
         # whatever the OTHER (lock-holding) run left behind.
         assert store.path_for(source).read_bytes() == prior_state
     finally:
-        external.close()
+        other_run.close()
 
 
 # -- model-identity fail-fast ----------------------------------------------------

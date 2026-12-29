@@ -22,9 +22,13 @@ import hashlib
 import json
 import os
 import tempfile
+import threading
+import weakref
+from collections.abc import Iterator
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import IO, Protocol, runtime_checkable
+from typing import Protocol, runtime_checkable
 
 from langchain_core.language_models import BaseChatModel
 
@@ -32,7 +36,7 @@ from ._extract import ModelOutput, Removal
 
 try:
     import fcntl
-except ImportError:  # Windows has no flock — advisory locking is skipped
+except ImportError:  # Windows has no fcntl — advisory locking is skipped
     # there (see FilesystemCheckpointStore._acquire_lock); `fcntl` stays
     # unbound on that platform and every reference to it is guarded by an
     # `is None` check, never reached at runtime on a platform where the
@@ -190,14 +194,149 @@ def _write_atomic(path: Path, data: bytes) -> None:
     _fsync_dir(path.parent)
 
 
-@dataclass
-class _HeldLock:
-    """One advisory lock ``FilesystemCheckpointStore`` holds, tagged with the
-    PID that took it so a fork-inherited entry (see ``_acquire_lock``) is
-    distinguishable from one this very process acquired."""
+_LOCK_FILE_NAME = ".checkpoints.lock"
 
-    handle: IO[bytes]
-    pid: int
+
+_LOCK_OFFSETS = 1 << 62
+"""Byte offsets a source's lock can land on: every one fits the signed
+64-bit ``off_t`` a record lock is addressed with."""
+
+
+def _lock_offset(source: str) -> int:
+    digest = hashlib.sha256(source.encode("utf-8")).digest()
+    return int.from_bytes(digest[:8], "big") % _LOCK_OFFSETS
+
+
+@dataclass
+class _LockFile:
+    """The single descriptor this process keeps on one checkpoint
+    directory's lock file, shared by every store instance on that
+    directory, and which instance holds which source's byte of it.
+
+    POSIX record locks belong to the process, not to the descriptor:
+    closing ANY descriptor of the file releases every lock the process
+    holds on it, and two descriptors in one process never conflict. Hence
+    one descriptor per file per process, closed only once nothing is held,
+    and ``owners`` standing in for the conflict the kernel does not report
+    between two instances in one process."""
+
+    identity: tuple[int, int]
+    fd: int
+    owners: dict[int, object] = field(default_factory=dict)
+
+
+@dataclass(frozen=True)
+class _HeldLock:
+    lock_file: _LockFile
+    offset: int
+
+
+_lock_files: dict[tuple[int, int], _LockFile] = {}
+_lock_files_mutex = threading.Lock()
+_abandoned_locks: list[tuple[dict[str, _HeldLock], object]] = []
+
+
+def _release_abandoned_locks() -> None:
+    while _abandoned_locks and _lock_files_mutex.acquire(blocking=False):
+        try:
+            while _abandoned_locks:
+                held_locks, owner = _abandoned_locks.pop()
+                for held in held_locks.values():
+                    _unlock(held, owner)
+        finally:
+            _lock_files_mutex.release()
+
+
+@contextmanager
+def _lock_files_guarded() -> Iterator[None]:
+    try:
+        with _lock_files_mutex:
+            yield
+    finally:
+        _release_abandoned_locks()
+
+
+def _abandon_locks(held_locks: dict[str, _HeldLock], owner: object) -> None:
+    """Finalizer of a store that was dropped without ``close()``. It can run
+    inside a garbage collection that interrupts a thread already holding
+    ``_lock_files_mutex``, so it only queues the work when the mutex is
+    taken; whoever holds it releases the queue on the way out."""
+    _abandoned_locks.append((held_locks, owner))
+    _release_abandoned_locks()
+
+
+def _close_if_unowned(lock_file: _LockFile) -> None:
+    if not lock_file.owners:
+        del _lock_files[lock_file.identity]
+        os.close(lock_file.fd)
+
+
+def _unlock(held: _HeldLock, owner: object) -> None:
+    lock_file = held.lock_file
+    if lock_file.owners.get(held.offset) is not owner:
+        return
+    del lock_file.owners[held.offset]
+    try:
+        fcntl.lockf(lock_file.fd, fcntl.LOCK_UN, 1, held.offset)
+    finally:
+        _close_if_unowned(lock_file)
+
+
+def _lock_file_at(path: Path) -> _LockFile:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    try:
+        existing = os.stat(path)
+    except FileNotFoundError:
+        pass
+    else:
+        known = _lock_files.get((existing.st_dev, existing.st_ino))
+        if known is not None:
+            return known
+    fd = os.open(path, os.O_RDWR | os.O_CREAT, 0o666)
+    try:
+        opened = os.fstat(fd)
+    except BaseException:
+        os.close(fd)
+        raise
+    lock_file = _LockFile(identity=(opened.st_dev, opened.st_ino), fd=fd)
+    _lock_files[lock_file.identity] = lock_file
+    return lock_file
+
+
+def _lock(path: Path, source: str, owner: object) -> _HeldLock:
+    offset = _lock_offset(source)
+    with _lock_files_guarded():
+        lock_file = _lock_file_at(path)
+        try:
+            holder = lock_file.owners.get(offset)
+            if holder is None:
+                try:
+                    fcntl.lockf(lock_file.fd, fcntl.LOCK_EX | fcntl.LOCK_NB, 1, offset)
+                except OSError as error:
+                    raise CheckpointLockedError(source) from error
+                lock_file.owners[offset] = owner
+            elif holder is not owner:
+                raise CheckpointLockedError(source)
+        finally:
+            _close_if_unowned(lock_file)
+        return _HeldLock(lock_file=lock_file, offset=offset)
+
+
+def _forget_inherited_locks() -> None:
+    """Record locks are not inherited across ``os.fork()``: the child holds
+    none of what its copy of the bookkeeping says. Closing the inherited
+    descriptors here releases nothing of the parent's."""
+    global _lock_files_mutex
+    _lock_files_mutex = threading.Lock()
+    _abandoned_locks.clear()
+    for lock_file in _lock_files.values():
+        lock_file.owners.clear()
+        os.close(lock_file.fd)
+    _lock_files.clear()
+
+
+if fcntl is not None:
+    os.register_at_fork(after_in_child=_forget_inherited_locks)
 
 
 class FilesystemCheckpointStore:
@@ -209,19 +348,43 @@ class FilesystemCheckpointStore:
     Guards against two concurrent runs on the SAME source silently
     last-writer-winning each other's checkpoint (issue #<concurrent-run
     clobber>): the first ``save``/``append`` for a source acquires an
-    advisory, exclusive, non-blocking ``flock`` on a sidecar
-    ``<checkpoint-file>.lock`` file, held for this instance's lifetime (or
-    until :meth:`delete`/:meth:`close`). A second run's write attempt on
-    the same source raises :class:`CheckpointLockedError` instead of
-    racing the first run's writes. Process death releases the OS-level
-    lock automatically, so a crashed run never wedges the next one; a
-    platform with no ``fcntl`` (Windows) silently skips locking rather than
-    refusing to run there.
+    advisory, exclusive, non-blocking lock on that source's own byte of
+    the directory's one ``.checkpoints.lock`` file, held for this
+    instance's lifetime (or until :meth:`delete`/:meth:`close`). A second
+    run's write attempt on the same source raises
+    :class:`CheckpointLockedError` instead of racing the first run's
+    writes. All sources share one open descriptor per directory, however
+    many are held. Process death releases the OS-level lock automatically,
+    so a crashed run never wedges the next one; a platform with no
+    ``fcntl`` (Windows) silently skips locking rather than refusing to run
+    there.
+
+    The locks are POSIX record locks, which a process loses when it closes
+    any descriptor of the lock file: never open ``.checkpoints.lock`` from
+    a process that has a store on its directory.
     """
 
     def __init__(self, directory: str | os.PathLike[str]) -> None:
         self._directory = Path(directory)
+        self._start_without_locks()
+
+    def _start_without_locks(self) -> None:
         self._locks: dict[str, _HeldLock] = {}
+        self._lock_owner = object()
+        weakref.finalize(self, _abandon_locks, self._locks, self._lock_owner)
+
+    def __getstate__(self) -> dict[str, object]:
+        if self._locks:
+            raise TypeError("cannot pickle or copy a FilesystemCheckpointStore that holds locks")
+        return {
+            name: value
+            for name, value in self.__dict__.items()
+            if name not in ("_locks", "_lock_owner")
+        }
+
+    def __setstate__(self, state: dict[str, object]) -> None:
+        self.__dict__.update(state)
+        self._start_without_locks()
 
     def path_for(self, source: str) -> Path:
         """The file ``source`` maps to — public so an operator can inspect
@@ -230,53 +393,30 @@ class FilesystemCheckpointStore:
         invalidation path)."""
         return self._directory / _checkpoint_file_name(source)
 
-    def _lock_path(self, source: str) -> Path:
-        path = self.path_for(source)
-        return path.with_name(path.name + ".lock")
-
     def _acquire_lock(self, source: str) -> None:
         """Idempotent within a process: a source already held by THIS
-        process (the common case — every write after a document's first
+        instance (the common case — every write after a document's first
         goes through here again) is a no-op, never a re-acquisition attempt
         against our own lock.
 
-        Fork-safe: an ``flock`` and the ``_locks`` entry that records it are
-        both inherited across ``os.fork()`` (the child shares the parent's
-        open file description, hence the very same kernel lock). A child
-        that skipped re-acquisition on `source in self._locks` alone would
-        believe it holds a lock it merely inherited, and write to the same
-        source with no conflict check. So the entry carries the PID that
-        took it: an entry stamped with another PID is a fork inheritance —
-        drop our inherited fd (closing it leaves the owner's lock intact,
-        since the owner's own fd still references that open file
-        description) and acquire our own, which correctly conflicts if the
-        owner still holds it."""
+        Fork-safe: a forked child inherits this instance's ``_locks`` but
+        not the kernel locks they record, and ``_forget_inherited_locks``
+        has emptied the lock file's ``owners`` in the child. An entry the
+        lock file no longer attributes to this instance is therefore
+        acquired afresh, which correctly conflicts if the parent still
+        holds it."""
         if fcntl is None:
             return
         held = self._locks.get(source)
-        if held is not None:
-            if held.pid == os.getpid():
-                return
-            held.handle.close()
-            del self._locks[source]
-        lock_path = self._lock_path(source)
-        lock_path.parent.mkdir(parents=True, exist_ok=True)
-        handle = open(lock_path, "a+b")
-        try:
-            fcntl.flock(handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except OSError as error:
-            handle.close()
-            raise CheckpointLockedError(source) from error
-        self._locks[source] = _HeldLock(handle=handle, pid=os.getpid())
+        if held is not None and held.lock_file.owners.get(held.offset) is self._lock_owner:
+            return
+        self._locks[source] = _lock(self._directory / _LOCK_FILE_NAME, source, self._lock_owner)
 
     def _release_lock(self, source: str) -> None:
         held = self._locks.pop(source, None)
         if held is not None:
-            # Closing the fd releases the OS-level flock by itself; no
-            # explicit LOCK_UN needed. The sidecar file itself is left in
-            # place (cheap, and its mere existence carries no state) —
-            # only the in-process handle holding the lock open goes away.
-            held.handle.close()
+            with _lock_files_guarded():
+                _unlock(held, self._lock_owner)
 
     def load(self, source: str) -> bytes | None:
         try:
