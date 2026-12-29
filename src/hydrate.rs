@@ -1525,6 +1525,7 @@ struct Target {
 struct HydratorInner {
     target: Option<Target>,
     states: BTreeMap<String, StemState>,
+    landed: BTreeSet<String>,
 }
 
 /// The lazy half of a bucket boot, shared by the registry (first
@@ -1589,6 +1590,7 @@ impl Hydrator {
                     manifest,
                 }),
                 states,
+                landed: BTreeSet::new(),
             }),
             settled: Condvar::new(),
             lane_cache: Mutex::new(HashMap::new()),
@@ -1614,6 +1616,7 @@ impl Hydrator {
             inner: Mutex::new(HydratorInner {
                 target: None,
                 states: BTreeMap::new(),
+                landed: BTreeSet::new(),
             }),
             settled: Condvar::new(),
             lane_cache: Mutex::new(HashMap::new()),
@@ -1681,6 +1684,7 @@ impl Hydrator {
         }
         if inner.states.contains_key(stem) {
             inner.states.insert(stem.to_string(), StemState::Vetoed);
+            inner.landed.remove(stem);
             return clear_hydrating_durably(&self.data_dir, stem);
         }
         Ok(())
@@ -1727,10 +1731,12 @@ impl Hydrator {
                 report.stale.push(stem.clone());
             }
         }
+        let inner = &mut *inner;
         for (stem, state) in inner.states.iter_mut() {
             if !stems.contains(stem) && !matches!(state, StemState::Vetoed) {
                 *state = StemState::Vetoed;
                 report.vanished.push(stem.clone());
+                inner.landed.remove(stem);
             }
         }
         // Every cached name came from some manifest's `files`/`lanes`
@@ -1821,6 +1827,7 @@ impl Hydrator {
                     StemState::Pending
                 };
                 inner.states.insert(stem.to_string(), state);
+                inner.landed.insert(stem.to_string());
                 tracing::info!(stem, fetched, reused, "context family hydrated");
             }
             Err(error) => {
@@ -1834,6 +1841,13 @@ impl Hydrator {
         drop(inner);
         self.settled.notify_all();
         outcome.map(|_| ())
+    }
+
+    pub(crate) fn ensure_landed_once(&self, stem: &str) -> io::Result<()> {
+        if self.inner.lock().landed.contains(stem) {
+            return Ok(());
+        }
+        self.ensure_context(stem)
     }
 
     /// Whether `stem`'s files need no fetch any more: they landed, or no
@@ -5058,11 +5072,9 @@ mod tests {
         }
     }
 
-    #[tokio::test]
-    async fn an_embeddings_status_before_the_family_landed_hides_no_shipped_vectors() {
+    fn plant_vectors(writer: &FsPath) {
         use crate::embedding::{PassageKey, PassageVectorStore, VectorStore};
 
-        let writer = scratch("status-first-writer");
         let mut glosses = VectorStore {
             model: "good".to_string(),
             ..VectorStore::default()
@@ -5084,6 +5096,43 @@ mod tests {
         passages
             .save(&writer.join(format!("{CTX_A}.pvectors.bin")))
             .unwrap();
+    }
+
+    #[tokio::test]
+    async fn vectors_that_landed_once_are_read_locally_while_a_newer_family_is_out_of_reach() {
+        let writer = scratch("landed-vectors-writer");
+        plant_vectors(&writer);
+        let bucket = ship_ctx_a("landed-vectors", &writer, true).await;
+        let target = scratch("landed-vectors-target");
+        let hydrator = prepared(&bucket, &target, "landed-vectors").await.unwrap();
+        let state = boot_hydrating(&target, Arc::clone(&hydrator)).unwrap();
+        hydrator.ensure_context(CTX_A).unwrap();
+
+        let current = hydrator.inner.lock().target.clone().unwrap();
+        let mut newer = current.manifest.clone();
+        newer.files.get_mut(&format!("{CTX_A}.ctx")).unwrap().crc ^= 1;
+        let report = hydrator.retarget(1, current.root.clone(), newer.clone());
+        assert_eq!(report.stale, vec![CTX_A.to_string()]);
+        let out_of_reach = scratch("landed-vectors-outage").join("bucket");
+        std::fs::rename(&bucket, &out_of_reach).unwrap();
+
+        let status = state.embeddings_status(CTX_A).unwrap();
+        assert_eq!(status.glosses.map(|stored| stored.concepts), Some(1));
+        assert_eq!(status.passages.map(|stored| stored.rows), Some(1));
+
+        hydrator.retarget(2, current.root.clone(), Manifest::default());
+        hydrator.retarget(3, current.root, newer);
+        assert!(hydrator.ensure_landed_once(CTX_A).is_err());
+        drop(state);
+        for dir in [writer, target] {
+            let _ = std::fs::remove_dir_all(dir);
+        }
+    }
+
+    #[tokio::test]
+    async fn an_embeddings_status_before_the_family_landed_hides_no_shipped_vectors() {
+        let writer = scratch("status-first-writer");
+        plant_vectors(&writer);
         let bucket = ship_ctx_a("status-first", &writer, true).await;
 
         let target = scratch("status-first-target");

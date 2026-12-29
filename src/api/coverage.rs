@@ -85,9 +85,19 @@ pub async fn refresh_embeddings(
             );
         }
         Some(Err(message)) => {
+            let passages = state
+                .passage_embedding_enabled()
+                .then(|| {
+                    tokio::task::block_in_place(|| state.refresh_passage_embeddings(&id, deadline))
+                })
+                .flatten();
+            let passage_failure = match passages {
+                Some(Err(message)) => format!("; passage embedding refresh failed: {message}"),
+                _ => String::new(),
+            };
             return error(
                 ErrorCode::EmbeddingsFailed,
-                format!("embedding refresh failed: {message}"),
+                format!("embedding refresh failed: {message}{passage_failure}"),
                 started_at,
             );
         }

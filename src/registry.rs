@@ -3284,8 +3284,7 @@ impl AppState {
             return Ok(Arc::clone(store));
         }
         let refusal = || vectors_unreadable("passage", &pvectors_path(&self.0.data_dir, stem));
-        if matches!(&*entry.passage_vectors_load_failure.lock(), Some(failed_at) if still_quarantined(failed_at))
-        {
+        if quarantined(&entry.passage_vectors_load_failure) {
             return Err(refusal());
         }
         if self.hydrated(stem).is_err() {
@@ -3312,7 +3311,7 @@ impl AppState {
 
     fn hydrated(&self, stem: &str) -> Result<(), ()> {
         match &self.0.hydrator {
-            Some(hydrator) => hydrator.ensure_context(stem).map_err(|_| ()),
+            Some(hydrator) => hydrator.ensure_landed_once(stem).map_err(|_| ()),
             None => Ok(()),
         }
     }
@@ -3687,6 +3686,10 @@ pub(crate) const LOAD_FAILURE_RETRY: std::time::Duration = std::time::Duration::
 #[mutants::skip]
 fn still_quarantined(failed_at: &std::time::Instant) -> bool {
     failed_at.elapsed() < LOAD_FAILURE_RETRY
+}
+
+fn quarantined(load_failure: &Mutex<Option<std::time::Instant>>) -> bool {
+    load_failure.lock().as_ref().is_some_and(still_quarantined)
 }
 
 fn vectors_unreadable(kind: &str, path: &Path) -> String {

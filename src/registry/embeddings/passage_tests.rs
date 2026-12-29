@@ -1362,9 +1362,10 @@ mod tests {
         let error = refresh_sake(&state).unwrap_err();
         assert!(error.contains("could not be loaded"), "{error}");
         assert_eq!(provider.take_inputs_sold(), 0);
-        assert_eq!(state.passage_embed_dirty_contexts().len(), 1);
+        assert!(state.passage_embed_dirty_contexts().is_empty());
 
         state.age_load_failures("sake", crate::registry::LOAD_FAILURE_RETRY);
+        assert_eq!(state.passage_embed_dirty_contexts().len(), 1);
         assert_eq!(refresh_sake(&state).unwrap(), (0, 1));
         assert!(!search_sake(&state).lanes.transiently_degraded());
         let _ = fs::remove_dir_all(dir);

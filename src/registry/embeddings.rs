@@ -13,8 +13,7 @@ use crate::hash::fnv1a;
 use super::{
     AccessError, AppState, EmbeddingsStatus, Entry, GlossLaneReport, GlossSidecarStatus,
     PassageRefreshOutcome, PassageSidecarStatus, SEMANTIC_RESOLVE_LIMIT,
-    dispatch_chunks_concurrently, pvectors_path, still_quarantined, vectors_path,
-    vectors_unreadable,
+    dispatch_chunks_concurrently, pvectors_path, quarantined, vectors_path, vectors_unreadable,
 };
 
 /// Rows per provider call, shared by both the gloss (`embed_stale`) and
@@ -684,10 +683,7 @@ impl AppState {
     ) -> Vec<(String, String)> {
         let owed = self.contexts_where(|entry| {
             entry.glosses_embed_owed.load(Ordering::Relaxed)
-                && !matches!(
-                    &*entry.vectors_load_failure.lock(),
-                    Some(failed_at) if still_quarantined(failed_at)
-                )
+                && !quarantined(&entry.vectors_load_failure)
         });
         let mut candidates = flushed;
         for context in owed {
@@ -712,7 +708,10 @@ impl AppState {
     /// it. Claiming is the caller's job via
     /// [`AppState::refresh_passage_embeddings`].
     pub fn passage_embed_dirty_contexts(&self) -> Vec<(String, String)> {
-        self.contexts_where(|entry| entry.passages_embed_dirty.load(Ordering::Relaxed))
+        self.contexts_where(|entry| {
+            entry.passages_embed_dirty.load(Ordering::Relaxed)
+                && !quarantined(&entry.passage_vectors_load_failure)
+        })
     }
 
     /// Embeds every stored paragraph (`EmbedPurpose::Index`) into the
@@ -1264,8 +1263,7 @@ impl AppState {
             return Ok(Arc::clone(store));
         }
         let refusal = || vectors_unreadable("gloss", &vectors_path(&self.0.data_dir, stem));
-        if matches!(&*entry.vectors_load_failure.lock(), Some(failed_at) if still_quarantined(failed_at))
-        {
+        if quarantined(&entry.vectors_load_failure) {
             return Err(refusal());
         }
         if self.hydrated(stem).is_err() {
