@@ -233,7 +233,7 @@ pub async fn add_associations(
     // write lock, which would deadlock under `read_context`'s own read
     // lock (`AppState::hidden_label`'s own doc), so the ordering here
     // mirrors `audit_vocabulary` (`src/api/vocabulary.rs:97-115`).
-    let schema = tokio::task::block_in_place(|| state.schema_of(&id));
+    let schema = tokio::task::block_in_place(|| state.schema_to_judge_by(&id));
     let installed = match schema {
         // No such context, or a context that has never installed a
         // schema — the overwhelming common case. Skip the check

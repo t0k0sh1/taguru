@@ -104,12 +104,76 @@ impl AppState {
     /// replay), and reloads immediately when pinned — pinned means
     /// resident, on a replica as anywhere.
     pub(crate) fn replica_refresh(&self, stem: &str) {
-        let Some(entry) = self.0.registry.read().get_id(stem).cloned() else {
+        let Some(entry) = self.lookup_id(stem) else {
             return;
         };
+        if let Some(inner) = entry.lock_unless_deleted() {
+            let sidecar = read_meta_file(&self.0.data_dir, stem);
+            self.install_sidecar(&entry, inner, sidecar);
+        }
         let Some(mut inner) = entry.lock_unless_deleted() else {
             return;
         };
+        if inner.meta.pinned {
+            let name = inner.name.clone();
+            if let Err(error) = ensure_hot(
+                &self.0.data_dir,
+                &entry.id,
+                &mut inner,
+                &self.0.metrics,
+                self.0.hydrator.as_deref(),
+            ) {
+                tracing::warn!(context = %name, %error, "pinned context not reloaded after tailing");
+            }
+            self.recount_entry(&mut inner);
+        }
+    }
+
+    pub(crate) fn fill_in_the_background(&self, hydrator: &Arc<crate::hydrate::Hydrator>) {
+        let (loader, taker) = (self.clone(), self.clone());
+        hydrator.spawn_background_fill(
+            move || loader.preload_pinned(),
+            move |stem| taker.reread_moved_sidecar(stem),
+        );
+    }
+
+    pub(crate) fn reread_moved_sidecar(&self, stem: &str) -> io::Result<()> {
+        self.take_over_moved_sidecar(stem).inspect_err(|error| {
+            tracing::warn!(
+                stem,
+                %error,
+                "could not take over the newer sidecar of a context that moved while it was \
+                 hydrated; the context stays refused until a retry succeeds"
+            );
+        })
+    }
+
+    fn take_over_moved_sidecar(&self, stem: &str) -> io::Result<()> {
+        let (Some(entry), Some(hydrator)) = (self.lookup_id(stem), &self.0.hydrator) else {
+            return Ok(());
+        };
+        if !hydrator.awaits_the_registry(stem) {
+            return Ok(());
+        }
+        let install_file = hydrator.fetch_moved_sidecar(stem)?;
+        let _serialized = entry.rename.lock();
+        let Some(inner) = entry.lock_unless_deleted() else {
+            return Ok(());
+        };
+        install_file()?;
+        let sidecar = readable_meta_file(&self.0.data_dir, stem)?;
+        hydrator.note_registry_caught_up(stem);
+        self.install_sidecar(&entry, inner, sidecar);
+        Ok(())
+    }
+
+    fn install_sidecar(
+        &self,
+        entry: &Entry,
+        mut inner: parking_lot::RwLockWriteGuard<'_, EntryInner>,
+        sidecar: MetaFile,
+    ) {
+        let stem = entry.id.as_str();
         let MetaFile {
             id: _,
             name: tailed_name,
@@ -118,7 +182,7 @@ impl AppState {
             usage: _,
             revision,
             schema_digest,
-        } = read_meta_file(&self.0.data_dir, stem);
+        } = sidecar;
         // An upstream rename arrives as a meta change like any other
         // (the stem — the id — never moves): swap the display name and
         // re-index it below, once `inner` is released (registry after
@@ -148,6 +212,7 @@ impl AppState {
         // already have replayed past it — a tailed refresh must move
         // the counters forward, never walk them back.
         inner.graph_revision = inner.graph_revision.max(revision.graph);
+        inner.published_graph_revision = inner.published_graph_revision.max(revision.graph);
         inner.config_revision = inner.config_revision.max(revision.config);
         entry
             .passage_revision
@@ -162,8 +227,8 @@ impl AppState {
         inner.load_failure = None;
         // Re-stat both WAL gauges: on a replica the bytes arrive as
         // tailed file copies, never through the writer's live
-        // increments, and `ensure_hot`'s own re-stat runs only for
-        // pinned entries below (or on the next local read) — without
+        // increments, and `ensure_hot`'s own re-stat runs only on the
+        // next load (at once for a replica's pinned entry) — without
         // this, a cold unpinned context the tailer keeps growing
         // understates `taguru_wal_bytes` indefinitely.
         inner.wal_bytes = wal::restat_len(&wal_path(&self.0.data_dir, stem), inner.wal_bytes);
@@ -171,7 +236,7 @@ impl AppState {
             &passages_wal_path(&self.0.data_dir, stem),
             inner.passages_wal_bytes,
         );
-        self.refresh_entry_disk_usage(&inner.name, &entry);
+        self.refresh_entry_disk_usage(&inner.name, entry);
         if matches!(inner.slot, Slot::Hot(_)) {
             inner.slot = Slot::Cold;
             // The same bump eviction does: a flush that staged this
@@ -191,26 +256,13 @@ impl AppState {
         *entry.passages_load_failure.lock() = None;
         *entry.passage_vectors_load_failure.lock() = None;
         *entry.vectors_load_failure.lock() = None;
-        if inner.meta.pinned {
-            let name = inner.name.clone();
-            if let Err(error) = ensure_hot(
-                &self.0.data_dir,
-                &entry.id,
-                &mut inner,
-                &self.0.metrics,
-                self.0.hydrator.as_deref(),
-            ) {
-                tracing::warn!(context = %name, %error, "pinned context not reloaded after tailing");
-            }
-            self.recount_entry(&mut inner);
-        }
         drop(inner);
         if let Some(renamed_from) = renamed_from {
             let renamed_to = entry.inner.read().name.clone();
-            self.0
-                .registry
-                .write()
-                .reindex(&entry.id, &renamed_from, &renamed_to);
+            let mut registry = self.0.registry.write();
+            if registry.get_id(&entry.id).is_some() {
+                registry.reindex(&entry.id, &renamed_from, &renamed_to);
+            }
         }
     }
 
