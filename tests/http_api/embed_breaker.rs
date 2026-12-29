@@ -50,8 +50,8 @@ fn spawn_stub_embeddings(index_delay: Duration) -> StubEmbeddings {
                     serde_json::from_slice(&buffer[body_start..body_start + length]).unwrap();
                 let inputs = request["input"].as_array().cloned().unwrap_or_default();
                 if headers.contains("x-taguru-embed-purpose: index") {
-                    counted.fetch_add(1, Ordering::SeqCst);
-                    std::thread::sleep(index_delay);
+                    let call = counted.fetch_add(1, Ordering::SeqCst);
+                    std::thread::sleep(index_delay + index_delay / 8 * (call % 3) as u32);
                 }
                 let too_long = inputs.iter().any(|input| {
                     input

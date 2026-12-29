@@ -2601,6 +2601,7 @@ mod tests {
         }
         assert_eq!(provider.breaker.snapshot().state, 1);
         scripted.wait_for_hits(3);
+        assert_eq!(scripted.hits(), 3);
     }
 
     #[test]

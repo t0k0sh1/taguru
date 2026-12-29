@@ -346,8 +346,8 @@ impl ProviderBreaker {
     /// Releases an admitted attempt whose outcome is no verdict on the
     /// provider (a shutdown abandon, or a failure
     /// [`Self::record_failure`] does not count): a claimed probe slot
-    /// must not wedge the breaker half-open forever, and an abandoned wait is no evidence
-    /// about the provider either way. Generation-gated like
+    /// must not wedge the breaker half-open forever, and an abandoned
+    /// wait is no evidence about the provider either way. Generation-gated like
     /// [`Self::record`]: a straggler's late abandon must not free a
     /// slot a fresher probe (which reclaimed it after this one went
     /// quiet) is still actively using — that would let a third caller

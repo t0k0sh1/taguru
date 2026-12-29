@@ -117,18 +117,20 @@ Entries that change an on-disk format or a response shape say so.
   had answered every chunk before. A 400, 413 or 422 now leaves the breaker
   as it was: it neither counts as a failure nor clears the failures counted
   before it, and a half-open probe answered that way leaves the next call
-  to probe. A call cut by the request's budget counts only when the
-  provider answered no other call while it was waiting, so a provider that
-  answers nobody is still found, also when the request budget is shorter
-  than `TAGURU_EMBED_TIMEOUT_SECS`; calls cut before the provider answered
-  anyone, for example the first chunks of a refresh, count as before. Two
-  consequences: a provider that stops answering in the middle of a parallel
-  refresh opens the breaker up to two request budgets later than before,
-  and one that answers 400 to every request no longer opens it, so watch
-  `taguru_embedding_requests_total{outcome="failed"}` and not only
-  `taguru_embedding_breaker_state`. Every other failure counts as before: a
-  connection that fails, the provider's own timeout, a 5xx, a 429, a 401,
-  403, 404 or 408, and a 200 whose body cannot be used (#1315).
+  to probe. A call cut by the request's budget counts only when no other
+  call got a usable answer while it was waiting, so a provider that answers
+  nobody is still found, also when the request budget is shorter than
+  `TAGURU_EMBED_TIMEOUT_SECS`; calls cut with no such answer in between,
+  for example the first chunks of a refresh, or chunks that all started
+  after the last answer had arrived, count as before. Two consequences: a
+  provider that stops answering in the middle of a parallel refresh opens
+  the breaker later than before, typically by two request budgets, and one
+  that answers 400 to every request no longer opens it, so watch
+  `taguru_embedding_requests_total{outcome="failed"}` and
+  `taguru_rerank_outcomes_total` and not only the `_breaker_state` series.
+  Every other failure counts as before: a connection that fails, the
+  provider's own timeout, a 5xx, a 429, a 401, 403, 404 or 408, and a 200
+  whose body cannot be used (#1315).
 - `sync_object_storage`, `sync_references` and `watch_directory` (Python
   and TypeScript) no longer stop at the first document that cannot be
   ingested. A document the model would not extract (its attempts ran out, a
