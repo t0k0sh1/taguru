@@ -1174,12 +1174,29 @@ fn run_remote(base: &str, out: &std::path::Path, names: Vec<String>) -> i32 {
                     contexts.iter().map(|(id, _)| id.as_str()).collect();
                 let listed_group_ids: BTreeSet<&str> =
                     group_rows.iter().map(|row| row.id.as_str()).collect();
-                let group_exists =
-                    |id: &str| Ok(listed_group_ids.contains(id) || api.group_exists(id)?);
+                let member_presence = |id: &str| match listed_ids.contains(id) {
+                    true => Ok(ContextPresence::Exists),
+                    false => presence(Some(id)),
+                };
+                let is_deleted_group = |id: &str| {
+                    if listed_group_ids.contains(id) {
+                        return Ok(false);
+                    }
+                    match api.group_exists(id)? {
+                        true => Err(format!("group '{id}' exists, but the listing left it out")),
+                        false => Ok(true),
+                    }
+                };
                 for row in &group_rows {
                     let (id, name) = (&row.id, &row.name);
-                    let member_presence = |id: &str| presence(Some(id));
-                    match remote_export_group(&api, id, name, out, member_presence, group_exists) {
+                    match remote_export_group(
+                        &api,
+                        id,
+                        name,
+                        out,
+                        member_presence,
+                        is_deleted_group,
+                    ) {
                         Ok(GroupExport::Written(report)) => println!("{report}"),
                         Ok(GroupExport::Kept(report)) => {
                             println!("{report}");
@@ -1558,7 +1575,7 @@ fn remote_export_group(
     name: &str,
     out: &std::path::Path,
     member_presence: impl Fn(&str) -> Result<ContextPresence, String>,
-    group_exists: impl Fn(&str) -> Result<bool, String>,
+    is_deleted_group: impl Fn(&str) -> Result<bool, String>,
 ) -> Result<GroupExport, String> {
     let stream = api.get_raw(&["groups", id, "export"])?;
     // Validated before it touches disk: write_atomic's whole point is
@@ -1594,8 +1611,6 @@ fn remote_export_group(
     let older = stream_header(&path)
         .map_err(|error| format!("cannot read {}, so it stays: {error}", path.display()))?
         .unwrap_or(Value::Null);
-    let dropped_members =
-        listed_ids(&older, "context_ids").filter(|member| !record.context_ids.contains(*member));
     let unsettled = |error| {
         format!(
             "cannot tell whether what {} lists still exists, so it stays: {error}",
@@ -1603,11 +1618,12 @@ fn remote_export_group(
         )
     };
     if let Some(deleted_contexts) =
-        deleted_beside_hidden(dropped_members, member_presence).map_err(unsettled)?
+        deleted_beside_hidden(listed_ids(&older, "context_ids"), member_presence)
+            .map_err(unsettled)?
     {
         let mut deleted_groups = BTreeSet::new();
         for child in listed_ids(&older, "group_ids") {
-            if !group_exists(child).map_err(unsettled)? {
+            if is_deleted_group(child).map_err(unsettled)? {
                 deleted_groups.insert(child);
             }
         }
