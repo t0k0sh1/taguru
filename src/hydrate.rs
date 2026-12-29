@@ -908,8 +908,8 @@ struct LandedSidecar {
     extent: ManifestFile,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     content: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    replacement: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    replacements: Vec<String>,
 }
 
 impl LandedSidecar {
@@ -917,7 +917,7 @@ impl LandedSidecar {
         Self {
             extent: ManifestFile::of(&bytes),
             content: String::from_utf8(bytes).ok(),
-            replacement: None,
+            replacements: Vec::new(),
         }
     }
 }
@@ -2123,9 +2123,9 @@ impl Hydrator {
         let mut earlier_contents = Vec::new();
         if let Some(former) = &mut former {
             earlier_contents.extend(former.content.clone());
-            earlier_contents.extend(former.replacement.take());
+            earlier_contents.extend(former.replacements.clone());
             if !is_as_recorded {
-                former.replacement.clone_from(&landing.content);
+                former.replacements.extend(landing.content.clone());
                 record_landed_sidecar(&self.data_dir, stem, Some(former))?;
             }
         }
@@ -2149,8 +2149,9 @@ impl Hydrator {
         self.waits_for_the_registry(&self.inner.lock(), stem)
     }
 
-    pub(crate) fn is_ahead_of_the_registry(&self, stem: &str) -> bool {
-        self.inner.lock().moved_under_the_registry.contains(stem)
+    pub(crate) fn may_bring_a_schema(&self, stem: &str) -> bool {
+        let unsettled = self.registry_owns_sidecars() && !self.is_settled(stem);
+        unsettled || self.inner.lock().moved_under_the_registry.contains(stem)
     }
 
     pub(crate) fn fetch_moved_sidecar(
@@ -9540,33 +9541,52 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_replica_that_touched_passages_first_reports_the_new_schema() {
-        let mut writer = LiveWriter::shipping_schema_a("passages-first").await;
-        let sidecar = crate::registry::meta_path(&writer.dir, CTX_A);
-        let mut without_schema: serde_json::Value =
-            serde_json::from_slice(&std::fs::read(&sidecar).unwrap()).unwrap();
-        let digest = without_schema["schema_digest"].take();
-        std::fs::write(&sidecar, without_schema.to_string()).unwrap();
-        let schema = writer.dir.join(format!("{CTX_A}.schema.json"));
-        let installed = std::fs::read(&schema).unwrap();
-        std::fs::remove_file(&schema).unwrap();
-        writer.ship().await;
-        let target = scratch("passages-first-target");
-        let policy = LanePolicy::ShippedExact;
-        let hydrator = reader_of(&writer, writer.manifest().await, &target, policy);
-        land_shared(&hydrator).await;
-        let state = boot_hydrating(&target, Arc::clone(&hydrator)).unwrap();
-        without_schema["schema_digest"] = digest;
-        std::fs::write(&sidecar, without_schema.to_string()).unwrap();
-        std::fs::write(&schema, installed).unwrap();
-        writer.record("白鷹");
-        writer.state.flush_dirty();
-        writer.ship().await;
+    async fn a_first_schema_that_came_with_the_newer_family_is_reported_at_once() {
+        for policy in [LanePolicy::KeepAckedTail, LanePolicy::ShippedExact] {
+            let tag = format!("first-schema-{policy:?}");
+            let mut writer = LiveWriter::shipping_schema_a(&tag).await;
+            let sidecar = crate::registry::meta_path(&writer.dir, CTX_A);
+            let mut without_schema: serde_json::Value =
+                serde_json::from_slice(&std::fs::read(&sidecar).unwrap()).unwrap();
+            let digest = without_schema["schema_digest"].take();
+            std::fs::write(&sidecar, without_schema.to_string()).unwrap();
+            let schema = writer.dir.join(format!("{CTX_A}.schema.json"));
+            let installed = std::fs::read(&schema).unwrap();
+            std::fs::remove_file(&schema).unwrap();
+            writer.ship().await;
+            let target = scratch(&format!("{tag}-target"));
+            let hydrator = reader_of(&writer, writer.manifest().await, &target, policy);
+            land_shared(&hydrator).await;
+            let state = boot_hydrating(&target, Arc::clone(&hydrator)).unwrap();
+            without_schema["schema_digest"] = digest;
+            std::fs::write(&sidecar, without_schema.to_string()).unwrap();
+            std::fs::write(&schema, installed).unwrap();
+            writer.record("白鷹");
+            writer.state.flush_dirty();
+            writer.ship().await;
+            if hydrator.owns_sidecars() {
+                hydrator.ensure_context(CTX_A).unwrap();
+            }
 
-        hydrator.ensure_context(CTX_A).unwrap();
+            assert_eq!(installed_type(&state).as_deref(), Ok("A"), "{policy:?}");
+            writer.clean_up(&target);
+        }
+    }
 
-        assert_eq!(installed_type(&state).as_deref(), Ok("A"));
-        writer.clean_up(&target);
+    #[tokio::test]
+    async fn no_schema_is_claimed_for_a_family_that_cannot_be_fetched() {
+        let (bucket, _writer) = shipped_bucket("schema-out-of-reach", true).await;
+        let target = scratch("schema-out-of-reach-target");
+        let hydrator = prepared(&bucket, &target, "schema-out-of-reach")
+            .await
+            .unwrap();
+        let state = boot_hydrating(&target, hydrator).unwrap();
+        std::fs::remove_dir_all(&bucket).unwrap();
+
+        for _ in 0..2 {
+            assert!(matches!(state.schema_of(CTX_A), Some(Err(_))));
+        }
+        let _ = std::fs::remove_dir_all(target);
     }
 
     #[tokio::test]
@@ -9606,7 +9626,9 @@ mod tests {
         writer.ship().await;
         hydrator.ensure_context(CTX_A).unwrap_err();
         state.reread_moved_sidecar(CTX_A).unwrap();
-        cut_off.replacement = recorded_sidecar(&target, CTX_A).flatten().unwrap().content;
+        let on_disk = recorded_sidecar(&target, CTX_A).flatten().unwrap().content;
+        let never_written = meta_json(CTX_A, "never written", "");
+        cut_off.replacements = vec![on_disk.unwrap(), never_written];
         std::fs::write(&marker, serde_json::to_vec(&Some(cut_off)).unwrap()).unwrap();
         writer.state.rename_context(CTX_A, "awamori").ok().unwrap();
         writer.install_schema("C");

@@ -656,11 +656,12 @@ impl AppState {
         id: &str,
     ) -> Option<Result<Option<Arc<schema::InstalledSchema>>, String>> {
         let entry = self.lookup_id(id)?;
+        self.land_before_judging_its_schema(&entry);
         {
             let inner = entry.read_unless_deleted()?;
             let hydrator = self.0.hydrator.as_ref();
             let may_have_gained_one =
-                hydrator.is_some_and(|hydrator| hydrator.is_ahead_of_the_registry(&entry.id));
+                hydrator.is_some_and(|hydrator| hydrator.may_bring_a_schema(&entry.id));
             if inner.schema.is_some() || (inner.schema_digest.is_none() && !may_have_gained_one) {
                 return Some(Ok(inner.schema.clone()));
             }
@@ -682,6 +683,26 @@ impl AppState {
         };
         self.enforce_budget(&entry.id);
         Some(outcome)
+    }
+
+    fn land_before_judging_its_schema(&self, entry: &Entry) {
+        let Some(hydrator) = &self.0.hydrator else {
+            return;
+        };
+        if hydrator.owns_sidecars() || hydrator.is_settled(&entry.id) {
+            return;
+        }
+        let is_quarantined = entry.read_unless_deleted().is_none_or(|inner| {
+            matches!(&inner.load_failure, Some((failed_at, _)) if still_quarantined(failed_at))
+        });
+        if is_quarantined {
+            return;
+        }
+        let landed =
+            self.retried_after_a_reread(hydrator, &entry.id, hydrator.ensure_context(&entry.id));
+        if let Err(error) = landed {
+            tracing::debug!(stem = %entry.id, %error, "the schema is judged by the load instead");
+        }
     }
 
     /// ADR 0009 §6.3's one gate for the reserved `schema:type` label:
