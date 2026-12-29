@@ -140,7 +140,10 @@ Entries that change an on-disk format or a response shape say so.
   it now fetches the context first, as other reads do. A passage search
   that ran while the vectors could not be read says so in `plan` instead
   of claiming that none exist, its span outcome is `unreadable`, and its
-  answer is no longer cached (#1296).
+  answer is no longer cached; the same goes for a search whose query and
+  stored vectors differ in width. `POST
+  /contexts/{id}/embeddings/refresh` now embeds the passages also when
+  the glosses fail, and still answers with the error (#1296).
 - `taguru import --url` no longer fails with `Broken pipe` where it
   should halve a request the server's body cap refuses. The server
   invited the body of every import (`100 Continue`), read it up to
