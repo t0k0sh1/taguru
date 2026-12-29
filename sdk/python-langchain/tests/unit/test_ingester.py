@@ -386,7 +386,7 @@ def test_dry_run_renders_but_never_sends(
     "separator",
     ["\u2028", "\u2029", "\x85", "\x0b", "\x0c", "\x1c", "\x1d", "\x1e", "\x1f"],
 )
-def test_a_document_holding_what_python_alone_calls_a_line_break_is_ingested_as_one_paragraph(
+def test_a_separator_or_control_character_inside_a_line_stays_in_its_paragraph_and_passage(
     sync_client: Taguru, async_client: AsyncTaguru, fake_server: FakeServer, separator: str
 ) -> None:
     text = f"青嶺酒造は{separator}1907年創業。\n\n青嶺酒造の杜氏は高瀬。"

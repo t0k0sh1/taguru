@@ -590,7 +590,7 @@ Entries that change an on-disk format or a response shape say so.
   package do. A fact or question that carried one of the characters
   failed the same way. Python also no longer drops a chunk made only of
   U+001C to U+001F, which the command and the TypeScript package send;
-  such a chunk exists only when `chunk_bytes` is smaller than a
+  such a chunk exists only when `chunk_bytes` is no larger than a
   paragraph label. Paragraphs, labels and chunks are otherwise
   unchanged, and so is `PROMPT_VERSION` (#1301).
 
