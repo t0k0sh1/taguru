@@ -1373,7 +1373,7 @@ fn essentially_empty(data_dir: &FsPath) -> io::Result<bool> {
     }
 }
 
-fn holds_data_files(data_dir: &FsPath) -> io::Result<bool> {
+pub(crate) fn holds_data_files(data_dir: &FsPath) -> io::Result<bool> {
     for entry in std::fs::read_dir(data_dir)? {
         let entry = entry?;
         let name = entry.file_name();
@@ -5956,6 +5956,25 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn opening_an_empty_directory_after_a_cut_off_boot_does_not_hide_the_bucket() {
+        let tag = "offline-empty";
+        let (bucket, writer) = shipped_bucket(tag, true).await;
+        let target = scratch(&format!("{tag}-target"));
+        cut_off_bid(2, &bucket, &target, tag, true);
+        drop(AppState::boot(target.clone(), usize::MAX, None).unwrap());
+
+        let (hydrator, claimed) = claimed_at_boot(&local_store(&bucket), &target, tag, false)
+            .await
+            .unwrap();
+
+        assert_eq!(hydrator.unwrap().context_stems(), [CTX_A]);
+        assert_eq!(claimed, Some(3));
+        for dir in [bucket, writer, target] {
+            let _ = std::fs::remove_dir_all(dir);
+        }
+    }
+
+    #[tokio::test]
     async fn writes_accepted_without_a_bucket_after_a_cut_off_boot_are_not_dropped() {
         let tag = "offline-after-cut-off";
         let (bucket, writer) = shipped_bucket(tag, true).await;
@@ -5964,7 +5983,7 @@ mod tests {
         std::fs::write(writer.join(format!("{CTX_B}.ctx")), b"late").unwrap();
         ship_generation_2(&bucket, &writer, tag).await;
         cut_off_bid(3, &bucket, &target, tag, true);
-        ship::forget_bid_before_serving(&target).unwrap();
+        drop(AppState::boot(target.clone(), usize::MAX, None).unwrap());
         let created = target.join("created-since.ctx");
         std::fs::write(&created, b"local only").unwrap();
 

@@ -134,7 +134,10 @@ impl ReplicationRecord {
         let bid = bid.unwrap_or_else(|| PendingClaim {
             url: url.to_string(),
             id: uuid::Uuid::new_v4().to_string(),
-            first_bid: self.claimed_generation.max(self.hydrated_from).unwrap_or(0),
+            first_bid: self
+                .claimed_generation
+                .max(self.hydrated_from)
+                .map_or(0, |known| known + 1),
             before_serving: false,
         });
         Self {

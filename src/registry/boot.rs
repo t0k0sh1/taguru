@@ -38,7 +38,12 @@ impl AppState {
             Some(held) => held,
             None => lock_data_dir(&data_dir)?,
         };
-        if let Err(error) = crate::ship::forget_bid_before_serving(&data_dir) {
+        // A replica accepts no writes, and an empty directory holds none
+        // that a repeated hydration could replace.
+        if options.replica.is_none()
+            && crate::hydrate::holds_data_files(&data_dir)?
+            && let Err(error) = crate::ship::forget_bid_before_serving(&data_dir)
+        {
             tracing::warn!(%error, "could not update {}", crate::ship::REPLICATION_RECORD);
         }
         let mut registry = scan_data_dir(&data_dir, options.hydrator.as_deref())?;
