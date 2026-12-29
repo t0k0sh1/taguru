@@ -147,6 +147,28 @@ Entries that change an on-disk format or a response shape say so.
   evidence holds still is served exactly once however the ranking moves
   between pages. A request without
   `after` answers as before (#1326).
+- `taguru consolidation` keeps the judgments a run has paid for. One
+  reply that was not the required JSON, or one model call that failed
+  after its retries, ended the run before anything was imported: every
+  judgment made until then was lost and made again on the next run, and
+  a candidate whose reply was never usable stopped the command for good.
+  Judgments are now imported as the run goes, 99 and the manifest to a
+  request, so an interrupted run keeps every request it finished. A
+  candidate whose reply is not the required JSON, or whose request the
+  provider refuses for its content (400, 413, 422), is named on stderr by
+  check and fingerprint, is not stored, and is asked again on the next
+  run, while the other candidates are judged and stored. Any other failed
+  model call (wrong credentials, a provider that is down or keeps
+  answering 429 or 5xx, a timeout) stops the run there, with what was
+  judged before it stored. In both cases the summary line counts what is
+  open (`judged 4 (4 apply, 0 dismiss), 0 reused, 1 failed`, or
+  `… 3 left unjudged`), and the run exits 1; `judgments up to date` is
+  printed only when nothing is left, and a run in which every candidate
+  is judged prints what it printed before. Over a stored manifest that
+  is incomparable (another detector, an earlier format revision) the run
+  now withdraws every stored judgment before it judges, not only those of
+  checks it was not asked for, since the first request already writes the
+  current manifest (#1327).
 - The circuit breaker in front of the embedding provider, and the one in
   front of the reranker, no longer open on outcomes that say nothing about
   the provider. An answer that refuses one request's content (HTTP 400, 413
