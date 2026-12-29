@@ -260,7 +260,8 @@ impl AppState {
         if let Some(renamed_from) = renamed_from {
             let renamed_to = entry.inner.read().name.clone();
             let mut registry = self.0.registry.write();
-            if registry.get_id(&entry.id).is_some() {
+            let registered = registry.get_id(&entry.id);
+            if registered.is_some_and(|registered| std::ptr::eq(&**registered, entry)) {
                 registry.reindex(&entry.id, &renamed_from, &renamed_to);
             }
         }

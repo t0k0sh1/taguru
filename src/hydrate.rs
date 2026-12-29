@@ -746,10 +746,8 @@ impl<'a> LastShipment<'a> {
         let then = &shipment.manifest;
         let held_without_log =
             !then.lanes.contains_key(log) && shipped_log_len(then, log) == Some(0);
-        let was_recreated = crate::registry::context_files(ship::lane_stem(log))
-            .iter()
-            .filter(|name| ship::parent_snapshot_of(name).is_some() || log_over(name).is_some())
-            .any(|name| lists(then, name) && !lists(lineage, name));
+        let was_recreated =
+            lost_a_log_or_snapshot(ship::lane_stem(log), |name| lists(then, name), lineage);
         Ok(held_without_log && !was_recreated)
     }
 
@@ -998,6 +996,13 @@ fn remove_if_present(path: &FsPath) -> io::Result<bool> {
 
 fn lists(manifest: &Manifest, name: &str) -> bool {
     manifest.files.contains_key(name) || manifest.lanes.contains_key(name)
+}
+
+fn lost_a_log_or_snapshot(stem: &str, was_listed: impl Fn(&str) -> bool, now: &Manifest) -> bool {
+    crate::registry::context_files(stem)
+        .iter()
+        .filter(|name| ship::parent_snapshot_of(name).is_some() || log_over(name).is_some())
+        .any(|name| was_listed(name) && !lists(now, name))
 }
 
 fn shipped_log_len(manifest: &Manifest, name: &str) -> Option<u64> {
@@ -1566,6 +1571,10 @@ impl FamilySig {
         names
     }
 
+    fn lists(&self, name: &str) -> bool {
+        self.files.contains_key(name) || self.lanes.contains_key(name)
+    }
+
     fn identifies_content(&self) -> bool {
         self.files.values().all(ManifestFile::identifies_content)
     }
@@ -2019,17 +2028,16 @@ impl Hydrator {
 
     fn clear_logs_without_a_successor(&self, stem: &str, refreshed: &Manifest) -> io::Result<()> {
         let (_, former) = self.slice_of(stem);
+        let was_recreated = lost_a_log_or_snapshot(stem, |name| former.lists(name), refreshed);
         for log in crate::registry::context_files(stem) {
-            let Some(snapshot) = ship::parent_snapshot_of(&log) else {
+            if ship::parent_snapshot_of(&log).is_none() {
                 continue;
-            };
+            }
             let holds_records = |lane: &ManifestLane| lane.len > 0;
             let was_emptied = former.lanes.get(&log).is_some_and(holds_records)
                 && !refreshed.lanes.get(&log).is_some_and(holds_records);
-            let lost_its_snapshot = former.files.contains_key(&snapshot)
-                && !lists(refreshed, &snapshot)
-                && !lists(refreshed, &log);
-            if (was_emptied || lost_its_snapshot) && self.data_dir.join(&log).try_exists()? {
+            let has_no_successor = was_recreated && !lists(refreshed, &log);
+            if (was_emptied || has_no_successor) && self.data_dir.join(&log).try_exists()? {
                 self.clear_log_for_replacement(&log)?;
             }
         }
@@ -10076,7 +10084,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_pinned_context_that_moved_is_loaded_once_it_landed() {
+    async fn a_pinned_context_that_moved_is_loaded_before_the_boot_returns() {
         let mut writer = LiveWriter::shipping_schema_a("moved-pinned").await;
         let pinned = writer
             .state
@@ -10089,12 +10097,11 @@ mod tests {
         land_shared(&hydrator).await;
         writer.install_schema("B");
         writer.ship().await;
-        let state = boot_hydrating(&target, Arc::clone(&hydrator)).unwrap();
-        assert!(!crate::registry::test_support::loaded_map(&state)["sake"]);
 
-        land_all(&hydrator, &state);
+        let state = boot_hydrating(&target, Arc::clone(&hydrator)).unwrap();
 
         assert!(crate::registry::test_support::loaded_map(&state)["sake"]);
+        assert_eq!(installed_type(&state).as_deref(), Ok("B"));
         writer.clean_up(&target);
     }
 
@@ -10145,6 +10152,34 @@ mod tests {
         land_all(&hydrator, &state);
 
         assert!(crate::registry::test_support::loaded_map(&state)["sake"]);
+        writer.clean_up(&target);
+    }
+
+    #[tokio::test]
+    async fn a_first_passage_log_is_set_aside_when_the_context_was_recreated_meanwhile() {
+        let mut writer = LiveWriter::shipping_schema_a("recreated-meanwhile").await;
+        let log = Lane::Passages.log();
+        let target = scratch("recreated-meanwhile-target");
+        let policy = LanePolicy::KeepAckedTail;
+        let hydrator = reader_of(&writer, writer.manifest().await, &target, policy);
+        std::fs::write(target.join(&log), b"never shipped").unwrap();
+        land_shared(&hydrator).await;
+        let state = boot_hydrating(&target, Arc::clone(&hydrator)).unwrap();
+        assert!(target.join(&log).exists());
+        assert!(matches!(writer.state.delete(CTX_A), Some(Ok(()))));
+        let meta = crate::registry::ContextMeta::default();
+        let recreated = writer.state.create_if_absent(CTX_A, "sake", meta);
+        assert!(matches!(recreated, Ok(true)));
+        writer.ship().await;
+
+        land_all(&hydrator, &state);
+
+        assert!(!target.join(&log).exists());
+        let kept = std::fs::read_dir(target.join(SET_ASIDE_LOGS)).unwrap();
+        let kept: Vec<_> = kept
+            .map(|entry| std::fs::read(entry.unwrap().path()).unwrap())
+            .collect();
+        assert!(kept.contains(&b"never shipped".to_vec()));
         writer.clean_up(&target);
     }
 
