@@ -1067,9 +1067,8 @@ mod tests {
     /// budgets_still_hold` below check the reported `BudgetUsage`
     /// against, catching any internal running-sum drift from what the
     /// output actually serializes to. Each item is measured with its
-    /// own `bytes`/`estimated_tokens` set back to `None` first — the
-    /// same state [`prepare_item`] measures under — so this goes
-    /// through the real f32-shortest serialization `content_metrics`
+    /// own `bytes`/`estimated_tokens` set back to `None` first, so this
+    /// goes through the real f32-shortest serialization `content_metrics`
     /// requires, never a `serde_json::Value`-widened approximation of
     /// it (the regression this recomputation exists to catch: see
     /// `budget::tests::content_metrics_does_not_widen_f32_to_f64_precision`).
@@ -1855,7 +1854,12 @@ mod tests {
         for members in [50, 200, 800] {
             let (fused, dropped) = hub_with_objects(members);
             let built = contradicts_ids_built_by(|| {
-                let result = select(fused, dropped, &limits(40, 65536, 4000), &empty_lookup());
+                let result = select(
+                    fused,
+                    dropped,
+                    &limits(1000, 65536, 10_000_000),
+                    &empty_lookup(),
+                );
                 assert!(result.items.is_empty());
                 assert_eq!(result.omitted_total, members);
                 result
