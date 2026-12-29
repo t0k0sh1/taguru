@@ -3280,6 +3280,27 @@ fn a_write_whose_owner_only_a_mute_shard_could_name_is_refused_and_lands_on_no_s
 }
 
 #[test]
+fn a_group_write_that_finds_a_mute_shard_is_refused_before_any_shard_applies_it() {
+    let (healthy, mute, router, sake, _on_mute) = healthy_shard_beside_a_mute_one("mute-group");
+    let ((status, body), elapsed) = timed(|| {
+        router.call(
+            "POST",
+            "/groups",
+            Some(json!({"name": "brewing", "context_ids": [sake]})),
+        )
+    });
+    assert_eq!(status, 502, "{body}");
+    assert_eq!(body["code"], "shard_unreachable", "{body}");
+    assert!(
+        body["error"].as_str().unwrap().contains(&mute.endpoint),
+        "{body}"
+    );
+    assert!(elapsed < MUTE_SHARD_BUDGET / 2, "{elapsed:?}");
+    let listed = healthy.ok("GET", "/groups", None);
+    assert_eq!(listed["total"], 0, "{listed}");
+}
+
+#[test]
 fn a_shard_that_starts_answering_is_asked_again() {
     let healthy = Server::start("mute-revived-healthy");
     let mute = MuteShard::start();

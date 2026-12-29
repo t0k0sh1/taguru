@@ -159,6 +159,19 @@ where
             applied: Vec::new(),
         });
     }
+    if let Some(silent) = map.all().find(|&shard| map.probe_silence.holds(shard))
+        && let Err(refusal) = merge_fate(
+            map,
+            silent,
+            Err(Unanswered::probe_silent().error),
+            started_at,
+        )
+    {
+        return Err(StoppedBroadcast {
+            refusal,
+            applied: Vec::new(),
+        });
+    }
     let mut answers = Vec::new();
     let mut applied = Vec::new();
     for shard in map.all() {
