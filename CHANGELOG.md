@@ -579,6 +579,20 @@ Entries that change an on-disk format or a response shape say so.
   `taguru extract` re-extracts every segment on its next run, and an
   SDK checkpoint written before is not resumed. Stored passages and
   paragraph numbers do not change (#1300).
+- The Python `TaguruIngester` ingests a document that contains U+2028
+  (line separator), U+2029 (paragraph separator) or U+0085 (next line).
+  With the default `include_passage=True` every such document failed
+  with `ValueError: line 2: Unterminated string`, after its model calls
+  had been made and on every retry: the check of the rendered batch
+  split it with `str.splitlines()`, which also ends a line at these
+  characters, so the passage line was cut inside its JSON string. The
+  check now ends a line at `\n` only, as the server and the TypeScript
+  package do. A fact or question that carried one of the characters
+  failed the same way. Python also no longer drops a chunk made only of
+  U+001C to U+001F, which the command and the TypeScript package send;
+  such a chunk exists only when `chunk_bytes` is no larger than a
+  paragraph label. Paragraphs, labels and chunks are otherwise
+  unchanged, and so is `PROMPT_VERSION` (#1301).
 
 ### Changed
 

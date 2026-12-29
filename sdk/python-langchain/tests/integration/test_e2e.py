@@ -146,6 +146,31 @@ def test_ingester_end_to_end_and_idempotent(client: Taguru, server: object) -> N
     client.contexts.delete(context_id_of(client, "wagashi"))
 
 
+def test_a_document_with_unicode_line_separators_is_stored_verbatim_under_the_servers_paragraphs(
+    client: Taguru, server: object
+) -> None:
+    document = "月白堂は\u2028架空の\u2029和菓子屋\x85である。\n\u2028\n名物は栗きんとんである。"
+    ingester = TaguruIngester(
+        context="wagashi-separators",
+        llm=FakeListChatModel(responses=[INGEST_ANSWER]),
+        client=client,
+        create_context=True,
+        context_description="和菓子屋の知識",
+        questions=2,
+    )
+
+    outcome = ingester.ingest_text(document, source="docs/geppakudo.md")
+
+    assert outcome.ok and outcome.passage_stored
+    assert outcome.associations == 2
+    ctx = client.context(context_id_of(client, "wagashi-separators"))
+    assert ctx.lookup_passages(["docs/geppakudo.md"]).passages["docs/geppakudo.md"] == document
+    match = ctx.query(subject="月白堂", label="名物").matches[0]
+    assert match.attributions[0].paragraph == 1
+
+    client.contexts.delete(context_id_of(client, "wagashi-separators"))
+
+
 def test_connector_document_round_trips_sections_and_locators_to_citations(
     client: Taguru, tmp_path: Path
 ) -> None:

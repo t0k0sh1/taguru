@@ -306,7 +306,7 @@ def chunk(text: str, cap: int) -> list[str]:
                 current += "\n\n"
             current += piece
     chunks.append(current)
-    return [entry for entry in chunks if entry.strip()]
+    return [entry for entry in chunks if not all(map(_is_unicode_whitespace, entry))]
 
 
 def _split_oversized_with_header(paragraph: str, cap: int) -> list[str]:
@@ -2357,8 +2357,10 @@ def render_batch(
 def reparse_batch(ndjson: str) -> None:
     """Self-validation before the network round trip: every rendered line must
     parse back as one JSON object (catches serialization footguns like NaN
-    leaking in). Raises ``ValueError`` on the first bad line."""
-    for number, line in enumerate(ndjson.splitlines(), start=1):
+    leaking in). Only ``\\n`` ends a line, as in the server's import parser:
+    U+2028, U+2029 and U+0085 stay raw inside a JSON string. Raises
+    ``ValueError`` on the first bad line."""
+    for number, line in enumerate(ndjson.removesuffix("\n").split("\n"), start=1):
         if not line.strip():
             raise ValueError(f"line {number}: blank line inside a source file")
         try:

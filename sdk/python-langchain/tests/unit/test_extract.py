@@ -9,6 +9,7 @@ from __future__ import annotations
 import json
 
 import jsonschema
+import pytest
 from taguru import RelationDef, SchemaDocument, TypeDef
 
 from taguru_langchain._extract import (
@@ -50,6 +51,7 @@ from taguru_langchain._extract import (
     prune_uncorrected_aliases,
     prune_unresolvable_aliases,
     render_batch,
+    reparse_batch,
     schema_output_issues,
     split_paragraphs,
     system_prompt,
@@ -227,6 +229,16 @@ def test_chunks_split_at_paragraph_boundaries_and_survive_multibyte_walls() -> N
     assert chunk("   \n\n  ", 100) == []
 
 
+def test_a_chunk_of_only_unicode_white_space_is_dropped() -> None:
+    assert chunk("\u2028\u2029\x85\x0b\x0c\u00a0\u3000", 100) == []
+
+
+def test_a_chunk_of_only_information_separators_is_kept_as_the_server_keeps_it() -> None:
+    for separator in ("\x1c", "\x1d", "\x1e", "\x1f"):
+        assert chunk(separator, 100) == [separator]
+        assert chunk(f"a\n\n{separator}\n\nb", 1) == ["a", separator, "b"]
+
+
 def test_split_paragraphs_mirrors_the_server_split() -> None:
     """Ports of src/paragraph.rs's own tests."""
     text = "\n最初の段落。\n二行目も同じ段落。\n\n \t \n次の段落。\n\n"
@@ -351,6 +363,51 @@ def test_rendered_batches_carry_the_import_line_shapes() -> None:
     assert lines[2] == {"paragraph": 1, "question": "二行目には何が書いてある?"}
     assert lines[3] == {"subject": "青嶺酒造", "label": "杜氏", "object": "高瀬", "weight": 2.0}
     assert lines[4] == {"alias": "Aomine", "canonical": "青嶺酒造", "kind": "concept"}
+
+
+PYTHON_ONLY_LINE_BREAKS = ("\u2028", "\u2029", "\x85", "\x0b", "\x0c", "\x1c", "\x1d", "\x1e")
+
+
+def test_a_rendered_batch_reparses_with_what_python_alone_calls_a_line_break() -> None:
+    passage = "".join(f"Alice{char}works at Acme." for char in PYTHON_ONLY_LINE_BREAKS)
+    name = "Alice\u2028\u2029\x85Acme"
+    extraction = merge(
+        [
+            ModelOutput(
+                associations=[association(name, "works at", "Acme", 1.0)],
+                questions=[ModelQuestion(paragraph=0, question="Who\u2028works\x85at\u2029Acme?")],
+            )
+        ],
+        1,
+        1,
+    )
+    body = render_batch(
+        "cef2e28b-43f0-4b6c-8201-abab0785399f", None, "docs/a.md", None, extraction, passage
+    )
+
+    reparse_batch(body)
+
+    lines = [json.loads(line) for line in body.removesuffix("\n").split("\n")]
+    assert len(lines) == 4
+    assert lines[1] == {"passage": passage}
+    assert lines[2]["question"] == "Who\u2028works\x85at\u2029Acme?"
+    assert lines[3]["subject"] == name
+
+
+def test_reparse_batch_numbers_lines_by_line_feeds_alone() -> None:
+    header = '{"type":"source"}'
+    with pytest.raises(ValueError, match=r"^line 3: "):
+        reparse_batch(f'{header}\n{{"passage":"a\u2028b\x85c\u2029d"}}\n{{"broken"\n')
+    with pytest.raises(ValueError, match=r"^line 2: blank line inside a source file$"):
+        reparse_batch(f"{header}\n\n{header}\n")
+    with pytest.raises(ValueError, match=r"^line 2: blank line inside a source file$"):
+        reparse_batch(f"{header}\n\n")
+    with pytest.raises(ValueError, match=r"^line 1: blank line inside a source file$"):
+        reparse_batch("")
+    with pytest.raises(ValueError, match=r"^line 2: not a JSON object$"):
+        reparse_batch(f"{header}\n[1]\n")
+    reparse_batch(f"{header}\n{header}")
+    reparse_batch(f"{header}\r\n{header}\r\n")
 
 
 def test_render_strips_paragraph_locators_without_a_passage() -> None:

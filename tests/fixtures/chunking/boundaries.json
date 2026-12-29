@@ -227,5 +227,147 @@
       "[1] | k | v |\n| b | 2 |\n| c | 3 |",
       "[2] outro"
     ]
+  },
+  {
+    "name": "line_and_paragraph_separators_and_next_line_stay_inside_a_paragraph",
+    "text": "Alice\u2028works\u2029at\u0085Acme.\n\nBob\u2028too.",
+    "cap": 100,
+    "labeled": "[0] Alice\u2028works\u2029at\u0085Acme.\n\n[1] Bob\u2028too.",
+    "chunks": [
+      "[0] Alice\u2028works\u2029at\u0085Acme.\n\n[1] Bob\u2028too."
+    ]
+  },
+  {
+    "name": "vertical_tab_and_form_feed_stay_inside_a_paragraph",
+    "text": "Alice\u000bworks\fat Acme.\n\nBob\u000btoo.",
+    "cap": 100,
+    "labeled": "[0] Alice\u000bworks\fat Acme.\n\n[1] Bob\u000btoo.",
+    "chunks": [
+      "[0] Alice\u000bworks\fat Acme.\n\n[1] Bob\u000btoo."
+    ]
+  },
+  {
+    "name": "information_separators_stay_inside_a_paragraph",
+    "text": "Alice\u001cworks\u001dat\u001eAcme\u001f.\n\nBob too.",
+    "cap": 100,
+    "labeled": "[0] Alice\u001cworks\u001dat\u001eAcme\u001f.\n\n[1] Bob too.",
+    "chunks": [
+      "[0] Alice\u001cworks\u001dat\u001eAcme\u001f.\n\n[1] Bob too."
+    ]
+  },
+  {
+    "name": "a_line_of_only_unicode_white_space_separates_paragraphs",
+    "text": "a\n\u2028\u2029\u0085\u000b\f\u00a0\u1680\u2003\u202f\u205f\u3000\nb\n\u2028\nc\n\u0085\r\nd",
+    "cap": 100,
+    "labeled": "[0] a\n\n[1] b\n\n[2] c\n\n[3] d",
+    "chunks": [
+      "[0] a\n\n[1] b\n\n[2] c\n\n[3] d"
+    ]
+  },
+  {
+    "name": "a_line_of_only_information_separators_is_content",
+    "text": "a\n\u001c\u001d\u001e\u001f\nb",
+    "cap": 100,
+    "labeled": "[0] a\n\u001c\u001d\u001e\u001f\nb",
+    "chunks": [
+      "[0] a\n\u001c\u001d\u001e\u001f\nb"
+    ]
+  },
+  {
+    "name": "a_line_of_only_a_byte_order_mark_is_content",
+    "text": "a\n\ufeff\nb",
+    "cap": 100,
+    "labeled": "[0] a\n\ufeff\nb",
+    "chunks": [
+      "[0] a\n\ufeff\nb"
+    ]
+  },
+  {
+    "name": "a_line_of_only_format_characters_that_are_not_white_space_is_content",
+    "text": "a\n\u180e\nb\n\u200b\nc\n\u2060\nd",
+    "cap": 100,
+    "labeled": "[0] a\n\u180e\nb\n\u200b\nc\n\u2060\nd",
+    "chunks": [
+      "[0] a\n\u180e\nb\n\u200b\nc\n\u2060\nd"
+    ]
+  },
+  {
+    "name": "a_paragraph_of_only_information_separators_is_labeled",
+    "text": "\u001c\n\n\u001f",
+    "cap": 100,
+    "labeled": "[0] \u001c\n\n[1] \u001f",
+    "chunks": [
+      "[0] \u001c\n\n[1] \u001f"
+    ]
+  },
+  {
+    "name": "a_paragraph_of_only_a_byte_order_mark_is_labeled",
+    "text": "\ufeff\n\na",
+    "cap": 100,
+    "labeled": "[0] \ufeff\n\n[1] a",
+    "chunks": [
+      "[0] \ufeff\n\n[1] a"
+    ]
+  },
+  {
+    "name": "a_paragraph_over_the_room_is_not_cut_at_a_line_or_paragraph_separator",
+    "text": "aaaa\u2028bbbb\u2029cccc\u0085dddd\neeee",
+    "cap": 24,
+    "labeled": "[0] aaaa\u2028bbbb\u2029cccc\u0085\n\n[0] dddd\neeee",
+    "chunks": [
+      "[0] aaaa\u2028bbbb\u2029cccc\u0085",
+      "[0] dddd\neeee"
+    ]
+  },
+  {
+    "name": "a_cut_inside_a_next_line_character_backs_up_to_its_start",
+    "text": "aaaa\u2028bbbb\u2029cccc\u0085dddd\neeee",
+    "cap": 23,
+    "labeled": "[0] aaaa\u2028bbbb\u2029cccc\n\n[0] \u0085dddd\neeee",
+    "chunks": [
+      "[0] aaaa\u2028bbbb\u2029cccc",
+      "[0] \u0085dddd\neeee"
+    ]
+  },
+  {
+    "name": "a_cut_inside_a_line_separator_backs_up_to_its_start",
+    "text": "aaaaaaaaaaaaaaaaaa\u2028bbbb\ncccc",
+    "cap": 24,
+    "labeled": "[0] aaaaaaaaaaaaaaaaaa\n\n[0] \u2028bbbb\ncccc",
+    "chunks": [
+      "[0] aaaaaaaaaaaaaaaaaa",
+      "[0] \u2028bbbb\ncccc"
+    ]
+  },
+  {
+    "name": "a_line_feed_is_preferred_to_a_later_line_separator",
+    "text": "aaaa\nbbbb\u2028cccc\u2029dddd\u0085eeee",
+    "cap": 24,
+    "labeled": "[0] aaaa\n\n[0] bbbb\u2028cccc\u2029dddd\u0085\n\n[0] eeee",
+    "chunks": [
+      "[0] aaaa",
+      "[0] bbbb\u2028cccc\u2029dddd\u0085",
+      "[0] eeee"
+    ]
+  },
+  {
+    "name": "a_piece_ending_in_a_line_separator_keeps_it",
+    "text": "aaaaaaaaaaaaaaaaa\u2028\nbbbb\u2029\ncccc",
+    "cap": 24,
+    "labeled": "[0] aaaaaaaaaaaaaaaaa\u2028\n\n[0] bbbb\u2029\ncccc",
+    "chunks": [
+      "[0] aaaaaaaaaaaaaaaaa\u2028",
+      "[0] bbbb\u2029\ncccc"
+    ]
+  },
+  {
+    "name": "a_table_cell_holding_a_line_separator_is_cut_under_its_header",
+    "text": "| k | v |\n|---|---|\n| a\u2028a | 1\u00851 |\n| b\u2029b | 2\u000b2 |\n| c\u001cc | 3\f3 |",
+    "cap": 60,
+    "labeled": "[0] | k | v |\n|---|---|\n| a\u2028a | 1\u00851 |\n| b\u2029b | 2\u000b2 |\n\n[0] | k | v |\n|---|---|\n| c\u001cc | 3\f3 |",
+    "chunks": [
+      "[0] | k | v |\n|---|---|\n| a\u2028a | 1\u00851 |\n| b\u2029b | 2\u000b2 |",
+      "[0] | k | v |\n|---|---|\n| c\u001cc | 3\f3 |"
+    ]
   }
 ]
