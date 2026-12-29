@@ -422,7 +422,12 @@ impl AppState {
         if graph_quarantined && passages_quarantined {
             return;
         }
-        let fetched = hydrator.ensure_context(&entry.id);
+        let mut fetched = hydrator.ensure_context(&entry.id);
+        if hydrator.awaits_the_registry(&entry.id) {
+            fetched = self
+                .reread_moved_sidecar(&entry.id)
+                .and_then(|()| hydrator.ensure_context(&entry.id));
+        }
         let Some(mut inner) = entry.lock_unless_deleted() else {
             return;
         };

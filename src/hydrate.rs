@@ -911,22 +911,30 @@ struct LandedSidecar {
 }
 
 impl LandedSidecar {
-    fn on_disk(data_dir: &FsPath, stem: &str) -> Option<Self> {
-        let bytes = std::fs::read(meta_path(data_dir, stem)).ok()?;
-        Some(Self {
+    fn of(bytes: Vec<u8>) -> Self {
+        Self {
             extent: ManifestFile::of(&bytes),
             content: String::from_utf8(bytes).ok(),
-        })
+        }
     }
+}
+
+struct ShippedSidecar {
+    bytes: Vec<u8>,
+    moved_to: Option<Manifest>,
 }
 
 fn mark_hydrating_durably(data_dir: &FsPath, stems: &[String]) -> io::Result<()> {
     for stem in stems {
-        let landed = LandedSidecar::on_disk(data_dir, stem);
-        let marker = serde_json::to_vec(&landed)?;
-        crate::storage::write_atomic(&hydrating_marker_path(data_dir, stem), &marker)?;
+        let landed = std::fs::read(meta_path(data_dir, stem)).ok();
+        record_landed_sidecar(data_dir, stem, landed)?;
     }
     Ok(())
+}
+
+fn record_landed_sidecar(data_dir: &FsPath, stem: &str, landed: Option<Vec<u8>>) -> io::Result<()> {
+    let marker = serde_json::to_vec(&landed.map(LandedSidecar::of))?;
+    crate::storage::write_atomic(&hydrating_marker_path(data_dir, stem), &marker)
 }
 
 fn sidecar_extent(data_dir: &FsPath, stem: &str) -> Option<ManifestFile> {
@@ -2027,36 +2035,25 @@ impl Hydrator {
         landed
     }
 
-    async fn land_sidecar_under_local_edits(&self, stem: &str) -> io::Result<()> {
-        if sidecar_is_as_landed(&self.data_dir, stem) {
-            if self.land_sidecar(stem).await? {
-                mark_hydrating_durably(&self.data_dir, &[stem.to_string()])?;
-            }
-            return Ok(());
-        }
-        let landed = recorded_sidecar(&self.data_dir, stem).flatten();
+    async fn shipped_sidecar(&self, stem: &str) -> io::Result<Option<ShippedSidecar>> {
         let name = sidecar_name(stem);
+        let (root, mut sig) = self.slice_of(stem);
+        let mut moved_to = None;
         let mut round = 0usize;
         loop {
-            let (root, sig) = self.slice_of(stem);
             let Some(expect) = sig.files.get(&name) else {
-                return Ok(());
+                return Ok(None);
             };
-            if let Some(landed) = &landed
-                && landed.extent.is_same_content(expect)
-            {
-                return Ok(());
+            let landed = recorded_sidecar(&self.data_dir, stem).flatten();
+            let landed_content = landed
+                .filter(|landed| landed.extent.is_same_content(expect))
+                .and_then(|landed| landed.content);
+            if let Some(content) = landed_content {
+                let bytes = content.into_bytes();
+                return Ok(Some(ShippedSidecar { bytes, moved_to }));
             }
             let error = match self.published_bytes(&root, &name, *expect).await {
-                Ok(shipped) => {
-                    let before_local_edits = landed.and_then(|landed| landed.content);
-                    return crate::registry::merge_shipped_sidecar(
-                        &self.data_dir,
-                        stem,
-                        before_local_edits.as_deref(),
-                        &shipped,
-                    );
-                }
+                Ok(bytes) => return Ok(Some(ShippedSidecar { bytes, moved_to })),
                 Err(error) if is_unreadable(&error) => error,
                 Err(error) => return Err(error),
             };
@@ -2067,21 +2064,58 @@ impl Hydrator {
                 })
                 .await?;
             if let Some(refreshed) = refreshed {
-                self.follow_family(stem, &refreshed);
+                sig = FamilySig::of(&refreshed, stem);
+                moved_to = Some(refreshed);
             }
             round += 1;
         }
+    }
+
+    fn install_shipped_sidecar(&self, stem: &str, shipped: ShippedSidecar) -> io::Result<()> {
+        if let Some(refreshed) = &shipped.moved_to {
+            self.follow_family(stem, refreshed);
+        }
+        let marker = recorded_sidecar(&self.data_dir, stem);
+        let has_readable_marker = marker.is_some();
+        let landed = marker.flatten();
+        let is_as_recorded = landed.as_ref().is_some_and(|landed| {
+            let shipped = ManifestFile::of(&shipped.bytes);
+            landed.extent.is_same_content(&shipped)
+        });
+        if !sidecar_is_as_landed(&self.data_dir, stem) {
+            let before_local_edits = landed.and_then(|landed| landed.content);
+            crate::registry::merge_shipped_sidecar(
+                &self.data_dir,
+                stem,
+                before_local_edits.as_deref(),
+                &shipped.bytes,
+            )?;
+        } else if !is_as_recorded {
+            ship::write_restored_file(&self.data_dir, &sidecar_name(stem), &shipped.bytes)?;
+        }
+        if has_readable_marker && !is_as_recorded {
+            record_landed_sidecar(&self.data_dir, stem, Some(shipped.bytes))?;
+        }
+        Ok(())
     }
 
     pub(crate) fn awaits_the_registry(&self, stem: &str) -> bool {
         self.waits_for_the_registry(&self.inner.lock(), stem)
     }
 
-    pub(crate) fn land_moved_sidecar_under_entry_lock(&self, stem: &str) -> io::Result<()> {
-        if !self.awaits_the_registry(stem) {
-            return Ok(());
-        }
-        on_a_worker(|| self.land_sidecar_under_local_edits(stem))
+    pub(crate) fn is_ahead_of_the_registry(&self, stem: &str) -> bool {
+        self.inner.lock().moved_under_the_registry.contains(stem)
+    }
+
+    pub(crate) fn fetch_moved_sidecar(
+        &self,
+        stem: &str,
+    ) -> io::Result<impl FnOnce() -> io::Result<()>> {
+        let shipped = on_a_worker(|| self.shipped_sidecar(stem))?;
+        Ok(move || match shipped {
+            Some(shipped) => self.install_shipped_sidecar(stem, shipped),
+            None => Ok(()),
+        })
     }
 
     pub(crate) fn note_registry_caught_up(&self, stem: &str) {
@@ -2461,7 +2495,9 @@ impl Hydrator {
     }
 
     async fn catch_up_owed_family(&self, stem: &str) -> io::Result<()> {
-        self.land_sidecar_under_local_edits(stem).await?;
+        if let Some(shipped) = self.shipped_sidecar(stem).await? {
+            self.install_shipped_sidecar(stem, shipped)?;
+        }
         let (_, sig) = self.slice_of(stem);
         self.remove_files_beside(stem, &sig)
     }
@@ -2730,14 +2766,15 @@ impl Hydrator {
                         && crate::crc32c::crc32c(&local[..shipped]) == lane.crc
                     {
                         let truncated = local.len() > shipped
-                            && matches!(self.lane_policy, LanePolicy::ShippedExact);
+                            && (matches!(self.lane_policy, LanePolicy::ShippedExact)
+                                || self.is_shipped_copy(name));
                         if truncated {
                             tracing::info!(
                                 lane = %name,
                                 kept = shipped,
                                 dropped = local.len() - shipped,
-                                "truncating a local log tail the lineage does not carry — \
-                                 a replica serves the shipped stream exactly",
+                                "truncating a local log tail that the lineage does not carry and \
+                                 that this server did not write",
                             );
                             let file = std::fs::OpenOptions::new().write(true).open(&path)?;
                             file.set_len(lane.len)?;
@@ -9390,6 +9427,97 @@ mod tests {
         let served = served.unwrap().unwrap();
         assert_eq!(served.description, "patched");
         assert_eq!(served.dice_floor, Some(0.5));
+        writer.clean_up(&target);
+    }
+
+    #[tokio::test]
+    async fn a_second_move_is_merged_against_the_first() {
+        let mut writer = LiveWriter::shipping_schema_a("moved-twice").await;
+        let target = scratch("moved-twice-target");
+        let policy = LanePolicy::KeepAckedTail;
+        let hydrator = reader_of(&writer, writer.manifest().await, &target, policy);
+        land_shared(&hydrator).await;
+        let state = boot_hydrating(&target, Arc::clone(&hydrator)).unwrap();
+        let patched = Some("patched".to_string());
+        let updated = state.update_meta(CTX_A, patched, None, None, None);
+        updated.unwrap().unwrap();
+
+        for (name, type_name) in [("shochu", "B"), ("awamori", "C")] {
+            writer.state.rename_context(CTX_A, name).ok().unwrap();
+            writer.install_schema(type_name);
+            writer.ship().await;
+            assert!(hydrator.ensure_context(CTX_A).is_err());
+            assert!(hydrator.awaits_the_registry(CTX_A));
+            state.reread_moved_sidecar(CTX_A).unwrap();
+            assert_eq!(state.name_of_stem(CTX_A), name);
+        }
+
+        assert_eq!(installed_type(&state).as_deref(), Ok("C"));
+        let served = state.update_meta(CTX_A, None, None, None, None);
+        assert_eq!(served.unwrap().unwrap().description, "patched");
+        state.reread_moved_sidecar(CTX_A).unwrap();
+        assert_eq!(recorded_objects(&state), recorded_objects(&writer.state));
+        writer.clean_up(&target);
+    }
+
+    #[tokio::test]
+    async fn a_downloaded_log_is_cut_to_a_shorter_one_that_replaces_it() {
+        let mut writer = LiveWriter::shipping_schema_a("shorter-log").await;
+        writer.record("白鷹");
+        writer.ship().await;
+        let target = scratch("shorter-log-target");
+        let policy = LanePolicy::KeepAckedTail;
+        let hydrator = reader_of(&writer, writer.manifest().await, &target, policy);
+        let lane = format!("{CTX_A}.wal.jsonl");
+        let root = ship::gen_root(&StorePath::default(), 1);
+        let longer = writer.manifest().await.lanes[&lane];
+        let fetched = hydrator.fetch_lane_if_stale(&root, &lane, longer).await;
+        assert!(fetched.unwrap());
+        let whole = std::fs::read(target.join(&lane)).unwrap();
+        let first_line = whole.iter().position(|&byte| byte == b'\n').unwrap() + 1;
+        let shorter = ManifestLane {
+            len: first_line as u64,
+            crc: crate::crc32c::crc32c(&whole[..first_line]),
+            ..longer
+        };
+
+        hydrator
+            .fetch_lane_if_stale(&root, &lane, shorter)
+            .await
+            .unwrap();
+
+        let landed = std::fs::read(target.join(&lane)).unwrap();
+        assert_eq!(landed, whole[..first_line]);
+        writer.clean_up(&target);
+    }
+
+    #[tokio::test]
+    async fn a_replica_that_touched_passages_first_reports_the_new_schema() {
+        let mut writer = LiveWriter::shipping_schema_a("passages-first").await;
+        let sidecar = crate::registry::meta_path(&writer.dir, CTX_A);
+        let mut without_schema: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&sidecar).unwrap()).unwrap();
+        let digest = without_schema["schema_digest"].take();
+        std::fs::write(&sidecar, without_schema.to_string()).unwrap();
+        let schema = writer.dir.join(format!("{CTX_A}.schema.json"));
+        let installed = std::fs::read(&schema).unwrap();
+        std::fs::remove_file(&schema).unwrap();
+        writer.ship().await;
+        let target = scratch("passages-first-target");
+        let policy = LanePolicy::ShippedExact;
+        let hydrator = reader_of(&writer, writer.manifest().await, &target, policy);
+        land_shared(&hydrator).await;
+        let state = boot_hydrating(&target, Arc::clone(&hydrator)).unwrap();
+        without_schema["schema_digest"] = digest;
+        std::fs::write(&sidecar, without_schema.to_string()).unwrap();
+        std::fs::write(&schema, installed).unwrap();
+        writer.record("白鷹");
+        writer.state.flush_dirty();
+        writer.ship().await;
+
+        hydrator.ensure_context(CTX_A).unwrap();
+
+        assert_eq!(installed_type(&state).as_deref(), Ok("A"));
         writer.clean_up(&target);
     }
 }

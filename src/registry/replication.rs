@@ -117,13 +117,21 @@ impl AppState {
         let (Some(entry), Some(hydrator)) = (self.lookup_id(stem), &self.0.hydrator) else {
             return Ok(());
         };
-        let _serialized = entry.rename.lock();
-        if let Some(inner) = entry.lock_unless_deleted() {
-            hydrator.land_moved_sidecar_under_entry_lock(stem)?;
-            let sidecar = readable_meta_file(&self.0.data_dir, stem)?;
-            hydrator.note_registry_caught_up(stem);
-            self.install_sidecar(&entry, inner, sidecar);
+        if !hydrator.awaits_the_registry(stem) {
+            return Ok(());
         }
+        let install_file = hydrator.fetch_moved_sidecar(stem)?;
+        let _serialized = entry.rename.lock();
+        let Some(inner) = entry.lock_unless_deleted() else {
+            return Ok(());
+        };
+        if !hydrator.awaits_the_registry(stem) {
+            return Ok(());
+        }
+        install_file()?;
+        let sidecar = readable_meta_file(&self.0.data_dir, stem)?;
+        hydrator.note_registry_caught_up(stem);
+        self.install_sidecar(&entry, inner, sidecar);
         Ok(())
     }
 
@@ -172,6 +180,7 @@ impl AppState {
         // already have replayed past it — a tailed refresh must move
         // the counters forward, never walk them back.
         inner.graph_revision = inner.graph_revision.max(revision.graph);
+        inner.published_graph_revision = inner.published_graph_revision.max(revision.graph);
         inner.config_revision = inner.config_revision.max(revision.config);
         entry
             .passage_revision
