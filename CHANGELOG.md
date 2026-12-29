@@ -105,6 +105,28 @@ Entries that change an on-disk format or a response shape say so.
 
 ### Fixed
 
+- `taguru consolidation` judges every candidate a check reports. It took
+  the audit's default page, the first 100 candidates of each check, and
+  never read `total`: with more than 100 candidates in one check the rest
+  was not judged on any run while the ranking stood, the next run reused
+  the same 100 and printed `judgments up to date`, and `--dry-run`
+  reported the same cut. The run now asks for the largest page (1,000) and
+  lists a check that holds more page by page, so its counts are the
+  audit's totals; a run over many candidates makes one model call for
+  each, as before for the first 100. If the number of candidates listed
+  does not come out at the check's `total`, because they changed on the
+  way, or the server is too old to page them, the run exits 1 and says
+  how many it listed, before judging anything. Judgments are
+  imported 100 to a request, which keeps a large run inside the server's
+  request budget. For this, `POST /contexts/{id}/consolidation/audit`
+  takes an optional `after` (`{merge?, contradiction?, staleness?}`, also
+  on the MCP tool `audit_consolidation` and in both SDKs): a check given
+  `""`, then the `fingerprint` of the last candidate received, answers its
+  candidates in ascending fingerprint order past that point; walked until
+  a page comes back empty, every candidate is reached and one whose
+  evidence holds still is served exactly once however the ranking moves
+  between pages. A request without
+  `after` answers as before (#1326).
 - The circuit breaker in front of the embedding provider, and the one in
   front of the reranker, no longer open on outcomes that say nothing about
   the provider. An answer that refuses one request's content (HTTP 400, 413

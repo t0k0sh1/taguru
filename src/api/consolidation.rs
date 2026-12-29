@@ -100,6 +100,10 @@ pub struct ConsolidationAuditRequest {
     /// Per-section candidate ceiling. Omitted means 100, capped at
     /// 1000; each section's `total` is exact regardless.
     pub limit: Option<usize>,
+    /// Per-check resume points of a walk over EVERY candidate of a
+    /// check — see [`ConsolidationCursors`]. Omitted, each section is
+    /// its ranked first `limit` candidates.
+    pub after: Option<ConsolidationCursors>,
     /// Per-list ceiling on merge evidence facts (default 20).
     pub evidence_cap: Option<usize>,
     /// Merge: lexical twin floor (default [`DEFAULT_DICE_FLOOR`],
@@ -111,6 +115,55 @@ pub struct ConsolidationAuditRequest {
     /// No default pretends to know the corpus's tempo — omitted means
     /// 0, every positive gap reports, ranked worst first.
     pub floor_secs: Option<u64>,
+}
+
+/// The resume point of each walked check: the `fingerprint` of the
+/// last candidate the caller received, or `""` to start the walk. A
+/// check given one answers the candidates whose fingerprint sorts
+/// after it, in ascending fingerprint order instead of ranked, cut at
+/// `limit` — so a walk carried on until a page comes back empty
+/// serves a candidate whose evidence holds still exactly once,
+/// however the ranking moves between pages. `total` stays the check's
+/// whole candidate count on every page.
+#[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ConsolidationCursors {
+    pub merge: Option<String>,
+    pub contradiction: Option<String>,
+    pub staleness: Option<String>,
+}
+
+impl ConsolidationCursors {
+    fn of(&self, check: &str) -> Option<&str> {
+        match check {
+            "merge" => self.merge.as_deref(),
+            "contradiction" => self.contradiction.as_deref(),
+            "staleness" => self.staleness.as_deref(),
+            _ => None,
+        }
+    }
+}
+
+fn is_walk_cursor(cursor: &str) -> bool {
+    cursor.is_empty()
+        || (cursor.len() == 16
+            && cursor
+                .bytes()
+                .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f')))
+}
+
+fn walk_page<T>(
+    candidates: impl Iterator<Item = T>,
+    after: &str,
+    limit: usize,
+    fingerprint: impl Fn(&T) -> &str,
+) -> Vec<T> {
+    let mut page: Vec<T> = candidates
+        .filter(|candidate| fingerprint(candidate) > after)
+        .collect();
+    page.sort_by(|a, b| fingerprint(a).cmp(fingerprint(b)));
+    page.truncate(limit);
+    page
 }
 
 #[derive(Serialize, Deserialize)]
@@ -224,6 +277,14 @@ pub struct StaleCandidate {
     pub fingerprint: String,
 }
 
+impl ContradictionCandidate {
+    fn fingerprint(&self) -> &str {
+        match self {
+            Self::Objects { fingerprint, .. } | Self::Contested { fingerprint, .. } => fingerprint,
+        }
+    }
+}
+
 fn fingerprint_hex(digest: u64) -> String {
     format!("{digest:016x}")
 }
@@ -260,6 +321,29 @@ pub async fn audit_consolidation(
             format!("unknown check '{unknown}' — merge, contradiction, and staleness exist"),
             started_at,
         );
+    }
+    let after = request.after.unwrap_or_default();
+    for check in ["merge", "contradiction", "staleness"] {
+        let Some(cursor) = after.of(check) else {
+            continue;
+        };
+        if !checks.contains(&check) {
+            return error(
+                ErrorCode::InvalidArgument,
+                format!("'after.{check}' resumes a check that 'checks' does not name"),
+                started_at,
+            );
+        }
+        if !is_walk_cursor(cursor) {
+            return error(
+                ErrorCode::InvalidArgument,
+                format!(
+                    "'after.{check}' must be a candidate's fingerprint (16 lowercase hex \
+                     digits), or \"\" to start the walk"
+                ),
+                started_at,
+            );
+        }
     }
     let limit = clamp(request.limit, 100, MAX_MATCH_LIMIT);
     let evidence_cap = clamp(request.evidence_cap, DEFAULT_EVIDENCE_CAP, MAX_MATCH_LIMIT);
@@ -301,6 +385,7 @@ pub async fn audit_consolidation(
                 request.cosine_floor.unwrap_or(DEFAULT_COSINE_FLOOR),
                 evidence_cap,
                 limit,
+                after.merge.as_deref(),
                 hidden,
                 deadline,
             )
@@ -315,7 +400,13 @@ pub async fn audit_consolidation(
     let contradiction = if wants("contradiction") {
         match tokio::task::block_in_place(|| {
             state.read_context(&id, |context| {
-                contradiction_section(context, &effective, limit, deadline)
+                contradiction_section(
+                    context,
+                    &effective,
+                    limit,
+                    after.contradiction.as_deref(),
+                    deadline,
+                )
             })
         })
         .and_then(std::convert::identity)
@@ -335,6 +426,7 @@ pub async fn audit_consolidation(
                     &effective,
                     request.floor_secs.unwrap_or(0),
                     limit,
+                    after.staleness.as_deref(),
                     deadline,
                 )
             })
@@ -373,6 +465,7 @@ pub(super) fn merge_section(
     cosine_floor: f32,
     evidence_cap: usize,
     limit: usize,
+    after: Option<&str>,
     hidden: Option<&'static str>,
     deadline: Deadline,
 ) -> Result<MergeSection, AccessError> {
@@ -446,18 +539,26 @@ pub(super) fn merge_section(
         })
         .and_then(std::convert::identity)?;
 
-    // Structure first, name score second: shared facts are the
-    // evidence a merge stands on; a bare spelling twin still reports,
-    // ranked low (ADR 0012 §4).
-    candidates.sort_by(|x, y| {
-        y.evidence
-            .overlap
-            .total_cmp(&x.evidence.overlap)
-            .then_with(|| y.name_score.total_cmp(&x.name_score))
-            .then_with(|| (&x.a, &x.b).cmp(&(&y.a, &y.b)))
-    });
     let total = candidates.len();
-    candidates.truncate(limit);
+    let candidates = match after {
+        Some(after) => walk_page(candidates.into_iter(), after, limit, |candidate| {
+            &candidate.fingerprint
+        }),
+        None => {
+            // Structure first, name score second: shared facts are the
+            // evidence a merge stands on; a bare spelling twin still
+            // reports, ranked low (ADR 0012 §4).
+            candidates.sort_by(|x, y| {
+                y.evidence
+                    .overlap
+                    .total_cmp(&x.evidence.overlap)
+                    .then_with(|| y.name_score.total_cmp(&x.name_score))
+                    .then_with(|| (&x.a, &x.b).cmp(&(&y.a, &y.b)))
+            });
+            candidates.truncate(limit);
+            candidates
+        }
+    };
     Ok(MergeSection {
         total,
         candidates,
@@ -474,6 +575,7 @@ pub(super) fn contradiction_section(
     context: &Context,
     effective: &HashMap<String, u64>,
     limit: usize,
+    after: Option<&str>,
     deadline: Deadline,
 ) -> Result<ContradictionSection, AccessError> {
     let latest_of = |row: &ObjectRow| -> Option<u64> {
@@ -495,12 +597,9 @@ pub(super) fn contradiction_section(
         .map_err(|_| AccessError::DeadlineExceeded)?;
 
     let total = groups.len() + conflicts.len();
-    let mut candidates: Vec<ContradictionCandidate> = Vec::with_capacity(limit.min(total));
-    for group in groups {
-        if candidates.len() == limit {
-            break;
-        }
-        candidates.push(ContradictionCandidate::Objects {
+    let ranked = groups
+        .into_iter()
+        .map(|group| ContradictionCandidate::Objects {
             fingerprint: fingerprint_hex(group.fingerprint),
             subject: group.subject,
             label: group.label,
@@ -516,23 +615,25 @@ pub(super) fn contradiction_section(
                     source_ids: row.sources,
                 })
                 .collect(),
-        });
-    }
-    for conflict in conflicts {
-        if candidates.len() == limit {
-            break;
-        }
-        candidates.push(ContradictionCandidate::Contested {
-            fingerprint: fingerprint_hex(conflict.fingerprint),
-            subject: conflict.subject,
-            label: conflict.label,
-            object: conflict.object,
-            weight: conflict.weight,
-            count: conflict.count,
-            supporting_source_ids: conflict.supporting_sources,
-            disputing_source_ids: conflict.disputing_sources,
-        });
-    }
+        })
+        .chain(
+            conflicts
+                .into_iter()
+                .map(|conflict| ContradictionCandidate::Contested {
+                    fingerprint: fingerprint_hex(conflict.fingerprint),
+                    subject: conflict.subject,
+                    label: conflict.label,
+                    object: conflict.object,
+                    weight: conflict.weight,
+                    count: conflict.count,
+                    supporting_source_ids: conflict.supporting_sources,
+                    disputing_source_ids: conflict.disputing_sources,
+                }),
+        );
+    let candidates = match after {
+        Some(after) => walk_page(ranked, after, limit, ContradictionCandidate::fingerprint),
+        None => ranked.take(limit).collect(),
+    };
     Ok(ContradictionSection { total, candidates })
 }
 
@@ -547,6 +648,7 @@ pub(super) fn staleness_section(
     effective: &HashMap<String, u64>,
     floor_secs: u64,
     limit: usize,
+    after: Option<&str>,
     deadline: Deadline,
 ) -> Result<StalenessSection, AccessError> {
     // The full edge walk itself: `all_associations` is `query_any(&[],
@@ -628,13 +730,21 @@ pub(super) fn staleness_section(
             fingerprint: fingerprint_hex(digest),
         });
     }
-    candidates.sort_by(|a, b| {
-        b.gap
-            .cmp(&a.gap)
-            .then_with(|| (&a.subject, &a.label, &a.object).cmp(&(&b.subject, &b.label, &b.object)))
-    });
     let total = candidates.len();
-    candidates.truncate(limit);
+    let candidates = match after {
+        Some(after) => walk_page(candidates.into_iter(), after, limit, |candidate| {
+            &candidate.fingerprint
+        }),
+        None => {
+            candidates.sort_by(|a, b| {
+                b.gap.cmp(&a.gap).then_with(|| {
+                    (&a.subject, &a.label, &a.object).cmp(&(&b.subject, &b.label, &b.object))
+                })
+            });
+            candidates.truncate(limit);
+            candidates
+        }
+    };
     Ok(StalenessSection {
         total,
         undatable,
@@ -669,7 +779,7 @@ mod tests {
         // the second reports expired — proof the check runs more than
         // once across this one association's five-attribution list.
         expire_staleness_attribution_loop_after(1);
-        let result = staleness_section(&context, &effective, 0, 100, Deadline::unbounded());
+        let result = staleness_section(&context, &effective, 0, 100, None, Deadline::unbounded());
         assert!(
             result.is_err(),
             "the check must fire on a later iteration of the attribution walk"

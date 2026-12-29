@@ -1820,11 +1820,18 @@ export class Context {
    * reuse the judgment until it moves. Candidates, never verdicts:
    * apply through ordinary writes. Served as parsed JSON in the
    * endpoint's own shape.
+   *
+   * Each section is its ranked first `limit` candidates beside its exact
+   * `total`. `after` walks EVERY candidate of a check instead: give the
+   * check `""` to start, then the `fingerprint` of the last candidate
+   * received, until a page comes back empty. A walked check answers in
+   * ascending fingerprint order, not ranked.
    */
   async auditConsolidation(
     checks: string[],
     options: {
       limit?: number;
+      after?: { merge?: string; contradiction?: string; staleness?: string };
       evidence_cap?: number;
       dice_floor?: number;
       cosine_floor?: number;
@@ -1836,6 +1843,7 @@ export class Context {
       dropUndefined({
         checks,
         limit: options.limit,
+        after: options.after,
         evidence_cap: options.evidence_cap,
         dice_floor: options.dice_floor,
         cosine_floor: options.cosine_floor,

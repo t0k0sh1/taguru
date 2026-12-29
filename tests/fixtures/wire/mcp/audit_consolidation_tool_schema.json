@@ -8,6 +8,22 @@
         "description": "Consolidation candidates (ADR 0012), one result per check named by `checks`: merge (spelling/synonym twins corroborated by shared live structure, types attached when a schema exists), contradiction (multiple live objects under one subject+label, ranked by how one-object the label usually is, rows dated; plus sign-contested edges with both sides' sources), staleness (facts whose latest assertion trails their own subject's newest, with an honest undatable count). CANDIDATES for review, never verdicts — judge each, then apply through ordinary writes (alias / retract / negative weight / re-import). Every candidate carries a `fingerprint` over its own evidence: judge once per fingerprint and reuse the judgment until it moves.",
         "inputSchema": {
           "properties": {
+            "after": {
+              "additionalProperties": false,
+              "description": "walk EVERY candidate of a check instead of taking its ranked first `limit`: per check, the `fingerprint` of the last candidate you received, or \"\" to start. A check given one answers in ascending fingerprint order; repeat with each page's last fingerprint until a page comes back empty",
+              "properties": {
+                "contradiction": {
+                  "type": "string"
+                },
+                "merge": {
+                  "type": "string"
+                },
+                "staleness": {
+                  "type": "string"
+                }
+              },
+              "type": "object"
+            },
             "checks": {
               "description": "required, non-empty: each check is a full-graph pass",
               "items": {

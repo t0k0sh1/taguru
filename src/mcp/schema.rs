@@ -817,6 +817,7 @@ pub(super) fn tool_definitions() -> Vec<Value> {
                     "context_id": context,
                     "checks": { "type": "array", "minItems": 1, "items": { "type": "string", "enum": ["merge", "contradiction", "staleness"] }, "description": "required, non-empty: each check is a full-graph pass" },
                     "limit": { "type": "integer", "minimum": 0, "description": "per-check candidate ceiling (default 100, capped at 1000); totals stay exact" },
+                    "after": { "type": "object", "additionalProperties": false, "properties": { "merge": { "type": "string" }, "contradiction": { "type": "string" }, "staleness": { "type": "string" } }, "description": "walk EVERY candidate of a check instead of taking its ranked first `limit`: per check, the `fingerprint` of the last candidate you received, or \"\" to start. A check given one answers in ascending fingerprint order; repeat with each page's last fingerprint until a page comes back empty" },
                     "evidence_cap": { "type": "integer", "minimum": 0, "description": "per-list merge evidence ceiling (default 20)" },
                     "dice_floor": { "type": "number", "description": "merge: lexical floor (default 0.6)" },
                     "cosine_floor": { "type": "number", "description": "merge: semantic floor (default 0.6)" },

@@ -182,7 +182,7 @@ classes:
     audit_consolidation:
       route: "POST /contexts/{id}/consolidation/audit"
       args: [checks]
-      options: [limit, evidence_cap, dice_floor, cosine_floor, floor_secs]
+      options: [limit, after, evidence_cap, dice_floor, cosine_floor, floor_secs]
     refresh_embeddings: { route: "POST /contexts/{id}/embeddings/refresh" }
     embeddings_status: { route: "GET /contexts/{id}/embeddings" }
     compact: { route: "POST /contexts/{id}/compact" }

@@ -631,6 +631,7 @@ pub fn route_tool(
                     &[
                         "checks",
                         "limit",
+                        "after",
                         "evidence_cap",
                         "dice_floor",
                         "cosine_floor",
