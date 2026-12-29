@@ -175,6 +175,48 @@ Entries that change an on-disk format or a response shape say so.
   the paragraph numbers of its locators and sections move. The parser
   version of both connectors moved to 1.3.0, so a connector checkpoint
   reads every `.html` file and URL again (#1308).
+- The TypeScript `FilesystemCheckpointStore` no longer takes a lock file
+  left by a run that is gone for a held lock because its PID is alive
+  again. A run that exits without `close()` leaves its
+  `<checkpoint-file>.lock` files behind, and only a dead PID made one
+  stale: in a container whose process is always PID 1 the next run found
+  its own PID in the file, and on a host any process that reused the PID
+  had the same effect. Every `save` for that source then failed with
+  `CheckpointLockedError`, which the ingester and the connectors only
+  warn about or ignore, so nothing was checkpointed for that source
+  again: not a document's extracted chunks, not a connector's parsed
+  object, not the object inventory of `syncObjectStorage`. A lock file
+  now also records when its holder started and which PID namespace
+  (Linux) or host it ran in, and a run in that namespace or on that host
+  takes it over at once when no running process has the PID or the
+  process that has it started at another time. A restarted container is
+  in the former one's namespace only when the kernel gives it the same
+  namespace number again, which it does unless another container started
+  in between. Another store instance in the same process and another
+  live process still get `CheckpointLockedError`. From another host or
+  container the holder's process cannot be seen (two containers that
+  share a volume both run as PID 1), and on Windows its start time
+  cannot be read. For those cases every store that holds a lock now
+  keeps one `.<id>.alive` file in the checkpoint directory and refreshes
+  it every 5 seconds, and a lock is taken over once neither it nor its
+  holder's `.alive` file has been written for 30 seconds; `save` is still
+  refused until then, for example in a pod that replaces a crashed one
+  within that time. This relies on the hosts' clocks agreeing to within
+  that span, and a holder whose event loop is blocked for more than 30
+  seconds can lose its locks to a run on another host. `close()` removes
+  the `.alive` file, and so does the takeover of a lock its store left
+  behind. Runs that take one leftover lock over at the same moment
+  exclude each other through a `<lock-file>.takeover` file and no longer
+  both get it, except after a crash in the middle of a takeover. The
+  lock file's format changed: the PID is still its first line, so
+  earlier releases read it as before, followed by a line of JSON. A lock
+  file of an earlier release (a PID alone) is taken over when no running
+  process has the PID or the process that has it started after the file
+  was written, which also takes it from an earlier release still running
+  as the same PID in another container; where the start time cannot be
+  read (Windows), a live PID still holds it, and deleting the `.lock`
+  file by hand clears it
+  (#1304).
 - The TypeScript SDK now sends requests under any positive `timeout`. A
   value whose milliseconds are not a whole number in binary, such as
   16.1 or 2.01 (71 of the two-decimal values up to 60), made every call

@@ -206,6 +206,269 @@ function processAlive(pid: number): boolean {
   }
 }
 
+const LOCK_HEARTBEAT_INTERVAL_MS = 5_000;
+const LOCK_HEARTBEAT_TIMEOUT_MS = 30_000;
+const LEGACY_LOCK_START_MARGIN_MS = 2_000;
+/** `/proc/<pid>/stat` counts a start time in clock ticks of USER_HZ
+ * (proc(5)), which is 100 on every architecture Node.js runs on. */
+const LINUX_CLOCK_TICK_MS = 10;
+const STORE_ID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
+
+interface RunningProcess {
+  started: string | null;
+  startedAtMs: number | null;
+}
+
+const STARTED_UNKNOWN: RunningProcess = { started: null, startedAtMs: null };
+
+/** A process that exited and was not reaped yet (state `Z`) still answers
+ * `kill(pid, 0)` (proc(5), ps(1)). */
+function hasExited(state: string | undefined): boolean {
+  return state === undefined || state.startsWith("Z") || state.startsWith("X");
+}
+
+async function linuxProcess(pid: number): Promise<RunningProcess | null> {
+  const { readFile } = await import("node:fs/promises");
+  let stat: string;
+  try {
+    stat = await readFile(`/proc/${pid}/stat`, "utf-8");
+  } catch {
+    return STARTED_UNKNOWN;
+  }
+  const fieldsAfterCommand = stat.slice(stat.lastIndexOf(")") + 2).split(" ");
+  if (hasExited(fieldsAfterCommand[0])) {
+    return null;
+  }
+  const ticks = fieldsAfterCommand[19];
+  if (ticks === undefined || !/^\d+$/.test(ticks)) {
+    return STARTED_UNKNOWN;
+  }
+  let bootSeconds: string | undefined;
+  try {
+    bootSeconds = /^btime (\d+)$/m.exec(await readFile("/proc/stat", "utf-8"))?.[1];
+  } catch {
+    bootSeconds = undefined;
+  }
+  return {
+    started: ticks,
+    startedAtMs:
+      bootSeconds === undefined
+        ? null
+        : Number(bootSeconds) * 1000 + Number(ticks) * LINUX_CLOCK_TICK_MS,
+  };
+}
+
+async function psProcess(pid: number): Promise<RunningProcess | null> {
+  const { execFile } = await import("node:child_process");
+  const output = await new Promise<string | null>((resolve) => {
+    try {
+      execFile(
+        "ps",
+        ["-o", "stat=,lstart=", "-p", String(pid)],
+        { env: { ...process.env, LC_ALL: "C", TZ: "UTC" }, timeout: 5_000 },
+        (error, stdout) => resolve(error === null ? stdout : null),
+      );
+    } catch {
+      resolve(null);
+    }
+  });
+  const [state, ...startWords] = (output ?? "").trim().split(/\s+/);
+  if (state === undefined || state === "") {
+    return STARTED_UNKNOWN;
+  }
+  if (hasExited(state)) {
+    return null;
+  }
+  const started = startWords.join(" ");
+  if (started === "") {
+    return STARTED_UNKNOWN;
+  }
+  const startedAtMs = Date.parse(`${started} UTC`);
+  return { started, startedAtMs: Number.isNaN(startedAtMs) ? null : startedAtMs };
+}
+
+/** Resolves to `null` when no running process has `pid`. */
+async function runningProcess(pid: number): Promise<RunningProcess | null> {
+  if (!processAlive(pid)) {
+    return null;
+  }
+  if (process.platform === "linux") {
+    return linuxProcess(pid);
+  }
+  if (process.platform === "win32") {
+    return STARTED_UNKNOWN;
+  }
+  return psProcess(pid);
+}
+
+/** A PID names a process only within one boot and one PID namespace on
+ * Linux (pid_namespaces(7)), and within one host elsewhere. */
+async function pidScope(): Promise<string | null> {
+  if (process.platform !== "linux") {
+    const { hostname } = await import("node:os");
+    return `${process.platform}:${hostname()}`;
+  }
+  const { readFile, readlink } = await import("node:fs/promises");
+  try {
+    const bootId = (await readFile("/proc/sys/kernel/random/boot_id", "utf-8")).trim();
+    return `linux:${bootId}:${await readlink("/proc/self/ns/pid")}`;
+  } catch {
+    return null;
+  }
+}
+
+let ownProcess: Promise<{ scope: string | null; started: string | null }> | undefined;
+
+function describeOwnProcess(): Promise<{ scope: string | null; started: string | null }> {
+  ownProcess ??= Promise.all([pidScope(), runningProcess(process.pid)]).then(
+    ([scope, own]) => ({ scope, started: own?.started ?? null }),
+  );
+  return ownProcess;
+}
+
+interface LockHolder {
+  pid: number;
+  details: { scope: string | null; started: string | null; id: string } | null;
+}
+
+/** Releases up to 0.13.1 read a lock file with `parseInt` and wrote the PID
+ * alone, so the PID stays alone on the first line. */
+function formatLockHolder(holder: LockHolder): string {
+  return `${holder.pid}\n${JSON.stringify(holder.details)}\n`;
+}
+
+function parseLockHolder(text: string): LockHolder | null {
+  const [pidLine, detailsLine] = text.split("\n");
+  if (pidLine === undefined || !/^\d+$/.test(pidLine.trim())) {
+    return null;
+  }
+  const pid = Number(pidLine.trim());
+  let raw: unknown;
+  try {
+    raw = JSON.parse(detailsLine ?? "");
+  } catch {
+    return { pid, details: null };
+  }
+  if (typeof raw !== "object" || raw === null) {
+    return { pid, details: null };
+  }
+  const { scope, started, id } = raw as Record<string, unknown>;
+  if (
+    (scope !== null && typeof scope !== "string") ||
+    (started !== null && typeof started !== "string") ||
+    typeof id !== "string" ||
+    !STORE_ID.test(id)
+  ) {
+    return { pid, details: null };
+  }
+  return { pid, details: { scope, started, id } };
+}
+
+async function createExclusively(path: string, content: string): Promise<boolean> {
+  const { open } = await import("node:fs/promises");
+  let handle;
+  try {
+    handle = await open(path, "wx");
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "EEXIST") {
+      return false;
+    }
+    throw error;
+  }
+  try {
+    try {
+      await handle.writeFile(content, "utf-8");
+    } finally {
+      await handle.close();
+    }
+  } catch (error) {
+    const { rm } = await import("node:fs/promises");
+    await rm(path, { force: true }).catch(() => {});
+    throw error;
+  }
+  return true;
+}
+
+async function modifiedMsOf(path: string): Promise<number | null> {
+  const { stat } = await import("node:fs/promises");
+  try {
+    return (await stat(path)).mtimeMs;
+  } catch {
+    return null;
+  }
+}
+
+function lapsed(modifiedMs: number | null): boolean {
+  return modifiedMs === null || Date.now() - modifiedMs >= LOCK_HEARTBEAT_TIMEOUT_MS;
+}
+
+async function heartbeatPathOf(directory: string, storeId: string): Promise<string> {
+  const { join } = await import("node:path");
+  return join(directory, `.${storeId}.alive`);
+}
+
+interface LockInspection {
+  exists: boolean;
+  holderGone: boolean;
+  holderHeartbeat: string | null;
+}
+
+async function inspectLock(lockPath: string): Promise<LockInspection> {
+  const { open } = await import("node:fs/promises");
+  const { dirname } = await import("node:path");
+  let text: string;
+  let modifiedMs: number;
+  try {
+    const handle = await open(lockPath, "r");
+    try {
+      modifiedMs = (await handle.stat()).mtimeMs;
+      text = await handle.readFile("utf-8");
+    } finally {
+      await handle.close();
+    }
+  } catch (error) {
+    return {
+      exists: (error as NodeJS.ErrnoException).code !== "ENOENT",
+      holderGone: true,
+      holderHeartbeat: null,
+    };
+  }
+  if (text === "") {
+    return { exists: true, holderGone: lapsed(modifiedMs), holderHeartbeat: null };
+  }
+  const holder = parseLockHolder(text);
+  if (holder === null) {
+    return { exists: true, holderGone: true, holderHeartbeat: null };
+  }
+  if (holder.details === null) {
+    const running = await runningProcess(holder.pid);
+    return {
+      exists: true,
+      holderGone:
+        running === null ||
+        (running.startedAtMs !== null &&
+          running.startedAtMs > modifiedMs + LEGACY_LOCK_START_MARGIN_MS),
+      holderHeartbeat: null,
+    };
+  }
+  const { scope, started, id } = holder.details;
+  const holderHeartbeat = await heartbeatPathOf(dirname(lockPath), id);
+  if (scope !== null && scope === (await describeOwnProcess()).scope) {
+    const running = await runningProcess(holder.pid);
+    if (running === null) {
+      return { exists: true, holderGone: true, holderHeartbeat };
+    }
+    if (started !== null && running.started !== null) {
+      return { exists: true, holderGone: running.started !== started, holderHeartbeat };
+    }
+  }
+  return {
+    exists: true,
+    holderGone: lapsed(modifiedMs) && lapsed(await modifiedMsOf(holderHeartbeat)),
+    holderHeartbeat,
+  };
+}
+
 /**
  * One JSON file per document under `directory` — the SDK analogue of
  * `taguru extract`'s `.extract-checkpoints/`. `directory` is never created
@@ -214,24 +477,55 @@ function processAlive(pid: number): boolean {
  *
  * Guards against two concurrent runs on the SAME source silently
  * last-writer-winning each other's checkpoint: the first `save` for a
- * source acquires an advisory, exclusive lock via a PID-stamped sidecar
+ * source acquires an advisory, exclusive lock via a sidecar
  * `<checkpoint-file>.lock` file, held for this instance's lifetime (or
  * until `delete`/`close`). A second run's write attempt on the same source
  * rejects with `CheckpointLockedError` instead of racing the first run's
- * writes. Node has no `flock` in its stdlib (unlike the Python twin's
- * fcntl-based lock), so a crashed run's leftover lock file is reclaimed by
- * liveness-checking the recorded PID — a dead holder never wedges the next
- * run. Best-effort by design: the takeover of a stale lock is not itself
- * atomic, the same advisory posture the Python twin documents.
+ * writes — another process, or another store instance in this one.
+ *
+ * Node has no file lock in its stdlib that the OS would release when the
+ * process dies (the Python twin has one), so a run that exits without
+ * `close()` leaves its lock files behind. The next run takes such a lock
+ * over when its holder is gone, and a PID that is alive again — as another
+ * process, or as this one in a container that always runs it as PID 1 —
+ * does not pass for the holder: the file also records when the holder
+ * started and which PID namespace (Linux) or host it ran in. A run in
+ * that PID namespace, or on that host, takes the lock over at once. A
+ * restarted container is in it only when the kernel gives it the former
+ * one's namespace number again, which it does unless another container
+ * started in between. From another host or container the holder's process
+ * cannot be seen, and neither can its start time on Windows; every instance
+ * that holds a lock therefore keeps one `.<id>.alive` file in the
+ * directory and refreshes its modification time every 5 seconds, and
+ * such a lock is taken over once neither it nor its holder's `.alive`
+ * file has been written for 30 seconds. Until then a `save` still
+ * rejects. This relies on the two hosts' clocks agreeing to within that
+ * span, and a holder whose event loop is blocked for longer than it can
+ * lose its locks to a run on another host. `close()`, or the `delete` of
+ * the last source held, removes the `.alive` file; a takeover removes the
+ * former holder's.
+ *
+ * A lock file of a release up to 0.13.1 names only a PID and is never
+ * refreshed. Its holder counts as gone when no process has the PID, or
+ * when the process that has it started after the file was written; where
+ * the start time cannot be read (Windows), a live PID still holds it.
+ *
+ * Best-effort by design, the same advisory posture the Python twin
+ * documents: runs that take one stale lock over at the same moment
+ * exclude each other through a `<lock-file>.takeover` file, but a release
+ * that only writes a PID to the lock file does not take part in that.
  */
 export class FilesystemCheckpointStore implements CheckpointStore {
   private readonly directory: string;
+  private readonly id = crypto.randomUUID();
   /** source → lock file path, for every lock THIS instance holds. */
   private readonly locks = new Map<string, string>();
   /** source → the acquisition already in flight, so concurrent writes on
    * one instance await the same attempt instead of racing `locks` and
    * self-conflicting on their own half-taken lock. */
   private readonly pendingLocks = new Map<string, Promise<void>>();
+  private heartbeat: ReturnType<typeof setInterval> | undefined;
+  private heartbeatWrites: Promise<void> = Promise.resolve();
 
   constructor(directory: string) {
     this.directory = directory;
@@ -244,9 +538,9 @@ export class FilesystemCheckpointStore implements CheckpointStore {
   /**
    * Idempotent within an instance: a source already held here (the common
    * case — every write after a document's first goes through here again)
-   * is a no-op. A lock file naming a live PID — including this process's
-   * own, via a DIFFERENT store instance — is contention; one naming a
-   * dead PID is a crashed run's leftover and is reclaimed once.
+   * is a no-op. A lock file whose holder is alive — including a DIFFERENT
+   * store instance in this process — is contention; one whose holder is
+   * gone is a leftover and is taken over.
    */
   private async acquireLock(source: string): Promise<void> {
     const pending = this.pendingLocks.get(source);
@@ -258,44 +552,95 @@ export class FilesystemCheckpointStore implements CheckpointStore {
     }
     const acquisition = this.acquireLockNow(source).finally(() => {
       this.pendingLocks.delete(source);
+      return this.stopHeartbeatWhenIdle();
     });
     this.pendingLocks.set(source, acquisition);
     return acquisition;
   }
 
   private async acquireLockNow(source: string): Promise<void> {
-    const { mkdir, open, readFile, rm } = await import("node:fs/promises");
+    const { mkdir } = await import("node:fs/promises");
     const { dirname } = await import("node:path");
     const lockPath = await this.lockPath(source);
     await mkdir(dirname(lockPath), { recursive: true });
-    for (let attempt = 0; ; attempt += 1) {
-      try {
-        const handle = await open(lockPath, "wx");
-        try {
-          await handle.writeFile(String(process.pid), "utf-8");
-        } finally {
-          await handle.close();
-        }
-        this.locks.set(source, lockPath);
-        return;
-      } catch (error) {
-        if ((error as NodeJS.ErrnoException).code !== "EEXIST") {
-          throw error;
-        }
-      }
-      let holder: number | null = null;
-      try {
-        holder = Number.parseInt(await readFile(lockPath, "utf-8"), 10);
-      } catch {
-        // Unreadable or vanished between the open and this read — treat
-        // as stale and let the reclaim below (or the next loop) decide.
-      }
-      const stale = holder === null || Number.isNaN(holder) || !processAlive(holder);
-      if (attempt > 0 || !stale) {
+    await this.startHeartbeat();
+    const content = formatLockHolder({
+      pid: process.pid,
+      details: { ...(await describeOwnProcess()), id: this.id },
+    });
+    if (!(await createExclusively(lockPath, content))) {
+      if (!(await inspectLock(lockPath)).holderGone) {
         throw new CheckpointLockedError(source);
       }
-      await rm(lockPath, { force: true });
+      await this.takeOverLock(source, lockPath, content);
     }
+    this.locks.set(source, lockPath);
+  }
+
+  private async takeOverLock(source: string, lockPath: string, content: string): Promise<void> {
+    const { rm } = await import("node:fs/promises");
+    const takeoverPath = `${lockPath}.takeover`;
+    if (!(await createExclusively(takeoverPath, ""))) {
+      if (!lapsed(await modifiedMsOf(takeoverPath))) {
+        throw new CheckpointLockedError(source);
+      }
+      await rm(takeoverPath, { force: true });
+      if (!(await createExclusively(takeoverPath, ""))) {
+        throw new CheckpointLockedError(source);
+      }
+    }
+    try {
+      const { exists, holderGone, holderHeartbeat } = await inspectLock(lockPath);
+      if (!holderGone) {
+        throw new CheckpointLockedError(source);
+      }
+      if (exists) {
+        await writeAtomic(lockPath, new TextEncoder().encode(content));
+      } else if (!(await createExclusively(lockPath, content))) {
+        throw new CheckpointLockedError(source);
+      }
+      if (holderHeartbeat !== null) {
+        await rm(holderHeartbeat, { force: true }).catch(() => {});
+      }
+    } finally {
+      await rm(takeoverPath, { force: true }).catch(() => {});
+    }
+  }
+
+  private startHeartbeat(): Promise<void> {
+    if (this.heartbeat !== undefined) {
+      return this.heartbeatWrites;
+    }
+    this.heartbeat = setInterval(() => {
+      void this.refreshHeartbeat();
+    }, LOCK_HEARTBEAT_INTERVAL_MS);
+    this.heartbeat.unref();
+    return this.refreshHeartbeat();
+  }
+
+  private refreshHeartbeat(): Promise<void> {
+    this.heartbeatWrites = this.heartbeatWrites.then(async () => {
+      const { utimes, writeFile } = await import("node:fs/promises");
+      const path = await heartbeatPathOf(this.directory, this.id);
+      const now = new Date();
+      await utimes(path, now, now)
+        .catch(() => writeFile(path, ""))
+        .catch(() => {});
+    });
+    return this.heartbeatWrites;
+  }
+
+  private stopHeartbeatWhenIdle(): Promise<void> {
+    if (this.heartbeat === undefined || this.locks.size > 0 || this.pendingLocks.size > 0) {
+      return Promise.resolve();
+    }
+    clearInterval(this.heartbeat);
+    this.heartbeat = undefined;
+    this.heartbeatWrites = this.heartbeatWrites.then(async () => {
+      const { rm } = await import("node:fs/promises");
+      await rm(await heartbeatPathOf(this.directory, this.id), { force: true }).catch(() => {});
+    });
+    return this.heartbeatWrites;
   }
 
   private async releaseLock(source: string): Promise<void> {
@@ -304,8 +649,24 @@ export class FilesystemCheckpointStore implements CheckpointStore {
       return;
     }
     this.locks.delete(source);
-    const { rm } = await import("node:fs/promises");
-    await rm(lockPath, { force: true });
+    const { readFile, rm } = await import("node:fs/promises");
+    try {
+      let content: string;
+      try {
+        content = await readFile(lockPath, "utf-8");
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException).code === "ENOENT") {
+          return;
+        }
+        this.locks.set(source, lockPath);
+        throw error;
+      }
+      if (parseLockHolder(content)?.details?.id === this.id) {
+        await rm(lockPath, { force: true });
+      }
+    } finally {
+      await this.stopHeartbeatWhenIdle();
+    }
   }
 
   /**
@@ -360,10 +721,10 @@ export class FilesystemCheckpointStore implements CheckpointStore {
   /**
    * Release every advisory lock this instance still holds, without
    * touching the checkpoint files themselves — the explicit "this run is
-   * done with these sources" signal. Unlike the Python twin's flock (which
-   * the OS releases on process death), a Node lock file outlives an exit
-   * that skipped this call — the next run reclaims it via the dead-PID
-   * check in `acquireLock`.
+   * done with these sources" signal. The OS releases the Python twin's
+   * lock when the process dies; a Node lock file outlives an exit that
+   * skipped this call — the next run takes it over once its holder is gone
+   * (see the class doc).
    */
   async close(): Promise<void> {
     // A snapshot: releaseLock deletes from this.locks as the loop runs.
