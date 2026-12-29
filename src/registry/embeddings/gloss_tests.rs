@@ -2984,10 +2984,64 @@ mod tests {
         fs::rename(&set_aside, &path).unwrap();
         let error = refresh_fruit(&state).unwrap_err();
         assert!(error.contains("could not be loaded"), "{error}");
+        assert!(error.contains(".vectors.bin"), "{error}");
         assert_eq!(provider.take_inputs_sold(), 0);
+        assert!(state.gloss_refresh_candidates(Vec::new()).is_empty());
 
         state.age_load_failures("fruit", crate::registry::LOAD_FAILURE_RETRY);
+        let fruit = vec![(state.id_of("fruit"), "fruit".to_string())];
+        assert_eq!(state.gloss_refresh_candidates(Vec::new()), fruit);
+        assert_eq!(state.gloss_refresh_candidates(fruit.clone()), fruit);
         assert_eq!(refresh_fruit(&state).unwrap(), (0, 3));
+        assert!(state.gloss_refresh_candidates(Vec::new()).is_empty());
+        assert_eq!(state.gloss_refresh_candidates(fruit.clone()), fruit);
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_gloss_redo_whose_every_answer_has_another_width_keeps_the_stored_vectors() {
+        struct ProbeAtFourRestAtTwo {
+            calls: AtomicUsize,
+        }
+        impl EmbeddingProvider for ProbeAtFourRestAtTwo {
+            fn model(&self) -> &str {
+                "good"
+            }
+            fn embed(
+                &self,
+                texts: &[&str],
+                _purpose: EmbedPurpose,
+                _deadline: Deadline,
+            ) -> Result<Vec<Vec<f32>>, String> {
+                let first = self.calls.fetch_add(1, Ordering::Relaxed) == 0;
+                let width = if first { 4 } else { 2 };
+                Ok(texts.iter().map(|_| vec![1.0; width]).collect())
+            }
+        }
+
+        let dir = scratch_dir("gvec-flapping-width");
+        {
+            let state = boot_fruit(&dir, &SwitchableEmbeddings::healthy("good"));
+            create_fruit(&state);
+            refresh_fruit(&state).unwrap();
+        }
+        let provider = Arc::new(ProbeAtFourRestAtTwo {
+            calls: AtomicUsize::new(0),
+        }) as Arc<dyn EmbeddingProvider>;
+        let state = AppState::boot(dir.clone(), usize::MAX, Some(provider)).unwrap();
+        let error = refresh_fruit(&state).unwrap_err();
+        assert!(error.contains("width"), "{error}");
+        assert_eq!(stored_gloss_width(&state), Some(2));
+        assert_eq!(refresh_fruit(&state).unwrap(), (0, 3));
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_model_change_over_an_empty_graph_is_not_a_failure() {
+        let dir = scratch_dir("gvec-empty-graph");
+        let state = boot_fruit(&dir, &SwitchableEmbeddings::healthy("good"));
+        state.create("fruit", ContextMeta::default()).unwrap();
+        assert_eq!(refresh_fruit(&state).unwrap(), (0, 0));
         let _ = fs::remove_dir_all(dir);
     }
 }

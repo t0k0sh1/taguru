@@ -318,8 +318,12 @@ impl AppState {
         // nothing on the common path.
         let existing = match self.entry_vectors(&entry, &entry.id) {
             Ok(existing) => existing,
-            Err(error) => return Some(Err(error)),
+            Err(error) => {
+                entry.glosses_embed_owed.store(true, Ordering::Relaxed);
+                return Some(Err(error));
+            }
         };
+        entry.glosses_embed_owed.store(false, Ordering::Relaxed);
         // Claim the save-pending flag up front: it only ever reflects a
         // prior pass's save failure (this pass owns the whole write
         // side via `_serial`, so nothing else can set it mid-flight),
@@ -478,14 +482,14 @@ impl AppState {
         // the length of this save — the same trade `flush_bm25` makes
         // for its sidecar.
         let _fence = entry.read_unless_deleted()?;
-        if fresh_model
-            && newly_embedded == 0
-            && let Some(error) = failure
-        {
+        let nothing_to_embed = concepts.is_empty() && labels.is_empty();
+        if fresh_model && newly_embedded == 0 && !nothing_to_embed {
             entry
                 .vectors_save_pending
                 .store(was_pending, Ordering::Relaxed);
-            return Some(Err(error));
+            return Some(Err(failure.unwrap_or_else(|| {
+                "the embedding provider keeps changing its vector width".to_string()
+            })));
         }
         // Same basis `existing` was diffed against above, not a fresh
         // disk read: `_serial` has excluded every other refresh of
@@ -672,17 +676,41 @@ impl AppState {
         self.0.embed_provider_slots.waiting() as u64
     }
 
+    pub(crate) fn gloss_refresh_candidates(
+        &self,
+        flushed: Vec<(String, String)>,
+    ) -> Vec<(String, String)> {
+        let owed = self.contexts_where(|entry| {
+            entry.glosses_embed_owed.load(Ordering::Relaxed)
+                && !matches!(
+                    &*entry.vectors_load_failure.lock(),
+                    Some(failed_at) if still_quarantined(failed_at)
+                )
+        });
+        let mut candidates = flushed;
+        for context in owed {
+            if !candidates.contains(&context) {
+                candidates.push(context);
+            }
+        }
+        candidates
+    }
+
+    fn contexts_where(&self, holds: impl Fn(&Entry) -> bool) -> Vec<(String, String)> {
+        self.snapshot()
+            .into_iter()
+            .filter(|entry| holds(entry))
+            .map(|entry| (entry.id.clone(), entry.inner.read().name.clone()))
+            .collect()
+    }
+
     /// Contexts whose passages changed since their last embedding
     /// refresh — the auto-refresh ticker's work list, as `(id, display
     /// name)`: the refresh looks the `context` up by id, the log names
     /// it. Claiming is the caller's job via
     /// [`AppState::refresh_passage_embeddings`].
     pub fn passage_embed_dirty_contexts(&self) -> Vec<(String, String)> {
-        self.snapshot()
-            .into_iter()
-            .filter(|entry| entry.passages_embed_dirty.load(Ordering::Relaxed))
-            .map(|entry| (entry.id.clone(), entry.inner.read().name.clone()))
-            .collect()
+        self.contexts_where(|entry| entry.passages_embed_dirty.load(Ordering::Relaxed))
     }
 
     /// Embeds every stored paragraph (`EmbedPurpose::Index`) into the
@@ -1239,7 +1267,10 @@ impl AppState {
             if let Some(failed_at) = &*failure
                 && still_quarantined(failed_at)
             {
-                return Err(vectors_unreadable("gloss"));
+                return Err(vectors_unreadable(
+                    "gloss",
+                    &vectors_path(&self.0.data_dir, stem),
+                ));
             }
         }
         let loaded = self
@@ -1254,7 +1285,10 @@ impl AppState {
             }
             Err(()) => {
                 *entry.vectors_load_failure.lock() = Some(std::time::Instant::now());
-                Err(vectors_unreadable("gloss"))
+                Err(vectors_unreadable(
+                    "gloss",
+                    &vectors_path(&self.0.data_dir, stem),
+                ))
             }
         }
     }

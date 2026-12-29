@@ -528,6 +528,7 @@ pub struct Entry {
     /// can land on "nothing new to buy"), to decide whether to retry
     /// the write even when its own pass bought nothing.
     vectors_save_pending: AtomicBool,
+    glosses_embed_owed: AtomicBool,
     /// The passage store, resident after first use (see
     /// [`crate::passages::PassageStore`]) and counted against the cache
     /// budget like `vectors`. Lock order: `inner` (the tombstone fence,
@@ -729,6 +730,7 @@ impl Entry {
             vectors_load_failure: Mutex::new(None),
             vectors_refresh: Mutex::new(()),
             vectors_save_pending: AtomicBool::new(false),
+            glosses_embed_owed: AtomicBool::new(false),
             passages: Mutex::new(None),
             bm25: RwLock::new(None),
             bm25_dirty: AtomicBool::new(false),
@@ -3288,7 +3290,10 @@ impl AppState {
             if let Some(failed_at) = &*failure
                 && still_quarantined(failed_at)
             {
-                return Err(vectors_unreadable("passage"));
+                return Err(vectors_unreadable(
+                    "passage",
+                    &pvectors_path(&self.0.data_dir, stem),
+                ));
             }
         }
         let loaded = self.hydrated(stem).and_then(|()| {
@@ -3303,7 +3308,10 @@ impl AppState {
             }
             Err(()) => {
                 *entry.passage_vectors_load_failure.lock() = Some(std::time::Instant::now());
-                Err(vectors_unreadable("passage"))
+                Err(vectors_unreadable(
+                    "passage",
+                    &pvectors_path(&self.0.data_dir, stem),
+                ))
             }
         }
     }
@@ -3687,9 +3695,11 @@ fn still_quarantined(failed_at: &std::time::Instant) -> bool {
     failed_at.elapsed() < LOAD_FAILURE_RETRY
 }
 
-fn vectors_unreadable(kind: &str) -> String {
+fn vectors_unreadable(kind: &str, path: &Path) -> String {
+    let file = path.file_name().unwrap_or_default().to_string_lossy();
     format!(
-        "the stored {kind} vectors could not be loaded (retried at most every {}s)",
+        "the stored {kind} vectors ({file}) could not be loaded (retried at most every {}s); \
+         if the file stays unreadable, restore it, or delete it to embed everything again",
         LOAD_FAILURE_RETRY.as_secs()
     )
 }

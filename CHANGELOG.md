@@ -131,9 +131,9 @@ Entries that change an on-disk format or a response shape say so.
   paragraph again. The stored vectors now stay until the refresh has
   bought at least one new one. A refresh that cannot read the stored
   vectors now fails and buys nothing, where it used to buy every row
-  again; the read is tried again after 30 seconds. To give up vectors
-  that stay unreadable, delete the `.vectors.bin` or `.pvectors.bin` file
-  and refresh. `GET /contexts/{id}/embeddings` on a context that a start
+  again; the read is tried again after 30 seconds, and the automatic
+  refresh then catches up. The error names the file: when it stays
+  unreadable, restore it, or delete it to embed everything again. `GET /contexts/{id}/embeddings` on a context that a start
   from the bucket had not fetched yet reported no vectors, kept search
   lexical after the files had arrived and made the next refresh buy
   everything; it now fetches the context first, as other reads do. A
