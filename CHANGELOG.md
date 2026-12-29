@@ -720,6 +720,18 @@ Entries that change an on-disk format or a response shape say so.
   such a chunk exists only when `chunk_bytes` is no larger than a
   paragraph label. Paragraphs, labels and chunks are otherwise
   unchanged, and so is `PROMPT_VERSION` (#1301).
+- `POST /contexts/{id}/evidence` and `assemble_evidence` no longer spend
+  time and memory that grow with the square of a contradiction group's
+  size. Every member of a group was given a copy of every other member's
+  id and serialized with that list to measure it, before the budget
+  decided whether the group fits. With `activate_limit: 1000` on a
+  concept that has 1,000 objects under one label and 200-byte names, one
+  request took 0.37 s and left the server holding 294 MB. A member's size
+  is now derived from the ids' own sizes, and the lists are built only
+  for a group that is admitted; the same request takes under 0.01 s and
+  leaves the server at 22 MB. The response is unchanged: the same items,
+  `contradicts` lists, `bytes`, `estimated_tokens`, budget usage and
+  omissions (#1314).
 
 ### Changed
 
