@@ -21,6 +21,29 @@ pub(crate) struct RouteMap {
     /// the cache restarts from the new map's id lines, and an index
     /// stored here always indexes THIS map's shard list.
     pub(super) owners: OwnerCache,
+    pub(super) probe_silence: ProbeSilence,
+}
+
+#[derive(Debug, Default)]
+pub(super) struct ProbeSilence {
+    until: Mutex<BTreeMap<usize, Instant>>,
+}
+
+impl ProbeSilence {
+    pub(super) fn holds(&self, shard: usize) -> bool {
+        self.until
+            .lock()
+            .get(&shard)
+            .is_some_and(|until| Instant::now() < *until)
+    }
+
+    pub(super) fn keep_for(&self, shard: usize, waited: Duration) {
+        if let Some(until) = Instant::now().checked_add(waited) {
+            let mut silent = self.until.lock();
+            let kept = silent.entry(shard).or_insert(until);
+            *kept = until.max(*kept);
+        }
+    }
 }
 
 /// How many id→shard verdicts one map snapshot remembers. About 100
@@ -185,6 +208,7 @@ impl RouteMap {
             names,
             fallback,
             owners,
+            probe_silence: ProbeSilence::default(),
         })
     }
 

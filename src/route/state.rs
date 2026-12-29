@@ -129,6 +129,20 @@ pub(super) fn inject_current_trace(forwarded: &mut HeaderMap) {
     }
 }
 
+pub(super) struct Unanswered {
+    pub(super) error: String,
+    pub(super) timed_out: bool,
+}
+
+impl Unanswered {
+    pub(super) fn probe_silent() -> Self {
+        Self {
+            error: "gave an earlier probe no answer, not asked again yet".to_string(),
+            timed_out: false,
+        }
+    }
+}
+
 impl RouterState {
     /// One buffered round trip to a shard — the fan-out building
     /// block. `Err` is TRANSPORT failure only (connect, timeout, torn
@@ -146,6 +160,22 @@ impl RouterState {
         body: Option<Bytes>,
         deadline: Deadline,
     ) -> Result<ShardAnswer, String> {
+        self.ask_shard(map, shard, method, path_and_query, headers, body, deadline)
+            .await
+            .map_err(|unanswered| unanswered.error)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) async fn ask_shard(
+        &self,
+        map: &RouteMap,
+        shard: usize,
+        method: Method,
+        path_and_query: &str,
+        headers: &HeaderMap,
+        body: Option<Bytes>,
+        deadline: Deadline,
+    ) -> Result<ShardAnswer, Unanswered> {
         // A causal CHILD of one router request with a fully contained
         // lifetime — not a span link, which would lose that
         // containment (ADR 0008 §3, §7). Created before
@@ -172,7 +202,8 @@ impl RouterState {
                 .request(method, url)
                 .headers(forward_headers(headers))
         });
-        if let Some(limit) = budget(deadline) {
+        let limit = budget(deadline);
+        if let Some(limit) = limit {
             request = request.timeout(limit);
         }
         if let Some(body) = body {
@@ -212,14 +243,25 @@ impl RouterState {
                 self.inner.metrics.record_shard(map.url(shard), "unreached");
                 span.record("taguru.shard.outcome", "unreached");
                 span.record("otel.status_code", "ERROR");
-                Err(error.to_string())
+                let timed_out = error.is_timeout();
+                Err(Unanswered {
+                    error: match limit.filter(|_| timed_out) {
+                        Some(limit) => {
+                            format!("{error}: no answer within {:.1}s", limit.as_secs_f64())
+                        }
+                        None => error.to_string(),
+                    },
+                    timed_out,
+                })
             }
         }
     }
 
-    /// [`Self::call_shard`] across a shard set, concurrently; answers
+    /// [`Self::call_shard`] across a shard set, concurrently and
+    /// within [`FAN_OUT_SHARE`] of what `deadline` leaves; answers
     /// come back labeled by shard index (into `map`, the caller's
-    /// request-scoped snapshot).
+    /// request-scoped snapshot). A shard under
+    /// [`config::ProbeSilence`] is not called and comes back `Err`.
     #[allow(clippy::too_many_arguments)]
     pub(super) async fn fan_out<F>(
         &self,
@@ -234,10 +276,14 @@ impl RouterState {
     where
         F: Fn(usize) -> Option<Bytes>,
     {
+        let deadline = share_of_budget(deadline, FAN_OUT_SHARE.0, FAN_OUT_SHARE.1);
         let calls = shards.iter().map(|&shard| {
             let method = method.clone();
             let body = body_for(shard);
             async move {
+                if map.probe_silence.holds(shard) {
+                    return (shard, Err(Unanswered::probe_silent().error));
+                }
                 (
                     shard,
                     self.call_shard(map, shard, method, path_and_query, headers, body, deadline)

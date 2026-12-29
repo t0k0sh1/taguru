@@ -358,9 +358,10 @@ fn pin_conflict(
     )
 }
 
-/// [`probe_owner`] without its single-shard shortcut: always asks
-/// every shard in `shards` whether it holds `id`, so a lone shard's
-/// 404 still comes back as [`Located::Missing`].
+/// [`probe_owner`] without its single-shard shortcut: asks every shard
+/// in `shards` whether it holds `id`, so a lone shard's 404 still comes
+/// back as [`Located::Missing`]. A shard under
+/// [`config::ProbeSilence`] is not asked and counts as unreached.
 pub(super) async fn ask_shards(
     state: &RouterState,
     map: &RouteMap,
@@ -371,17 +372,31 @@ pub(super) async fn ask_shards(
     started_at: Instant,
 ) -> Located {
     let path = format!("/contexts/{id}");
-    let outcomes = state
-        .fan_out(
-            map,
-            shards,
-            Method::GET,
-            &path,
-            &hop_headers(headers),
-            |_| None,
-            deadline,
-        )
-        .await;
+    let forwarded = hop_headers(headers);
+    let probe_deadline = share_of_budget(deadline, PROBE_SHARE.0, PROBE_SHARE.1);
+    let asked_at = Instant::now();
+    let outcomes = futures_util::future::join_all(shards.iter().map(|&shard| {
+        let (path, forwarded) = (&path, &forwarded);
+        async move {
+            if map.probe_silence.holds(shard) {
+                return (shard, Err(Unanswered::probe_silent()));
+            }
+            let asked = state
+                .ask_shard(
+                    map,
+                    shard,
+                    Method::GET,
+                    path,
+                    forwarded,
+                    None,
+                    probe_deadline,
+                )
+                .await;
+            (shard, asked)
+        }
+    }))
+    .await;
+    let waited = asked_at.elapsed();
     let mut owners: Vec<usize> = Vec::new();
     let mut refused: Option<ShardAnswer> = None;
     let mut unreached: Vec<String> = Vec::new();
@@ -394,8 +409,11 @@ pub(super) async fn ask_shards(
             // the answer, in the shard's own shape.
             Ok(answer) if answer.status == StatusCode::NOT_FOUND => {}
             Ok(answer) => refused = refused.or(Some(answer)),
-            Err(error) => {
-                unreached.push(format!("{}: {error}", map.url(shard)));
+            Err(unanswered) => {
+                if unanswered.timed_out {
+                    map.probe_silence.keep_for(shard, waited);
+                }
+                unreached.push(format!("{}: {}", map.url(shard), unanswered.error));
                 unreached_shards.push(shard);
             }
         }
@@ -663,6 +681,42 @@ mod tests {
         assert_eq!(map.owners.get("fresh"), Some(0));
         map.owners.forget("fresh");
         assert_eq!(map.owners.get("fresh"), None);
+    }
+
+    #[test]
+    fn a_share_of_the_budget_is_that_fraction_of_what_the_deadline_leaves() {
+        let quarter = share_of_budget(Deadline::after(Duration::from_secs(80)), 1, 4);
+        assert!(quarter.remaining() <= Duration::from_secs(20));
+        assert!(quarter.remaining() > Duration::from_secs(19));
+        let most = share_of_budget(Deadline::after(Duration::from_secs(80)), 9, 10);
+        assert!(most.remaining() <= Duration::from_secs(72));
+        assert!(most.remaining() > Duration::from_secs(71));
+        assert_eq!(
+            share_of_budget(Deadline::unbounded(), 1, 4).remaining(),
+            Duration::MAX
+        );
+    }
+
+    #[test]
+    fn a_probe_silence_lasts_as_long_as_the_wait_it_was_kept_for() {
+        let map = RouteMap::parse("a = http://a:1\nb = http://b:1\n").unwrap();
+        assert!(!map.probe_silence.holds(0));
+        map.probe_silence.keep_for(0, Duration::from_millis(300));
+        assert!(map.probe_silence.holds(0));
+        assert!(!map.probe_silence.holds(1));
+        std::thread::sleep(Duration::from_millis(400));
+        assert!(!map.probe_silence.holds(0));
+    }
+
+    #[test]
+    fn a_shorter_wait_never_cuts_a_probe_silence_short() {
+        let map = RouteMap::parse("a = http://a:1\nb = http://b:1\n").unwrap();
+        map.probe_silence.keep_for(0, Duration::from_secs(60));
+        map.probe_silence.keep_for(0, Duration::ZERO);
+        assert!(map.probe_silence.holds(0));
+        map.probe_silence.keep_for(1, Duration::ZERO);
+        map.probe_silence.keep_for(1, Duration::from_secs(60));
+        assert!(map.probe_silence.holds(1));
     }
 
     /// A hot reload builds a new map, and the new map's cache starts
