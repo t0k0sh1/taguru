@@ -109,7 +109,7 @@ impl Context {
 
     /// One edge's (count, sum) restricted to the window — exact, from
     /// the per-source attribution records (the same per-source figures
-    /// compaction preserves "within float re-accumulation error").
+    /// compaction carries over bit for bit).
     fn windowed_totals(&self, edge: &EdgeRecord, window: &SourceWindow) -> (u64, f64) {
         let mut count = 0u64;
         let mut sum = 0.0f64;

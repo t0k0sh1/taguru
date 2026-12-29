@@ -463,19 +463,16 @@ impl Context {
     /// offline answer to append-only storage: fully retracted edges,
     /// their unlinked attribution records, arena bytes behind removed
     /// aliases and dead names, and index slack all stay behind. Every
-    /// live edge is re-asserted assertion by assertion (per-source
-    /// sums re-accumulate within float re-addition error; counts and
-    /// first-assertion paragraph locators are exact), sourceless
-    /// weight included. An alias whose canonical no longer carries any
+    /// live edge is carried over at its stored totals (the edge sum,
+    /// every per-source sum, the counts and the first-assertion
+    /// paragraph locators are bit-exact), sourceless weight included,
+    /// so nothing derived from them — a community or consolidation
+    /// fingerprint, say — moves. An alias whose canonical no longer carries any
     /// live edge cannot re-intern its target and is dropped — counted,
     /// never silent. The caller re-applies configuration the image
     /// never holds (`applied_seq`, `dice_floor`).
     ///
-    /// `deadline` is checked once per association and once per alias —
-    /// not inside `query_any` itself, which collects every association
-    /// up front (its fast path for an all-wildcard query) before this loop ever
-    /// runs, so a deadline that is already tight when this is called
-    /// cannot shorten that initial O(edges) collection.
+    /// `deadline` is checked once per edge and once per alias.
     ///
     /// # Errors
     ///
@@ -488,21 +485,15 @@ impl Context {
     ) -> Result<(Context, CompactionStats), CompactionError> {
         let mut fresh = Context::default();
         let mut stats = CompactionStats::default();
-        for association in self.query_any(&[], &[], &[]) {
+        for (edge_id, edge) in self.edges.iter().enumerate() {
             if deadline.expired() {
                 return Err(CompactionError::DeadlineExceeded);
             }
-            if association.count == 0 {
+            if edge.count == 0 {
                 stats.dead_edges += 1;
                 continue;
             }
-            // The edge's final totals are known up front: its count is
-            // the association's, and its sum is the average weight times
-            // that count (`weight` is the average `sum / count`). Each
-            // attribution carries its own cumulative sum and count
-            // verbatim. Sourceless weight is whatever the edge total
-            // exceeds the attributed share — it needs no record, only to
-            // be inside the edge sum/count, which it already is.
+            let association = self.association(edge_id as EdgeId);
             let attributions: Vec<(String, f64, u64, Option<u32>)> = association
                 .attributions
                 .iter()
@@ -515,23 +506,12 @@ impl Context {
                     )
                 })
                 .collect();
-            // The edge total is its average times its count by
-            // construction, but `sum / count` rounds up for some values,
-            // so the product can tip just past f64::MAX to ±inf even
-            // though the original (saturated) sum was finite. install_edge
-            // needs a finite sum — the image invariant its debug_assert
-            // stands in for — so clamp the reconstruction the same way the
-            // per-source sums are re-accumulated.
-            let mut edge_sum = association.weight * association.count as f64;
-            if !edge_sum.is_finite() {
-                edge_sum = f64::MAX.copysign(edge_sum);
-            }
             fresh.install_edge(
                 &association.subject,
                 &association.label,
                 &association.object,
-                association.count,
-                edge_sum,
+                edge.count,
+                edge.sum,
                 &attributions,
             )?;
         }
@@ -649,32 +629,246 @@ mod tests {
     }
 
     #[test]
-    fn compacting_a_saturated_edge_reconstructs_a_finite_sum() {
-        // compaction rebuilds each edge from its average weight and count,
-        // then hands the product `weight * count` to install_edge. An edge
-        // whose sum saturated at f64::MAX carries a count that need not
-        // divide it evenly, so the average rounds up just enough that the
-        // product tips back past f64::MAX to +inf — and install_edge's
-        // debug_assert demands the finite sum the image invariant promises.
-        // The reconstruction must re-clamp, exactly as the live folds do.
+    fn compacting_a_saturated_edge_keeps_its_saturated_sum() {
         let mut context = Context::default();
-        // Three folds of f64::MAX leave the edge sum saturated at f64::MAX
-        // with count 3; (f64::MAX / 3) * 3 rounds to +inf.
         context.associate("a", "r", "b", f64::MAX).unwrap();
         context.associate("a", "r", "b", f64::MAX).unwrap();
         context.associate("a", "r", "b", f64::MAX).unwrap();
 
-        let (fresh, _) = context
-            .compacted(Deadline::unbounded())
-            .expect("compacting a saturated edge must not reconstruct a non-finite sum");
-        assert!(
-            weight_between(&fresh, "a", "r", "b").is_finite(),
-            "the reconstructed edge weight must stay finite"
-        );
-        // The clamped image must still round-trip, the same guarantee the
-        // live saturation path gives.
+        let (fresh, _) = context.compacted(Deadline::unbounded()).unwrap();
+        assert_eq!(stored_totals(&fresh), stored_totals(&context));
+        assert_eq!(fresh.edges[0].sum, f64::MAX);
         Context::from_bytes(&fresh.to_bytes())
-            .expect("a compacted context with a clamped edge sum must round-trip");
+            .expect("a compacted context with a saturated edge sum must round-trip");
+    }
+
+    type StoredTotals = Vec<(String, String, String, u64, u64, Vec<(String, u64, u64)>)>;
+
+    fn stored_totals(context: &Context) -> StoredTotals {
+        context
+            .edges
+            .iter()
+            .filter(|edge| edge.count > 0)
+            .map(|edge| {
+                (
+                    context.concept_name(edge.subject).to_string(),
+                    context.label_name(edge.label).to_string(),
+                    context.concept_name(edge.object).to_string(),
+                    edge.count,
+                    edge.sum.to_bits(),
+                    context
+                        .attribution_chain(edge.first_attribution)
+                        .map(|(_, record)| {
+                            (
+                                context.source_name(record.source).to_string(),
+                                record.count,
+                                record.sum.to_bits(),
+                            )
+                        })
+                        .collect(),
+                )
+            })
+            .collect()
+    }
+
+    fn mean_times_count_drifts(context: &Context) -> usize {
+        context
+            .edges
+            .iter()
+            .filter(|edge| {
+                let count = edge.count as f64;
+                edge.count > 0 && (edge.sum / count * count).to_bits() != edge.sum.to_bits()
+            })
+            .count()
+    }
+
+    fn next_unit(state: &mut u64) -> f64 {
+        *state ^= *state << 13;
+        *state ^= *state >> 7;
+        *state ^= *state << 17;
+        (*state >> 11) as f64 / (1u64 << 53) as f64
+    }
+
+    fn generated_weights(kind: &str, assertions: usize, state: &mut u64) -> Vec<f64> {
+        let tenths = |state: &mut u64| (next_unit(state) * 20.0).floor() / 10.0 + 0.1;
+        match kind {
+            "positive" => (0..assertions).map(|_| tenths(state)).collect(),
+            "signed" => (0..assertions).map(|_| tenths(state) - 1.05).collect(),
+            "tiny" => (0..assertions).map(|_| tenths(state) * 1e-300).collect(),
+            "cancelling" => {
+                let cancelled: Vec<f64> = (0..assertions * 2 / 5).map(|_| tenths(state)).collect();
+                let kept = (cancelled.len() * 2..assertions).map(|_| tenths(state));
+                let mut weights = cancelled.clone();
+                weights.extend(kept);
+                weights.extend(cancelled.iter().map(|weight| -weight));
+                weights
+            }
+            other => unreachable!("unknown weight kind {other}"),
+        }
+    }
+
+    #[test]
+    fn compaction_carries_every_stored_sum_bit_for_bit() {
+        let mut state = 0x9E37_79B9_7F4A_7C15u64;
+        for kind in ["positive", "signed", "tiny", "cancelling"] {
+            for assertions in [3usize, 5, 10] {
+                let mut context = Context::default();
+                for edge in 0..200 {
+                    let weights = generated_weights(kind, assertions, &mut state);
+                    for (index, weight) in weights.into_iter().enumerate() {
+                        let object = format!("o{edge}");
+                        match (edge + index) % 3 {
+                            0 => context.associate("s", "l", object, weight).unwrap(),
+                            1 => context
+                                .associate_from("s", "l", object, weight, "a.md", None)
+                                .unwrap(),
+                            _ => context
+                                .associate_from("s", "l", object, weight, "b.md", Some(7))
+                                .unwrap(),
+                        }
+                    }
+                }
+                assert!(
+                    mean_times_count_drifts(&context) > 0,
+                    "{kind}/{assertions}: no generated edge tells the stored sum from mean × count"
+                );
+
+                let (fresh, _) = context.compacted(Deadline::unbounded()).unwrap();
+                assert_eq!(
+                    stored_totals(&fresh),
+                    stored_totals(&context),
+                    "{kind}/{assertions}"
+                );
+                let reloaded = Context::from_bytes(&fresh.to_bytes()).unwrap();
+                assert_eq!(
+                    stored_totals(&reloaded),
+                    stored_totals(&context),
+                    "{kind}/{assertions}"
+                );
+            }
+        }
+    }
+
+    fn fingerprints(context: &Context) -> (Vec<(String, String)>, Vec<u64>, Vec<u64>) {
+        let communities = context
+            .communities(Deadline::unbounded())
+            .unwrap()
+            .communities
+            .into_iter()
+            .map(|community| (community.id, community.fingerprint))
+            .collect();
+        let contested = context
+            .sign_conflicts(Deadline::unbounded())
+            .unwrap()
+            .into_iter()
+            .map(|conflict| conflict.fingerprint)
+            .collect();
+        let grouped = context
+            .contradiction_groups(Deadline::unbounded())
+            .unwrap()
+            .into_iter()
+            .map(|group| group.fingerprint)
+            .collect();
+        (communities, contested, grouped)
+    }
+
+    fn assert_drifting_evidence(context: &mut Context) {
+        for group in ["a", "b"] {
+            let members: Vec<String> = (1..=4).map(|index| format!("{group}{index}")).collect();
+            for (index, subject) in members.iter().enumerate() {
+                for object in &members[index + 1..] {
+                    for weight in [0.5, 0.5, 0.8] {
+                        context
+                            .associate(subject.as_str(), "近い", object.as_str(), weight)
+                            .unwrap();
+                    }
+                }
+            }
+        }
+        context.associate("a1", "橋", "b1", 0.1).unwrap();
+        for weight in [0.5, 0.5, 0.8] {
+            context
+                .associate_from("a1", "杜氏", "高瀬", weight, "宣伝", None)
+                .unwrap();
+        }
+        for weight in [-0.1, -0.1] {
+            context
+                .associate_from("a1", "杜氏", "高瀬", weight, "doc-2024", None)
+                .unwrap();
+        }
+        context
+            .associate_from("a1", "杜氏", "青山", 1.0, "doc-2025", None)
+            .unwrap();
+        context
+            .associate_from("x", "廃", "旧", 1.0, "x.md", None)
+            .unwrap();
+        context.retract_source("x.md");
+    }
+
+    #[test]
+    fn compaction_leaves_community_and_consolidation_fingerprints_alone() {
+        let mut context = Context::default();
+        assert_drifting_evidence(&mut context);
+        assert!(mean_times_count_drifts(&context) >= 13);
+        let before = fingerprints(&context);
+        assert!(before.0.len() >= 2, "{before:?}");
+        assert_eq!(before.1.len(), 1, "one contested edge: {before:?}");
+        assert!(!before.2.is_empty(), "{before:?}");
+
+        let (fresh, stats) = context.compacted(Deadline::unbounded()).unwrap();
+        assert_eq!(stats.dead_edges, 1);
+        assert_eq!(fingerprints(&fresh), before);
+
+        let restarted = Context::from_bytes(&fresh.to_bytes()).unwrap();
+        assert_eq!(fingerprints(&restarted), before);
+
+        let mut replayed = Context::default();
+        assert_drifting_evidence(&mut replayed);
+        assert_eq!(fingerprints(&replayed), before);
+
+        let (again, _) = restarted.compacted(Deadline::unbounded()).unwrap();
+        assert_eq!(fingerprints(&again), before);
+    }
+
+    #[test]
+    fn an_edge_an_older_release_compacted_keeps_the_sum_that_release_stored() {
+        let exact = 0.5f64 + 0.5 + 0.8;
+        let rounded = exact / 3.0 * 3.0;
+        assert_ne!(rounded.to_bits(), exact.to_bits());
+        let mut compacted_by_older_release = Context::default();
+        compacted_by_older_release
+            .install_edge("s", "l", "o", 3, rounded, &[])
+            .unwrap();
+        let on_disk = compacted_by_older_release.to_bytes();
+
+        let loaded = Context::from_bytes(&on_disk).unwrap();
+        assert_eq!(loaded.edges[0].sum.to_bits(), rounded.to_bits());
+        assert_eq!(weight_between(&loaded, "s", "l", "o"), rounded / 3.0);
+
+        let (fresh, _) = loaded.compacted(Deadline::unbounded()).unwrap();
+        assert_eq!(fresh.edges[0].sum.to_bits(), rounded.to_bits());
+        assert_eq!(fresh.to_bytes(), on_disk);
+        assert_eq!(fingerprints(&fresh), fingerprints(&loaded));
+    }
+
+    #[test]
+    fn a_retraction_after_compaction_reaches_the_sum_it_reaches_without_one() {
+        let mut context = Context::default();
+        for (weight, source) in [(0.5, "a.md"), (0.5, "b.md"), (0.8, "c.md")] {
+            context
+                .associate_from("s", "l", "o", weight, source, None)
+                .unwrap();
+        }
+        assert_eq!(mean_times_count_drifts(&context), 1);
+        let (mut compacted, _) = context.compacted(Deadline::unbounded()).unwrap();
+
+        assert_eq!(context.retract_source("b.md"), Some(1));
+        assert_eq!(compacted.retract_source("b.md"), Some(1));
+        assert_eq!(stored_totals(&compacted), stored_totals(&context));
+
+        context.associate("s", "l", "o", 0.3).unwrap();
+        compacted.associate("s", "l", "o", 0.3).unwrap();
+        assert_eq!(stored_totals(&compacted), stored_totals(&context));
     }
 
     #[test]

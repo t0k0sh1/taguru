@@ -64,6 +64,96 @@ fn seed_two_cliques(server: &Server, name: &str) {
     );
 }
 
+fn analysis_fingerprints(server: &Server, name: &str) -> (Vec<Value>, Vec<Value>) {
+    let (status, body) = get_ndjson(
+        server,
+        &format!("/contexts/{}/communities", server.cx(name)),
+    );
+    assert_eq!(status, 200, "{body}");
+    let communities: Vec<Value> = body
+        .lines()
+        .skip(1)
+        .map(|line| {
+            let community: Value = serde_json::from_str(line).expect("every line parses");
+            json!([community["id"], community["fingerprint"]])
+        })
+        .collect();
+    let audit = server.ok(
+        "POST",
+        &format!("/contexts/{}/consolidation/audit", server.cx(name)),
+        Some(json!({"checks": ["contradiction"]})),
+    );
+    let candidates: Vec<Value> = audit["contradiction"]["candidates"]
+        .as_array()
+        .expect("the audit lists its candidates")
+        .iter()
+        .map(|candidate| json!([candidate["kind"], candidate["fingerprint"]]))
+        .collect();
+    (communities, candidates)
+}
+
+/// Issue #1328: edges asserted 0.5, 0.5 and 0.8 hold the sum 1.8, which
+/// the mean times the count does not give back.
+#[test]
+fn fingerprints_hold_through_replay_compaction_and_restart() {
+    let server = Server::start("communities-compaction");
+    server.ok("POST", "/contexts", Some(json!({"name": "corpus"})));
+    let mut ops = Vec::new();
+    for object in ["a", "b"] {
+        for weight in [0.5, 0.5, 0.8] {
+            ops.push(json!({"subject": "s", "label": "l", "object": object, "weight": weight}));
+        }
+    }
+    for (weight, source) in [
+        (0.5, "宣伝"),
+        (0.5, "宣伝"),
+        (0.8, "宣伝"),
+        (-0.1, "doc-2024"),
+        (-0.1, "doc-2024"),
+    ] {
+        ops.push(json!({
+            "subject": "s", "label": "l", "object": "c", "weight": weight, "source_id": source,
+        }));
+    }
+    server.ok(
+        "POST",
+        &format!("/contexts/{}/associations", server.cx("corpus")),
+        Some(Value::Array(ops)),
+    );
+    let written = analysis_fingerprints(&server, "corpus");
+    assert_eq!(written.0.len(), 1, "{written:?}");
+    assert!(
+        written
+            .1
+            .iter()
+            .any(|candidate| candidate[0] == "contested"),
+        "{written:?}"
+    );
+
+    let data_dir = server.stop_hard();
+    let server = Server::start_on("communities-compaction", data_dir);
+    assert_eq!(analysis_fingerprints(&server, "corpus"), written, "replay");
+
+    server.ok(
+        "POST",
+        &format!("/contexts/{}/compact", server.cx("corpus")),
+        Some(json!({})),
+    );
+    assert_eq!(
+        analysis_fingerprints(&server, "corpus"),
+        written,
+        "compaction"
+    );
+
+    let data_dir = server.stop_gracefully();
+    let server = Server::start_on("communities-compaction", data_dir);
+    assert_eq!(
+        analysis_fingerprints(&server, "corpus"),
+        written,
+        "restart on the compacted image"
+    );
+}
+
 #[test]
 fn a_graph_with_a_concept_tied_between_two_communities_is_analyzed() {
     let server = Server::start_with_env("communities-tie", &[("TAGURU_REQUEST_TIMEOUT_SECS", "5")]);
