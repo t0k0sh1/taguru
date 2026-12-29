@@ -173,8 +173,8 @@ use naming::{
 pub(crate) use naming::{
     HEARTBEAT_MARKER, Manifest, ManifestFile, ManifestLane, PendingClaim, REPLICATION_RECORD,
     RETIRED_MARKER, ReplicationRecord, TAKEOVER_GRACE, complete_key, fence_key,
-    forget_landed_hydration, gen_root, lane_metric_labels, lane_stem, parent_snapshot_of,
-    read_replication_record, segment_name, write_replication_record,
+    forget_bid_before_serving, forget_landed_hydration, gen_root, lane_metric_labels, lane_stem,
+    parent_snapshot_of, read_replication_record, segment_name, write_replication_record,
 };
 pub(crate) use progress::{FileSig, ShipProgress};
 use progress::{LaneState, ShippedFile};

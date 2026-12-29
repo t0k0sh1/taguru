@@ -38,6 +38,9 @@ impl AppState {
             Some(held) => held,
             None => lock_data_dir(&data_dir)?,
         };
+        if let Err(error) = crate::ship::forget_bid_before_serving(&data_dir) {
+            tracing::warn!(%error, "could not update {}", crate::ship::REPLICATION_RECORD);
+        }
         let mut registry = scan_data_dir(&data_dir, options.hydrator.as_deref())?;
         // A lazy bucket boot: the manifest's contexts are real even
         // though their images are not local yet — register them cold

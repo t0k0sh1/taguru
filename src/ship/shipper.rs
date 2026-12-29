@@ -184,6 +184,18 @@ impl Shipper {
             }
             Err(error) => return Err(error.into()),
         };
+        // Before the first request: whatever keeps this claim from landing,
+        // the next start then knows that writes were served without it.
+        if let Some(record) = &on_disk
+            && record.url == url
+            && record
+                .claimed_generation
+                .max(record.hydrated_from)
+                .is_some()
+            && !record.has_served_unclaimed(&url)
+        {
+            write_replication_record(&data_dir, &record.serving_unclaimed(&url))?;
+        }
         let newest = newest_fence(&store, &root)
             .await?
             .map_or(0, |f| f.generation);
