@@ -531,7 +531,8 @@ async fn resolve_owner(
 }
 
 /// Whether a context verb leaves the context as it is, by the role the
-/// shard itself demands for it; an unclassified verb counts as a write.
+/// shard demands for it (`HEAD` as its `GET`); an unclassified verb
+/// counts as a write.
 fn only_reads(method: &Method, rest: Option<&str>) -> bool {
     let route = match rest {
         Some(rest) => format!("/contexts/{{id}}/{rest}"),

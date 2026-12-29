@@ -174,7 +174,8 @@ Entries that change an on-disk format or a response shape say so.
   or an import is refused with `502 shard_unreachable`, because the
   silent shard may hold a second copy. An id line in the route map
   naming the holder, or an owner the router already remembers, lets the
-  write through. Such a write used to succeed, or answer `409`, when the
+  write through. The destination of `promote` (`into`) is not checked,
+  as before. Such a write used to succeed, or answer `409`, when the
   slow shard answered within the whole budget. `GET /contexts`, `GET
   /groups` and `POST /flush` through the router
   give each shard nine tenths of the budget too, and answer when it is

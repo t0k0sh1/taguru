@@ -3376,9 +3376,28 @@ fn a_write_is_refused_while_a_second_copy_may_sit_on_a_shard_that_gave_no_answer
 }
 
 #[test]
+fn a_group_naming_a_context_with_a_possible_second_copy_is_created_on_no_shard() {
+    let mute = MuteShard::start();
+    let (holder, router, id) = context_held_beside("mute-member", &mute.endpoint, false);
+    let (status, body) = router.call(
+        "POST",
+        "/groups",
+        Some(json!({"name": "kura", "context_ids": [id]})),
+    );
+    assert_eq!(status, 502, "{body}");
+    assert_eq!(body["code"], "shard_unreachable", "{body}");
+    assert!(
+        body["error"].as_str().unwrap().contains("second copy"),
+        "{body}"
+    );
+    let listing = holder.ok("GET", "/groups", None);
+    assert_eq!(listing["total"], 0, "{listing}");
+}
+
+#[test]
 fn a_write_never_lands_beside_a_copy_on_a_shard_slower_than_the_probe() {
     let slow = FakeShard::start_answering_after(
-        Duration::from_millis(1500),
+        Duration::from_millis(2500),
         200,
         json!({"status": "ok", "time": 0.0, "result": {"id": "copy", "name": "sake"}}),
     );
