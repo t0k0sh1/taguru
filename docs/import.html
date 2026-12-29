@@ -697,8 +697,9 @@ taguru import --url "$TAGURU_URL" --dry-run backups/   <span class="c"># preview
       may belong to a <code>context</code> outside the grant is kept and reported. So is an older
       <code>{id}.group.jsonl</code> that lists a <code>context</code> outside the grant: changes to
       that <code>group</code> reach the backup with the next export by an unrestricted key.
-      Until then, a record that lists a since deleted <code>context</code> makes an import into an
-      empty server refuse the <code>group</code> records of <code>DIR</code>.
+      Until then, a record that lists a since deleted <code>context</code> or child
+      <code>group</code> makes an import into an empty server refuse all <code>group</code> records
+      of <code>DIR</code>.
       Without an older file, the export writes the record that key gets, which lists only the
       member <code>contexts</code> its grant covers and does not say that others exist.
       <b>Importing such a record with an unrestricted key removes the other members</b> from the
