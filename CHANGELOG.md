@@ -160,20 +160,25 @@ Entries that change an on-disk format or a response shape say so.
   `error` ends in `no answer within <seconds>s`). A shard that let such a question time out
   is not asked again for as long as that wait took: meanwhile fan-outs
   label it `unreached` at once (`gave an earlier probe no answer, not
-  asked again yet`) and an import or a search that needs only the other
-  shards is not held up. A write to a context whose shard the router
+  asked again yet`) and a search that needs only the other shards is not
+  held up. A write to a context whose shard the router
   does not know, and that only the silent shard could hold, answers `502
   shard_unreachable` and is sent nowhere, and a group write that finds a
   shard in that state is refused the same way before any shard applies
   it. The router remembers which shard holds a context only when every
-  shard answered the question. When one shard says it holds a context
-  the map has no id line for and another gave no answer, only a search
-  is sent to the holder; every other request answers `502
-  shard_unreachable` and is sent nowhere, because the shard that gave no
-  answer may hold a copy; an id the map pins to the holder is routed
-  there as before. `GET /contexts`, `GET /groups` and `POST /flush` through the router
+  shard answered the question, so while a shard is down a context it has
+  not placed yet is asked for on every request. When one shard says it
+  holds a context, the map has no id line naming that shard for it, and
+  another shard gave no answer, that shard is asked once more with nine
+  tenths of the remaining budget before anything but a search is sent: a
+  copy there is the `409` as before, and if it still gives no answer the
+  request answers `502 shard_unreachable` and is sent nowhere. A search
+  reads the holder without that second question, and an id the map pins
+  to the holder is routed there without it, so an import into a pinned
+  context on a healthy shard does not wait for the silent one.
+  `GET /contexts`, `GET /groups` and `POST /flush` through the router
   give each shard nine tenths of the budget too, and answer when it is
-  spent. A shard that refuses connections is handled as before. No
+  spent. A shard that refuses connections is answered for as before. No
   response shape changed (#1333).
 - A dry run of an import or a promotion (`POST /import?dry_run=true`,
   `POST /contexts/{id}/promote?dry_run=true`, `taguru import --url

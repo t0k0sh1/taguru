@@ -69,7 +69,17 @@ pub(super) async fn plan_scatter(
         if map.owners.get(id).is_some() {
             cached.push(id);
         }
-        match locate_owner(state, map, id, headers, deadline, started_at).await {
+        match locate_owner(
+            state,
+            map,
+            id,
+            headers,
+            deadline,
+            started_at,
+            LoneHolder::Read,
+        )
+        .await
+        {
             Located::Shard(shard) => per_shard.entry(shard).or_default().push(id.clone()),
             Located::Missing => refusal.note(api::error(
                 ErrorCode::NoContext,
@@ -94,8 +104,16 @@ pub(super) async fn plan_scatter(
     // a cached id would have drawn from its shard must be asked for now.
     if refusal.holds() {
         for id in cached {
-            if let Located::Answered(response) =
-                probe_owner(state, map, id, headers, deadline, started_at).await
+            if let Located::Answered(response) = probe_owner(
+                state,
+                map,
+                id,
+                headers,
+                deadline,
+                started_at,
+                LoneHolder::Read,
+            )
+            .await
             {
                 refusal.note(response)?;
             }

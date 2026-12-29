@@ -3349,6 +3349,39 @@ fn a_stray_copy_on_a_shard_that_missed_the_probe_is_reported_once_that_shard_ans
 }
 
 #[test]
+fn a_shard_too_slow_for_the_probe_that_holds_no_copy_does_not_stop_a_write_to_the_holder() {
+    let holder = Server::start("slow-bystander-holder");
+    let slow = FakeShard::start_answering_after(
+        Duration::from_millis(1200),
+        404,
+        json!({"status": "error", "code": "no_context", "error": "not here"}),
+    );
+    let router = Server::start_router(
+        "slow-bystander",
+        &format!("sake = {}\n* = {}\n", holder.base, slow.endpoint),
+        MUTE_SHARD_BUDGET_ENV,
+    );
+    let unpinned = fixed_id("slow-bystander-context");
+    holder.create_with_id(&unpinned, json!({"name": "sake"}));
+    let write = format!("/contexts/{unpinned}/associations");
+    for object in ["酒", "味噌"] {
+        let (status, body) = router.call("POST", &write, Some(koji_edge(object)));
+        assert_eq!(status, 200, "{body}");
+    }
+    assert_eq!(
+        slow.requests().len(),
+        2,
+        "asked by the probe and once more to confirm, never after the owner is known"
+    );
+    let landed = holder.ok(
+        "POST",
+        &format!("/contexts/{unpinned}/query"),
+        Some(json!({"subject": "麹"})),
+    );
+    assert_eq!(landed["total"], 2, "{landed}");
+}
+
+#[test]
 fn a_search_reads_a_context_from_its_one_answering_holder_while_another_shard_is_mute() {
     let holder = Server::start("mute-unpinned-holder");
     let mute = MuteShard::start();

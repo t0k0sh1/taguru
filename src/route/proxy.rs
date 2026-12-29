@@ -214,6 +214,12 @@ enum Owner {
     Answered(Response),
 }
 
+#[derive(Clone, Copy)]
+pub(super) enum LoneHolder {
+    Confirmed,
+    Read,
+}
+
 /// [`locate_owner`]'s verdict: the owning shard, a clean "no shard
 /// holds it" (every shard answered 404), a response that already is
 /// the answer (a refusal passed through, a mid-move stray held by
@@ -222,10 +228,9 @@ enum Owner {
 /// shards that could not be asked when no reachable shard holds it, so
 /// a dead shard degrades to a labeled partial exactly as it did when
 /// the route map placed contexts statically; or the one shard that
-/// holds it when another gave the probe no answer (timed out, or under
-/// [`config::ProbeSilence`]) and the map does not pin the id to the
-/// holder — that shard may hold a copy, so nothing but a search is
-/// sent. Every other caller answers with the refusal.
+/// holds it when another gave no answer (see [`LoneHolder`]) — that
+/// shard may hold a copy, so nothing but a search is sent. Every other
+/// caller answers with the refusal.
 pub(super) enum Located {
     Shard(usize),
     Missing,
@@ -282,11 +287,12 @@ pub(super) async fn locate_owner(
     headers: &HeaderMap,
     deadline: Deadline,
     started_at: Instant,
+    lone_holder: LoneHolder,
 ) -> Located {
     if let Some(shard) = map.owners.get(id) {
         return Located::Shard(shard);
     }
-    probe_owner(state, map, id, headers, deadline, started_at).await
+    probe_owner(state, map, id, headers, deadline, started_at, lone_holder).await
 }
 
 /// [`locate_owner`] that always asks the shards, never the cache —
@@ -296,7 +302,8 @@ pub(super) async fn locate_owner(
 /// per shard and broadcast sequentially. A stale cached owner there
 /// would create the context on the wrong shard, or leave a `group`
 /// write applied on the shards before the one that refuses the
-/// member. The verdict it finds still fills the cache.
+/// member. The verdict it finds still fills the cache when every
+/// shard answered.
 pub(super) async fn probe_owner(
     state: &RouterState,
     map: &RouteMap,
@@ -304,6 +311,7 @@ pub(super) async fn probe_owner(
     headers: &HeaderMap,
     deadline: Deadline,
     started_at: Instant,
+    lone_holder: LoneHolder,
 ) -> Located {
     let shards: Vec<usize> = map.all().collect();
     // One shard is the only place any verdict can land, so asking it
@@ -313,7 +321,17 @@ pub(super) async fn probe_owner(
     if let [only] = shards.as_slice() {
         return Located::Shard(*only);
     }
-    ask_shards(state, map, &shards, id, headers, deadline, started_at).await
+    ask_shards(
+        state,
+        map,
+        &shards,
+        id,
+        headers,
+        deadline,
+        started_at,
+        lone_holder,
+    )
+    .await
 }
 
 /// [`probe_owner`] checked against the route map's id line, for the
@@ -331,7 +349,16 @@ pub(super) async fn probe_placement(
     deadline: Deadline,
     started_at: Instant,
 ) -> Located {
-    let located = probe_owner(state, map, id, headers, deadline, started_at).await;
+    let located = probe_owner(
+        state,
+        map,
+        id,
+        headers,
+        deadline,
+        started_at,
+        LoneHolder::Confirmed,
+    )
+    .await;
     match (located, map.pinned(id)) {
         (Located::Shard(holder), Some(pinned)) if holder != pinned => {
             Located::Answered(pin_conflict(map, id, holder, pinned, started_at))
@@ -365,7 +392,9 @@ fn pin_conflict(
 /// [`probe_owner`] without its single-shard shortcut: asks every shard
 /// in `shards` whether it holds `id`, so a lone shard's 404 still comes
 /// back as [`Located::Missing`]. A shard under
-/// [`config::ProbeSilence`] is not asked and counts as unreached.
+/// [`config::ProbeSilence`] is not asked and counts as unreached,
+/// unless [`LoneHolder::Confirmed`] has it asked again.
+#[allow(clippy::too_many_arguments)]
 pub(super) async fn ask_shards(
     state: &RouterState,
     map: &RouteMap,
@@ -374,6 +403,7 @@ pub(super) async fn ask_shards(
     headers: &HeaderMap,
     deadline: Deadline,
     started_at: Instant,
+    lone_holder: LoneHolder,
 ) -> Located {
     let path = format!("/contexts/{id}");
     let forwarded = hop_headers(headers);
@@ -405,7 +435,7 @@ pub(super) async fn ask_shards(
     let mut refused: Option<ShardAnswer> = None;
     let mut unreached: Vec<String> = Vec::new();
     let mut unreached_shards: Vec<usize> = Vec::new();
-    let mut a_shard_gave_no_answer = false;
+    let mut gave_no_answer: Vec<usize> = Vec::new();
     for (shard, outcome) in outcomes {
         match outcome {
             Ok(answer) if answer.status.is_success() => owners.push(shard),
@@ -418,7 +448,9 @@ pub(super) async fn ask_shards(
                 if unanswered.timed_out {
                     map.probe_silence.keep_for(shard, waited);
                 }
-                a_shard_gave_no_answer |= unanswered.timed_out || unanswered.probe_silent;
+                if unanswered.timed_out || unanswered.probe_silent {
+                    gave_no_answer.push(shard);
+                }
                 unreached.push(format!("{}: {}", map.url(shard), unanswered.error));
                 unreached_shards.push(shard);
             }
@@ -426,21 +458,74 @@ pub(super) async fn ask_shards(
     }
     match owners.as_slice() {
         [owner] => {
-            if unreached.is_empty() {
-                map.owners.remember(id, *owner);
+            let owner = *owner;
+            if map.owners.get(id).is_some_and(|cached| cached != owner) {
+                map.owners.forget(id);
             }
-            if !a_shard_gave_no_answer || map.pinned(id) == Some(*owner) {
-                return Located::Shard(*owner);
+            if unreached.is_empty() {
+                map.owners.remember(id, owner);
+            }
+            if gave_no_answer.is_empty() || map.pinned(id) == Some(owner) {
+                return Located::Shard(owner);
+            }
+            let mut copies = vec![owner];
+            let mut still_unanswered: Vec<String> = Vec::new();
+            match lone_holder {
+                LoneHolder::Read => still_unanswered = unreached,
+                LoneHolder::Confirmed => {
+                    let confirm_deadline =
+                        share_of_budget(deadline, FAN_OUT_SHARE.0, FAN_OUT_SHARE.1);
+                    let asked_again =
+                        futures_util::future::join_all(gave_no_answer.iter().map(|&shard| {
+                            let (path, forwarded) = (&path, &forwarded);
+                            async move {
+                                let asked = state
+                                    .ask_shard(
+                                        map,
+                                        shard,
+                                        Method::GET,
+                                        path,
+                                        forwarded,
+                                        None,
+                                        confirm_deadline,
+                                    )
+                                    .await;
+                                (shard, asked)
+                            }
+                        }))
+                        .await;
+                    for (shard, outcome) in asked_again {
+                        match outcome {
+                            Ok(answer) if answer.status.is_success() => copies.push(shard),
+                            Ok(_) => {}
+                            Err(unanswered) => still_unanswered.push(format!(
+                                "{}: {}",
+                                map.url(shard),
+                                unanswered.error
+                            )),
+                        }
+                    }
+                }
+            }
+            if copies.len() > 1 {
+                copies.sort_unstable();
+                return held_by_several(map, id, &copies, started_at);
+            }
+            if still_unanswered.is_empty() {
+                if gave_no_answer.len() == unreached_shards.len() {
+                    map.owners.remember(id, owner);
+                }
+                return Located::Shard(owner);
             }
             Located::Unreached {
-                shards: vec![*owner],
+                shards: vec![owner],
                 refusal: api::error(
                     ErrorCode::ShardUnreachable,
                     format!(
                         "context '{id}' is held by shard {}, but these gave no answer and \
                          may hold a copy of it: {}; nothing was sent",
-                        map.url(*owner),
-                        unreached.join("; ")
+                        map.url(owner),
+                        still_unanswered.join("; ")
                     ),
                     started_at,
                 ),
@@ -469,27 +554,29 @@ pub(super) async fn ask_shards(
             map.owners.forget(id);
             Located::Missing
         }
-        several => {
-            // Never cached: the next request must see the conflict too.
-            map.owners.forget(id);
-            Located::Answered(api::error(
-                ErrorCode::Conflict,
-                format!(
-                    "context '{id}' is held by {} shards ({}) — mid-move stray? the router \
-                     refuses every verb on it, DELETE included: delete the stray copy directly \
-                     on the shard that should not hold it, then address the context through \
-                     the router again",
-                    several.len(),
-                    several
-                        .iter()
-                        .map(|&shard| map.url(shard))
-                        .collect::<Vec<_>>()
-                        .join(", ")
-                ),
-                started_at,
-            ))
-        }
+        several => held_by_several(map, id, several, started_at),
     }
+}
+
+fn held_by_several(map: &RouteMap, id: &str, several: &[usize], started_at: Instant) -> Located {
+    // Never cached: the next request must see the conflict too.
+    map.owners.forget(id);
+    Located::Answered(api::error(
+        ErrorCode::Conflict,
+        format!(
+            "context '{id}' is held by {} shards ({}) — mid-move stray? the router \
+             refuses every verb on it, DELETE included: delete the stray copy directly \
+             on the shard that should not hold it, then address the context through \
+             the router again",
+            several.len(),
+            several
+                .iter()
+                .map(|&shard| map.url(shard))
+                .collect::<Vec<_>>()
+                .join(", ")
+        ),
+        started_at,
+    ))
 }
 
 async fn resolve_owner(
@@ -500,7 +587,17 @@ async fn resolve_owner(
     deadline: Deadline,
     started_at: Instant,
 ) -> Owner {
-    match locate_owner(state, map, id, headers, deadline, started_at).await {
+    match locate_owner(
+        state,
+        map,
+        id,
+        headers,
+        deadline,
+        started_at,
+        LoneHolder::Confirmed,
+    )
+    .await
+    {
         Located::Shard(shard) => Owner::Shard(shard),
         Located::Answered(response) => Owner::Answered(response),
         Located::Unreached { refusal, .. } => Owner::Answered(refusal),

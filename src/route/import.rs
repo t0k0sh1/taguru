@@ -76,6 +76,7 @@ pub(super) async fn route_import(
                         &headers,
                         deadline,
                         started_at,
+                        LoneHolder::Confirmed,
                     )
                     .await
                 } else {
