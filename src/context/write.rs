@@ -466,11 +466,13 @@ impl Context {
     /// live edge is carried over at its stored totals (the edge sum,
     /// every per-source sum, the counts and the first-assertion
     /// paragraph locators are bit-exact), sourceless weight included,
-    /// so nothing derived from them — a community or consolidation
-    /// fingerprint, say — moves. An alias whose canonical no longer carries any
-    /// live edge cannot re-intern its target and is dropped — counted,
-    /// never silent. The caller re-applies configuration the image
-    /// never holds (`applied_seq`, `dice_floor`).
+    /// and the concepts and labels that still carry a live edge keep
+    /// their relative id order, so nothing derived from either — a
+    /// community or consolidation fingerprint, say — moves. An alias
+    /// whose canonical no longer carries any live edge cannot
+    /// re-intern its target and is dropped — counted, never silent.
+    /// The caller re-applies configuration the image never holds
+    /// (`applied_seq`, `dice_floor`).
     ///
     /// `deadline` is checked once per edge and once per alias.
     ///
@@ -485,6 +487,19 @@ impl Context {
     ) -> Result<(Context, CompactionStats), CompactionError> {
         let mut fresh = Context::default();
         let mut stats = CompactionStats::default();
+        let mut concept_is_live = vec![false; self.concepts.len()];
+        let mut label_is_live = vec![false; self.labels.len()];
+        for edge in self.edges.iter().filter(|edge| edge.count > 0) {
+            concept_is_live[edge.subject as usize] = true;
+            concept_is_live[edge.object as usize] = true;
+            label_is_live[edge.label as usize] = true;
+        }
+        for (concept_id, _) in (0..).zip(&concept_is_live).filter(|(_, live)| **live) {
+            fresh.intern_concept(self.concept_name(concept_id).to_string());
+        }
+        for (label_id, _) in (0..).zip(&label_is_live).filter(|(_, live)| **live) {
+            fresh.intern_label(self.label_name(label_id).to_string());
+        }
         for (edge_id, edge) in self.edges.iter().enumerate() {
             if deadline.expired() {
                 return Err(CompactionError::DeadlineExceeded);
@@ -773,6 +788,10 @@ mod tests {
     }
 
     fn assert_drifting_evidence(context: &mut Context) {
+        context
+            .associate_from("高瀬", "杜氏", "b4", 1.0, "x.md", None)
+            .unwrap();
+        context.retract_source("x.md");
         for group in ["a", "b"] {
             let members: Vec<String> = (1..=4).map(|index| format!("{group}{index}")).collect();
             for (index, subject) in members.iter().enumerate() {
@@ -799,10 +818,6 @@ mod tests {
         context
             .associate_from("a1", "杜氏", "青山", 1.0, "doc-2025", None)
             .unwrap();
-        context
-            .associate_from("x", "廃", "旧", 1.0, "x.md", None)
-            .unwrap();
-        context.retract_source("x.md");
     }
 
     #[test]
@@ -828,6 +843,39 @@ mod tests {
 
         let (again, _) = restarted.compacted(Deadline::unbounded()).unwrap();
         assert_eq!(fingerprints(&again), before);
+    }
+
+    #[test]
+    fn compaction_keeps_the_order_of_live_concepts_and_labels_past_a_dead_edge() {
+        let mut context = Context::default();
+        context
+            .associate_from("b", "後", "a", 1.0, "dead.md", None)
+            .unwrap();
+        context
+            .associate_from("旧", "廃", "旧", 1.0, "dead.md", None)
+            .unwrap();
+        context.retract_source("dead.md");
+        for (subject, label, object) in [
+            ("a", "先", "c"),
+            ("e", "先", "f"),
+            ("a", "先", "d"),
+            ("b", "先", "c"),
+            ("c", "後", "e"),
+            ("b", "後", "d"),
+        ] {
+            context.associate(subject, label, object, 1.0).unwrap();
+        }
+        let before = fingerprints(&context);
+
+        let (fresh, stats) = context.compacted(Deadline::unbounded()).unwrap();
+        assert_eq!(stats.dead_edges, 2);
+        assert_eq!(fresh.concept_names(), ["b", "a", "c", "e", "f", "d"]);
+        assert_eq!(fresh.labels(), ["後", "先"]);
+        assert_eq!(fingerprints(&fresh), before);
+        let analysis = |context: &Context| {
+            serde_json::to_value(context.communities(Deadline::unbounded()).unwrap()).unwrap()
+        };
+        assert_eq!(analysis(&fresh), analysis(&context));
     }
 
     #[test]

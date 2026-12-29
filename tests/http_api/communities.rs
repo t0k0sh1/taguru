@@ -96,7 +96,8 @@ fn analysis_fingerprints(server: &Server, name: &str) -> (Vec<Value>, Vec<Value>
 /// the mean times the count does not give back.
 #[test]
 fn fingerprints_hold_through_replay_compaction_and_restart() {
-    let server = Server::start("communities-compaction");
+    let no_flush_before_the_kill = [("TAGURU_FLUSH_SECS", "3600")];
+    let server = Server::start_with_env("communities-compaction", &no_flush_before_the_kill);
     server.ok("POST", "/contexts", Some(json!({"name": "corpus"})));
     let mut ops = Vec::new();
     for object in ["a", "b"] {
