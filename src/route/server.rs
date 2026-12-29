@@ -570,6 +570,15 @@ pub(super) fn budget(deadline: Deadline) -> Option<Duration> {
     (remaining != Duration::MAX).then_some(remaining)
 }
 
+pub(super) const FAN_OUT_SHARE: (u32, u32) = (9, 10);
+pub(super) const PROBE_SHARE: (u32, u32) = (1, 4);
+
+pub(super) fn share_of_budget(deadline: Deadline, numerator: u32, denominator: u32) -> Deadline {
+    budget(deadline).map_or(deadline, |remaining| {
+        Deadline::after(remaining / denominator * numerator)
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

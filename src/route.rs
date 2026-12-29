@@ -38,11 +38,14 @@
 //! ([`proxy::locate_owner`]; a single-shard map skips it). Each probe
 //! is a request every shard's rate limiter charges to the caller's
 //! key, so the verdict is cached per map snapshot (seeded with the
-//! map's id lines, filled by a probe or by a router create, forgotten
+//! map's id lines, filled by a probe every shard answered or by a
+//! router create, forgotten
 //! on the owner's 404/409, on a router DELETE, and with every reload):
 //! a steady-state call costs the owner one request, as on a single
 //! instance, and only the first touch of an unpinned id costs one
-//! probe per shard. `group` writes and `/import` always probe
+//! probe per shard (every touch, while a shard cannot be asked; a write
+//! beside a shard that gives no answer is refused unless the owner is
+//! known). `group` writes and `/import` always probe
 //! ([`proxy::probe_placement`]) — they place data by the verdict, and a
 //! stale one would misplace it — and refuse an id held away from its
 //! id line. `context`-scoped
@@ -190,9 +193,9 @@ use proxy::{
 #[cfg(test)]
 use scatter::abort_rank;
 use scatter::{gather, plan_scatter, shard_body};
-use server::budget;
 pub(crate) use server::run;
-use state::{RouterInner, RouterMetrics, RouterState, inject_current_trace};
+use server::{FAN_OUT_SHARE, PROBE_SHARE, budget, share_of_budget};
+use state::{RouterInner, RouterMetrics, RouterState, Unanswered, inject_current_trace};
 
 /// One reached shard's answer, body buffered — the fan-out verbs all
 /// carry small JSON bodies. The streaming path ([`proxy_to_shard`])

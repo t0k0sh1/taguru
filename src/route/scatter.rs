@@ -70,7 +70,9 @@ pub(super) async fn plan_scatter(
             cached.push(id);
         }
         match locate_owner(state, map, id, headers, deadline, started_at).await {
-            Located::Shard(shard) => per_shard.entry(shard).or_default().push(id.clone()),
+            Located::Shard(shard) | Located::Unconfirmed { holder: shard, .. } => {
+                per_shard.entry(shard).or_default().push(id.clone())
+            }
             Located::Missing => refusal.note(api::error(
                 ErrorCode::NoContext,
                 format!("context '{id}' not found"),

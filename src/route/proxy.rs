@@ -64,16 +64,16 @@ pub(super) async fn proxy_context_root(
     axum::Extension(deadline): axum::Extension<Deadline>,
     request: Request,
 ) -> Response {
-    proxy_context(state, id, deadline, request, true).await
+    proxy_context(state, id, None, deadline, request).await
 }
 
 pub(super) async fn proxy_context_sub(
     State(state): State<RouterState>,
-    axum::extract::Path((id, _rest)): axum::extract::Path<(String, String)>,
+    axum::extract::Path((id, rest)): axum::extract::Path<(String, String)>,
     axum::Extension(deadline): axum::Extension<Deadline>,
     request: Request,
 ) -> Response {
-    proxy_context(state, id, deadline, request, false).await
+    proxy_context(state, id, Some(rest), deadline, request).await
 }
 
 /// `POST /contexts` — the one `context` verb with no id in its path
@@ -207,7 +207,8 @@ async fn create_refused_by_a_shard(
 /// `*` line naming it) pay nothing. Each probe is a request the
 /// shard's rate limiter charges to the caller's key, so the verdict
 /// is cached per map snapshot ([`config::OwnerCache`]): only the first
-/// touch of an id (per router, per map reload) pays the probes.
+/// touch of an id (per router, per map reload) pays the probes. A
+/// verdict reached while a shard could not be asked is not cached.
 enum Owner {
     Shard(usize),
     Answered(Response),
@@ -221,9 +222,16 @@ enum Owner {
 /// beside the shards it names. Most callers just answer with the
 /// refusal; a fan-out search instead sends the id to those shards, so
 /// a dead shard degrades to a labeled partial exactly as it did when
-/// the route map placed contexts statically.
+/// the route map placed contexts statically. `Unconfirmed`: one shard
+/// holds it and another gave the probe no answer (timed out, or under
+/// [`config::ProbeSilence`]), so a second copy cannot be ruled out.
+/// Reads go to the holder; a write answers with the refusal.
 pub(super) enum Located {
     Shard(usize),
+    Unconfirmed {
+        holder: usize,
+        refusal: Response,
+    },
     Missing,
     Answered(Response),
     Unreached {
@@ -292,7 +300,8 @@ pub(super) async fn locate_owner(
 /// per shard and broadcast sequentially. A stale cached owner there
 /// would create the context on the wrong shard, or leave a `group`
 /// write applied on the shards before the one that refuses the
-/// member. The verdict it finds still fills the cache.
+/// member. The verdict it finds still fills the cache when every
+/// shard answered.
 pub(super) async fn probe_owner(
     state: &RouterState,
     map: &RouteMap,
@@ -358,9 +367,10 @@ fn pin_conflict(
     )
 }
 
-/// [`probe_owner`] without its single-shard shortcut: always asks
-/// every shard in `shards` whether it holds `id`, so a lone shard's
-/// 404 still comes back as [`Located::Missing`].
+/// [`probe_owner`] without its single-shard shortcut: asks every shard
+/// in `shards` whether it holds `id`, so a lone shard's 404 still comes
+/// back as [`Located::Missing`]. A shard under
+/// [`config::ProbeSilence`] is not asked and counts as unreached.
 pub(super) async fn ask_shards(
     state: &RouterState,
     map: &RouteMap,
@@ -371,21 +381,36 @@ pub(super) async fn ask_shards(
     started_at: Instant,
 ) -> Located {
     let path = format!("/contexts/{id}");
-    let outcomes = state
-        .fan_out(
-            map,
-            shards,
-            Method::GET,
-            &path,
-            &hop_headers(headers),
-            |_| None,
-            deadline,
-        )
-        .await;
+    let forwarded = hop_headers(headers);
+    let probe_deadline = share_of_budget(deadline, PROBE_SHARE.0, PROBE_SHARE.1);
+    let asked_at = Instant::now();
+    let outcomes = futures_util::future::join_all(shards.iter().map(|&shard| {
+        let (path, forwarded) = (&path, &forwarded);
+        async move {
+            if map.probe_silence.holds(shard) {
+                return (shard, Err(Unanswered::probe_silent()));
+            }
+            let asked = state
+                .ask_shard(
+                    map,
+                    shard,
+                    Method::GET,
+                    path,
+                    forwarded,
+                    None,
+                    probe_deadline,
+                )
+                .await;
+            (shard, asked)
+        }
+    }))
+    .await;
+    let waited = asked_at.elapsed();
     let mut owners: Vec<usize> = Vec::new();
     let mut refused: Option<ShardAnswer> = None;
     let mut unreached: Vec<String> = Vec::new();
     let mut unreached_shards: Vec<usize> = Vec::new();
+    let mut gave_no_answer: Vec<String> = Vec::new();
     for (shard, outcome) in outcomes {
         match outcome {
             Ok(answer) if answer.status.is_success() => owners.push(shard),
@@ -394,16 +419,47 @@ pub(super) async fn ask_shards(
             // the answer, in the shard's own shape.
             Ok(answer) if answer.status == StatusCode::NOT_FOUND => {}
             Ok(answer) => refused = refused.or(Some(answer)),
-            Err(error) => {
-                unreached.push(format!("{}: {error}", map.url(shard)));
+            Err(unanswered) => {
+                if unanswered.timed_out {
+                    map.probe_silence.keep_for(shard, waited);
+                }
+                let named = format!("{}: {}", map.url(shard), unanswered.error);
+                if unanswered.timed_out || unanswered.probe_silent {
+                    gave_no_answer.push(named.clone());
+                }
+                unreached.push(named);
                 unreached_shards.push(shard);
             }
         }
     }
     match owners.as_slice() {
         [owner] => {
-            map.owners.remember(id, *owner);
-            Located::Shard(*owner)
+            if unreached.is_empty() {
+                map.owners.remember(id, *owner);
+            } else if map.owners.get(id).is_some_and(|cached| cached != *owner) {
+                map.owners.forget(id);
+            }
+            // An id line, or an earlier verdict every shard answered,
+            // already says which shard is the owner.
+            if gave_no_answer.is_empty()
+                || map.pinned(id) == Some(*owner)
+                || map.owners.get(id) == Some(*owner)
+            {
+                return Located::Shard(*owner);
+            }
+            Located::Unconfirmed {
+                holder: *owner,
+                refusal: api::error(
+                    ErrorCode::ShardUnreachable,
+                    format!(
+                        "context '{id}' is held by shard {}, but these gave no answer and may \
+                         hold a second copy: {}; nothing was applied",
+                        map.url(*owner),
+                        gave_no_answer.join("; ")
+                    ),
+                    started_at,
+                ),
+            }
         }
         [] => {
             if let Some(answer) = refused {
@@ -455,12 +511,15 @@ async fn resolve_owner(
     state: &RouterState,
     map: &RouteMap,
     id: &str,
+    only_reads: bool,
     headers: &HeaderMap,
     deadline: Deadline,
     started_at: Instant,
 ) -> Owner {
     match locate_owner(state, map, id, headers, deadline, started_at).await {
         Located::Shard(shard) => Owner::Shard(shard),
+        Located::Unconfirmed { holder, .. } if only_reads => Owner::Shard(holder),
+        Located::Unconfirmed { refusal, .. } => Owner::Answered(refusal),
         Located::Answered(response) => Owner::Answered(response),
         Located::Unreached { refusal, .. } => Owner::Answered(refusal),
         Located::Missing => Owner::Answered(api::error(
@@ -471,19 +530,36 @@ async fn resolve_owner(
     }
 }
 
+/// Whether a context verb leaves the context as it is, by the role the
+/// shard demands for it (`HEAD` as its `GET`); an unclassified verb
+/// counts as a write.
+fn only_reads(method: &Method, rest: Option<&str>) -> bool {
+    let route = match rest {
+        Some(rest) => format!("/contexts/{{id}}/{rest}"),
+        None => "/contexts/{id}".to_string(),
+    };
+    let method = if *method == Method::HEAD {
+        &Method::GET
+    } else {
+        method
+    };
+    crate::auth::required_role(method, &route) == crate::auth::Role::Read
+}
+
 /// The transparent hop: same method, same path and query, headers
 /// minus the hop-by-hop set, body streamed out and the shard's answer
 /// streamed back — the response is the shard's own bytes, error
-/// shapes included. `root` is whether the path is `/contexts/{id}`
-/// itself, where a successful `DELETE` drops the context.
+/// shapes included. `rest` is the path below `/contexts/{id}`; without
+/// one, a successful `DELETE` drops the context.
 async fn proxy_context(
     state: RouterState,
     id: String,
+    rest: Option<String>,
     deadline: Deadline,
     request: Request,
-    root: bool,
 ) -> Response {
     let started_at = Instant::now();
+    let root = rest.is_none();
     // Before the map is consulted: a dot segment is refused whatever
     // shard the context name would pick, and the refusal names the
     // path as received, encoded segments included.
@@ -498,11 +574,20 @@ async fn proxy_context(
         return refusal;
     }
     let map = state.map();
-    let shard =
-        match resolve_owner(&state, &map, &id, request.headers(), deadline, started_at).await {
-            Owner::Shard(shard) => shard,
-            Owner::Answered(response) => return response,
-        };
+    let shard = match resolve_owner(
+        &state,
+        &map,
+        &id,
+        only_reads(request.method(), rest.as_deref()),
+        request.headers(),
+        deadline,
+        started_at,
+    )
+    .await
+    {
+        Owner::Shard(shard) => shard,
+        Owner::Answered(response) => return response,
+    };
     let (parts, body) = request.into_parts();
     let path_and_query = parts
         .uri
@@ -622,6 +707,29 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_context_verb_only_reads_when_the_shard_demands_no_more_than_the_read_role() {
+        for (method, rest) in [
+            (Method::GET, None),
+            (Method::HEAD, None),
+            (Method::GET, Some("export")),
+            (Method::POST, Some("query")),
+            (Method::POST, Some("sources/lookup")),
+        ] {
+            assert!(only_reads(&method, rest), "{method} {rest:?}");
+        }
+        for (method, rest) in [
+            (Method::PATCH, None),
+            (Method::DELETE, None),
+            (Method::POST, Some("associations")),
+            (Method::POST, Some("sources/retract")),
+            (Method::POST, Some("compact")),
+            (Method::POST, Some("not-a-verb")),
+        ] {
+            assert!(!only_reads(&method, rest), "{method} {rest:?}");
+        }
+    }
+
+    #[test]
     fn the_owner_is_forgotten_on_404_409_and_a_context_delete_only() {
         for status in [StatusCode::NOT_FOUND, StatusCode::CONFLICT] {
             for root in [true, false] {
@@ -663,6 +771,42 @@ mod tests {
         assert_eq!(map.owners.get("fresh"), Some(0));
         map.owners.forget("fresh");
         assert_eq!(map.owners.get("fresh"), None);
+    }
+
+    #[test]
+    fn a_share_of_the_budget_is_that_fraction_of_what_the_deadline_leaves() {
+        let quarter = share_of_budget(Deadline::after(Duration::from_secs(80)), 1, 4);
+        assert!(quarter.remaining() <= Duration::from_secs(20));
+        assert!(quarter.remaining() > Duration::from_secs(19));
+        let most = share_of_budget(Deadline::after(Duration::from_secs(80)), 9, 10);
+        assert!(most.remaining() <= Duration::from_secs(72));
+        assert!(most.remaining() > Duration::from_secs(71));
+        assert_eq!(
+            share_of_budget(Deadline::unbounded(), 1, 4).remaining(),
+            Duration::MAX
+        );
+    }
+
+    #[test]
+    fn a_probe_silence_lasts_as_long_as_the_wait_it_was_kept_for() {
+        let map = RouteMap::parse("a = http://a:1\nb = http://b:1\n").unwrap();
+        assert!(!map.probe_silence.holds(0));
+        map.probe_silence.keep_for(0, Duration::from_millis(300));
+        assert!(map.probe_silence.holds(0));
+        assert!(!map.probe_silence.holds(1));
+        std::thread::sleep(Duration::from_millis(400));
+        assert!(!map.probe_silence.holds(0));
+    }
+
+    #[test]
+    fn a_shorter_wait_never_cuts_a_probe_silence_short() {
+        let map = RouteMap::parse("a = http://a:1\nb = http://b:1\n").unwrap();
+        map.probe_silence.keep_for(0, Duration::from_secs(60));
+        map.probe_silence.keep_for(0, Duration::ZERO);
+        assert!(map.probe_silence.holds(0));
+        map.probe_silence.keep_for(1, Duration::ZERO);
+        map.probe_silence.keep_for(1, Duration::from_secs(60));
+        assert!(map.probe_silence.holds(1));
     }
 
     /// A hot reload builds a new map, and the new map's cache starts

@@ -146,6 +146,41 @@ Entries that change an on-disk format or a response shape say so.
   split, each group behind the child groups it names and otherwise in
   file order; the groups are then reported in the order they were sent.
   Requests without group records are unchanged (#1330).
+- `taguru router`: a shard that accepts connections but never answers
+  no longer turns searches over several shards into `408`. The first
+  `POST /recall`, `/query` or `/sources/search` naming a context on such
+  a shard waited the whole request budget for it and answered the
+  labeled partial; every later one first asked the shards where that
+  context lives, waited the whole budget for the silent shard and
+  answered `408` with nothing from the healthy shards, and so did an
+  import into a healthy shard. Now every shard of a fan-out is given
+  nine tenths of the time the request has left, and a shard asked where
+  a context lives a quarter of it, so a search the other shards can
+  answer gets the partial with the silent shard under `unreached` (its
+  `error` ends in `no answer within <seconds>s`). A shard that let such a question time out
+  is not asked again for as long as that wait took: meanwhile fan-outs
+  label it `unreached` at once (`gave an earlier probe no answer, not
+  asked again yet`) and an import or a search that needs only the other
+  shards is not held up. A write to a context whose shard the router
+  does not know, and that only the silent shard could hold, answers `502
+  shard_unreachable` and is sent nowhere, and a group write that finds a
+  shard in that state is refused the same way before any shard applies
+  it. The router remembers which shard holds a context only when every
+  shard answered the question; while a shard cannot be asked, a context
+  the router has not placed yet is asked for on every request, and a
+  second copy on that shard is the `409` as soon as it answers. When
+  one shard says it holds such a context and another gives no answer,
+  searches and other reads go to the shard that holds it, and a write
+  or an import is refused with `502 shard_unreachable`, because the
+  silent shard may hold a second copy. An id line in the route map
+  naming the holder, or an owner the router already remembers, lets the
+  write through. The destination of `promote` (`into`) is not checked,
+  as before. Such a write used to succeed, or answer `409`, when the
+  slow shard answered within the whole budget. `GET /contexts`, `GET
+  /groups` and `POST /flush` through the router
+  give each shard nine tenths of the budget too, and answer when it is
+  spent. A shard that refuses connections is handled as before. No
+  response shape changed (#1333).
 - A dry run of an import or a promotion (`POST /import?dry_run=true`,
   `POST /contexts/{id}/promote?dry_run=true`, `taguru import --url
   --dry-run`) judges each source against what the sources before it in

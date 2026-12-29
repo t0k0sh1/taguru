@@ -958,6 +958,10 @@ impl FakeShard {
     /// shard that answers with an HTTP error status (a router-side
     /// `"http_error"` shard outcome, not a transport failure).
     pub fn start_with_status(status: u16, body: Value) -> Self {
+        Self::start_answering_after(std::time::Duration::ZERO, status, body)
+    }
+
+    pub fn start_answering_after(delay: std::time::Duration, status: u16, body: Value) -> Self {
         let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("shard must bind");
         let endpoint = format!("http://{}", listener.local_addr().unwrap());
         let requests = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
@@ -965,6 +969,7 @@ impl FakeShard {
         let body_text = body.to_string();
         spawn_fake_server(listener, move |headers, _body| {
             sink.lock().unwrap().push(headers);
+            std::thread::sleep(delay);
             format!(
                 "HTTP/1.1 {status} Status\r\nContent-Type: application/json\r\n\
                  Content-Length: {}\r\nConnection: close\r\n\r\n{}",
@@ -979,6 +984,46 @@ impl FakeShard {
     /// Every request's headers, in arrival order.
     pub fn requests(&self) -> Vec<std::collections::HashMap<String, String>> {
         self.requests.lock().unwrap().clone()
+    }
+}
+
+pub struct MuteShard {
+    pub endpoint: String,
+    answer: std::sync::Arc<std::sync::Mutex<Option<String>>>,
+}
+
+impl MuteShard {
+    pub fn start() -> Self {
+        use std::io::Write;
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("shard must bind");
+        let endpoint = format!("http://{}", listener.local_addr().unwrap());
+        let answer = std::sync::Arc::new(std::sync::Mutex::new(None::<String>));
+        let script = answer.clone();
+        std::thread::spawn(move || {
+            let mut left_unanswered = Vec::new();
+            for stream in listener.incoming() {
+                let Ok(mut stream) = stream else { continue };
+                let Some(body) = script.lock().unwrap().clone() else {
+                    left_unanswered.push(stream);
+                    continue;
+                };
+                if read_http_request(&mut stream).is_some() {
+                    let _ = stream.write_all(
+                        format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n\
+                             Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                            body.len()
+                        )
+                        .as_bytes(),
+                    );
+                }
+            }
+        });
+        Self { endpoint, answer }
+    }
+
+    pub fn answer_every_request_with(&self, body: Value) {
+        *self.answer.lock().unwrap() = Some(body.to_string());
     }
 }
 
