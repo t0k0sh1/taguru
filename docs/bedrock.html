@@ -192,7 +192,9 @@ TAGURU_EMBED_AUTO=1         <span class="c"># don't count on the agent calling r
       decides whether to close it again. Watch <code>taguru_embedding_breaker_state</code> (and
       <code>_consecutive_failures</code> / <code>_opened_total</code> / <code>_short_circuits_total</code>)
       on <code>/metrics</code> to tell "the bridge is down" apart from "every query happens to be
-      below the floor."
+      below the floor." A bridge answer that refuses one request's content (HTTP 400, 413 or 422,
+      for example an input over the model's limit) is not counted as a failed call, and neither is
+      a call the request's own budget cut short while the bridge was answering other calls.
     </p>
   </section>
 

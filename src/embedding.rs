@@ -21,13 +21,13 @@ use std::io;
 use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use parking_lot::Mutex;
 use taguru::deadline::{Deadline, DeadlineExceeded};
 
 pub(crate) use crate::breaker::BreakerSnapshot;
-use crate::breaker::ProviderBreaker;
+use crate::breaker::{AttemptFailure, ProviderBreaker, rejects_this_input};
 
 /// The embedding provider's circuit breaker: [`crate::breaker::ProviderBreaker`]
 /// with `subject = "embedding provider"` (ADR 0006 §12 gives the
@@ -136,6 +136,7 @@ const SHUTDOWN_REFUSAL: &str = "the embedding call was abandoned: the server is 
 struct Refusal {
     message: String,
     retryable: bool,
+    why: AttemptFailure,
 }
 
 impl HttpEmbeddings {
@@ -670,6 +671,7 @@ impl EmbeddingProvider for HttpEmbeddings {
                 return Err(DeadlineExceeded.to_string());
             }
             let admission = self.breaker.admit()?;
+            let waiting_since = Instant::now();
             match self.supervised_attempt(texts, purpose, deadline) {
                 AttemptOutcome::ShutDown => {
                     // No outcome to judge the provider by — release the
@@ -683,7 +685,8 @@ impl EmbeddingProvider for HttpEmbeddings {
                     return Ok(vectors);
                 }
                 AttemptOutcome::Finished(Err(refusal)) => {
-                    self.breaker.record(admission, false);
+                    self.breaker
+                        .record_failure(admission, waiting_since, refusal.why);
                     if refusal.retryable
                         && attempt < RETRY_ATTEMPTS
                         && !deadline.expired()
@@ -749,6 +752,7 @@ impl HttpEmbeddings {
             body: serde_json::json!({ "model": self.model, "input": texts }).to_string(),
             purpose,
             timeout: self.timeout.min(deadline.remaining()),
+            deadline,
             expected: texts.len(),
         });
         let (sender, receiver) = std::sync::mpsc::channel();
@@ -783,6 +787,7 @@ impl HttpEmbeddings {
                     return AttemptOutcome::Finished(Err(Refusal {
                         message: "the embedding worker thread died mid-call".to_string(),
                         retryable: false,
+                        why: AttemptFailure::ProviderFailed,
                     }));
                 }
             }
@@ -802,6 +807,7 @@ struct AttemptCall {
     /// This attempt's whole-call ceiling: the provider timeout, or the
     /// request's remaining budget when that is tighter.
     timeout: Duration,
+    deadline: Deadline,
     expected: usize,
 }
 
@@ -813,6 +819,7 @@ impl AttemptCall {
         let hard = |message: String| Refusal {
             message,
             retryable: false,
+            why: AttemptFailure::ProviderFailed,
         };
         let mut request = self
             .agent
@@ -831,21 +838,35 @@ impl AttemptCall {
         // infrastructure detail, not client business. The status code /
         // transport kind is what a caller can act on.
         let response = request.send(self.body.as_str()).map_err(|error| {
-            let (message, retryable) = match &error {
+            let (message, retryable, why) = match &error {
                 // Overload and server-side failure answer differently
                 // in a moment; a 4xx refusal does not.
                 ureq::Error::StatusCode(code) => (
                     format!("embedding provider answered HTTP {code}"),
                     *code == 429 || *code >= 500,
+                    if rejects_this_input(*code) {
+                        AttemptFailure::RejectedThisInput
+                    } else {
+                        AttemptFailure::ProviderFailed
+                    },
                 ),
                 // Dropped connections and timeouts are the blip the
                 // retries exist for.
                 transport => (
                     format!("embedding provider unreachable ({transport})"),
                     true,
+                    if matches!(transport, ureq::Error::Timeout(_)) && self.deadline.expired() {
+                        AttemptFailure::CutByOurDeadline
+                    } else {
+                        AttemptFailure::ProviderFailed
+                    },
                 ),
             };
-            Refusal { message, retryable }
+            Refusal {
+                message,
+                retryable,
+                why,
+            }
         })?;
         decode(response, self.expected).map_err(hard)
     }
@@ -2395,6 +2416,209 @@ mod tests {
             4,
             "one probe, no extra traffic"
         );
+    }
+
+    struct ScriptedProvider {
+        addr: std::net::SocketAddr,
+        hits: Arc<std::sync::atomic::AtomicUsize>,
+    }
+
+    impl ScriptedProvider {
+        fn hits(&self) -> usize {
+            self.hits.load(Ordering::SeqCst)
+        }
+
+        fn wait_for_hits(&self, expected: usize) {
+            let patience = std::time::Instant::now();
+            while self.hits() < expected {
+                assert!(
+                    patience.elapsed() < Duration::from_secs(20),
+                    "only {} of {expected} requests arrived",
+                    self.hits()
+                );
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        }
+    }
+
+    const HANG: &str = "hang";
+
+    fn status(code: u16) -> String {
+        format!("status {code}")
+    }
+
+    fn scripted_provider() -> ScriptedProvider {
+        use std::io::Write;
+
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counted = Arc::clone(&hits);
+        std::thread::spawn(move || {
+            while let Ok((mut stream, _)) = listener.accept() {
+                let counted = Arc::clone(&counted);
+                std::thread::spawn(move || {
+                    let request = read_full_request(&mut stream);
+                    let body_start = request
+                        .windows(4)
+                        .position(|window| window == b"\r\n\r\n")
+                        .map_or(request.len(), |at| at + 4);
+                    let body: serde_json::Value =
+                        serde_json::from_slice(&request[body_start..]).unwrap_or_default();
+                    let input = body["input"][0].as_str().unwrap_or_default().to_string();
+                    counted.fetch_add(1, Ordering::SeqCst);
+                    if input == HANG {
+                        std::thread::sleep(Duration::from_secs(120));
+                    } else if let Some(code) = input.strip_prefix("status ") {
+                        let _ = stream.write_all(
+                            format!(
+                                "HTTP/1.1 {code} Scripted\r\nContent-Length: 0\r\n\
+                                 Connection: close\r\n\r\n"
+                            )
+                            .as_bytes(),
+                        );
+                    } else {
+                        let body = br#"{"data":[{"embedding":[3.0,4.0]}]}"#;
+                        let head = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n\
+                             Content-Length: {}\r\nConnection: close\r\n\r\n",
+                            body.len()
+                        );
+                        let _ = stream.write_all(head.as_bytes());
+                        let _ = stream.write_all(body);
+                    }
+                });
+            }
+        });
+        ScriptedProvider { addr, hits }
+    }
+
+    fn embed_one(provider: &HttpEmbeddings, input: &str, deadline: Deadline) -> String {
+        provider
+            .embed(&[input], EmbedPurpose::Query, deadline)
+            .map(|_| "answered".to_string())
+            .unwrap_or_else(|error| error)
+    }
+
+    #[test]
+    fn a_status_about_one_input_leaves_the_breaker_closed() {
+        for code in [400, 413, 422] {
+            let scripted = scripted_provider();
+            let provider = stub_provider(scripted.addr, Duration::from_secs(5));
+            for _ in 0..4 {
+                let error = embed_one(&provider, &status(code), Deadline::unbounded());
+                assert_eq!(error, format!("embedding provider answered HTTP {code}"));
+            }
+            assert_eq!(scripted.hits(), 4, "{code}: asked each time, never retried");
+            let snapshot = provider.breaker.snapshot();
+            assert_eq!(snapshot.state, 0, "{code}");
+            assert_eq!(snapshot.consecutive_failures, 0, "{code}");
+            assert_eq!(snapshot.opened_total, 0, "{code}");
+            assert_eq!(snapshot.short_circuits_total, 0, "{code}");
+        }
+    }
+
+    #[test]
+    fn every_other_refusal_status_still_opens_the_breaker() {
+        for code in [401, 403, 404, 408] {
+            let scripted = scripted_provider();
+            let provider = stub_provider(scripted.addr, Duration::from_secs(5));
+            for _ in 0..3 {
+                let error = embed_one(&provider, &status(code), Deadline::unbounded());
+                assert_eq!(error, format!("embedding provider answered HTTP {code}"));
+            }
+            let error = embed_one(&provider, &status(code), Deadline::unbounded());
+            assert!(error.contains("circuit is open"), "{code}: {error}");
+            assert_eq!(scripted.hits(), 3, "{code}");
+            assert_eq!(provider.breaker.snapshot().opened_total, 1, "{code}");
+        }
+    }
+
+    #[test]
+    fn rejected_inputs_between_failures_do_not_hide_an_outage() {
+        let scripted = scripted_provider();
+        let provider = stub_provider(scripted.addr, Duration::from_secs(5));
+        for code in [404, 400, 404, 422, 404] {
+            embed_one(&provider, &status(code), Deadline::unbounded());
+        }
+        assert_eq!(provider.breaker.snapshot().state, 1);
+        assert_eq!(scripted.hits(), 5);
+    }
+
+    #[test]
+    fn a_probe_the_provider_rejects_leaves_the_next_call_to_probe() {
+        let scripted = scripted_provider();
+        let mut provider = stub_provider(scripted.addr, Duration::from_secs(5));
+        provider.breaker = EmbedBreaker::with_policy("embedding provider", 3, Duration::ZERO);
+        for _ in 0..3 {
+            embed_one(&provider, &status(404), Deadline::unbounded());
+        }
+        assert_eq!(provider.breaker.snapshot().state, 1);
+
+        let error = embed_one(&provider, &status(400), Deadline::unbounded());
+        assert_eq!(error, "embedding provider answered HTTP 400");
+        let snapshot = provider.breaker.snapshot();
+        assert_eq!(snapshot.state, 2, "still waiting for a probe's verdict");
+        assert_eq!(snapshot.opened_total, 1);
+
+        assert_eq!(embed_one(&provider, "x", Deadline::unbounded()), "answered");
+        assert_eq!(provider.breaker.snapshot().state, 0);
+        assert_eq!(scripted.hits(), 5);
+    }
+
+    #[test]
+    fn calls_our_deadline_cuts_while_the_provider_answers_others_leave_the_breaker_closed() {
+        let scripted = scripted_provider();
+        let provider = stub_provider(scripted.addr, Duration::from_secs(60));
+        std::thread::scope(|scope| {
+            let cut: Vec<_> = (0..3)
+                .map(|_| {
+                    scope.spawn(|| {
+                        embed_one(&provider, HANG, Deadline::after(Duration::from_secs(4)))
+                    })
+                })
+                .collect();
+            scripted.wait_for_hits(3);
+            assert_eq!(embed_one(&provider, "x", Deadline::unbounded()), "answered");
+            for call in cut {
+                let error = call.join().unwrap();
+                assert!(error.contains("unreachable"), "{error}");
+            }
+        });
+        let snapshot = provider.breaker.snapshot();
+        assert_eq!(snapshot.state, 0);
+        assert_eq!(snapshot.consecutive_failures, 0);
+        assert_eq!(snapshot.opened_total, 0);
+    }
+
+    #[test]
+    fn calls_our_deadline_cuts_open_the_breaker_when_the_provider_answers_nobody() {
+        let scripted = scripted_provider();
+        let provider = stub_provider(scripted.addr, Duration::from_secs(60));
+        for _ in 0..3 {
+            let error = embed_one(&provider, HANG, Deadline::after(Duration::from_millis(500)));
+            assert!(error.contains("unreachable"), "{error}");
+        }
+        assert_eq!(provider.breaker.snapshot().state, 1);
+        scripted.wait_for_hits(3);
+        assert_eq!(scripted.hits(), 3);
+    }
+
+    #[test]
+    fn the_providers_own_timeout_counts_even_when_it_answered_another_call_meanwhile() {
+        let scripted = scripted_provider();
+        let mut provider = stub_provider(scripted.addr, Duration::from_secs(3));
+        provider.breaker =
+            EmbedBreaker::with_policy("embedding provider", 1, Duration::from_secs(1000));
+        std::thread::scope(|scope| {
+            let timed_out = scope.spawn(|| embed_one(&provider, HANG, Deadline::unbounded()));
+            scripted.wait_for_hits(1);
+            assert_eq!(embed_one(&provider, "x", Deadline::unbounded()), "answered");
+            let error = timed_out.join().unwrap();
+            assert!(error.contains("circuit is open"), "{error}");
+        });
+        assert_eq!(provider.breaker.snapshot().opened_total, 1);
+        assert_eq!(scripted.hits(), 2, "the retry was refused, not sent");
     }
 
     // The state machine itself now lives in `src/breaker.rs`'s own

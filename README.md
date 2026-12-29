@@ -598,7 +598,10 @@ and [Internal architecture](https://t0k0sh1.github.io/taguru/architecture.html).
   job.
 - **A flaky embedding provider degrades instead of stalling every
   request.** Three consecutive failed provider calls open a circuit
-  breaker; while it's open, every embedding attempt fails fast instead
+  breaker (an answer that refuses one request's content, HTTP 400, 413
+  or 422, is not a failed call, and neither is a call the request's own
+  budget cut short while the provider was answering others); while it's
+  open, every embedding attempt fails fast instead
   of paying the provider's full timeout, and the lanes behind it
   degrade exactly as they do when no provider is configured
   (`sources/search` serves its lexical lane, `resolve` serves lexical

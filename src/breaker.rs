@@ -1,7 +1,10 @@
 //! A minimal circuit breaker shared by every optional network provider
 //! (embeddings, and — ADR 0006 §12 — the evidence reranker): open after
 //! [`DEFAULT_THRESHOLD`] consecutive attempt failures, then one probe
-//! per [`DEFAULT_COOLDOWN`] until a success closes it. Exists so a dead
+//! per [`DEFAULT_COOLDOWN`] until a success closes it. Only an attempt
+//! that says something about the provider counts as a failure — see
+//! [`AttemptFailure`] — and a probe that ends without such a verdict
+//! hands its slot to the next caller at once. Exists so a dead
 //! provider costs each request a refusal instead of a full timeout —
 //! the lanes behind it already know how to degrade; this makes the
 //! degradation cheap.
@@ -63,6 +66,7 @@ struct BreakerInner {
     /// held, so `Relaxed` is sufficient — the mutex is the only
     /// ordering this needs.
     latest_probe_generation: AtomicU64,
+    last_answer: Mutex<Option<Instant>>,
 }
 
 enum BreakerState {
@@ -108,6 +112,31 @@ pub(crate) enum Admission {
     Probe(u64),
 }
 
+/// Why an admitted attempt failed, as far as the breaker is concerned:
+/// only [`Self::ProviderFailed`] always counts toward opening it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum AttemptFailure {
+    /// The provider could not be reached, timed out on its own
+    /// ceiling, or answered something that is wrong for every caller.
+    ProviderFailed,
+    /// The provider answered, and refused this one request's content
+    /// (see [`rejects_this_input`]): the next caller's input may be
+    /// fine, so the attempt is released without judging the provider.
+    RejectedThisInput,
+    /// Our own request deadline, tighter than the provider's ceiling,
+    /// ended the wait. Counts as a failure unless the provider answered
+    /// another attempt while this one was waiting, which shows that
+    /// the deadline, not the provider, is what ran out.
+    CutByOurDeadline,
+}
+
+/// The HTTP statuses with which a provider refuses one request's
+/// content and not the caller, the route or the load: malformed or
+/// over-long input (400, 422) and an over-large body (413).
+pub(crate) fn rejects_this_input(status: u16) -> bool {
+    matches!(status, 400 | 413 | 422)
+}
+
 /// One scrape's view of the breaker, rendered under
 /// `taguru_{subject}_breaker_*` on /metrics.
 pub(crate) struct BreakerSnapshot {
@@ -137,6 +166,7 @@ impl ProviderBreaker {
             short_circuits_total: AtomicU64::new(0),
             next_probe_generation: AtomicU64::new(0),
             latest_probe_generation: AtomicU64::new(0),
+            last_answer: Mutex::new(None),
         }))
     }
 
@@ -258,6 +288,7 @@ impl ProviderBreaker {
             *state = BreakerState::Closed {
                 consecutive_failures: 0,
             };
+            *self.0.last_answer.lock() = Some(Instant::now());
             return;
         }
         match (admission, &mut *state) {
@@ -285,10 +316,38 @@ impl ProviderBreaker {
         }
     }
 
-    /// Releases an admitted attempt that produced NO outcome (e.g. a
-    /// shutdown abandon): a claimed probe slot must not wedge the
-    /// breaker half-open forever, and an abandoned wait is no evidence
-    /// about the provider either way. Generation-gated like
+    /// Settles a failed attempt by what `why` says about the provider.
+    /// `waiting_since` is when the attempt started waiting for it.
+    pub(crate) fn record_failure(
+        &self,
+        admission: Admission,
+        waiting_since: Instant,
+        why: AttemptFailure,
+    ) {
+        let says_nothing = match why {
+            AttemptFailure::ProviderFailed => false,
+            AttemptFailure::RejectedThisInput => true,
+            AttemptFailure::CutByOurDeadline => self.answered_since(waiting_since),
+        };
+        if says_nothing {
+            self.abandon(admission);
+        } else {
+            self.record(admission, false);
+        }
+    }
+
+    fn answered_since(&self, instant: Instant) -> bool {
+        self.0
+            .last_answer
+            .lock()
+            .is_some_and(|answered| answered >= instant)
+    }
+
+    /// Releases an admitted attempt whose outcome is no verdict on the
+    /// provider (a shutdown abandon, or a failure
+    /// [`Self::record_failure`] does not count): a claimed probe slot
+    /// must not wedge the breaker half-open forever, and an abandoned
+    /// wait is no evidence about the provider either way. Generation-gated like
     /// [`Self::record`]: a straggler's late abandon must not free a
     /// slot a fresher probe (which reclaimed it after this one went
     /// quiet) is still actively using — that would let a third caller
@@ -611,5 +670,128 @@ mod tests {
             busy.contains("reranker provider circuit is half-open"),
             "{busy}"
         );
+    }
+
+    fn closed_breaker_after_one_failure(threshold: u32) -> ProviderBreaker {
+        let breaker = ProviderBreaker::with_policy("test provider", threshold, Duration::ZERO);
+        let failed = breaker.admit().unwrap();
+        breaker.record(failed, false);
+        breaker
+    }
+
+    #[test]
+    fn only_content_statuses_reject_this_input() {
+        for status in [400, 413, 422] {
+            assert!(rejects_this_input(status), "{status}");
+        }
+        for status in [401, 403, 404, 408, 409, 429, 500, 503] {
+            assert!(!rejects_this_input(status), "{status}");
+        }
+    }
+
+    #[test]
+    fn a_provider_failure_counts_toward_opening() {
+        let breaker = closed_breaker_after_one_failure(2);
+        let attempt = breaker.admit().unwrap();
+        breaker.record_failure(attempt, Instant::now(), AttemptFailure::ProviderFailed);
+        assert_eq!(breaker.snapshot().state, 1);
+        assert_eq!(breaker.snapshot().opened_total, 1);
+    }
+
+    #[test]
+    fn a_rejected_input_neither_counts_nor_clears_the_failures_before_it() {
+        let breaker = closed_breaker_after_one_failure(2);
+        for _ in 0..5 {
+            let attempt = breaker.admit().unwrap();
+            breaker.record_failure(attempt, Instant::now(), AttemptFailure::RejectedThisInput);
+        }
+        let snapshot = breaker.snapshot();
+        assert_eq!(snapshot.state, 0);
+        assert_eq!(snapshot.consecutive_failures, 1);
+
+        let attempt = breaker.admit().unwrap();
+        breaker.record(attempt, false);
+        assert_eq!(breaker.snapshot().state, 1);
+    }
+
+    #[test]
+    fn a_deadline_cut_counts_while_the_provider_has_answered_nobody_since() {
+        let breaker = ProviderBreaker::with_policy("test provider", 2, Duration::ZERO);
+        let answered = breaker.admit().unwrap();
+        breaker.record(answered, true);
+        std::thread::sleep(Duration::from_millis(2));
+        for _ in 0..2 {
+            let attempt = breaker.admit().unwrap();
+            breaker.record_failure(attempt, Instant::now(), AttemptFailure::CutByOurDeadline);
+        }
+        assert_eq!(breaker.snapshot().state, 1);
+    }
+
+    #[test]
+    fn a_deadline_cut_is_released_when_the_provider_answered_meanwhile() {
+        let breaker = ProviderBreaker::with_policy("test provider", 1, Duration::ZERO);
+        let waiting_since = Instant::now();
+        let cut = breaker.admit().unwrap();
+        let answered = breaker.admit().unwrap();
+        breaker.record(answered, true);
+        breaker.record_failure(cut, waiting_since, AttemptFailure::CutByOurDeadline);
+        assert_eq!(breaker.snapshot().state, 0);
+
+        let cut = breaker.admit().unwrap();
+        *breaker.0.last_answer.lock() = Some(waiting_since);
+        breaker.record_failure(cut, waiting_since, AttemptFailure::CutByOurDeadline);
+        assert_eq!(
+            breaker.snapshot().state,
+            0,
+            "an answer at the very instant the wait began"
+        );
+    }
+
+    #[test]
+    fn a_probe_the_provider_rejects_hands_the_slot_to_one_next_probe() {
+        let breaker = ProviderBreaker::with_policy("test provider", 1, Duration::ZERO);
+        let opener = breaker.admit().unwrap();
+        breaker.record(opener, false);
+        let probe = breaker.admit().unwrap();
+        assert!(matches!(probe, Admission::Probe(_)));
+
+        breaker.record_failure(probe, Instant::now(), AttemptFailure::RejectedThisInput);
+        let snapshot = breaker.snapshot();
+        assert_eq!(snapshot.state, 2);
+        assert_eq!(snapshot.opened_total, 1);
+
+        let next = breaker.admit().unwrap();
+        assert!(matches!(next, Admission::Probe(_)));
+        assert!(breaker.admit().is_err(), "one probe at a time");
+        breaker.record(next, false);
+        assert_eq!(breaker.snapshot().opened_total, 2);
+    }
+
+    #[test]
+    fn a_probe_cut_by_our_deadline_stays_out_of_a_breaker_an_answer_closed_meanwhile() {
+        let breaker = ProviderBreaker::with_policy("test provider", 1, Duration::ZERO);
+        let stale_normal = breaker.admit().unwrap();
+        let opener = breaker.admit().unwrap();
+        breaker.record(opener, false);
+        let waiting_since = Instant::now();
+        let probe = breaker.admit().unwrap();
+        breaker.record(stale_normal, true);
+
+        breaker.record_failure(probe, waiting_since, AttemptFailure::CutByOurDeadline);
+        let snapshot = breaker.snapshot();
+        assert_eq!(snapshot.state, 0);
+        assert_eq!(snapshot.opened_total, 1);
+    }
+
+    #[test]
+    fn a_probe_cut_by_our_deadline_reopens_when_nobody_was_answered() {
+        let breaker = ProviderBreaker::with_policy("test provider", 1, Duration::ZERO);
+        let opener = breaker.admit().unwrap();
+        breaker.record(opener, false);
+        let probe = breaker.admit().unwrap();
+        breaker.record_failure(probe, Instant::now(), AttemptFailure::CutByOurDeadline);
+        let snapshot = breaker.snapshot();
+        assert_eq!(snapshot.state, 1);
+        assert_eq!(snapshot.opened_total, 2);
     }
 }
