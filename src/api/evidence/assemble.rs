@@ -38,8 +38,8 @@ use crate::api::sources::{
     Citation, LanePlan, NO_QUERY_TERMS_REASON, PassageHit, ZERO_LIMIT_REASON,
 };
 use crate::api::{
-    AppJson, ContextIdPath, MAX_MATCH_LIMIT, access_error, activations_out, associations_out,
-    clamp, deadline_exceeded, not_found, ok, overlong, page,
+    AppJson, ContextIdPath, MAX_MATCH_LIMIT, MAX_NAME_BYTES, access_error, activations_out,
+    associations_out, clamp, deadline_exceeded, not_found, ok, overlong, oversized, page,
 };
 
 use super::budget::{BudgetLimits, BudgetRequest, BudgetUsage};
@@ -162,6 +162,16 @@ pub async fn assemble_evidence(
 
     let origins = cues(request.origins);
     if let Some(refusal) = overlong("origins", origins.len(), started_at) {
+        return refusal;
+    }
+    if let Some(refusal) = origins.iter().enumerate().find_map(|(at, cue)| {
+        oversized(
+            &format!("the cue in origins[{at}]"),
+            cue,
+            MAX_NAME_BYTES,
+            started_at,
+        )
+    }) {
         return refusal;
     }
     let labels = request.labels.map(cues).unwrap_or_default();

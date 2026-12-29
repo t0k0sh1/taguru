@@ -421,6 +421,20 @@ Entries that change an on-disk format or a response shape say so.
   any other local log: it is replayed when it provably continues what the
   bucket holds, and otherwise moved to `set-aside-logs/` with a warning. A
   replica still serves only what the bucket holds (#1387).
+- `POST /contexts/{id}/evidence` (and the `assemble_evidence` MCP tool
+  and SDK calls behind it) now holds each origin to the 1024-byte cap a
+  `resolve` cue has. The cap on `resolve` exists because the entry sweep
+  tests every stored spelling against the cue with no deadline check in
+  between; evidence assembly ran the same sweep per origin and checked
+  only how many origins there were. With 20,000 names and a 5 s request
+  timeout, one origin of 4 MiB kept a request thread and the `context`'s
+  read lock for 3.4 s, and one of 7 MiB for 5.9 s before the timeout was
+  answered. **Behavior change**: a request with an origin over 1024
+  bytes, which used to be answered slowly, is now refused whole with
+  `400` `invalid_argument` before anything is resolved; the message names
+  the origin by position (`the cue in origins[2] is 1200 bytes, over the
+  1024-byte cap`). Send a long question as `text_fallback_query` and
+  keep `origins` to names (#1313).
 - `taguru serve` no longer starts without authentication when
   `TAGURU_API_TOKEN` or `TAGURU_API_TOKENS` holds a value that is not
   valid UTF-8. Such a value was read as unset, so every request was
