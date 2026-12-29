@@ -163,8 +163,8 @@ exclude_re = [
     # `ingest::run_remote`'s split_batches / parse_stream batch-count
     # mismatch guard: both read the same validated stream and always
     # agree, so the counter it bumps is unreachable.
-    "ingest/remote\\.rs:487:28: replace \\+= with \\*= in run_remote",
-    "ingest/remote\\.rs:487:28: replace \\+= with -= in run_remote",
+    "ingest/remote\\.rs:574:28: replace \\+= with \\*= in run_remote",
+    "ingest/remote\\.rs:574:28: replace \\+= with -= in run_remote",
     # `replay_cached_search`'s lane-count guard: each count is a `u64`,
     # so `> 0` -> `>= 0` makes the condition always true, and the only
     # new case (all three counts 0) calls `record_passage_hit_counts(0,

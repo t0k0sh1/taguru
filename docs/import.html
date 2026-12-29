@@ -122,7 +122,8 @@ taguru import --refuse-sensitive --redact-rules rules.tsv sources/   <span class
       sources, schemas and groups that name the context then need it to exist already. Each <code>group</code> record's
       <code>name</code> and <code>description</code> are judged the same way: a hit
       (<code>groups[0].description: sensitive: email</code>) refuses that record alone. Groups
-      restore as one set — offline the whole run's, with <code>--url</code> those of each request — so if
+      restore as one set — offline the whole run's, and with <code>--url</code> the whole run's too unless its
+      group records had to be split over several requests, where it is those of each request — so if
       another record nests a refused group that does not exist yet, none of its set is restored. Groups
       an earlier <code>--url</code> request restored stay. A schema record is not judged. The summary counts the refusals
       (<code>import: 1 source(s) refused (sensitive)</code>), <code>--json</code> lists them
@@ -612,6 +613,17 @@ taguru import --url "$TAGURU_URL" --dry-run backups/   <span class="c"># preview
         local path already applies them in, so a schema naming a <code>context</code> an earlier request's source
         creates, or a <code>group</code> naming a <code>context</code> an earlier request's schema installs onto, always
         arrives after it.
+      </li>
+      <li>
+        The <code>group</code> records of a run travel in <b>one request</b> — the last one if they fit
+        beside what it carries, otherwise one of their own — so the server judges them as one set, as
+        the offline import does, and a <code>group</code> may come before the child <code>group</code>
+        it names. They are split only when they do not fit a request (more than the byte budget of
+        <code>group</code> records, or a <code>413</code> for them alone), and then every child
+        <code>group</code> is sent ahead of the <code>groups</code> that name it. Each of those requests is
+        judged as a set of its own: a refusal leaves the <code>groups</code> of the requests before it
+        restored, and a set that is valid only as a whole against the <code>groups</code> the server
+        already has can be refused where the offline import accepts it.
       </li>
       <li>
         Before a byte ships, the CLI reads the server's <code>GET /version</code>
