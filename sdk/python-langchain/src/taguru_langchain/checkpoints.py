@@ -366,14 +366,25 @@ class FilesystemCheckpointStore:
 
     def __init__(self, directory: str | os.PathLike[str]) -> None:
         self._directory = Path(directory)
+        self._start_without_locks()
+
+    def _start_without_locks(self) -> None:
         self._locks: dict[str, _HeldLock] = {}
         self._lock_owner = object()
         weakref.finalize(self, _abandon_locks, self._locks, self._lock_owner)
 
-    def __reduce__(self) -> tuple[type[FilesystemCheckpointStore], tuple[Path]]:
+    def __getstate__(self) -> dict[str, object]:
         if self._locks:
             raise TypeError("cannot pickle or copy a FilesystemCheckpointStore that holds locks")
-        return type(self), (self._directory,)
+        return {
+            name: value
+            for name, value in self.__dict__.items()
+            if name not in ("_locks", "_lock_owner")
+        }
+
+    def __setstate__(self, state: dict[str, object]) -> None:
+        self.__dict__.update(state)
+        self._start_without_locks()
 
     def path_for(self, source: str) -> Path:
         """The file ``source`` maps to — public so an operator can inspect

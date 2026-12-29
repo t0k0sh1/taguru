@@ -610,6 +610,29 @@ def test_filesystem_store_a_copy_of_an_idle_store_takes_and_releases_its_own_loc
     store.save("a.md", b"{}")
 
 
+class _LabelledStore(FilesystemCheckpointStore):
+    def __init__(self, *, root: Path, label: str) -> None:
+        super().__init__(root)
+        self.label = label
+
+
+def test_filesystem_store_a_copy_of_an_idle_subclass_keeps_its_own_attributes(
+    tmp_path: Path,
+) -> None:
+    store = _LabelledStore(root=tmp_path, label="nightly")
+    store.save("a.md", b"{}")
+    store.close()
+
+    for duplicate in (copy.copy(store), copy.deepcopy(store), pickle.loads(pickle.dumps(store))):
+        assert type(duplicate) is _LabelledStore
+        assert duplicate.label == "nightly"
+        assert duplicate.load("a.md") == b"{}"
+        duplicate.save("a.md", b"{}")
+        with pytest.raises(CheckpointLockedError):
+            store.save("a.md", b"{}")
+        duplicate.close()
+
+
 def test_filesystem_store_a_lock_file_it_cannot_inspect_is_not_left_open(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
