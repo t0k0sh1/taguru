@@ -64,6 +64,7 @@ struct Cycle {
     failure: Option<ShipError>,
     store_answered: bool,
     damaged_stems: BTreeSet<String>,
+    retried: bool,
     refused_stem: Option<String>,
 }
 
@@ -469,6 +470,7 @@ impl Shipper {
     }
 
     async fn retry_refused(&mut self, cycle: &mut Cycle) {
+        cycle.retried = true;
         while let Some(group) = cycle.untried.pop_front() {
             self.refused.pop_front();
             for unit in group {
@@ -634,12 +636,18 @@ impl Shipper {
                     let since = self.unshippable_since.get(*stem);
                     since.is_some_and(|since| since.elapsed() >= self.pair_patience)
                 });
-                if !waited_for_each && !self.is_stopping() {
+                let awaits_a_retry = !cycle.untried.is_empty() && !cycle.retried;
+                if awaits_a_retry || (!waited_for_each && !self.is_stopping()) {
                     return Ok(());
                 }
                 let carried = self.carry_over(&kept_as_published).await;
                 if carried.is_err() {
                     self.unshippable_since.clear();
+                } else {
+                    for stem in &kept_as_published {
+                        let since = self.unshippable_since.entry(stem.to_string());
+                        since.or_insert_with(Instant::now);
+                    }
                 }
                 carried?
             }
@@ -732,8 +740,8 @@ impl Shipper {
 
     /// Copies what the bucket last held of `stems` into this generation,
     /// each from the newest older generation that has it whole. One that a
-    /// newer complete generation lacks was deleted there: it is left out,
-    /// like one no generation has.
+    /// newer complete generation lacks was deleted there, or never shipped:
+    /// it is left out.
     async fn carry_over(&mut self, stems: &BTreeSet<&str>) -> Result<Manifest, ShipError> {
         let store = Arc::clone(&self.store);
         let mut carried = Manifest::default();
@@ -753,11 +761,8 @@ impl Shipper {
             for stem in missing.clone() {
                 let family = manifest.only(|it| it == stem);
                 if family.files.is_empty() && family.lanes.is_empty() {
-                    let was_deleted_there = !manifest.held_back.contains_key(stem);
-                    if was_deleted_there {
-                        missing.remove(stem);
-                        self.warn_of_left_out(stem);
-                    }
+                    missing.remove(stem);
+                    self.warn_of_left_out(stem);
                     continue;
                 }
                 match self.copy_family(&generation_root, &family).await {

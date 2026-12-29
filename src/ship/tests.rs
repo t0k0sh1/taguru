@@ -1036,6 +1036,48 @@ async fn a_context_deleted_since_is_not_carried_over() {
 }
 
 #[tokio::test]
+async fn a_context_recreated_in_the_generation_that_deleted_it_does_not_get_its_old_state_back() {
+    let mut writer = RationedWriter::with_two_shipped_contexts("carried-reborn").await;
+    restarted(&mut writer).await;
+    writer.delete_b();
+    writer.cycle_with(usize::MAX).await.unwrap();
+    let expected = contents(&writer.dir);
+    std::fs::write(writer.dir.join("ctx_b.ctx"), b"reborn").unwrap();
+    append_corrupt_line(&writer.dir.join("ctx_b.wal.jsonl"));
+    writer.cycle_with(usize::MAX).await.unwrap_err();
+    assert_eq!(manifest_of(&writer.bucket, 2).await.held_back.len(), 1);
+
+    restarted(&mut writer).await;
+    writer.shipper.pair_patience = Duration::ZERO;
+    writer.cycle_with(usize::MAX).await.unwrap_err();
+    assert_eq!(count_objects(&writer.bucket, "/complete").await, 3);
+    assert_eq!(writer.restored().await, expected);
+}
+
+#[tokio::test]
+async fn a_shutdown_names_every_context_it_carries() {
+    let mut writer = RationedWriter::with_two_shipped_contexts("carry-shutdown").await;
+    let expected = contents(&writer.dir);
+    for stem in ["ctx_a", "ctx_b"] {
+        std::fs::write(writer.dir.join(format!("{stem}.vectors.json")), b"{}").unwrap();
+    }
+    writer
+        .refused
+        .set(&["ctx_a.vectors.json", "ctx_b.vectors.json"]);
+    restarted(&mut writer).await;
+    for _ in 0..3 {
+        writer.cycle_with(usize::MAX).await.unwrap_err();
+    }
+    assert_eq!(count_objects(&writer.bucket, "/complete").await, 1);
+    writer.shipper.pair_patience = Duration::ZERO;
+    writer.cycle_with(usize::MAX).await.unwrap_err();
+    assert_eq!(count_objects(&writer.bucket, "/complete").await, 2);
+    assert_eq!(writer.restored().await, expected);
+    let held_back = manifest_of(&writer.bucket, 2).await.held_back;
+    assert_eq!(held_back.keys().collect::<Vec<_>>(), ["ctx_a", "ctx_b"]);
+}
+
+#[tokio::test]
 async fn an_object_refused_by_name_keeps_the_older_generation_until_it_is_accepted() {
     let mut writer = RationedWriter::with_two_shipped_contexts("carry-refused").await;
     let before = contents(&writer.dir);

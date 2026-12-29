@@ -545,15 +545,20 @@ impl Tailer {
                 .metrics()
                 .note_replica_held_back(stem, &context, *since);
         }
+        let is_known = |stem: &String| self.held_back.contains_key(stem);
+        if !manifest.held_back.keys().all(is_known) {
+            manifest.warn_of_held_back_contexts();
+        }
+        if failed.is_empty() {
+            self.held_back.clone_from(&manifest.held_back);
+        } else {
+            self.held_back.extend(manifest.held_back.clone());
+        }
         if !failed.is_empty() {
             return Err(std::io::Error::other(format!(
                 "{} context families could not be tailed; retrying next poll",
                 failed.len()
             )));
-        }
-        if self.held_back != manifest.held_back {
-            manifest.warn_of_held_back_contexts();
-            self.held_back.clone_from(&manifest.held_back);
         }
         if switched {
             // The record's `hydrated_from` is a VERIFIED watermark —
