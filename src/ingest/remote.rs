@@ -166,10 +166,18 @@ impl Chunk {
     /// to end in its own newline — a unit sliced off the last batch of
     /// a file (or EOF) may not already carry one.
     pub(super) fn body(&self) -> String {
+        self.body_from(|unit| std::borrow::Cow::Borrowed(unit.text.as_str()))
+    }
+
+    fn body_from<'a>(
+        &'a self,
+        mut text_of: impl FnMut(&'a Unit) -> std::borrow::Cow<'a, str>,
+    ) -> String {
         let mut body = String::with_capacity(self.size() + self.units.len());
         for unit in &self.units {
-            body.push_str(&unit.text);
-            if !unit.text.ends_with('\n') {
+            let text = text_of(unit);
+            body.push_str(&text);
+            if !text.ends_with('\n') {
                 body.push('\n');
             }
         }
@@ -197,6 +205,76 @@ impl Chunk {
         }
         let tail = self.units.split_off(split_at);
         (Chunk { units: self.units }, Chunk { units: tail })
+    }
+}
+
+/// The create blocks of the requests a dry run has previewed so far.
+/// A real run's first request creates a `context` and every later
+/// request finds it; a dry run writes nothing, so each later request
+/// carries the block again on the sources of that `context`.
+#[derive(Default)]
+pub(super) struct PreviewedCreates {
+    blocks: BTreeMap<String, Value>,
+}
+
+impl PreviewedCreates {
+    pub(super) fn note(&mut self, chunk: &Chunk) {
+        for unit in &chunk.units {
+            if let Some((header, _)) = batch_header(unit)
+                && let (Some(context), Some(block)) = (
+                    header.get("context_id").and_then(Value::as_str),
+                    header.get("create"),
+                )
+            {
+                self.blocks
+                    .entry(context.to_string())
+                    .or_insert_with(|| block.clone());
+            }
+        }
+    }
+
+    /// The wire body of `chunk`, and the request-relative index of
+    /// each source that was given a create block it does not state.
+    pub(super) fn body_of(&self, chunk: &Chunk) -> (String, Vec<usize>) {
+        let mut carried_into = Vec::new();
+        let mut batch_index = 0usize;
+        let body = chunk.body_from(|unit| {
+            let carried = self.with_carried_create(unit);
+            if carried.is_some() {
+                carried_into.push(batch_index);
+            }
+            if unit.kind == UnitKind::Batch {
+                batch_index += 1;
+            }
+            carried.map_or(
+                std::borrow::Cow::Borrowed(unit.text.as_str()),
+                std::borrow::Cow::Owned,
+            )
+        });
+        (body, carried_into)
+    }
+
+    fn with_carried_create(&self, unit: &Unit) -> Option<String> {
+        let (mut header, rest) = batch_header(unit)?;
+        if header.contains_key("create") {
+            return None;
+        }
+        let block = self
+            .blocks
+            .get(header.get("context_id").and_then(Value::as_str)?)?;
+        header.insert("create".to_string(), block.clone());
+        Some(format!("{}\n{rest}", Value::Object(header)))
+    }
+}
+
+fn batch_header(unit: &Unit) -> Option<(serde_json::Map<String, Value>, &str)> {
+    if unit.kind != UnitKind::Batch {
+        return None;
+    }
+    let (first, rest) = unit.text.split_once('\n').unwrap_or((&unit.text, ""));
+    match serde_json::from_str(first) {
+        Ok(Value::Object(header)) => Some((header, rest)),
+        _ => None,
     }
 }
 
@@ -314,7 +392,8 @@ fn summarize_chunk_outcomes(outcomes: &[Value]) -> String {
 /// running server's `/import`, adapting to a 413 by halving the chunk
 /// and resending — never splitting a batch's own record set, never
 /// crossing into the next batch (ADR 0002 §9). `--dry-run` sends every
-/// chunk as `?dry_run=true` instead of touching anything.
+/// chunk as `?dry_run=true` instead of touching anything, with the
+/// create blocks of the chunks before it ([`PreviewedCreates`]).
 pub(super) fn run_remote(
     base: &str,
     files: &[PathBuf],
@@ -628,6 +707,7 @@ pub(super) fn run_remote(
     // The last unit the server confirmed (#863): a lost connection
     // names where the confirmed prefix ends, not just its chunk count.
     let mut last_confirmed: Option<String> = None;
+    let mut previewed_creates = PreviewedCreates::default();
 
     while let Some(chunk) = queue.pop_front() {
         if chunk.size() > budget && chunk.units.len() > 1 {
@@ -637,15 +717,31 @@ pub(super) fn run_remote(
             total += 1;
             continue;
         }
-        match api.import_chunk(&chunk.body(), dry_run) {
+        let (body, carried_into) = if dry_run {
+            previewed_creates.body_of(&chunk)
+        } else {
+            (chunk.body(), Vec::new())
+        };
+        match api.import_chunk(&body, dry_run) {
             Ok(result) => {
                 landed_chunks += 1;
                 last_confirmed = chunk.units.last().map(|unit| unit.label.clone());
-                let outcomes = result
+                let mut outcomes = result
                     .get("batches")
                     .and_then(Value::as_array)
                     .cloned()
                     .unwrap_or_default();
+                for index in carried_into {
+                    if let Some(created) = outcomes
+                        .get_mut(index)
+                        .and_then(|outcome| outcome.get_mut("created"))
+                    {
+                        *created = Value::Bool(false);
+                    }
+                }
+                if dry_run {
+                    previewed_creates.note(&chunk);
+                }
                 for outcome in &outcomes {
                     if let Some(context) = outcome.get("context_id").and_then(Value::as_str) {
                         contexts.insert(context.to_string());
@@ -1001,6 +1097,68 @@ pub(super) fn expand(paths: &[String]) -> Result<Vec<PathBuf>, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn batch_unit(text: &str) -> Unit {
+        Unit {
+            text: text.to_string(),
+            label: "unit".to_string(),
+            kind: UnitKind::Batch,
+        }
+    }
+
+    const CREATING: &str = "{\"type\":\"source\",\"context_id\":\"c1\",\"id\":\"a\",\
+        \"create\":{\"name\":\"sake\",\"dice_floor\":0.1}}\n{\"passage\":\"p\"}\n";
+    const FOLLOWING: &str =
+        "{\"type\":\"source\",\"context_id\":\"c1\",\"id\":\"b\"}\n{\"passage\":\"q\"}";
+    const ELSEWHERE: &str = "{\"type\":\"source\",\"context_id\":\"c2\",\"id\":\"c\"}\n";
+
+    #[test]
+    fn a_dry_run_body_is_the_plain_body_until_a_request_has_previewed_a_create_block() {
+        let chunk = Chunk {
+            units: vec![batch_unit(CREATING), batch_unit(FOLLOWING)],
+        };
+        let (body, carried_into) = PreviewedCreates::default().body_of(&chunk);
+        assert_eq!(body, chunk.body());
+        assert_eq!(body, format!("{CREATING}{FOLLOWING}\n"));
+        assert!(carried_into.is_empty(), "{carried_into:?}");
+    }
+
+    #[test]
+    fn a_later_dry_run_request_restates_the_create_block_on_sources_of_that_context_only() {
+        let mut previewed = PreviewedCreates::default();
+        previewed.note(&Chunk {
+            units: vec![batch_unit(CREATING)],
+        });
+        let chunk = Chunk {
+            units: vec![
+                batch_unit(ELSEWHERE),
+                batch_unit(FOLLOWING),
+                Unit {
+                    text: FOLLOWING.to_string(),
+                    label: "unit".to_string(),
+                    kind: UnitKind::Schema,
+                },
+                batch_unit(CREATING),
+                batch_unit(FOLLOWING),
+            ],
+        };
+        let (body, carried_into) = previewed.body_of(&chunk);
+        assert_eq!(carried_into, vec![1, 3]);
+        let lines: Vec<&str> = body.lines().collect();
+        assert_eq!(lines[0], ELSEWHERE.trim_end());
+        let restated: Value = serde_json::from_str(lines[1]).unwrap();
+        assert_eq!(
+            restated,
+            serde_json::json!({"type": "source", "context_id": "c1", "id": "b",
+                "create": {"name": "sake", "dice_floor": 0.1}})
+        );
+        assert_eq!(lines[2], "{\"passage\":\"q\"}");
+        assert_eq!(lines[3], FOLLOWING.lines().next().unwrap());
+        assert_eq!(lines[5], CREATING.lines().next().unwrap());
+        assert_eq!(serde_json::from_str::<Value>(lines[7]).unwrap(), restated);
+        assert_eq!(lines.len(), 9);
+        assert!(body.ends_with("{\"passage\":\"q\"}\n"), "{body}");
+    }
 
     /// One chunk line sums every count across the chunk's outcomes and
     /// counts `created`/`passage_stored` only where they are `true`.

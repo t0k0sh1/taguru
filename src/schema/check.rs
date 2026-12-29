@@ -51,6 +51,170 @@ pub(crate) struct SchemaCheckInput<'a> {
     /// `None` on the associations path, which never retracts (§7.3) —
     /// there the union is a plain one, with no exclusion clause.
     pub(crate) retracted_source: Option<&'a str>,
+    /// What earlier batches of the same previewed stream leave behind
+    /// in this `context`. `None` on every real write: earlier batches
+    /// of a real stream have landed, so the live `context` holds it.
+    pub(crate) earlier: Option<&'a EarlierWrites>,
+}
+
+/// The part of a `context`'s state a schema check reads that the
+/// batches of a previewed stream would have changed by the time a
+/// later batch of that stream applies.
+#[derive(Default)]
+pub(crate) struct EarlierWrites {
+    pub(crate) replaced_sources: BTreeSet<String>,
+    /// Canonical concept → canonical type names, as
+    /// [`stated_type_assertions`] returns them.
+    pub(crate) type_assertions: BTreeMap<String, BTreeSet<String>>,
+    pub(crate) label_aliases: BTreeMap<String, String>,
+    pub(crate) concept_aliases: BTreeMap<String, String>,
+}
+
+impl EarlierWrites {
+    pub(crate) fn absorb(
+        &mut self,
+        source: &str,
+        stated: BTreeMap<String, BTreeSet<String>>,
+        label_aliases: &BTreeMap<String, String>,
+        concept_aliases: &BTreeMap<String, String>,
+    ) {
+        self.replaced_sources.insert(source.to_string());
+        for (concept, names) in stated {
+            self.type_assertions
+                .entry(concept)
+                .or_default()
+                .extend(names);
+        }
+        for (alias, canonical) in label_aliases {
+            self.label_aliases
+                .entry(alias.clone())
+                .or_insert_with(|| canonical.clone());
+        }
+        for (alias, canonical) in concept_aliases {
+            self.concept_aliases
+                .entry(alias.clone())
+                .or_insert_with(|| canonical.clone());
+        }
+    }
+}
+
+struct Spellings {
+    resolved_labels: BTreeMap<String, String>,
+    concept_canon: BTreeMap<String, String>,
+}
+
+impl Spellings {
+    fn resolve(
+        context: &Context,
+        ops: &[AssocOp],
+        declared_labels: &BTreeMap<String, String>,
+        earlier: Option<&EarlierWrites>,
+    ) -> Self {
+        // Live label_aliases() is already flattened to true canonicals
+        // (`add_alias` resolves through the id map at creation time,
+        // `src/context/alias.rs:47`) — snapshotted as owned strings so
+        // it can outlive the borrow of `context`.
+        let mut known_labels: BTreeMap<String, String> = context
+            .label_aliases()
+            .into_iter()
+            .map(|(alias, canonical)| (alias.to_string(), canonical.to_string()))
+            .collect();
+        for (alias, canonical) in earlier
+            .into_iter()
+            .flat_map(|earlier| &earlier.label_aliases)
+        {
+            known_labels
+                .entry(alias.clone())
+                .or_insert_with(|| canonical.clone());
+        }
+
+        let mut resolved_labels = BTreeMap::new();
+        for op in ops {
+            resolved_labels.entry(op.label.clone()).or_insert_with(|| {
+                resolve_label(&op.label, &known_labels, declared_labels).to_string()
+            });
+        }
+
+        let mut concept_canon = BTreeMap::new();
+        for op in ops {
+            for spelling in [op.subject.as_str(), op.object.as_str()] {
+                if concept_canon.contains_key(spelling) {
+                    continue;
+                }
+                concept_canon.insert(
+                    spelling.to_string(),
+                    canonical_concept(context, earlier, spelling),
+                );
+            }
+        }
+        Self {
+            resolved_labels,
+            concept_canon,
+        }
+    }
+
+    fn is_type_op(&self, op: &AssocOp) -> bool {
+        self.resolved_labels.get(&op.label).map(String::as_str) == Some(SCHEMA_TYPE_LABEL)
+    }
+
+    fn canonical<'a>(&'a self, spelling: &'a str) -> &'a str {
+        self.concept_canon
+            .get(spelling)
+            .map(String::as_str)
+            .unwrap_or(spelling)
+    }
+
+    // Batch half (§7.2 step 4): every type_op's (subject → object),
+    // unconditionally — cheap, since it only reads `ops` and the
+    // `concept_canon` map already built above. The object is a
+    // type NAME by convention, but `Context` interns it exactly
+    // like any other association object — a live concept alias of
+    // it (e.g. "Organisation" → "Organization") resolves at write
+    // time just as the subject side does, so both sides go through
+    // `concept_canon` here. Skipping this on the object would file
+    // the assertion under the alias spelling, and `closure_of`
+    // would then see an undeclared singleton disjoint from any
+    // `domain`/`range` naming the true canonical type — a false
+    // `strict` refusal of a write that is in fact valid.
+    fn stated_type_assertions(&self, ops: &[AssocOp]) -> BTreeMap<String, BTreeSet<String>> {
+        let mut asserted: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+        for op in ops {
+            if self.is_type_op(op) {
+                asserted
+                    .entry(self.canonical(&op.subject).to_string())
+                    .or_default()
+                    .insert(self.canonical(&op.object).to_string());
+            }
+        }
+        asserted
+    }
+}
+
+fn canonical_concept(context: &Context, earlier: Option<&EarlierWrites>, spelling: &str) -> String {
+    const MAX_HOPS: usize = 4;
+    let mut current = spelling;
+    for _ in 0..MAX_HOPS {
+        if let Some(canonical) = context.canonical_concept(current) {
+            return canonical.to_string();
+        }
+        match earlier.and_then(|earlier| earlier.concept_aliases.get(current)) {
+            Some(next) => current = next,
+            None => break,
+        }
+    }
+    current.to_string()
+}
+
+/// The type assertions `ops` themselves state, canonical concept →
+/// canonical type names — what a previewed batch hands on to the
+/// batches after it once it previews clean.
+pub(crate) fn stated_type_assertions(
+    context: &Context,
+    ops: &[AssocOp],
+    declared_labels: &BTreeMap<String, String>,
+    earlier: Option<&EarlierWrites>,
+) -> BTreeMap<String, BTreeSet<String>> {
+    Spellings::resolve(context, ops, declared_labels, earlier).stated_type_assertions(ops)
 }
 
 /// One concept's type population for this check: what was actually
@@ -119,6 +283,7 @@ impl SchemaEnv {
             ops,
             declared_labels,
             retracted_source,
+            earlier,
         } = input;
         let declared_labels = declared_labels.clone();
 
@@ -132,86 +297,35 @@ impl SchemaEnv {
             };
         }
 
-        // Live label_aliases() is already flattened to true canonicals
-        // (`add_alias` resolves through the id map at creation time,
-        // `src/context/alias.rs:47`) — snapshotted as owned strings so
-        // it can outlive the borrow of `context`.
-        let live_labels: BTreeMap<String, String> = context
-            .label_aliases()
-            .into_iter()
-            .map(|(alias, canonical)| (alias.to_string(), canonical.to_string()))
-            .collect();
-
-        let mut resolved_labels = BTreeMap::new();
-        for op in ops {
-            resolved_labels.entry(op.label.clone()).or_insert_with(|| {
-                resolve_label(&op.label, &live_labels, &declared_labels).to_string()
-            });
-        }
-
-        let mut concept_canon = BTreeMap::new();
-        for op in ops {
-            for spelling in [op.subject.as_str(), op.object.as_str()] {
-                if concept_canon.contains_key(spelling) {
-                    continue;
-                }
-                let canonical = context
-                    .canonical_concept(spelling)
-                    .map(str::to_string)
-                    .unwrap_or_else(|| spelling.to_string());
-                concept_canon.insert(spelling.to_string(), canonical);
-            }
-        }
-
-        let is_type_op = |op: &AssocOp| {
-            resolved_labels.get(&op.label).map(String::as_str) == Some(SCHEMA_TYPE_LABEL)
-        };
-
-        let mut asserted: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
-
-        // Batch half (§7.2 step 4): every type_op's (subject → object),
-        // unconditionally — cheap, since it only reads `ops` and the
-        // `concept_canon` map already built above. The object is a
-        // type NAME by convention, but `Context` interns it exactly
-        // like any other association object — a live concept alias of
-        // it (e.g. "Organisation" → "Organization") resolves at write
-        // time just as the subject side does, so both sides go through
-        // `concept_canon` here. Skipping this on the object would file
-        // the assertion under the alias spelling, and `closure_of`
-        // would then see an undeclared singleton disjoint from any
-        // `domain`/`range` naming the true canonical type — a false
-        // `strict` refusal of a write that is in fact valid.
-        for op in ops {
-            if is_type_op(op) {
-                let subject = concept_canon
-                    .get(&op.subject)
-                    .cloned()
-                    .unwrap_or_else(|| op.subject.clone());
-                let object_type = concept_canon
-                    .get(&op.object)
-                    .cloned()
-                    .unwrap_or_else(|| op.object.clone());
-                asserted.entry(subject).or_default().insert(object_type);
-            }
-        }
+        let spellings = Spellings::resolve(context, ops, &declared_labels, earlier);
+        let mut asserted = spellings.stated_type_assertions(ops);
 
         // Live half: only concepts fact_ops actually mention — the
         // narrowest read that answers §7.2 step 4's question.
         let fact_concepts: BTreeSet<&str> = ops
             .iter()
-            .filter(|op| !is_type_op(op))
+            .filter(|op| !spellings.is_type_op(op))
             .flat_map(|op| [op.subject.as_str(), op.object.as_str()])
-            .map(|spelling| {
-                concept_canon
-                    .get(spelling)
-                    .map(String::as_str)
-                    .unwrap_or(spelling)
-            })
+            .map(|spelling| spellings.canonical(spelling))
             .collect();
 
         let subjects: Vec<&str> = fact_concepts.into_iter().collect();
-        for (concept, names) in live_type_assertions(context, &subjects, retracted_source) {
+        let retracted_sources = RetractedSources {
+            by_this_write: retracted_source,
+            by_earlier_writes: earlier.map(|earlier| &earlier.replaced_sources),
+        };
+        for (concept, names) in live_type_assertions(context, &subjects, retracted_sources) {
             asserted.entry(concept).or_default().extend(names);
+        }
+        if let Some(earlier) = earlier {
+            for subject in &subjects {
+                if let Some(names) = earlier.type_assertions.get(*subject) {
+                    asserted
+                        .entry(subject.to_string())
+                        .or_default()
+                        .extend(names.iter().cloned());
+                }
+            }
         }
 
         let types = asserted
@@ -231,6 +345,10 @@ impl SchemaEnv {
             })
             .collect();
 
+        let Spellings {
+            resolved_labels,
+            concept_canon,
+        } = spellings;
         Self {
             schema,
             resolved_labels,
@@ -250,12 +368,28 @@ impl SchemaEnv {
     }
 }
 
+#[derive(Clone, Copy, Default)]
+pub(crate) struct RetractedSources<'a> {
+    by_this_write: Option<&'a str>,
+    by_earlier_writes: Option<&'a BTreeSet<String>>,
+}
+
+impl RetractedSources<'_> {
+    fn contains(&self, source: &str) -> bool {
+        self.by_this_write == Some(source)
+            || self
+                .by_earlier_writes
+                .is_some_and(|sources| sources.contains(source))
+    }
+}
+
 /// The live half of ADR 0009 §7.2 step 4's union, factored out of
 /// [`SchemaEnv::build`] so ADR 0009 §12's read-side query filter can
 /// share it verbatim rather than re-deriving "what is this concept's
 /// asserted type" by hand: every live `schema:type` edge whose subject
 /// is one of `concepts`, minus whichever ones this write is about to
-/// retract with its own source (the exclusion clause; `None` on every
+/// retract with its own source, or that earlier batches of the same
+/// previewed stream replace (the exclusion clause; empty on every
 /// read-only caller and on the associations write path, which never
 /// retracts — a plain union there). Scoped to exactly the spellings the
 /// caller cares about, never a general-purpose type index — an empty
@@ -265,14 +399,14 @@ impl SchemaEnv {
 pub(crate) fn live_type_assertions(
     context: &Context,
     concepts: &[&str],
-    retracted_source: Option<&str>,
+    retracted_sources: RetractedSources<'_>,
 ) -> BTreeMap<String, BTreeSet<String>> {
     let mut asserted: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
     if concepts.is_empty() {
         return asserted;
     }
     for assoc in context.query_any(concepts, &[SCHEMA_TYPE_LABEL], &[]) {
-        if !survives_retraction(&assoc, retracted_source) {
+        if !survives_retraction(&assoc, retracted_sources) {
             continue;
         }
         asserted
@@ -296,7 +430,7 @@ pub(crate) fn expanded_type_sets(
     schema: &InstalledSchema,
     concepts: &[&str],
 ) -> BTreeMap<String, BTreeSet<String>> {
-    live_type_assertions(context, concepts, None)
+    live_type_assertions(context, concepts, RetractedSources::default())
         .into_iter()
         .map(|(concept, names)| {
             let mut expanded = BTreeSet::new();
@@ -343,31 +477,23 @@ fn resolve_label<'a>(
 /// exclusion: "excluding any type assertion whose only attribution is
 /// `batch.source`... the judgment must be against the state the graph
 /// is *about to be in*." `Context::retract_source` subtracts exactly
-/// this source's own count from the edge
+/// each retracted source's own count from the edge
 /// (`edge.count.saturating_sub(record.count)`,
 /// `src/context/sources.rs:143-150`), so the precise predicate is
-/// "count minus this source's count is still positive" — stricter than
+/// "count minus the retracted sources' counts is still positive" — stricter than
 /// the ADR's own prose reading ("whose only attribution is
 /// `batch.source`"), which would wrongly drop an edge that also carries
 /// unsourced weight surviving the retraction. Deliberately reads
 /// `count`, never `weight`: `Attribution::weight` is a source's raw
 /// cumulative sum, `Association::weight` is the edge's *average*
 /// (`sum / count`) — neither is what "how many times" means here.
-fn survives_retraction(assoc: &Association, retracted_source: Option<&str>) -> bool {
-    if assoc.count == 0 {
-        // Already dead (`query_any` returns retracted edges too); never
-        // a live type assertion regardless of retraction.
-        return false;
-    }
-    let Some(source) = retracted_source else {
-        return true;
-    };
-    let retracted_count = assoc
+fn survives_retraction(assoc: &Association, retracted_sources: RetractedSources<'_>) -> bool {
+    let retracted_count: u64 = assoc
         .attributions
         .iter()
-        .find(|attribution| attribution.source == source)
+        .filter(|attribution| retracted_sources.contains(&attribution.source))
         .map(|attribution| attribution.count)
-        .unwrap_or(0);
+        .sum();
     assoc.count.saturating_sub(retracted_count) > 0
 }
 
@@ -653,6 +779,7 @@ mod tests {
                 ops,
                 declared_labels: &declared,
                 retracted_source: None,
+                earlier: None,
             },
         )
     }
@@ -676,6 +803,7 @@ mod tests {
                 ops: &ops,
                 declared_labels: &declared,
                 retracted_source: None,
+                earlier: None,
             },
         );
         let check = schema_issues(&env, &ops, IssuePath::Request { prefix: "" });
@@ -702,6 +830,7 @@ mod tests {
                     ops: &ops,
                     declared_labels: &declared,
                     retracted_source: None,
+                    earlier: None,
                 },
             );
             let check = schema_issues(&env, &ops, IssuePath::Request { prefix: "" });
@@ -957,6 +1086,121 @@ mod tests {
         );
     }
 
+    fn violations_after(context: &Context, earlier: &EarlierWrites, ops: &[AssocOp]) -> usize {
+        let declared = BTreeMap::new();
+        let env = SchemaEnv::build(
+            context,
+            SchemaCheckInput {
+                schema: installed(doc(SchemaMode::Strict, false)),
+                ops,
+                declared_labels: &declared,
+                retracted_source: Some("this.md"),
+                earlier: Some(earlier),
+            },
+        );
+        schema_issues(&env, ops, IssuePath::Request { prefix: "" })
+            .violations
+            .len()
+    }
+
+    fn typed_by(context: &mut Context, concept: &str, type_name: &str, sources: &[&str]) {
+        for source in sources {
+            context
+                .associate_from(concept, SCHEMA_TYPE_LABEL, type_name, 1.0, *source, None)
+                .unwrap();
+        }
+    }
+
+    #[test]
+    fn a_type_edge_survives_until_every_source_asserting_it_is_replaced() {
+        let mut context = Context::default();
+        typed_by(
+            &mut context,
+            "青嶺酒造",
+            "Person",
+            &["a.md", "b.md", "this.md"],
+        );
+        let ops = [assoc_op("青嶺酒造", "杜氏", "山田太郎", 1.0, None)];
+        let mut earlier = EarlierWrites::default();
+
+        earlier.absorb("a.md", BTreeMap::new(), &BTreeMap::new(), &BTreeMap::new());
+        assert_eq!(violations_after(&context, &earlier, &ops), 1);
+
+        earlier.absorb("b.md", BTreeMap::new(), &BTreeMap::new(), &BTreeMap::new());
+        assert_eq!(violations_after(&context, &earlier, &ops), 0);
+    }
+
+    #[test]
+    fn an_earlier_type_assertion_reaches_a_fact_through_a_chain_of_earlier_concept_aliases() {
+        let mut context = Context::default();
+        context
+            .associate_from("青嶺酒造", "所在地", "新潟", 1.0, "a.md", None)
+            .unwrap();
+        let stated = stated_type_assertions(
+            &context,
+            &[assoc_op("青嶺酒造", SCHEMA_TYPE_LABEL, "Person", 1.0, None)],
+            &BTreeMap::new(),
+            None,
+        );
+        let mut earlier = EarlierWrites::default();
+        earlier.absorb(
+            "types.md",
+            stated,
+            &BTreeMap::new(),
+            &BTreeMap::from([
+                ("青嶺".to_string(), "青嶺酒造".to_string()),
+                ("あおみね".to_string(), "青嶺".to_string()),
+            ]),
+        );
+
+        let ops = [assoc_op("あおみね", "杜氏", "山田太郎", 1.0, None)];
+        assert_eq!(violations_after(&context, &earlier, &ops), 1);
+        assert_eq!(
+            violations_after(&context, &EarlierWrites::default(), &ops),
+            0
+        );
+    }
+
+    #[test]
+    fn a_live_label_alias_wins_over_an_earlier_declaration_of_the_same_spelling() {
+        let mut context = Context::default();
+        typed_by(&mut context, "田中", "Person", &["a.md"]);
+        context
+            .associate_from("蔵", "杜氏", "高瀬", 1.0, "a.md", None)
+            .unwrap();
+        context
+            .associate_from("蔵", "所在地", "新潟", 1.0, "a.md", None)
+            .unwrap();
+        context.add_label_alias("とうじ", "所在地").unwrap();
+        let mut earlier = EarlierWrites::default();
+        earlier.absorb(
+            "types.md",
+            BTreeMap::new(),
+            &BTreeMap::from([
+                ("とうじ".to_string(), "杜氏".to_string()),
+                ("かしら".to_string(), "杜氏".to_string()),
+            ]),
+            &BTreeMap::new(),
+        );
+
+        assert_eq!(
+            violations_after(
+                &context,
+                &earlier,
+                &[assoc_op("田中", "とうじ", "高瀬", 1.0, None)]
+            ),
+            0
+        );
+        assert_eq!(
+            violations_after(
+                &context,
+                &earlier,
+                &[assoc_op("田中", "かしら", "高瀬", 1.0, None)]
+            ),
+            1
+        );
+    }
+
     #[test]
     fn retraction_excludes_a_type_edge_only_this_source_asserted() {
         let mut context = Context::default();
@@ -980,6 +1224,7 @@ mod tests {
                 ops: &ops,
                 declared_labels: &declared,
                 retracted_source: Some("gone.md"),
+                earlier: None,
             },
         );
         let check = schema_issues(&env, &ops, IssuePath::Request { prefix: "" });
@@ -1024,6 +1269,7 @@ mod tests {
                 ops: &ops,
                 declared_labels: &declared,
                 retracted_source: Some("gone.md"),
+                earlier: None,
             },
         );
         let check = schema_issues(&env, &ops, IssuePath::Request { prefix: "" });
@@ -1185,6 +1431,7 @@ mod tests {
                 ops: &ops,
                 declared_labels: &declared,
                 retracted_source: None,
+                earlier: None,
             },
         );
         let check = schema_issues(&reserved_env, &ops, IssuePath::Request { prefix: "" });

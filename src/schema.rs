@@ -40,7 +40,10 @@ use crate::storage::write_atomic;
 // S5 (#383, the associations pre-write arm, `src/api/associations.rs`).
 #[path = "schema/check.rs"]
 mod check;
-pub(crate) use check::{IssuePath, SchemaCheckInput, SchemaEnv, expanded_type_sets, schema_issues};
+pub(crate) use check::{
+    EarlierWrites, IssuePath, SchemaCheckInput, SchemaEnv, expanded_type_sets, schema_issues,
+    stated_type_assertions,
+};
 
 /// The one value a schema document's `type` column accepts (ADR 0043):
 /// the document says what it is in a column named for that, and its

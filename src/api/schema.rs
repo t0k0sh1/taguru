@@ -409,6 +409,7 @@ fn schema_audit(
                     ops: &fact_ops,
                     declared_labels: &BTreeMap::new(),
                     retracted_source: None,
+                    earlier: None,
                 },
             );
 

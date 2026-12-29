@@ -1436,3 +1436,187 @@ fn an_unreadable_file_refuses_the_remote_run_during_validation() {
     std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o644)).unwrap();
     let _ = std::fs::remove_dir_all(&batches);
 }
+
+const OVER_HALF_THE_REQUEST_BUDGET: usize = 2_500_000;
+
+fn large_source(context_id: &str, id: &str, create: Option<&str>) -> String {
+    let mut header = json!({"type": "source", "context_id": context_id, "id": id});
+    if let Some(name) = create {
+        header["create"] = json!({"name": name, "description": "d"});
+    }
+    format!(
+        "{header}\n{}\n{}\n",
+        json!({"subject": format!("s-{id}"), "label": "l", "object": "o", "weight": 1.0}),
+        json!({"passage": "z".repeat(OVER_HALF_THE_REQUEST_BUDGET)}),
+    )
+}
+
+fn answer_of(report: &Value) -> String {
+    let error = report["error"]
+        .as_str()
+        .expect("a refused run reports its error");
+    let (_, answer) = error
+        .split_once(" answered ")
+        .unwrap_or_else(|| panic!("the error quotes the server's answer: {error}"));
+    answer.to_string()
+}
+
+fn small_source(context_id: &str, id: &str) -> String {
+    format!(
+        "{}\n{}\n",
+        json!({"type": "source", "context_id": context_id, "id": id}),
+        json!({"subject": format!("s-{id}"), "label": "l", "object": "o", "weight": 1.0}),
+    )
+}
+
+fn dry_run_then_import(
+    server: &Server,
+    file: &Path,
+) -> ((i32, Value, String), (i32, Value, String)) {
+    let run = |dry_run: bool| {
+        let mut args = vec!["import", "--url", server.base.as_str(), "--json"];
+        if dry_run {
+            args.push("--dry-run");
+        }
+        args.push(file.to_str().unwrap());
+        let (code, stdout, stderr) = run_cli(&args, &[]);
+        let report: Value = serde_json::from_str(&stdout)
+            .unwrap_or_else(|error| panic!("--json must be one JSON document: {error}\n{stdout}"));
+        (code, report, stderr)
+    };
+    let previewed = run(true);
+    let applied = run(false);
+    (previewed, applied)
+}
+
+#[test]
+fn a_remote_dry_run_finds_the_context_an_earlier_request_of_the_run_creates() {
+    let batches = batch_dir("remote-import-dryrun-carried-create");
+    let file = batches.join("two-requests.jsonl");
+    let context = "cef2e28b-43f0-4b6c-8201-abab0785399f";
+    std::fs::write(
+        &file,
+        format!(
+            "{}{}{}{}{}",
+            large_source(context, "a.md", Some("sake")),
+            small_source(context, "a2.md"),
+            large_source(context, "b.md", None),
+            large_source(context, "c.md", None),
+            small_source(context, "d.md"),
+        ),
+    )
+    .expect("fixture must be writable");
+    let server = Server::start("remote-import-dryrun-carried-create");
+
+    let ((previewed_code, previewed, previewed_stderr), (applied_code, applied, applied_stderr)) =
+        dry_run_then_import(&server, &file);
+
+    assert_eq!(applied_code, 0, "{applied}\n{applied_stderr}");
+    assert_eq!(previewed_code, 0, "{previewed}\n{previewed_stderr}");
+    assert_eq!(
+        previewed["batches"], applied["batches"],
+        "dry run: {previewed}\nimport: {applied}"
+    );
+    assert_eq!(
+        applied["batches"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|outcome| outcome["created"].clone())
+            .collect::<Vec<_>>(),
+        vec![
+            json!(true),
+            json!(false),
+            json!(false),
+            json!(false),
+            json!(false)
+        ],
+        "{applied}"
+    );
+
+    let _ = std::fs::remove_dir_all(&batches);
+}
+
+#[test]
+fn a_remote_dry_run_still_refuses_a_context_no_request_of_the_run_creates() {
+    let batches = batch_dir("remote-import-dryrun-uncreated");
+    let file = batches.join("two-requests.jsonl");
+    let created = "cef2e28b-43f0-4b6c-8201-abab0785399f";
+    let never_created = "0b0b7f4e-6f6f-4c0a-9d53-2f5c8b1f6a10";
+    std::fs::write(
+        &file,
+        format!(
+            "{}{}",
+            large_source(created, "a.md", Some("sake")),
+            large_source(never_created, "b.md", None),
+        ),
+    )
+    .expect("fixture must be writable");
+    let server = Server::start("remote-import-dryrun-uncreated");
+
+    let ((previewed_code, previewed, previewed_stderr), (applied_code, applied, applied_stderr)) =
+        dry_run_then_import(&server, &file);
+
+    assert_eq!(applied_code, 1, "{applied}\n{applied_stderr}");
+    assert_eq!(previewed_code, 1, "{previewed}\n{previewed_stderr}");
+    assert_eq!(answer_of(&previewed), answer_of(&applied), "{previewed}");
+    assert_eq!(previewed["batches"], applied["batches"], "{previewed}");
+    assert!(
+        applied_stderr.contains("does not exist"),
+        "{applied_stderr}"
+    );
+
+    let _ = std::fs::remove_dir_all(&batches);
+}
+
+#[test]
+fn a_remote_dry_run_agrees_with_the_import_about_a_type_stated_earlier_in_the_request() {
+    let batches = batch_dir("remote-import-dryrun-stream-type");
+    let file = batches.join("typed.jsonl");
+    let server = Server::start("remote-import-dryrun-stream-type");
+    let context = "cef2e28b-43f0-4b6c-8201-abab0785399f";
+    server.create_with_id(context, json!({"name": "sake", "description": "d"}));
+    server.ok(
+        "PUT",
+        &format!("/contexts/{context}/schema"),
+        Some(json!({
+            "type": "schema", "mode": "strict", "closed_labels": false,
+            "types": {"Brewery": {"is_a": []}, "Person": {"is_a": []}},
+            "relations": {"杜氏": {"domain": ["Brewery"], "range": []}}
+        })),
+    );
+    std::fs::write(
+        &file,
+        format!(
+            "{}\n{}\n{}\n{}\n",
+            json!({"type": "source", "context_id": context, "id": "types.md"}),
+            json!({"subject": "田中", "label": "schema:type", "object": "Person", "weight": 1.0}),
+            json!({"type": "source", "context_id": context, "id": "facts.md"}),
+            json!({"subject": "田中", "label": "杜氏", "object": "高瀬", "weight": 1.0}),
+        ),
+    )
+    .expect("fixture must be writable");
+
+    let ((previewed_code, previewed, previewed_stderr), (applied_code, applied, applied_stderr)) =
+        dry_run_then_import(&server, &file);
+
+    assert_eq!(applied_code, 1, "{applied}\n{applied_stderr}");
+    assert_eq!(previewed_code, 1, "{previewed}\n{previewed_stderr}");
+    let issues_of = |report: &Value| {
+        let answer = answer_of(report);
+        let (status, _) = answer
+            .split_once(':')
+            .expect("the answer starts with its status");
+        let (_, issues) = answer
+            .split_once("this source file's associations refused")
+            .unwrap_or_else(|| panic!("a schema refusal lists its issues: {answer}"));
+        (status.to_string(), issues.to_string())
+    };
+    assert_eq!(issues_of(&previewed), issues_of(&applied), "{previewed}");
+    assert!(
+        issues_of(&applied).1.contains("got typed as [Person]"),
+        "{applied}"
+    );
+
+    let _ = std::fs::remove_dir_all(&batches);
+}

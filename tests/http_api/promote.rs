@@ -1118,3 +1118,92 @@ fn audit_degrades_to_overloaded_when_a_concurrent_promotion_holds_the_only_heavy
         .count();
     assert_eq!(audited, 1, "first={first} second={second}");
 }
+
+fn strict_destination_with_typed_scratch(
+    server: &Server,
+    asserted_type: &str,
+) -> serde_json::Value {
+    server.create_with_id(
+        &fixed_id("scratch-typed"),
+        json!({"name": "scratch-typed", "description": "session notes"}),
+    );
+    server.create_with_id(
+        &fixed_id("typed"),
+        json!({"name": "typed", "description": "permanent"}),
+    );
+    server.ok(
+        "PUT",
+        &format!("/contexts/{}/schema", server.cx("typed")),
+        Some(json!({
+            "type": "schema", "mode": "strict", "closed_labels": false,
+            "types": {"Brewery": {"is_a": []}, "Person": {"is_a": []}},
+            "relations": {"杜氏": {"domain": ["Brewery"], "range": []}}
+        })),
+    );
+    server.ok(
+        "POST",
+        &format!("/contexts/{}/associations", server.cx("scratch-typed")),
+        Some(json!([
+            {"subject": "青嶺酒造", "label": "schema:type", "object": asserted_type,
+             "weight": 1.0, "source_id": "1-types"},
+            {"subject": "青嶺酒造", "label": "杜氏", "object": "高瀬", "weight": 1.0,
+             "source_id": "2-facts"},
+        ])),
+    );
+    json!({"into": server.cx("typed"), "source_ids": ["1-types", "2-facts"], "audit": false})
+}
+
+fn dry_run_then_promote(
+    server: &Server,
+    body: &serde_json::Value,
+) -> ((u16, serde_json::Value), (u16, serde_json::Value)) {
+    let path = format!("/contexts/{}/promote", server.cx("scratch-typed"));
+    let previewed = server.call("POST", &format!("{path}?dry_run=true"), Some(body.clone()));
+    let applied = server.call("POST", &path, Some(body.clone()));
+    (previewed, applied)
+}
+
+#[test]
+fn a_promotion_dry_run_refuses_a_fact_an_earlier_promoted_source_types_out_of_the_domain() {
+    let server = Server::start("promote-stream-type-refused");
+    let body = strict_destination_with_typed_scratch(&server, "Person");
+
+    let ((previewed_status, previewed), (applied_status, applied)) =
+        dry_run_then_promote(&server, &body);
+
+    assert_eq!(applied_status, 400, "{applied}");
+    assert_eq!(applied["integrity"], json!("durable_prefix"), "{applied}");
+    assert_eq!(previewed_status, 400, "{previewed}");
+    assert_eq!(previewed["issues"], applied["issues"], "{previewed}");
+    assert_eq!(
+        previewed["integrity"],
+        json!("nothing_written"),
+        "{previewed}"
+    );
+}
+
+#[test]
+fn a_promotion_dry_run_accepts_a_fact_once_an_earlier_promoted_source_corrects_the_type() {
+    let server = Server::start("promote-stream-type-corrected");
+    let body = strict_destination_with_typed_scratch(&server, "Brewery");
+    let (status, seeded) = post_import(
+        &server,
+        &format!(
+            "{}\n{}\n",
+            json!({"type": "source", "context_id": server.cx("typed"), "id": "1-types"}),
+            json!({"subject": "青嶺酒造", "label": "schema:type", "object": "Person", "weight": 1.0}),
+        ),
+        None,
+    );
+    assert_eq!(status, 200, "{seeded}");
+
+    let ((previewed_status, previewed), (applied_status, applied)) =
+        dry_run_then_promote(&server, &body);
+
+    assert_eq!(applied_status, 200, "{applied}");
+    assert_eq!(previewed_status, 200, "{previewed}");
+    assert_eq!(
+        previewed["result"]["batches"], applied["result"]["batches"],
+        "dry run: {previewed}\nimport: {applied}"
+    );
+}

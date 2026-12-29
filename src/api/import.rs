@@ -942,7 +942,8 @@ static LEGACY_IMPORTS: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(()
 /// writing anything — parsing and scope checks still run in full, so a
 /// malformed or forbidden stream is refused exactly as it would be for
 /// real. Each batch's checks are seeded with what the batches before
-/// it would intern and create ([`crate::ingest::PreviewSeeds`]), so a
+/// it would intern, create, assert as types, declare as aliases and
+/// replace ([`crate::ingest::PreviewSeeds`]), so a
 /// restore whose aliases trail their canonicals — every export — and
 /// a fresh-name restore's post-first batches preview clean, exactly
 /// as they apply. Two counts per batch, `associations` and `aliases`,
@@ -1156,7 +1157,7 @@ pub async fn import_batch(
             let applied = if query.dry_run {
                 let previewed = crate::ingest::preview_batch(&state, batch, &seeds);
                 if previewed.is_ok() {
-                    seeds.absorb(batch);
+                    seeds.absorb(&state, batch);
                 }
                 previewed
             } else {

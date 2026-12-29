@@ -352,9 +352,10 @@ fn predicted_alias_rejection(
     state.read_context(&batch.context_id, check).ok().flatten()
 }
 
-/// What earlier batches of the SAME previewed stream would intern —
-/// the dry run's stand-in for the batch-by-batch interning a real
-/// apply performs, kept PER CONTEXT because a stream can interleave
+/// What earlier batches of the SAME previewed stream would intern,
+/// assert as types, declare as aliases and replace — the dry run's
+/// stand-in for the batch-by-batch writes a real apply performs, kept
+/// PER CONTEXT because a stream can interleave
 /// `contexts` and interning is per `context`. Export puts every alias on
 /// the LAST batch while the canonicals are interned by earlier ones,
 /// so without this a dry run of a stream the real import applies
@@ -376,14 +377,16 @@ pub(crate) struct PreviewSeeds {
 
 /// One `context`'s share of a [`PreviewSeeds`]: the names its earlier
 /// batches would intern, the annotation ids they would bring by
-/// source, and the sources they would leave with no passage (whose
-/// standing annotations the apply drops).
+/// source, the sources they would leave with no passage (whose
+/// standing annotations the apply drops), and what a schema check of a
+/// later batch reads differently once they have applied.
 #[derive(Default)]
 pub(crate) struct ContextSeeds {
     concepts: BTreeSet<String>,
     labels: BTreeSet<String>,
     annotations: BTreeMap<String, BTreeSet<String>>,
     emptied_sources: BTreeSet<String>,
+    schema_view: crate::schema::EarlierWrites,
 }
 
 impl ContextSeeds {
@@ -395,8 +398,12 @@ impl ContextSeeds {
 impl PreviewSeeds {
     /// Records what `batch` would intern once applied — call after the
     /// batch previews clean, before the next batch previews.
-    pub(crate) fn absorb(&mut self, batch: &Batch) {
+    pub(crate) fn absorb(&mut self, state: &AppState, batch: &Batch) {
         let seeds = self.contexts.entry(batch.context_id.clone()).or_default();
+        let stated = stated_type_assertions(state, batch, &seeds.schema_view);
+        seeds
+            .schema_view
+            .absorb(&batch.source, stated, &batch.labels, &batch.concepts);
         seeds.concepts.extend(batch.concept_vocabulary());
         seeds.labels.extend(batch.label_vocabulary());
         if batch.passage.is_none() {
@@ -427,6 +434,29 @@ impl PreviewSeeds {
     fn interned_in(&self, context: &str) -> Option<&ContextSeeds> {
         self.contexts.get(context)
     }
+}
+
+fn stated_type_assertions(
+    state: &AppState,
+    batch: &Batch,
+    earlier: &crate::schema::EarlierWrites,
+) -> BTreeMap<String, BTreeSet<String>> {
+    let Some(Ok(Some(schema))) = state.schema_of(&batch.context_id) else {
+        return BTreeMap::new();
+    };
+    if schema.document().mode == crate::schema::SchemaMode::Off {
+        return BTreeMap::new();
+    }
+    state
+        .read_context(&batch.context_id, |context| {
+            crate::schema::stated_type_assertions(
+                context,
+                &batch.associations,
+                &batch.labels,
+                Some(earlier),
+            )
+        })
+        .unwrap_or_default()
 }
 
 /// How many of `batch`'s annotations a real apply would add: those
@@ -558,6 +588,7 @@ fn predicted_schema_rejection(
     batch: &Batch,
     ops: &[AssocOp],
     purpose: CheckPurpose,
+    seeds: Option<&PreviewSeeds>,
 ) -> Result<SchemaWarnings, ApplyRefusal> {
     // The header carries the id the reads below want. A context that
     // does not exist yet (no schema to read) is the same "nothing to
@@ -589,6 +620,9 @@ fn predicted_schema_rejection(
                     // this write is about to leave behind, not its
                     // current one (ADR 0009 §7.2 step 4).
                     retracted_source: Some(&batch.source),
+                    earlier: seeds
+                        .and_then(|seeds| seeds.interned_in(context_id))
+                        .map(|seeds| &seeds.schema_view),
                 },
             );
             crate::schema::schema_issues(
@@ -675,7 +709,7 @@ pub(crate) fn apply_batch(
     // passage is paragraph-split once, not twice).
     let (corrected, association_paragraphs_dropped) = corrected_associations(batch, None);
     let schema_warnings =
-        predicted_schema_rejection(state, batch, &corrected, CheckPurpose::Apply)?;
+        predicted_schema_rejection(state, batch, &corrected, CheckPurpose::Apply, None)?;
 
     // The one storage-quota admission for the whole batch, before its
     // first write: past it, the passage, associations, and aliases land
@@ -955,8 +989,13 @@ pub(crate) fn preview_batch(
     // prediction judges — `None`, not this preview's `paragraph_count`
     // below, which exists only here (ADR 0009 §7.2 step 2).
     let (predicted_ops, _) = corrected_associations(batch, None);
-    let schema_warnings =
-        predicted_schema_rejection(state, batch, &predicted_ops, CheckPurpose::Preview)?;
+    let schema_warnings = predicted_schema_rejection(
+        state,
+        batch,
+        &predicted_ops,
+        CheckPurpose::Preview,
+        Some(seeds),
+    )?;
 
     let exists = state.context_id_exists(&batch.context_id);
     let context_id = exists.then(|| batch.context_id.clone());

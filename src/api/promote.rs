@@ -301,7 +301,7 @@ pub async fn promote_sources(
             let applied = if query.dry_run {
                 let previewed = crate::ingest::preview_batch(&state, batch, &seeds);
                 if previewed.is_ok() {
-                    seeds.absorb(batch);
+                    seeds.absorb(&state, batch);
                 }
                 previewed
             } else {

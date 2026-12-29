@@ -1499,7 +1499,7 @@ fn a_preview_lets_a_later_batch_ride_the_create_of_an_earlier_one_in_the_stream(
     let mut seeds = PreviewSeeds::default();
     let created = preview_batch(&state, &first, &seeds).unwrap();
     assert!(created.created);
-    seeds.absorb(&first);
+    seeds.absorb(&state, &first);
     let followed = preview_batch(&state, &later, &seeds).unwrap();
     assert!(!followed.created, "the earlier batch's create stands in");
     assert!(
@@ -2981,7 +2981,7 @@ fn preview_counts_the_annotations_a_restore_would_add() {
         2,
         "a context about to be created holds none"
     );
-    seeds.absorb(&first);
+    seeds.absorb(&state, &first);
     assert_eq!(
         preview_batch(&state, &second, &seeds)
             .unwrap()
@@ -3057,7 +3057,7 @@ fn preview_counts_an_annotation_an_earlier_batch_drops() {
     let restore_x = with_passage("", "x");
     let mut seeds = PreviewSeeds::default();
     preview_batch(&state, &without_passage, &seeds).unwrap();
-    seeds.absorb(&without_passage);
+    seeds.absorb(&state, &without_passage);
     assert_eq!(
         preview_batch(&state, &restore_x, &seeds)
             .unwrap()
@@ -3069,8 +3069,8 @@ fn preview_counts_an_annotation_an_earlier_batch_drops() {
     let bring_y = with_passage("", "y");
     let restore_y = with_passage("", "y");
     let mut seeds = PreviewSeeds::default();
-    seeds.absorb(&bring_y);
-    seeds.absorb(&without_passage);
+    seeds.absorb(&state, &bring_y);
+    seeds.absorb(&state, &without_passage);
     assert_eq!(
         preview_batch(&state, &restore_y, &seeds)
             .unwrap()
