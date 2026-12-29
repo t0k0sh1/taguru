@@ -2881,8 +2881,13 @@ mod tests {
     /// real shipper — generation 1, manifest written — optionally
     /// retiring the generation the way a graceful stop does.
     async fn shipped_bucket(tag: &str, retire: bool) -> (PathBuf, PathBuf) {
-        let bucket = scratch(&format!("{tag}-bucket"));
         let writer = scratch(&format!("{tag}-writer"));
+        let bucket = ship_ctx_a(tag, &writer, retire).await;
+        (bucket, writer)
+    }
+
+    async fn ship_ctx_a(tag: &str, writer: &FsPath, retire: bool) -> PathBuf {
+        let bucket = scratch(&format!("{tag}-bucket"));
         std::fs::write(writer.join(format!("{CTX_A}.ctx")), b"image-v1").unwrap();
         std::fs::write(
             writer.join(format!("{CTX_A}.meta.json")),
@@ -2895,12 +2900,12 @@ mod tests {
             &[associate("a")],
         )
         .unwrap();
-        let state = AppState::boot(writer.clone(), 64 * 1024 * 1024, None).unwrap();
+        let state = AppState::boot(writer.to_path_buf(), 64 * 1024 * 1024, None).unwrap();
         let mut shipper = Shipper::claim(
             local_store(&bucket),
             StorePath::default(),
             url_of(tag),
-            writer.clone(),
+            writer.to_path_buf(),
             Arc::new(ShipProgress::new(crate::registry::DEFAULT_WAL_MAX_BYTES)),
             state,
             None,
@@ -2912,7 +2917,7 @@ mod tests {
         if retire {
             shipper.retire_generation().await;
         }
-        (bucket, writer)
+        bucket
     }
 
     /// A reader whose manifest snapshot has aged while the writer kept
@@ -5049,6 +5054,54 @@ mod tests {
         assert_eq!(on_disk["description"], "patched");
         drop(state);
         for dir in [bucket, target] {
+            let _ = std::fs::remove_dir_all(dir);
+        }
+    }
+
+    #[tokio::test]
+    async fn an_embeddings_status_before_the_family_landed_hides_no_shipped_vectors() {
+        use crate::embedding::{PassageKey, PassageVectorStore, VectorStore};
+
+        let writer = scratch("status-first-writer");
+        let mut glosses = VectorStore {
+            model: "good".to_string(),
+            ..VectorStore::default()
+        };
+        glosses
+            .concepts
+            .insert("a".to_string(), (1, vec![1.0, 0.0]));
+        glosses
+            .save(&writer.join(format!("{CTX_A}.vectors.bin")))
+            .unwrap();
+        let mut passages = PassageVectorStore::new("good");
+        let key = PassageKey {
+            source: "doc".to_string(),
+            index: 0,
+            hash: 1,
+            question_hash: None,
+        };
+        passages.push(key, vec![1.0, 0.0]);
+        passages
+            .save(&writer.join(format!("{CTX_A}.pvectors.bin")))
+            .unwrap();
+        let bucket = ship_ctx_a("status-first", &writer, true).await;
+
+        let target = scratch("status-first-target");
+        let hydrator = prepared(&bucket, &target, "status-first").await.unwrap();
+        let state = boot_hydrating(&target, Arc::clone(&hydrator)).unwrap();
+        let out_of_reach = scratch("status-first-outage").join("bucket");
+        std::fs::rename(&bucket, &out_of_reach).unwrap();
+        let unknown = state.embeddings_status(CTX_A).unwrap();
+        assert!(unknown.glosses.is_none() && unknown.passages.is_none());
+        std::fs::rename(&out_of_reach, &bucket).unwrap();
+        assert!(!hydrator.is_settled(CTX_A));
+
+        state.age_load_failures("ctx_a", crate::registry::LOAD_FAILURE_RETRY);
+        let status = state.embeddings_status(CTX_A).unwrap();
+        assert_eq!(status.glosses.map(|stored| stored.concepts), Some(1));
+        assert_eq!(status.passages.map(|stored| stored.rows), Some(1));
+        drop(state);
+        for dir in [bucket, writer, target] {
             let _ = std::fs::remove_dir_all(dir);
         }
     }

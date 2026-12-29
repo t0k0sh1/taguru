@@ -272,6 +272,60 @@ impl EmbeddingProvider for MockEmbeddings {
     }
 }
 
+pub(crate) struct SwitchableEmbeddings {
+    pub(crate) model: &'static str,
+    pub(crate) width: AtomicUsize,
+    pub(crate) calls_until_outage: AtomicUsize,
+    pub(crate) inputs_sold: AtomicUsize,
+}
+
+impl SwitchableEmbeddings {
+    pub(crate) fn healthy(model: &'static str) -> Arc<Self> {
+        Arc::new(Self {
+            model,
+            width: AtomicUsize::new(2),
+            calls_until_outage: AtomicUsize::new(usize::MAX),
+            inputs_sold: AtomicUsize::new(0),
+        })
+    }
+
+    pub(crate) fn down(model: &'static str) -> Arc<Self> {
+        let provider = Self::healthy(model);
+        provider.fail_after(0);
+        provider
+    }
+
+    pub(crate) fn fail_after(&self, calls: usize) {
+        self.calls_until_outage.store(calls, Ordering::Relaxed);
+    }
+
+    pub(crate) fn take_inputs_sold(&self) -> usize {
+        self.inputs_sold.swap(0, Ordering::Relaxed)
+    }
+}
+
+impl EmbeddingProvider for SwitchableEmbeddings {
+    fn model(&self) -> &str {
+        self.model
+    }
+
+    fn embed(
+        &self,
+        texts: &[&str],
+        _purpose: EmbedPurpose,
+        _deadline: Deadline,
+    ) -> Result<Vec<Vec<f32>>, String> {
+        let left = self.calls_until_outage.load(Ordering::Relaxed);
+        if left == 0 {
+            return Err("provider down".to_string());
+        }
+        self.calls_until_outage.store(left - 1, Ordering::Relaxed);
+        self.inputs_sold.fetch_add(texts.len(), Ordering::Relaxed);
+        let width = self.width.load(Ordering::Relaxed);
+        Ok(texts.iter().map(|_| vec![1.0; width]).collect())
+    }
+}
+
 /// A provider whose `embed` call blocks for 150ms while tracking how
 /// many calls are in flight at once (and the peak concurrency
 /// observed) — long enough that concurrent calls MUST overlap unless

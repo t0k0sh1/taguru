@@ -1075,9 +1075,7 @@ impl VectorStore {
     /// Reads a sidecar, returning an empty store on any problem — a
     /// corrupt vector cache costs a re-embed, never an outage. A read
     /// failure other than "not written yet" is warned by
-    /// [`crate::storage::read_sidecar`] — otherwise a permanently
-    /// unreadable sidecar pays a full re-embed every residency with
-    /// nothing in the logs to say why.
+    /// [`crate::storage::read_sidecar_checked`].
     ///
     /// A thin wrapper over [`VectorStore::load_checked`] for a test
     /// reading a sidecar back to assert its contents, which does not
@@ -1483,9 +1481,7 @@ impl PassageVectorStore {
     /// pre-doc2query file (TAGURUP1) is discarded the same way, minus
     /// the alarm: it is an upgrade, not corruption. A read failure
     /// other than "not written yet" is warned by
-    /// [`crate::storage::read_sidecar`] — otherwise a permanently
-    /// unreadable sidecar pays a full re-embed every residency with
-    /// nothing in the logs to say why.
+    /// [`crate::storage::read_sidecar_checked`].
     ///
     /// A thin wrapper over [`PassageVectorStore::load_checked`] for a
     /// test reading a sidecar back to assert its contents, which does

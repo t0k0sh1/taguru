@@ -1764,8 +1764,8 @@ pub(crate) enum PassageSearchLanes {
 }
 
 impl PassageSearchLanes {
-    /// The one lane state that recovers with no revision bump (the
-    /// provider comes back; no key moves) — the handlers' fill gate:
+    /// The lane states that recover with no revision bump (the
+    /// provider or the disk comes back; no key moves) — the handlers' fill gate:
     /// a transiently degraded result must not be pinned into the
     /// retrieval caches, where it would keep serving BM25-only answers
     /// (and canonicalize paraphrases onto them) until an unrelated
@@ -1789,11 +1789,11 @@ impl PassageSearchLanes {
     /// operation="refresh",outcome="failed"}`, so an operator
     /// diagnosing a persistently lexical-only result set has a signal
     /// to look at.
-    pub(crate) fn embedding_failed(&self) -> bool {
+    pub(crate) fn transiently_degraded(&self) -> bool {
         matches!(
             self,
             Self::Ran {
-                vector: VectorLaneStatus::QueryEmbeddingFailed(_)
+                vector: VectorLaneStatus::QueryEmbeddingFailed(_) | VectorLaneStatus::Unreadable
             }
         )
     }
@@ -1825,6 +1825,8 @@ pub(crate) enum VectorLaneStatus {
     QueryEmbeddingFailed(String),
     /// Nothing embedded yet (no sidecar rows).
     NoVectors,
+    /// The sidecar could not be loaded, so what it holds is unknown.
+    Unreadable,
     /// The sidecar's rows belong to another model; they are never
     /// served, and the next refresh discards and re-embeds them.
     ModelChanged { stored: String, current: String },
@@ -1849,6 +1851,7 @@ impl VectorLaneStatus {
             VectorLaneStatus::Off { .. } => "off",
             VectorLaneStatus::QueryEmbeddingFailed(_) => "query_embedding_failed",
             VectorLaneStatus::NoVectors => "no_vectors",
+            VectorLaneStatus::Unreadable => "unreadable",
             VectorLaneStatus::ModelChanged { .. } => "model_changed",
             VectorLaneStatus::WidthChanged { .. } => "width_changed",
             VectorLaneStatus::Ran { .. } => "ran",
@@ -2002,6 +2005,8 @@ pub(crate) enum VectorLaneReport {
     QueryEmbeddingFailed(String),
     /// Nothing embedded yet (no sidecar rows).
     NoVectors,
+    /// The sidecar could not be loaded, so what it holds is unknown.
+    Unreadable,
     /// The sidecar's rows belong to another model; they are never
     /// served, and the next refresh discards and re-embeds them.
     ModelChanged { stored: String, current: String },
@@ -2035,6 +2040,8 @@ pub(crate) enum VectorLaneIdle {
     QueryEmbeddingFailed(String),
     /// Nothing embedded yet (no sidecar rows).
     NoVectors,
+    /// The sidecar could not be loaded, so what it holds is unknown.
+    Unreadable,
     /// The sidecar's rows belong to another model; they are never
     /// served, and the next refresh discards and re-embeds them.
     ModelChanged { stored: String, current: String },
@@ -2054,6 +2061,7 @@ impl From<VectorLaneIdle> for VectorLaneStatus {
             },
             VectorLaneIdle::QueryEmbeddingFailed(error) => Self::QueryEmbeddingFailed(error),
             VectorLaneIdle::NoVectors => Self::NoVectors,
+            VectorLaneIdle::Unreadable => Self::Unreadable,
             VectorLaneIdle::ModelChanged { stored, current } => {
                 Self::ModelChanged { stored, current }
             }
@@ -2074,6 +2082,7 @@ impl From<VectorLaneIdle> for VectorLaneReport {
             },
             VectorLaneIdle::QueryEmbeddingFailed(error) => Self::QueryEmbeddingFailed(error),
             VectorLaneIdle::NoVectors => Self::NoVectors,
+            VectorLaneIdle::Unreadable => Self::Unreadable,
             VectorLaneIdle::ModelChanged { stored, current } => {
                 Self::ModelChanged { stored, current }
             }
@@ -2091,6 +2100,7 @@ impl From<VectorLaneIdle> for VectorLaneReport {
 enum PassageVectorGate {
     Disabled,
     Empty,
+    Unreadable,
     ModelChanged { stored: String, current: String },
     Ready(Arc<PassageVectorStore>),
 }
@@ -3261,34 +3271,47 @@ impl AppState {
     ///
     /// Mirrors `entry_vectors`'s quarantine (issue #677 item 3, see
     /// that function's doc): a genuine read failure is not cached into
-    /// `passage_vectors`, only handed back as an uncached empty
-    /// default, so the next call retries the disk once
-    /// `LOAD_FAILURE_RETRY` has passed instead of serving a stale
-    /// "empty" answer for the rest of this residency.
-    fn entry_passage_vectors(&self, entry: &Entry, stem: &str) -> Arc<PassageVectorStore> {
+    /// `passage_vectors`, only answered as an error, so the next call
+    /// retries the disk once `LOAD_FAILURE_RETRY` has passed instead of
+    /// serving a stale "empty" answer for the rest of this residency.
+    fn entry_passage_vectors(
+        &self,
+        entry: &Entry,
+        stem: &str,
+    ) -> Result<Arc<PassageVectorStore>, String> {
         let mut cached = entry.passage_vectors.lock();
         if let Some(store) = &*cached {
-            return Arc::clone(store);
+            return Ok(Arc::clone(store));
         }
         {
             let failure = entry.passage_vectors_load_failure.lock();
             if let Some(failed_at) = &*failure
                 && still_quarantined(failed_at)
             {
-                return Arc::new(PassageVectorStore::default());
+                return Err(vectors_unreadable("passage"));
             }
         }
-        match PassageVectorStore::load_checked(&pvectors_path(&self.0.data_dir, stem)) {
+        let loaded = self.hydrated(stem).and_then(|()| {
+            PassageVectorStore::load_checked(&pvectors_path(&self.0.data_dir, stem))
+        });
+        match loaded {
             Ok(store) => {
                 *entry.passage_vectors_load_failure.lock() = None;
                 let store = Arc::new(store);
                 *cached = Some(Arc::clone(&store));
-                store
+                Ok(store)
             }
             Err(()) => {
                 *entry.passage_vectors_load_failure.lock() = Some(std::time::Instant::now());
-                Arc::new(PassageVectorStore::default())
+                Err(vectors_unreadable("passage"))
             }
+        }
+    }
+
+    fn hydrated(&self, stem: &str) -> Result<(), ()> {
+        match &self.0.hydrator {
+            Some(hydrator) => hydrator.ensure_context(stem).map_err(|_| ()),
+            None => Ok(()),
         }
     }
 
@@ -3647,7 +3670,7 @@ fn describe_entry(name: String, entry: &Entry) -> Option<DirectoryEntry> {
 /// disk is tried again. Long enough that a client retry storm against
 /// one broken `context` cannot grind the disk; short enough that
 /// restoring the files heals the `context` without a restart.
-const LOAD_FAILURE_RETRY: std::time::Duration = std::time::Duration::from_secs(30);
+pub(crate) const LOAD_FAILURE_RETRY: std::time::Duration = std::time::Duration::from_secs(30);
 
 /// Whether a remembered load failure (graph or passages) is still
 /// within its quarantine window. Shared by `ensure_hot` and
@@ -3662,6 +3685,13 @@ const LOAD_FAILURE_RETRY: std::time::Duration = std::time::Duration::from_secs(3
 #[mutants::skip]
 fn still_quarantined(failed_at: &std::time::Instant) -> bool {
     failed_at.elapsed() < LOAD_FAILURE_RETRY
+}
+
+fn vectors_unreadable(kind: &str) -> String {
+    format!(
+        "the stored {kind} vectors could not be loaded (retried at most every {}s)",
+        LOAD_FAILURE_RETRY.as_secs()
+    )
 }
 
 /// How long a provider's most recently observed output width is
@@ -3866,6 +3896,7 @@ mod tracing_code_tests {
             "query_embedding_failed"
         );
         assert_eq!(VectorLaneStatus::NoVectors.code(), "no_vectors");
+        assert_eq!(VectorLaneStatus::Unreadable.code(), "unreadable");
         assert_eq!(
             VectorLaneStatus::ModelChanged {
                 stored: "a".to_string(),

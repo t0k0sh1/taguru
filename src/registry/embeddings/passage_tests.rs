@@ -10,10 +10,12 @@ mod tests {
 
     use crate::embedding::{EmbedPurpose, EmbeddingProvider, PassageVectorStore};
     use crate::registry::test_support::{
-        MockEmbeddings, SlowEmbeddings, boot_for_passage_embedding, plain, scratch_dir,
-        stem_on_disk,
+        MockEmbeddings, SlowEmbeddings, SwitchableEmbeddings, boot_for_passage_embedding, plain,
+        scratch_dir, stem_on_disk,
     };
-    use crate::registry::{AppState, BootOptions, ContextMeta, pvectors_path};
+    use crate::registry::{
+        AppState, BootOptions, ContextMeta, PassageSearchLanes, VectorLaneStatus, pvectors_path,
+    };
 
     #[test]
     fn refresh_passage_embeddings_embeds_every_paragraph_once_then_nothing() {
@@ -1205,8 +1207,11 @@ mod tests {
         );
         let entry = state.lookup_named("sake").unwrap();
 
-        let degraded = state.entry_passage_vectors(&entry, &state.stem_of("sake").unwrap());
-        assert_eq!(degraded.len(), 0);
+        assert!(
+            state
+                .entry_passage_vectors(&entry, &state.stem_of("sake").unwrap())
+                .is_err()
+        );
         assert!(
             entry.passage_vectors.lock().is_none(),
             "a load failure must not be cached as if the context were genuinely empty"
@@ -1217,11 +1222,16 @@ mod tests {
 
         // Still within the quarantine window: the disk is not re-read
         // yet even though it has already recovered.
-        let still_degraded = state.entry_passage_vectors(&entry, &state.stem_of("sake").unwrap());
-        assert_eq!(still_degraded.len(), 0);
+        assert!(
+            state
+                .entry_passage_vectors(&entry, &state.stem_of("sake").unwrap())
+                .is_err()
+        );
 
         state.age_load_failures("sake", crate::registry::LOAD_FAILURE_RETRY);
-        let recovered = state.entry_passage_vectors(&entry, &state.stem_of("sake").unwrap());
+        let recovered = state
+            .entry_passage_vectors(&entry, &state.stem_of("sake").unwrap())
+            .unwrap();
         assert_eq!(
             recovered.len(),
             1,
@@ -1232,6 +1242,131 @@ mod tests {
             "a genuinely successful load must be cached like any other"
         );
 
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    fn boot_sake(dir: &std::path::Path, provider: &Arc<SwitchableEmbeddings>) -> AppState {
+        let provider = Arc::clone(provider) as Arc<dyn EmbeddingProvider>;
+        boot_for_passage_embedding(dir, provider, 20_000)
+    }
+
+    fn store_sake(state: &AppState, source: &str, text: &str) {
+        let passages = BTreeMap::from([(source.to_string(), text.to_string())]);
+        state
+            .store_passages(&state.id_of("sake"), plain(passages))
+            .unwrap()
+            .unwrap();
+    }
+
+    fn refresh_sake(state: &AppState) -> Result<(usize, usize), String> {
+        state
+            .refresh_passage_embeddings(&state.id_of("sake"), Deadline::unbounded())
+            .unwrap()
+            .map(|outcome| (outcome.embedded, outcome.total))
+    }
+
+    fn search_sake(state: &AppState) -> crate::registry::PassageSearch {
+        state
+            .search_passages(
+                &state.id_of("sake"),
+                "一番目",
+                3,
+                None,
+                None,
+                Deadline::unbounded(),
+            )
+            .unwrap()
+            .unwrap()
+    }
+
+    #[test]
+    fn a_passage_refresh_that_buys_nothing_under_a_new_model_keeps_the_stored_vectors() {
+        let dir = scratch_dir("pvec-model-outage");
+        {
+            let state = boot_sake(&dir, &SwitchableEmbeddings::healthy("good"));
+            state.create("sake", ContextMeta::default()).unwrap();
+            store_sake(&state, "doc-a", "一番目の段落。\n\n二番目の段落。");
+            assert_eq!(refresh_sake(&state).unwrap(), (2, 2));
+        }
+        let path = pvectors_path(&dir, &stem_on_disk(&dir, "sake"));
+        let paid_for = fs::read(&path).unwrap();
+
+        {
+            let state = boot_sake(&dir, &SwitchableEmbeddings::down("wrong"));
+            store_sake(&state, "doc-b", "三番目の段落。");
+            assert!(refresh_sake(&state).unwrap_err().contains("provider down"));
+            assert_eq!(state.passage_embed_dirty_contexts().len(), 1);
+            let kept = state.embeddings_status(&state.id_of("sake")).unwrap();
+            assert_eq!(
+                kept.passages.expect("vectors are still stored").model,
+                "good"
+            );
+        }
+        assert_eq!(fs::read(&path).unwrap(), paid_for);
+
+        let state = boot_sake(&dir, &SwitchableEmbeddings::healthy("good"));
+        assert_eq!(refresh_sake(&state).unwrap(), (1, 3));
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_failed_passage_width_redo_keeps_the_stored_vectors() {
+        let dir = scratch_dir("pvec-width-outage");
+        let provider = SwitchableEmbeddings::healthy("good");
+        let state = boot_sake(&dir, &provider);
+        state.create("sake", ContextMeta::default()).unwrap();
+        store_sake(&state, "doc-a", "一番目の段落。");
+        refresh_sake(&state).unwrap();
+
+        provider.width.store(4, Ordering::Relaxed);
+        provider.fail_after(1);
+        assert!(refresh_sake(&state).unwrap_err().contains("provider down"));
+        let path = pvectors_path(&dir, &state.stem_of("sake").unwrap());
+        assert_eq!(PassageVectorStore::load(&path).dim(), 2);
+
+        provider.width.store(2, Ordering::Relaxed);
+        provider.fail_after(usize::MAX);
+        assert_eq!(refresh_sake(&state).unwrap(), (0, 1));
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn unreadable_passage_vectors_are_neither_bought_again_nor_reported_as_absent() {
+        let dir = scratch_dir("pvec-unreadable-refresh");
+        {
+            let state = boot_sake(&dir, &SwitchableEmbeddings::healthy("good"));
+            state.create("sake", ContextMeta::default()).unwrap();
+            store_sake(&state, "doc-a", "一番目の段落。");
+            refresh_sake(&state).unwrap();
+        }
+        let path = pvectors_path(&dir, &stem_on_disk(&dir, "sake"));
+        let set_aside = path.with_extension("aside");
+        fs::rename(&path, &set_aside).unwrap();
+        fs::create_dir(&path).unwrap();
+
+        let provider = SwitchableEmbeddings::healthy("good");
+        let state = boot_sake(&dir, &provider);
+        let degraded = search_sake(&state);
+        assert_eq!(degraded.hits.len(), 1);
+        assert!(matches!(
+            degraded.lanes,
+            PassageSearchLanes::Ran {
+                vector: VectorLaneStatus::Unreadable
+            }
+        ));
+        assert!(degraded.lanes.transiently_degraded());
+        provider.take_inputs_sold();
+
+        fs::remove_dir(&path).unwrap();
+        fs::rename(&set_aside, &path).unwrap();
+        let error = refresh_sake(&state).unwrap_err();
+        assert!(error.contains("could not be loaded"), "{error}");
+        assert_eq!(provider.take_inputs_sold(), 0);
+        assert_eq!(state.passage_embed_dirty_contexts().len(), 1);
+
+        state.age_load_failures("sake", crate::registry::LOAD_FAILURE_RETRY);
+        assert_eq!(refresh_sake(&state).unwrap(), (0, 1));
+        assert!(!search_sake(&state).lanes.transiently_degraded());
         let _ = fs::remove_dir_all(dir);
     }
 }

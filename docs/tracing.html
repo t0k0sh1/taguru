@@ -160,7 +160,7 @@
           <tr><td><code>taguru.cache.semantic</code></td><td><code>hit</code> <code>stale</code> <code>guarded</code> <code>miss</code></td></tr>
           <tr><td><code>taguru.rerank.outcome</code></td><td><code>ok</code> <code>not_configured</code> <code>model_mismatch</code> <code>empty_pool</code> <code>invalid_permutation</code> <code>circuit_open</code> <code>timeout</code> <code>provider_error</code></td></tr>
           <tr><td><code>taguru.search.lanes</code></td><td><code>no_query_terms</code> <code>zero_limit</code> <code>ran</code></td></tr>
-          <tr><td><code>taguru.search.vector.outcome</code></td><td><code>off</code> <code>query_embedding_failed</code> <code>no_vectors</code> <code>model_changed</code> <code>width_changed</code> <code>ran</code></td></tr>
+          <tr><td><code>taguru.search.vector.outcome</code></td><td><code>off</code> <code>query_embedding_failed</code> <code>no_vectors</code> <code>unreadable</code> <code>model_changed</code> <code>width_changed</code> <code>ran</code></td></tr>
           <tr><td><code>taguru.fallback.reason</code></td><td><code>fallback_not_requested</code> <code>fallback_suppressed</code> <code>graph_empty</code> <code>unconditional</code> — why the text fallback did or didn't run, on the <code>taguru.retrieve</code> root whether or not it ran (the first two double as <code>taguru.skip</code> reasons; the last two are attribute-only — a lane that ran has nothing to skip)</td></tr>
           <tr><td><code>taguru.error.kind</code></td><td><code>deadline_exceeded</code> <code>result_too_large</code> <code>cancelled</code> <code>invalid_argument</code> <code>not_found</code> <code>unauthorized</code> <code>upstream_error</code> <code>transport</code> <code>provider_error</code></td></tr>
         </tbody>
@@ -202,7 +202,7 @@
         budget was spent before any step ran).</li>
       <li><code>taguru.degrade</code> — a step ran, but in a reduced form. Reasons are
         <code>vector_off</code>, <code>vector_query_embedding_failed</code>,
-        <code>vector_no_vectors</code>, <code>vector_model_changed</code>,
+        <code>vector_no_vectors</code>, <code>vector_unreadable</code>, <code>vector_model_changed</code>,
         <code>vector_width_changed</code> (every vector-lane outcome except <code>ran</code> — a
         lane that ran has nothing to confess), plus
         <code>bridge_unreachable</code> — the stdio bridge answering a tool call with a transport

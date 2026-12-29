@@ -817,6 +817,7 @@ impl SearchContextPlan {
                         LanePlan::skipped(vector_failed_reason(error))
                     }
                     VectorLaneStatus::NoVectors => LanePlan::skipped(vector_empty_reason()),
+                    VectorLaneStatus::Unreadable => LanePlan::skipped(vector_unreadable_reason()),
                     VectorLaneStatus::ModelChanged { stored, current } => {
                         LanePlan::skipped(vector_model_changed_reason(stored, current))
                     }
@@ -873,6 +874,10 @@ fn vector_failed_reason(error: &str) -> String {
 fn vector_empty_reason() -> String {
     "no paragraph vectors exist yet — the embedding refresh has not covered this context"
         .to_string()
+}
+
+fn vector_unreadable_reason() -> String {
+    "the stored paragraph vectors could not be loaded — the load is retried shortly".to_string()
 }
 
 fn vector_model_changed_reason(stored: &str, current: &str) -> String {
@@ -1182,9 +1187,9 @@ pub async fn search_passages(
                 span.record("taguru.filter.total", filter_report.total as i64);
             }
             // A transiently degraded fill must not be pinned — see
-            // `PassageSearchLanes::embedding_failed` (the semantic
+            // `PassageSearchLanes::transiently_degraded` (the semantic
             // claim is skipped with it; both live behind the key).
-            let key = key.filter(|_| !found.lanes.embedding_failed());
+            let key = key.filter(|_| !found.lanes.transiently_degraded());
             let payload = PassagePage {
                 plan: SearchPlan {
                     contexts: vec![SearchContextPlan::of(
@@ -1463,6 +1468,13 @@ impl SearchExplanation {
             VectorLaneReport::NoVectors => VectorExplain {
                 ran: false,
                 reason: Some(vector_empty_reason()),
+                floor: None,
+                cosine: None,
+                rank: None,
+            },
+            VectorLaneReport::Unreadable => VectorExplain {
+                ran: false,
+                reason: Some(vector_unreadable_reason()),
                 floor: None,
                 cosine: None,
                 rank: None,
@@ -1973,7 +1985,7 @@ pub async fn cross_search_passages(
     let mut pool = Vec::new();
     let mut target_empty = Vec::with_capacity(targets.names.len());
     let mut plans = Vec::with_capacity(targets.names.len());
-    let mut embedding_failed = false;
+    let mut transiently_degraded = false;
     for (index, outcome) in fetched.into_iter().enumerate() {
         let name = &targets.names[index];
         match outcome {
@@ -1999,7 +2011,7 @@ pub async fn cross_search_passages(
                     &found.lanes,
                     FilterPlan::of(found.filter),
                 ));
-                embedding_failed |= found.lanes.embedding_failed();
+                transiently_degraded |= found.lanes.transiently_degraded();
                 pool.extend(
                     found
                         .hits
@@ -2044,8 +2056,8 @@ pub async fn cross_search_passages(
     span.record("taguru.passage.both_lanes", lane_hits[1] as i64);
     span.record("taguru.passage.vector_only", lane_hits[2] as i64);
     // One target's transient embedding failure uncaches the whole
-    // response — see `PassageSearchLanes::embedding_failed`.
-    let key = key.filter(|_| !embedding_failed);
+    // response — see `PassageSearchLanes::transiently_degraded`.
+    let key = key.filter(|_| !transiently_degraded);
     let payload = CrossPassagePage {
         plan: SearchPlan { contexts: plans },
         hits: pool

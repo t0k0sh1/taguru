@@ -366,7 +366,7 @@ pub(crate) struct CommunityLaneFound {
     pub(crate) hits: Vec<CommunityHit>,
     /// The artifact search's own lane account — `search_communities`
     /// serializes this into `plan.contexts[0].lanes` and uses
-    /// `embedding_failed()` to keep a transiently degraded semantic
+    /// `transiently_degraded()` to keep a transiently degraded semantic
     /// lane out of the retrieval cache; #305 folds it into one
     /// coarser `LanePlan`.
     pub(crate) lanes: crate::registry::PassageSearchLanes,
@@ -787,7 +787,7 @@ pub async fn search_communities(
     }
     // A transiently degraded semantic lane must not be pinned — the
     // same rule as search_passages.
-    let key = key.filter(|_| !found.lanes.embedding_failed());
+    let key = key.filter(|_| !found.lanes.transiently_degraded());
     let payload = CommunityPage {
         derived_name: state.name_of_stem(&derived_id),
         derived_id,
