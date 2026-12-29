@@ -293,7 +293,11 @@ def _lock_file_at(path: Path) -> _LockFile:
         if known is not None:
             return known
     fd = os.open(path, os.O_RDWR | os.O_CREAT, 0o666)
-    opened = os.fstat(fd)
+    try:
+        opened = os.fstat(fd)
+    except BaseException:
+        os.close(fd)
+        raise
     lock_file = _LockFile(identity=(opened.st_dev, opened.st_ino), fd=fd)
     _lock_files[lock_file.identity] = lock_file
     return lock_file
@@ -365,6 +369,11 @@ class FilesystemCheckpointStore:
         self._locks: dict[str, _HeldLock] = {}
         self._lock_owner = object()
         weakref.finalize(self, _abandon_locks, self._locks, self._lock_owner)
+
+    def __reduce__(self) -> tuple[type[FilesystemCheckpointStore], tuple[Path]]:
+        if self._locks:
+            raise TypeError("cannot pickle or copy a FilesystemCheckpointStore that holds locks")
+        return type(self), (self._directory,)
 
     def path_for(self, source: str) -> Path:
         """The file ``source`` maps to — public so an operator can inspect

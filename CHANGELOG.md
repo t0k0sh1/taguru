@@ -139,7 +139,7 @@ Entries that change an on-disk format or a response shape say so.
   a `RetryError`; these escaped as the library's own exceptions (#1302).
 - The Python `FilesystemCheckpointStore` no longer keeps one open file
   per source. Each `save` or `append` for a new source opened a
-  `<checkpoint-file>.lock` file and held it until `delete()` or
+  `<checkpoint-file>.json.lock` file and held it until `delete()` or
   `close()`, which no connector calls for the state it keeps per object,
   so a sync of a few hundred objects with one store ended in
   `Too many open files`: with a limit of 256, the 253rd source failed.
@@ -148,11 +148,11 @@ Entries that change an on-disk format or a response shape say so.
   however many sources it handles. A second run on the same source is
   still refused with `CheckpointLockedError` until the first one deletes
   the source, closes or drops its store, or exits. The
-  `<checkpoint-file>.lock` files of earlier versions are no longer used
-  and can be deleted; a run of an earlier version and a run of this one
-  do not see each other's locks. Do not open `.checkpoints.lock` from a
-  process that uses the store: closing it releases that process's locks
-  (#1303).
+  `<checkpoint-file>.json.lock` files of earlier versions are no longer
+  used and can be deleted; a run of an earlier version and a run of this
+  one do not see each other's locks. Leave `.checkpoints.lock` in place,
+  and do not open it from a process that uses the store: closing it
+  releases that process's locks (#1303).
 - `HtmlConnector` (Python and TypeScript) no longer runs words together
   across a line break, a rule or a block element. Inside a table cell and
   a heading, `<br>`, `<hr>`, `<p>`, `<div>`, list items and other block

@@ -4,9 +4,11 @@ TaguruIngester."""
 
 from __future__ import annotations
 
+import copy
 import gc
 import json
 import os
+import pickle
 import subprocess
 import sys
 import threading
@@ -577,6 +579,53 @@ def test_filesystem_store_a_store_collected_while_the_lock_table_is_busy_still_r
 
     assert _open_descriptors() == before
     assert _saves_from_another_process(tmp_path, "a.md") == ["saved"]
+
+
+def test_filesystem_store_holding_a_lock_refuses_to_be_copied_or_pickled(tmp_path: Path) -> None:
+    store = FilesystemCheckpointStore(tmp_path)
+    store.save("a.md", b"{}")
+
+    with pytest.raises(TypeError):
+        copy.deepcopy(store)
+    with pytest.raises(TypeError):
+        copy.copy(store)
+    with pytest.raises(TypeError):
+        pickle.dumps(store)
+
+
+def test_filesystem_store_a_copy_of_an_idle_store_takes_and_releases_its_own_locks(
+    tmp_path: Path,
+) -> None:
+    before = _open_descriptors()
+    store = FilesystemCheckpointStore(tmp_path)
+    duplicate = pickle.loads(pickle.dumps(store))
+    duplicate.save("a.md", b"{}")
+
+    with pytest.raises(CheckpointLockedError):
+        store.save("a.md", b"{}")
+    del duplicate
+    gc.collect()
+
+    assert _open_descriptors() == before
+    store.save("a.md", b"{}")
+
+
+def test_filesystem_store_a_lock_file_it_cannot_inspect_is_not_left_open(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    store = FilesystemCheckpointStore(tmp_path)
+    before = _open_descriptors()
+
+    def failing_fstat(fd: int) -> os.stat_result:
+        raise OSError("simulated fstat failure")
+
+    with monkeypatch.context() as patched:
+        patched.setattr(os, "fstat", failing_fstat)
+        with pytest.raises(OSError, match="simulated fstat failure"):
+            store.save("a.md", b"{}")
+
+    assert _open_descriptors() == before
+    store.save("a.md", b"{}")
 
 
 def test_filesystem_store_threads_racing_for_one_source_let_exactly_one_store_win(
