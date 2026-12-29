@@ -482,9 +482,10 @@ taguru import --refuse-sensitive --redact-rules rules.tsv sources/
         above (before anything mutates), <code>warn</code> applies it and reports the violations
         in the response's <code>issues</code>. <code>?dry_run=true</code> runs the identical
         schema check, and judges each source against what the sources before it in the same
-        request would leave behind — the types they assert, the aliases they declare, the
-        sources they replace — so within one request the preview's schema verdict is the real
-        apply's.</li>
+        request would leave behind — the names they bring, the types they assert, the aliases
+        they declare, the sources they replace — so within one request the preview's alias and
+        schema verdicts are the real apply's. <a href="#url"><code>import --url --dry-run</code></a>
+        carries that over to its later requests.</li>
     </ul>
     <p>
       The operational procedure for a marker left by an interrupted bulk load — diagnosing it,
@@ -598,14 +599,17 @@ taguru import --url "$TAGURU_URL" --dry-run backups/   <span class="c"># preview
         automate since the server refuses a <code>413</code> before applying anything.
       </li>
       <li>
-        <code>--dry-run</code> sends the same requests with <code>?dry_run=true</code>. Nothing is
-        written, so a request after the one that would create a <code>context</code> states that
-        <code>create</code> block again on its own sources of that <code>context</code>, and the
-        report still counts the <code>context</code> as created once. Only the
-        <code>create</code> block travels between requests: a later request is not judged against
-        the types an earlier request's sources assert under a <code>strict</code> or
-        <code>warn</code> schema, nor against the names they intern, so across a request
-        boundary the preview of such a source can differ from the real import.
+        <code>--dry-run</code> sends the same sources with <code>?dry_run=true</code>. Nothing is
+        written, so each later request repeats, ahead of its own sources, the earlier sources of
+        the same <code>context</code>s, and the server judges its own sources against the types,
+        names, aliases and replaced sources those leave behind, as the real import does. The
+        repeated sources travel reduced (no passage text, questions, sections, locators or
+        annotation text, and no fact that brings no new name) and are left out of the report;
+        only the wording of a refusal, which the server writes, counts them. If the reduced
+        sources of a <code>context</code> grow past 4&nbsp;MiB, or past what the server's body cap
+        leaves room for, the dry run stops with <code>cannot preview the rest of this run</code>,
+        names the source it stopped at, and exits 1; a stream that is mostly facts gets there
+        first. The real import repeats nothing and does not have this limit.
       </li>
       <li>
         <code>schema</code> records ride after every request of source files, and

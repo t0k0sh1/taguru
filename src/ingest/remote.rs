@@ -48,13 +48,16 @@ impl Unit {
 /// `issues_total` past the listed ones (the server caps the list) ends
 /// the lines with the remainder, so the count the server knew is never
 /// lost between the two sides.
-pub(super) fn refusal_issue_lines(body: &Value, units: &[Unit]) -> Vec<String> {
+pub(super) fn refusal_issue_lines<'a>(
+    body: &Value,
+    units: impl IntoIterator<Item = &'a Unit>,
+) -> Vec<String> {
     let issues = body.get("issues").and_then(Value::as_array);
     let Some(issues) = issues else {
         return Vec::new();
     };
     let batch_labels: Vec<&str> = units
-        .iter()
+        .into_iter()
         .filter(|unit| unit.kind == UnitKind::Batch)
         .map(|unit| unit.label.as_str())
         .collect();
@@ -170,20 +173,9 @@ impl Chunk {
     /// to end in its own newline — a unit sliced off the last batch of
     /// a file (or EOF) may not already carry one.
     pub(super) fn body(&self) -> String {
-        self.body_from(|unit| std::borrow::Cow::Borrowed(unit.text.as_str()))
-    }
-
-    fn body_from<'a>(
-        &'a self,
-        mut text_of: impl FnMut(&'a Unit) -> std::borrow::Cow<'a, str>,
-    ) -> String {
         let mut body = String::with_capacity(self.size() + self.units.len());
         for unit in &self.units {
-            let text = text_of(unit);
-            body.push_str(&text);
-            if !text.ends_with('\n') {
-                body.push('\n');
-            }
+            push_lines(&mut body, &unit.text);
         }
         body
     }
@@ -235,6 +227,13 @@ impl Chunk {
             }
         }
         1
+    }
+}
+
+fn push_lines(body: &mut String, text: &str) {
+    body.push_str(text);
+    if !text.ends_with('\n') {
+        body.push('\n');
     }
 }
 
@@ -298,73 +297,232 @@ fn children_first(group_units: Vec<Unit>) -> Vec<Unit> {
         .collect()
 }
 
-/// The create blocks of the requests a dry run has previewed so far.
-/// A real run's first request creates a `context` and every later
-/// request finds it; a dry run writes nothing, so each later request
-/// carries the block again on the sources of that `context`.
+/// The sources the requests of a dry run have previewed so far. A real
+/// run's later requests find what these wrote; a dry run writes
+/// nothing, so each later request repeats, ahead of its own sources of
+/// a `context`, the earlier ones, reduced to what the server's verdict
+/// on a later source depends on.
 #[derive(Default)]
-pub(super) struct PreviewedCreates {
-    blocks: BTreeMap<String, Value>,
+pub(super) struct PreviewedSources {
+    contexts: BTreeMap<String, PreviewedContext>,
 }
 
-impl PreviewedCreates {
+#[derive(Default)]
+struct PreviewedContext {
+    create: Option<Value>,
+    reduced: Vec<Unit>,
+    concepts: BTreeSet<String>,
+    labels: BTreeSet<String>,
+    types: BTreeSet<(String, String)>,
+}
+
+/// One request of a dry run: `chunk`'s units with the repeated sources
+/// among them.
+pub(super) struct PreviewRequest<'a> {
+    pub(super) units: Vec<&'a Unit>,
+    pub(super) body: String,
+    /// Per source of the request, in order.
+    roles: Vec<SourceRole>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(super) enum SourceRole {
+    Repeated,
+    Own,
+    /// Carries a create block it does not state itself.
+    OwnGivenCreate,
+}
+
+impl PreviewRequest<'_> {
+    /// The server's outcomes for this request's own sources, as the
+    /// real run would report them.
+    pub(super) fn own_outcomes(&self, outcomes: Vec<Value>) -> Vec<Value> {
+        outcomes
+            .into_iter()
+            .zip(&self.roles)
+            .filter(|(_, role)| **role != SourceRole::Repeated)
+            .map(|(mut outcome, role)| {
+                if *role == SourceRole::OwnGivenCreate
+                    && let Some(created) = outcome.get_mut("created")
+                {
+                    *created = Value::Bool(false);
+                }
+                outcome
+            })
+            .collect()
+    }
+}
+
+impl PreviewedSources {
     pub(super) fn note(&mut self, chunk: &Chunk) {
         for unit in &chunk.units {
-            if let Some((header, _)) = batch_header(unit)
-                && let (Some(context), Some(block)) = (
-                    header.get("context_id").and_then(Value::as_str),
-                    header.get("create"),
-                )
-            {
-                self.blocks
-                    .entry(context.to_string())
-                    .or_insert_with(|| block.clone());
+            if let Some(source) = SourceText::of(unit) {
+                let context = self.contexts.entry(source.context_id.clone()).or_default();
+                if context.create.is_none() {
+                    context.create = source.header.get("create").cloned();
+                }
+                let text = context.reduce(&source);
+                context.reduced.push(Unit {
+                    text,
+                    label: format!("{} (repeated from an earlier request)", unit.label),
+                    kind: UnitKind::Batch,
+                });
             }
         }
     }
 
-    /// The wire body of `chunk`, and the request-relative index of
-    /// each source that was given a create block it does not state.
-    pub(super) fn body_of(&self, chunk: &Chunk) -> (String, Vec<usize>) {
-        let mut carried_into = Vec::new();
-        let mut batch_index = 0usize;
-        let body = chunk.body_from(|unit| {
-            let carried = self.with_carried_create(unit);
-            if carried.is_some() {
-                carried_into.push(batch_index);
+    pub(super) fn repeated_for(&self, chunk: &Chunk) -> Vec<&Unit> {
+        let touched: BTreeSet<String> = chunk
+            .units
+            .iter()
+            .filter_map(|unit| SourceText::of(unit).map(|source| source.context_id))
+            .collect();
+        touched
+            .iter()
+            .filter_map(|context_id| self.contexts.get(context_id))
+            .flat_map(|context| &context.reduced)
+            .collect()
+    }
+
+    /// The request that previews `chunk`. A `context`'s repeated sources
+    /// go right in front of the first of its own, and its own ones also
+    /// get the create block an earlier request previewed: the router
+    /// cuts a request wherever the shard changes, and a part without the
+    /// source that creates the `context` would be refused.
+    pub(super) fn request_for<'a>(&'a self, chunk: &'a Chunk) -> PreviewRequest<'a> {
+        let mut request = PreviewRequest {
+            units: Vec::new(),
+            body: String::with_capacity(chunk.size() + chunk.units.len()),
+            roles: Vec::new(),
+        };
+        let mut begun: BTreeSet<String> = BTreeSet::new();
+        for unit in &chunk.units {
+            let source = SourceText::of(unit);
+            let earlier = source
+                .as_ref()
+                .and_then(|source| self.contexts.get(&source.context_id));
+            let mut given_create = None;
+            if let (Some(source), Some(earlier)) = (source, earlier) {
+                if begun.insert(source.context_id.clone()) {
+                    for repeated in &earlier.reduced {
+                        request.units.push(repeated);
+                        request.roles.push(SourceRole::Repeated);
+                        push_lines(&mut request.body, &repeated.text);
+                    }
+                }
+                given_create = earlier
+                    .create
+                    .as_ref()
+                    .and_then(|block| source.with_create(block));
             }
+            request.units.push(unit);
             if unit.kind == UnitKind::Batch {
-                batch_index += 1;
+                request.roles.push(match given_create {
+                    Some(_) => SourceRole::OwnGivenCreate,
+                    None => SourceRole::Own,
+                });
             }
-            carried.map_or(
-                std::borrow::Cow::Borrowed(unit.text.as_str()),
-                std::borrow::Cow::Owned,
-            )
-        });
-        (body, carried_into)
-    }
-
-    fn with_carried_create(&self, unit: &Unit) -> Option<String> {
-        let (mut header, rest) = batch_header(unit)?;
-        if header.contains_key("create") {
-            return None;
+            push_lines(
+                &mut request.body,
+                given_create.as_deref().unwrap_or(&unit.text),
+            );
         }
-        let block = self
-            .blocks
-            .get(header.get("context_id").and_then(Value::as_str)?)?;
-        header.insert("create".to_string(), block.clone());
-        Some(format!("{}\n{rest}", Value::Object(header)))
+        request
     }
 }
 
-fn batch_header(unit: &Unit) -> Option<(serde_json::Map<String, Value>, &str)> {
-    if unit.kind != UnitKind::Batch {
-        return None;
+impl PreviewedContext {
+    /// A source's header line and those of its records that tell a later
+    /// source of this `context` something no record kept before does: a
+    /// name, an alias, a type assertion. That the source has a passage,
+    /// and the ids of its annotations, are kept without their texts:
+    /// they decide which annotations of a later source are new.
+    fn reduce(&mut self, source: &SourceText<'_>) -> String {
+        let mut reduced = format!("{}\n", source.header_line());
+        for line in source.records.lines() {
+            let Ok(Value::Object(mut record)) = serde_json::from_str(line) else {
+                continue;
+            };
+            let text = |key: &str| {
+                record
+                    .get(key)
+                    .and_then(Value::as_str)
+                    .unwrap_or_default()
+                    .to_string()
+            };
+            let kept = if record.contains_key("subject") {
+                let (subject, label, object) = (text("subject"), text("label"), text("object"));
+                let new_type = label == crate::schema::SCHEMA_TYPE_LABEL
+                    && self.types.insert((subject.clone(), object.clone()));
+                let new_subject = self.concepts.insert(subject);
+                let new_object = self.concepts.insert(object);
+                let new_label = self.labels.insert(label);
+                record.remove("paragraph");
+                (new_type || new_subject || new_object || new_label)
+                    .then_some(Value::Object(record))
+            } else if record.contains_key("alias") {
+                let known = if text("kind") == "label" {
+                    &mut self.labels
+                } else {
+                    &mut self.concepts
+                };
+                known.insert(text("alias")).then_some(Value::Object(record))
+            } else if record.contains_key("passage") {
+                Some(serde_json::json!({"passage": ""}))
+            } else if record.contains_key("annotation") {
+                Some(serde_json::json!({
+                    "annotation": "-",
+                    "id": text("id"),
+                    "text_sha256": "0".repeat(64),
+                    "created_at": 0,
+                }))
+            } else {
+                None
+            };
+            if let Some(kept) = kept {
+                reduced.push_str(&kept.to_string());
+                reduced.push('\n');
+            }
+        }
+        reduced
     }
-    let (first, rest) = unit.text.split_once('\n').unwrap_or((&unit.text, ""));
-    match serde_json::from_str(first) {
-        Ok(Value::Object(header)) => Some((header, rest)),
-        _ => None,
+}
+
+/// A batch unit's text, taken apart at its header line.
+struct SourceText<'a> {
+    context_id: String,
+    header: serde_json::Map<String, Value>,
+    records: &'a str,
+}
+
+impl<'a> SourceText<'a> {
+    fn of(unit: &'a Unit) -> Option<Self> {
+        if unit.kind != UnitKind::Batch {
+            return None;
+        }
+        let (first, records) = unit.text.split_once('\n').unwrap_or((&unit.text, ""));
+        let Ok(Value::Object(header)) = serde_json::from_str(first) else {
+            return None;
+        };
+        Some(Self {
+            context_id: header.get("context_id")?.as_str()?.to_string(),
+            header,
+            records,
+        })
+    }
+
+    fn header_line(&self) -> String {
+        Value::Object(self.header.clone()).to_string()
+    }
+
+    /// The source's text with `block` as its create block, or `None`
+    /// when it states one.
+    fn with_create(mut self, block: &Value) -> Option<String> {
+        if self.header.contains_key("create") {
+            return None;
+        }
+        self.header.insert("create".to_string(), block.clone());
+        Some(format!("{}\n{}", self.header_line(), self.records))
     }
 }
 
@@ -443,6 +601,18 @@ fn server_refused_single_unit_error(label: &str, size: usize) -> i32 {
     1
 }
 
+/// Why a dry run stops at the source `label` names although nothing was
+/// refused: what it has to repeat no longer fits into a request.
+fn unpreviewable_message(label: &str, repeated: usize, repeated_size: usize) -> String {
+    format!(
+        "cannot preview the rest of this run, from {label}: a dry run writes nothing, so a \
+         request repeats the earlier sources of the contexts it touches, and those ({repeated} \
+         source(s), {repeated_size} byte(s) after leaving out what the preview does not need) \
+         no longer fit into a request beside it. The real import repeats nothing and is not \
+         affected by this limit"
+    )
+}
+
 /// One chunk's landed `ImportOutcome` array (`POST /import`'s response
 /// shape, src/api/import.rs), summarized into the same vocabulary
 /// [`report`] uses for the local path's per-batch line — one line per
@@ -498,8 +668,8 @@ fn summarize_chunk_outcomes(outcomes: &[Value]) -> String {
 /// running server's `/import`, adapting to a 413 by halving the chunk
 /// and resending — never splitting a batch's own record set, never
 /// crossing into the next batch (ADR 0002 §9). `--dry-run` sends every
-/// chunk as `?dry_run=true` instead of touching anything, with the
-/// create blocks of the chunks before it ([`PreviewedCreates`]).
+/// chunk as `?dry_run=true` instead of touching anything, behind the
+/// reduced sources of the chunks before it ([`PreviewedSources`]).
 pub(super) fn run_remote(
     base: &str,
     files: &[PathBuf],
@@ -814,7 +984,7 @@ pub(super) fn run_remote(
     // The last unit the server confirmed (#863): a lost connection
     // names where the confirmed prefix ends, not just its chunk count.
     let mut last_confirmed: Option<String> = None;
-    let mut previewed_creates = PreviewedCreates::default();
+    let mut previewed = PreviewedSources::default();
 
     while let Some(chunk) = queue.pop_front() {
         let cut_above = if chunk.carries_groups_only() {
@@ -822,19 +992,73 @@ pub(super) fn run_remote(
         } else {
             budget
         };
-        if chunk.size() > cut_above && chunk.units.len() > 1 {
+        let repeated = if dry_run {
+            previewed.repeated_for(&chunk)
+        } else {
+            Vec::new()
+        };
+        let repeated_size: usize = repeated.iter().map(|unit| unit.len()).sum();
+        let request_size = repeated_size + chunk.size();
+        let over_what_a_request_takes = chunk.size() > cut_above
+            || repeated_size > REMOTE_IMPORT_BUDGET_BYTES
+            || (!repeated.is_empty() && request_size >= smallest_refused_size);
+        if over_what_a_request_takes && chunk.units.len() > 1 {
             let (first, second) = chunk.halve();
             queue.push_front(second);
             queue.push_front(first);
             total += 1;
             continue;
         }
-        let (body, carried_into) = if dry_run {
-            previewed_creates.body_of(&chunk)
+        let fits = repeated_size <= REMOTE_IMPORT_BUDGET_BYTES;
+        let preview = (dry_run && fits).then(|| previewed.request_for(&chunk));
+        let answer = if !fits {
+            None
         } else {
-            (chunk.body(), Vec::new())
+            let sent = match &preview {
+                Some(request) => api.import_chunk(&request.body, true),
+                None => api.import_chunk(&chunk.body(), false),
+            };
+            match sent {
+                // Sent alone, the source tells whether the server's cap
+                // refuses it in the real import too.
+                Err(ImportFailure::TooLarge(_))
+                    if !repeated.is_empty() && chunk.units.len() == 1 =>
+                {
+                    match api.import_chunk(&chunk.body(), dry_run) {
+                        alone @ Err(ImportFailure::TooLarge(_) | ImportFailure::Transport(_)) => {
+                            Some(alone)
+                        }
+                        _ => None,
+                    }
+                }
+                answer => Some(answer),
+            }
         };
-        match api.import_chunk(&body, dry_run) {
+        let Some(answer) = answer else {
+            let message =
+                unpreviewable_message(&chunk.units[0].label, repeated.len(), repeated_size);
+            eprintln!("taguru: import: {message}");
+            for line in never_sent_lines(&queue) {
+                eprintln!("taguru: import: {line}");
+            }
+            eprintln!(
+                "taguru: import: {landed_chunks} request(s) of the dry run previewed cleanly \
+                 before this; nothing was applied"
+            );
+            if as_json {
+                print_import_json_values(
+                    dry_run,
+                    json_batches,
+                    json_schemas,
+                    json_groups,
+                    refused,
+                    refused_groups,
+                    Some(message),
+                );
+            }
+            return 1;
+        };
+        match answer {
             Ok(result) => {
                 landed_chunks += 1;
                 last_confirmed = chunk.units.last().map(|unit| unit.label.clone());
@@ -843,16 +1067,11 @@ pub(super) fn run_remote(
                     .and_then(Value::as_array)
                     .cloned()
                     .unwrap_or_default();
-                for index in carried_into {
-                    if let Some(created) = outcomes
-                        .get_mut(index)
-                        .and_then(|outcome| outcome.get_mut("created"))
-                    {
-                        *created = Value::Bool(false);
-                    }
+                if let Some(request) = &preview {
+                    outcomes = request.own_outcomes(outcomes);
                 }
-                if dry_run {
-                    previewed_creates.note(&chunk);
+                if dry_run && !queue.is_empty() {
+                    previewed.note(&chunk);
                 }
                 for outcome in &outcomes {
                     if let Some(context) = outcome.get("context_id").and_then(Value::as_str) {
@@ -950,8 +1169,10 @@ pub(super) fn run_remote(
                 // a further 413 keeps arriving, until this chunk is
                 // a single batch (server_refused_single_unit_error) or
                 // lands.
-                budget = (chunk.size() / 2).max(1);
-                smallest_refused_size = smallest_refused_size.min(chunk.size());
+                if repeated.is_empty() {
+                    budget = (chunk.size() / 2).max(1);
+                }
+                smallest_refused_size = smallest_refused_size.min(request_size);
                 let (first, second) = chunk.halve();
                 queue.push_front(second);
                 queue.push_front(first);
@@ -1013,6 +1234,16 @@ pub(super) fn run_remote(
                 message,
                 body,
             }) => {
+                let message = if repeated.is_empty() {
+                    message
+                } else {
+                    format!(
+                        "{message} (the server also counts the {} source(s) of earlier requests \
+                         this request repeated ahead of its own; the real import does not \
+                         repeat them)",
+                        repeated.len()
+                    )
+                };
                 eprintln!(
                     "taguru: import: request {}/{total} refused: {message}",
                     landed_chunks + 1
@@ -1031,7 +1262,11 @@ pub(super) fn run_remote(
                 // server names `batches[3].associations[7].subject`; the
                 // operator holds files.
                 eprintln!("taguru: import: this request carried {}", chunk.carried());
-                for line in refusal_issue_lines(&body, &chunk.units) {
+                let sent_units = match &preview {
+                    Some(request) => request.units.clone(),
+                    None => chunk.units.iter().collect(),
+                };
+                for line in refusal_issue_lines(&body, sent_units) {
                     eprintln!("taguru: import: {line}");
                 }
                 for line in never_sent_lines(&queue) {
@@ -1225,20 +1460,28 @@ mod tests {
         "{\"type\":\"source\",\"context_id\":\"c1\",\"id\":\"b\"}\n{\"passage\":\"q\"}";
     const ELSEWHERE: &str = "{\"type\":\"source\",\"context_id\":\"c2\",\"id\":\"c\"}\n";
 
+    fn values(body: &str) -> Vec<Value> {
+        body.lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect()
+    }
+
     #[test]
     fn a_dry_run_body_is_the_plain_body_until_a_request_has_previewed_a_create_block() {
         let chunk = Chunk {
             units: vec![batch_unit(CREATING), batch_unit(FOLLOWING)],
         };
-        let (body, carried_into) = PreviewedCreates::default().body_of(&chunk);
-        assert_eq!(body, chunk.body());
-        assert_eq!(body, format!("{CREATING}{FOLLOWING}\n"));
-        assert!(carried_into.is_empty(), "{carried_into:?}");
+        let previewed = PreviewedSources::default();
+        let request = previewed.request_for(&chunk);
+        assert_eq!(request.body, chunk.body());
+        assert_eq!(request.body, format!("{CREATING}{FOLLOWING}\n"));
+        assert_eq!(request.roles, vec![SourceRole::Own, SourceRole::Own]);
+        assert!(previewed.repeated_for(&chunk).is_empty());
     }
 
     #[test]
     fn a_later_dry_run_request_restates_the_create_block_on_sources_of_that_context_only() {
-        let mut previewed = PreviewedCreates::default();
+        let mut previewed = PreviewedSources::default();
         previewed.note(&Chunk {
             units: vec![batch_unit(CREATING)],
         });
@@ -1255,22 +1498,179 @@ mod tests {
                 batch_unit(FOLLOWING),
             ],
         };
-        let (body, carried_into) = previewed.body_of(&chunk);
-        assert_eq!(carried_into, vec![1, 3]);
-        let lines: Vec<&str> = body.lines().collect();
+        let request = previewed.request_for(&chunk);
+        assert_eq!(
+            request.roles,
+            vec![
+                SourceRole::Own,
+                SourceRole::Repeated,
+                SourceRole::OwnGivenCreate,
+                SourceRole::Own,
+                SourceRole::OwnGivenCreate,
+            ]
+        );
+        let lines: Vec<&str> = request.body.lines().collect();
         assert_eq!(lines[0], ELSEWHERE.trim_end());
-        let restated: Value = serde_json::from_str(lines[1]).unwrap();
+        assert_eq!(
+            serde_json::from_str::<Value>(lines[1]).unwrap(),
+            serde_json::from_str::<Value>(CREATING.lines().next().unwrap()).unwrap()
+        );
+        assert_eq!(lines[2], "{\"passage\":\"\"}");
+        let restated: Value = serde_json::from_str(lines[3]).unwrap();
         assert_eq!(
             restated,
             serde_json::json!({"type": "source", "context_id": "c1", "id": "b",
                 "create": {"name": "sake", "dice_floor": 0.1}})
         );
-        assert_eq!(lines[2], "{\"passage\":\"q\"}");
-        assert_eq!(lines[3], FOLLOWING.lines().next().unwrap());
-        assert_eq!(lines[5], CREATING.lines().next().unwrap());
-        assert_eq!(serde_json::from_str::<Value>(lines[7]).unwrap(), restated);
-        assert_eq!(lines.len(), 9);
-        assert!(body.ends_with("{\"passage\":\"q\"}\n"), "{body}");
+        assert_eq!(lines[4], "{\"passage\":\"q\"}");
+        assert_eq!(lines[5], FOLLOWING.lines().next().unwrap());
+        assert_eq!(lines[7], CREATING.lines().next().unwrap());
+        assert_eq!(serde_json::from_str::<Value>(lines[9]).unwrap(), restated);
+        assert_eq!(lines.len(), 11);
+        assert!(
+            request.body.ends_with("{\"passage\":\"q\"}\n"),
+            "{}",
+            request.body
+        );
+
+        let labels: Vec<&str> = request
+            .units
+            .iter()
+            .map(|unit| unit.label.as_str())
+            .collect();
+        assert_eq!(
+            labels,
+            vec![
+                "unit",
+                "unit (repeated from an earlier request)",
+                "unit",
+                "unit",
+                "unit",
+                "unit"
+            ]
+        );
+        let outcomes = (0..5)
+            .map(|index| serde_json::json!({"source_id": index, "created": true}))
+            .collect();
+        assert_eq!(
+            request.own_outcomes(outcomes),
+            vec![
+                serde_json::json!({"source_id": 0, "created": true}),
+                serde_json::json!({"source_id": 2, "created": false}),
+                serde_json::json!({"source_id": 3, "created": true}),
+                serde_json::json!({"source_id": 4, "created": false}),
+            ]
+        );
+    }
+
+    #[test]
+    fn a_later_dry_run_request_repeats_the_earlier_sources_of_its_own_contexts_only() {
+        let mut previewed = PreviewedSources::default();
+        previewed.note(&Chunk {
+            units: vec![batch_unit(CREATING), batch_unit(ELSEWHERE)],
+        });
+        previewed.note(&Chunk {
+            units: vec![batch_unit(FOLLOWING)],
+        });
+        let later = |context: &str| {
+            batch_unit(&format!(
+                "{{\"type\":\"source\",\"context_id\":\"{context}\",\"id\":\"z\"}}\n"
+            ))
+        };
+        let ids_sent_for = |units: Vec<Unit>| -> Vec<String> {
+            values(&previewed.request_for(&Chunk { units }).body)
+                .iter()
+                .filter_map(|line| line["id"].as_str().map(str::to_string))
+                .collect()
+        };
+        assert_eq!(ids_sent_for(vec![later("c1")]), vec!["a", "b", "z"]);
+        assert_eq!(ids_sent_for(vec![later("c3")]), vec!["z"]);
+        assert_eq!(
+            ids_sent_for(vec![later("c1"), later("c2")]),
+            vec!["a", "b", "z", "c", "z"]
+        );
+    }
+
+    #[test]
+    fn a_repeated_source_keeps_only_what_a_later_verdict_depends_on() {
+        let source = |id: &str, records: &[Value]| {
+            let header = serde_json::json!({"type": "source", "context_id": "c1", "id": id});
+            let lines: Vec<String> = std::iter::once(&header)
+                .chain(records)
+                .map(Value::to_string)
+                .collect();
+            batch_unit(&lines.join("\n"))
+        };
+        let fact = |subject: &str, label: &str, object: &str| {
+            serde_json::json!({"subject": subject, "label": label, "object": object,
+                "weight": 2.5})
+        };
+        let mut cited = fact("a", "l", "b");
+        cited["paragraph"] = serde_json::json!(0);
+        let concept_alias = serde_json::json!({"alias": "x", "canonical": "a", "kind": "concept"});
+        let label_alias = serde_json::json!({"alias": "x", "canonical": "l", "kind": "label"});
+        let mut previewed = PreviewedSources::default();
+        previewed.note(&Chunk {
+            units: vec![
+                source(
+                    "first",
+                    &[
+                        serde_json::json!({"passage": "long text", "tags": ["t"]}),
+                        serde_json::json!({"paragraph": 0, "question": "q?"}),
+                        serde_json::json!({"paragraph": 0, "section": "s"}),
+                        serde_json::json!({"paragraph": 0,
+                            "locator": {"kind": "page", "value": "1"}}),
+                        serde_json::json!({"annotation": "a long note", "id": "n1",
+                            "paragraph": 0, "text_sha256": "a".repeat(64), "created_at": 7}),
+                        cited,
+                        fact("b", "l", "a"),
+                        fact("a", "schema:type", "b"),
+                        concept_alias.clone(),
+                        label_alias.clone(),
+                    ],
+                ),
+                source(
+                    "second",
+                    &[
+                        fact("a", "schema:type", "b"),
+                        fact("x", "x", "b"),
+                        fact("a", "l", "new object"),
+                        fact("new subject", "l", "a"),
+                        fact("a", "new label", "b"),
+                        fact("b", "schema:type", "a"),
+                        concept_alias.clone(),
+                    ],
+                ),
+            ],
+        });
+        let touching = Chunk {
+            units: vec![source("third", &[])],
+        };
+        let kept: Vec<Vec<Value>> = previewed
+            .repeated_for(&touching)
+            .iter()
+            .map(|unit| values(&unit.text)[1..].to_vec())
+            .collect();
+        assert_eq!(
+            kept,
+            vec![
+                vec![
+                    serde_json::json!({"passage": ""}),
+                    serde_json::json!({"annotation": "-", "id": "n1",
+                        "text_sha256": "0".repeat(64), "created_at": 0}),
+                    fact("a", "l", "b"),
+                    fact("a", "schema:type", "b"),
+                    concept_alias,
+                    label_alias,
+                ],
+                vec![
+                    fact("a", "l", "new object"),
+                    fact("new subject", "l", "a"),
+                    fact("a", "new label", "b"),
+                    fact("b", "schema:type", "a"),
+                ],
+            ]
+        );
     }
 
     /// One chunk line sums every count across the chunk's outcomes and

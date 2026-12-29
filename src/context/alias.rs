@@ -75,25 +75,24 @@ fn add_alias(
 }
 
 /// A predicted alias-resolution target during pre-flight conflict
-/// checking: either a name already interned in the `context`, or the
-/// Nth distinct name this same batch's own associations would freshly
-/// intern once applied. The two variants can never compare equal to
-/// each other regardless of payload, so a placeholder index can never
-/// be mistaken for a real id.
+/// checking: either a record already interned in the `context`, or the
+/// record that would be interned under this name before the aliases
+/// apply. The two variants never compare equal to each other.
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum SimTarget {
+enum SimTarget<'a> {
     Existing(u32),
-    Fresh(usize),
+    Fresh(&'a str),
 }
 
 /// Predicts whether applying `aliases` in key order against `ids` (a
 /// namespace's real `concept_ids`/`label_ids` — canonicals and
 /// registered aliases share one lookup, exactly as [`add_alias`]
 /// consults it) would hit [`AliasError::UnknownCanonical`] or
-/// [`AliasError::Conflict`], without writing anything. `fresh` names
-/// this same batch's own associations would newly intern once they
-/// actually apply; a canonical or an alias may resolve through one of
-/// those exactly as it would once the associations land, and an
+/// [`AliasError::Conflict`], without writing anything. `fresh` answers
+/// for the spellings the `context` does not hold yet: the canonical
+/// name a spelling will resolve to by the time `aliases` apply (itself,
+/// for a name an association interns; the name it ends on, for an alias
+/// declared earlier), or `None` for a spelling nothing brings. An
 /// existing name always wins over a same-named fresh one, mirroring
 /// `Context::intern_concept`/`intern_label`. An alias that resolves
 /// earlier in the same call is visible to later ones, so a same-batch
@@ -107,21 +106,19 @@ enum SimTarget {
 fn check_aliases<'a>(
     ids: &HashMap<String, u32>,
     aliases: &'a BTreeMap<String, String>,
-    fresh: impl IntoIterator<Item = &'a str>,
+    fresh: impl Fn(&'a str) -> Option<&'a str>,
 ) -> Result<(), (&'a str, &'a str, AliasError)> {
-    let mut overlay: HashMap<&'a str, SimTarget> = HashMap::new();
-    let mut next_fresh = 0usize;
-    for name in fresh {
-        if !ids.contains_key(name) && !overlay.contains_key(name) {
-            overlay.insert(name, SimTarget::Fresh(next_fresh));
-            next_fresh += 1;
-        }
-    }
-    let resolve = |overlay: &HashMap<&'a str, SimTarget>, name: &str| -> Option<SimTarget> {
+    let mut overlay: HashMap<&'a str, SimTarget<'a>> = HashMap::new();
+    let existing = |name: &str| ids.get(name).map(|&id| SimTarget::Existing(id));
+    let resolve = |overlay: &HashMap<&'a str, SimTarget<'a>>, name: &'a str| {
         overlay
             .get(name)
             .copied()
-            .or_else(|| ids.get(name).map(|&id| SimTarget::Existing(id)))
+            .or_else(|| existing(name))
+            .or_else(|| {
+                let canonical = fresh(name)?;
+                Some(existing(canonical).unwrap_or(SimTarget::Fresh(canonical)))
+            })
     };
     for (alias, canonical) in aliases {
         let Some(target) = resolve(&overlay, canonical) else {
@@ -147,16 +144,17 @@ fn check_aliases<'a>(
 impl Context {
     /// Predicts whether [`Context::add_concept_alias`] would reject
     /// any of `aliases` (applied in key order, matching how the
-    /// registry's write path applies them) once `fresh` — names this
-    /// same batch's own associations have not yet interned — are
-    /// accounted for. Lets an import batch be refused before any of
-    /// its steps mutate the `context`, instead of discovering the same
-    /// rejection after earlier steps already landed. See
-    /// [`check_aliases`] for the prediction rules.
+    /// registry's write path applies them) once `fresh` — the canonical
+    /// name of each spelling that will resolve by then although the
+    /// `context` does not hold it yet — is accounted for. Lets an
+    /// import batch be refused before any of its steps mutate the
+    /// `context`, instead of discovering the same rejection after
+    /// earlier steps already landed. See [`check_aliases`] for the
+    /// prediction rules.
     pub fn check_concept_aliases<'a>(
         &self,
         aliases: &'a BTreeMap<String, String>,
-        fresh: impl IntoIterator<Item = &'a str>,
+        fresh: impl Fn(&'a str) -> Option<&'a str>,
     ) -> Result<(), (&'a str, &'a str, AliasError)> {
         check_aliases(&self.concept_ids, aliases, fresh)
     }
@@ -165,7 +163,7 @@ impl Context {
     pub fn check_label_aliases<'a>(
         &self,
         aliases: &'a BTreeMap<String, String>,
-        fresh: impl IntoIterator<Item = &'a str>,
+        fresh: impl Fn(&'a str) -> Option<&'a str>,
     ) -> Result<(), (&'a str, &'a str, AliasError)> {
         check_aliases(&self.label_ids, aliases, fresh)
     }
