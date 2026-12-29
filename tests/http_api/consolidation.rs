@@ -1716,12 +1716,11 @@ fn stub_judge_replying(
             };
             let (status, content) = match reply(call, &String::from_utf8_lossy(&body)) {
                 Reply::Judgment => (
-                    "200 OK",
+                    "200 OK".to_string(),
                     "{\"verdict\": \"apply\", \"action\": \"alias\", \"rationale\": \"同一の蔵\"}",
                 ),
-                Reply::Junk => ("200 OK", "判定できません"),
-                Reply::Status(400) => ("400 Bad Request", "prompt too long"),
-                Reply::Status(_) => ("401 Unauthorized", "bad key"),
+                Reply::Junk => ("200 OK".to_string(), "判定できません"),
+                Reply::Status(code) => (format!("{code} Refused"), "refused"),
                 Reply::Hang => {
                     std::thread::sleep(std::time::Duration::from_secs(120));
                     continue;
@@ -1862,20 +1861,16 @@ fn a_candidate_that_never_gets_a_usable_reply_costs_the_others_nothing() {
 }
 
 #[test]
-fn a_request_the_provider_refuses_for_its_content_fails_that_candidate_only() {
+fn requests_the_provider_refuses_for_their_content_never_stop_the_run() {
     let server = Server::start("consolidation-refused-input");
     seed(&server);
-    let refused = merge_fingerprint(&server);
     let calls = Arc::new(Mutex::new(0usize));
-    let chat_url = stub_judge_replying(Arc::clone(&calls), {
-        let refused = refused.clone();
-        move |_, body| {
-            if body.contains(&refused) {
-                Reply::Status(400)
-            } else {
-                Reply::Judgment
-            }
-        }
+    let chat_url = stub_judge_replying(Arc::clone(&calls), |call, _| match call {
+        1 => Reply::Status(400),
+        2 => Reply::Status(413),
+        3 => Reply::Status(422),
+        4 => Reply::Status(400),
+        _ => Reply::Judgment,
     });
     let (code, stdout, stderr) = run_consolidation(
         &["--context", &server.cx("sake"), &server.base],
@@ -1887,27 +1882,30 @@ fn a_request_the_provider_refuses_for_its_content_fails_that_candidate_only() {
     assert_eq!(code, 1, "{stdout}\n{stderr}");
     assert_eq!(*calls.lock().unwrap(), 5, "{stderr}");
     assert!(
-        stdout.contains("judged 4 (4 apply, 0 dismiss), 0 reused, 1 failed → "),
+        stdout.contains("judged 1 (1 apply, 0 dismiss), 0 reused, 4 failed → "),
         "{stdout}"
     );
+    for status in [400, 413, 422] {
+        assert!(
+            stderr.contains(&format!(" was not judged: chat endpoint answered {status}")),
+            "{stderr}"
+        );
+    }
     assert!(
-        stderr.contains(&format!(
-            "consolidation: merge {refused} was not judged: chat endpoint answered 400"
-        )),
+        stderr.contains("taguru: consolidation: 4 candidate(s) could not be judged"),
         "{stderr}"
     );
     let stored = stored_judgment_ids(&server, &server.cx("sake::consolidation"));
-    assert_eq!(stored.len(), 4, "{stored:?}");
-    assert!(!stored.contains(&format!("judgment:{refused}")));
+    assert_eq!(stored.len(), 1, "{stored:?}");
 }
 
 #[test]
-fn a_provider_failure_stops_the_run_with_the_earlier_judgments_stored() {
+fn three_failed_calls_in_a_row_stop_the_run_with_the_earlier_judgments_stored() {
     let server = Server::start("consolidation-provider-down");
     seed(&server);
     let calls = Arc::new(Mutex::new(0usize));
     let chat_url = stub_judge_replying(Arc::clone(&calls), |call, _| {
-        if call == 3 {
+        if (2..=4).contains(&call) {
             Reply::Status(401)
         } else {
             Reply::Judgment
@@ -1923,29 +1921,69 @@ fn a_provider_failure_stops_the_run_with_the_earlier_judgments_stored() {
     assert_eq!(code, 1, "{stdout}\n{stderr}");
     assert_eq!(
         *calls.lock().unwrap(),
-        3,
-        "no call follows the one the provider refused: {stderr}"
+        4,
+        "no call follows the third failed one: {stderr}"
     );
     assert!(
-        stdout.contains("judged 2 (2 apply, 0 dismiss), 0 reused, 3 left unjudged → "),
+        stdout.contains("judged 1 (1 apply, 0 dismiss), 0 reused, 3 failed, 1 left unjudged → "),
         "{stdout}"
     );
     assert!(!stdout.contains("up to date"), "{stdout}");
+    assert_eq!(
+        stderr
+            .matches(" was not judged: chat endpoint answered 401")
+            .count(),
+        3,
+        "{stderr}"
+    );
     assert!(
-        stderr.contains("chat endpoint answered 401") && stderr.contains("stopped"),
+        stderr.contains(
+            "taguru: consolidation: stopped after the model call failed for 3 candidates in a \
+             row; 3 candidate(s) could not be judged and 1 were not asked for"
+        ),
         "{stderr}"
     );
     let artifact = server.cx("sake::consolidation");
-    assert_eq!(stored_judgment_ids(&server, &artifact).len(), 2);
+    assert_eq!(stored_judgment_ids(&server, &artifact).len(), 1);
 
     let (code, stdout, stderr) = run_consolidation(&args, &extract_env);
     assert_eq!(code, 0, "{stdout}\n{stderr}");
     assert!(
-        stdout.contains("judged 3 (3 apply, 0 dismiss), 2 reused → "),
+        stdout.contains("judged 4 (4 apply, 0 dismiss), 1 reused → "),
         "{stdout}"
     );
-    assert_eq!(*calls.lock().unwrap(), 6);
+    assert_eq!(*calls.lock().unwrap(), 8);
     assert_eq!(stored_judgment_ids(&server, &artifact).len(), 5);
+}
+
+#[test]
+fn failed_calls_that_are_not_in_a_row_cost_the_other_candidates_nothing() {
+    let server = Server::start("consolidation-provider-flaky");
+    seed(&server);
+    let calls = Arc::new(Mutex::new(0usize));
+    let chat_url = stub_judge_replying(Arc::clone(&calls), |call, _| match call {
+        1 | 2 | 5 => Reply::Status(401),
+        3 => Reply::Junk,
+        _ => Reply::Judgment,
+    });
+    let (code, stdout, stderr) = run_consolidation(
+        &["--context", &server.cx("sake"), &server.base],
+        &[
+            ("TAGURU_EXTRACT_URL", chat_url.as_str()),
+            ("TAGURU_EXTRACT_MODEL", "stub-model"),
+        ],
+    );
+    assert_eq!(code, 1, "{stdout}\n{stderr}");
+    assert_eq!(*calls.lock().unwrap(), 5, "{stderr}");
+    assert!(
+        stdout.contains("judged 1 (1 apply, 0 dismiss), 0 reused, 4 failed → "),
+        "{stdout}"
+    );
+    assert!(!stderr.contains("stopped"), "{stderr}");
+    assert_eq!(
+        stored_judgment_ids(&server, &server.cx("sake::consolidation")).len(),
+        1
+    );
 }
 
 #[test]
@@ -2026,19 +2064,17 @@ fn a_run_killed_while_judging_keeps_every_batch_it_imported() {
         .stderr(std::process::Stdio::null());
     let mut child = command.spawn().expect("consolidation must start");
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(90);
+    let mut reached = true;
     while *calls.lock().unwrap() < 101 {
-        assert!(
-            std::time::Instant::now() < deadline,
-            "the run never reached its second batch"
-        );
-        assert!(
-            child.try_wait().unwrap().is_none(),
-            "the run ended before it was killed"
-        );
+        if std::time::Instant::now() > deadline || child.try_wait().unwrap().is_some() {
+            reached = false;
+            break;
+        }
         std::thread::sleep(std::time::Duration::from_millis(50));
     }
-    child.kill().unwrap();
+    let _ = child.kill();
     child.wait().unwrap();
+    assert!(reached, "the run never waited on the second batch's call");
     let stored = stored_judgment_ids(&server, &artifact);
     assert_eq!(
         stored.len(),
@@ -2131,4 +2167,59 @@ fn every_import_request_carries_its_judgments_and_then_the_manifest() {
         .collect();
     assert_eq!(creating.len(), 1, "{creating:?}");
     assert_eq!(creating[0], &first[0]);
+}
+
+#[test]
+fn a_first_group_without_a_judgment_leaves_the_create_block_to_the_next() {
+    let fingerprints: Vec<String> = (0..100).map(|n| format!("{n:016x}")).collect();
+    let listed: Vec<&str> = fingerprints.iter().map(String::as_str).collect();
+    let mut responses = preamble();
+    responses.extend([
+        staleness_page(100, &listed),
+        json!({"result": {"passages": {}, "missing": []}}).to_string(),
+        json!({"result": {"batches": []}, "status": "ok"}).to_string(),
+    ]);
+    let (base, requests) = scripted_server(responses);
+    let calls = Arc::new(Mutex::new(0usize));
+    let chat_url = stub_judge_replying(Arc::clone(&calls), |call, _| {
+        if call <= 99 {
+            Reply::Junk
+        } else {
+            Reply::Judgment
+        }
+    });
+    let (code, stdout, stderr) = run_consolidation(
+        &[
+            "--context",
+            "sake-id",
+            "--checks",
+            "staleness",
+            "--url",
+            &base,
+        ],
+        &[
+            ("TAGURU_EXTRACT_URL", chat_url.as_str()),
+            ("TAGURU_EXTRACT_MODEL", "stub-model"),
+        ],
+    );
+    assert_eq!(code, 1, "{stdout}\n{stderr}");
+    assert!(
+        stdout.contains("judged 1 (1 apply, 0 dismiss), 0 reused, 99 failed → "),
+        "{stdout}"
+    );
+    let requests = requests.lock().unwrap();
+    assert_eq!(requests.len(), 5, "{stderr}");
+    let sources: Vec<Value> = requests[4]
+        .1
+        .lines()
+        .map(|line| serde_json::from_str::<Value>(line).unwrap())
+        .filter(|record| record["type"] == json!("source"))
+        .collect();
+    assert_eq!(sources.len(), 2, "{sources:?}");
+    assert_eq!(
+        sources[0]["id"],
+        json!(format!("judgment:{}", fingerprints[99]))
+    );
+    assert!(sources[0].get("create").is_some(), "{}", sources[0]);
+    assert_eq!(sources[1]["id"], json!("consolidation:manifest"));
 }

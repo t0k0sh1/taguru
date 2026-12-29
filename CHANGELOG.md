@@ -154,17 +154,18 @@ Entries that change an on-disk format or a response shape say so.
   a candidate whose reply was never usable stopped the command for good.
   Judgments are now imported as the run goes, 99 and the manifest to a
   request, so an interrupted run keeps every request it finished. A
-  candidate whose reply is not the required JSON, or whose request the
-  provider refuses for its content (400, 413, 422), is named on stderr by
-  check and fingerprint, is not stored, and is asked again on the next
-  run, while the other candidates are judged and stored. Any other failed
-  model call (wrong credentials, a provider that is down or keeps
-  answering 429 or 5xx, a timeout) stops the run there, with what was
+  candidate whose reply is not the required JSON, or whose model call
+  fails after its retries, is named on stderr by check and fingerprint,
+  is not stored, and is asked again on the next run, while the other
+  candidates are judged and stored. Three candidates in a row whose call
+  fails for a reason other than the request's content (wrong credentials,
+  a provider that is down or keeps answering 429 or 5xx, a timeout; a
+  400, 413 or 422 does not count) stop the run there, with what was
   judged before it stored. In both cases the summary line counts what is
-  open (`judged 4 (4 apply, 0 dismiss), 0 reused, 1 failed`, or
-  `… 3 left unjudged`), and the run exits 1; `judgments up to date` is
-  printed only when nothing is left, and a run in which every candidate
-  is judged prints what it printed before. Over a stored manifest that
+  open (`judged 4 (4 apply, 0 dismiss), 0 reused, 1 failed`, and
+  `… 1 left unjudged` after a stop), and the run exits 1; `judgments up
+  to date` is printed only when nothing is left, and a run in which every
+  candidate is judged prints what it printed before. Over a stored manifest that
   is incomparable (another detector, an earlier format revision) the run
   now withdraws every stored judgment before it judges, not only those of
   checks it was not asked for, since the first request already writes the

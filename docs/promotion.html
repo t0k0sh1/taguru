@@ -161,8 +161,9 @@
         fingerprint (re-runs over an unchanged graph cost zero LLM calls), and applying an
         accepted one is always an ordinary write — an alias, a retraction, a negative-weight
         assertion, or a re-import. Judgments are stored as the run goes: a candidate the model
-        gives no usable answer for is named on stderr and asked again on the next run, a failing
-        provider stops the run with the earlier judgments kept, and either way the run exits
+        gives no usable answer for is named on stderr and asked again on the next run, three
+        failed model calls in a row stop the run with the earlier judgments kept, and either way
+        the run exits
         <code>1</code>.</li>
       <li><b>Retire the promoted scratch</b>: <code>retract_source</code> the promoted
         session sources (or delete the scratch <code>context</code> once everything promoted).

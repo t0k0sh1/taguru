@@ -48,11 +48,12 @@ before anything is judged.
 Judgments are stored as the run goes, 99 to a request, so a run that is
 interrupted keeps every request it finished. A candidate whose reply
 is not the required JSON, or whose request the provider refuses for
-its content (400, 413, 422), is reported on stderr by check and
-fingerprint, is not stored, and is asked again on the next run; the
-other candidates are still judged, and the run exits 1. Any other
-model call that fails after its retries stops the run there (exit 1),
-with what was judged before it stored: the next run judges the rest.
+its content (400, 413, 422), or whose model call fails in another
+way, is reported on stderr by check and fingerprint, is not stored,
+and is asked again on the next run; the other candidates are still
+judged, and the run exits 1. Three candidates in a row whose call
+fails in another way (wrong credentials, a provider that is down, a
+timeout) stop the run there (exit 1): the next run judges the rest.
 
 Judgments are proposals, never applications: an accepted judgment
 names its suggested action (alias / retract / negative weight /
@@ -70,8 +71,7 @@ TAGURU_API_TOKEN / TAGURU_API_TOKENS; --url and the positional URL are
 aliases, defaulting to TAGURU_ADDR after --config applies.
 
 exit codes: 0 judgments up to date (or dry-run report) · 1 failed, or
-some candidates were not judged (those that were are stored) ·
-2 usage error
+some candidates were not judged · 2 usage error
 ";
 
 /// The `type` of the judgment artifact's manifest (ADR 0042). Judged
@@ -277,8 +277,9 @@ fn drive(
             comparable && judged.contains(&judgment_source(&candidate.fingerprint))
         });
 
+    let mut listing = String::new();
     for candidate in &fresh {
-        report.push_str(&format!(
+        listing.push_str(&format!(
             "{} {}: {}\n",
             if dry_run { "would judge" } else { "judging" },
             candidate.kind,
@@ -286,6 +287,7 @@ fn drive(
         ));
     }
     if dry_run {
+        report.push_str(&listing);
         report.push_str(&format!(
             "dry run: {} to judge, {} reused, nothing written\n",
             fresh.len(),
@@ -310,6 +312,7 @@ fn drive(
     // below already carries. Withdraw them all first — a crash after
     // this leaves fewer judgments (re-judged later), never a stale one
     // under a new stamp.
+    let mut withdrawn = String::new();
     if !comparable {
         let asked: BTreeSet<String> = fresh
             .iter()
@@ -328,21 +331,25 @@ fn drive(
             .filter(|source| !asked.contains(*source))
             .count();
         if unasked > 0 {
-            report.push_str(&format!(
+            withdrawn = format!(
                 "withdrew {unasked} incomparable judgment(s) of checks this run did not ask for\n"
-            ));
+            );
         }
     }
+    report.push_str(&listing);
+    report.push_str(&withdrawn);
     let source = format!("'{source_name}' ({context})");
     let mut stored = Tally::default();
     let mut failed = 0usize;
-    let mut stopped: Option<String> = None;
+    let mut provider_failures_in_a_row = 0u32;
+    let mut import_failure: Option<String> = None;
     for group in fresh.chunks(JUDGMENTS_PER_REQUEST) {
         let mut batches: Vec<String> = Vec::new();
         let mut judged = Tally::default();
         for candidate in group {
             match judge(&chat, candidate) {
                 Ok(judgment) => {
+                    provider_failures_in_a_row = 0;
                     if judgment["verdict"] == json!("apply") {
                         judged.applied += 1;
                     } else {
@@ -362,37 +369,46 @@ fn drive(
                         stored.total() == 0 && batches.is_empty(),
                     ));
                 }
-                Err(Unjudged::ThisCandidate(reason)) => {
+                Err(unjudged) => {
                     failed += 1;
+                    let reason = match unjudged {
+                        Unjudged::ModelAnswered(reason) => {
+                            provider_failures_in_a_row = 0;
+                            reason
+                        }
+                        Unjudged::RejectedThisInput(reason) => reason,
+                        Unjudged::ProviderFailed(reason) => {
+                            provider_failures_in_a_row += 1;
+                            reason
+                        }
+                    };
                     eprintln!(
                         "consolidation: {} {} was not judged: {reason}",
                         candidate.kind, candidate.fingerprint
                     );
                     report.push_str("  → failed\n");
-                }
-                Err(Unjudged::ProviderFailed(reason)) => {
-                    stopped = Some(format!(
-                        "stopped at {} {}: {reason}",
-                        candidate.kind, candidate.fingerprint
-                    ));
-                    break;
+                    if provider_failures_in_a_row == crate::breaker::DEFAULT_THRESHOLD {
+                        break;
+                    }
                 }
             }
         }
         if !batches.is_empty() {
-            // The manifest closes every request: its presence at the
+            // The manifest closes every group: its presence at the
             // current stamp means the judgments before it landed, and
-            // a request cut short leaves the stamp where it was.
+            // a group cut short leaves the stamp where it was.
             batches.push(manifest_batch(&artifact_id, context));
             match import_chunks(&batches)
                 .iter()
                 .try_for_each(|chunk| api.import(chunk))
             {
                 Ok(()) => stored.add(&judged),
-                Err(error) => stopped = Some(error),
+                Err(error) => import_failure = Some(error),
             }
         }
-        if stopped.is_some() {
+        if import_failure.is_some()
+            || provider_failures_in_a_row == crate::breaker::DEFAULT_THRESHOLD
+        {
             break;
         }
     }
@@ -411,9 +427,14 @@ fn drive(
         stored.dismissed,
         reusable.len()
     ));
-    match (stopped, failed) {
+    match (import_failure, failed) {
         (Some(error), _) => Err(error),
         (None, 0) => Ok(()),
+        (None, failed) if left > 0 => Err(format!(
+            "stopped after the model call failed for {provider_failures_in_a_row} candidates \
+             in a row; {failed} candidate(s) could not be judged and {left} were not asked \
+             for — the next run asks for them again"
+        )),
         (None, failed) => Err(format!(
             "{failed} candidate(s) could not be judged; the next run asks for them again"
         )),
@@ -438,7 +459,8 @@ impl Tally {
 }
 
 enum Unjudged {
-    ThisCandidate(String),
+    ModelAnswered(String),
+    RejectedThisInput(String),
     ProviderFailed(String),
 }
 
@@ -751,13 +773,13 @@ fn judge(chat: &crate::extract::ChatClient, candidate: &Candidate) -> Result<Val
                 .unretried_status
                 .is_some_and(crate::breaker::rejects_this_input)
             {
-                Unjudged::ThisCandidate(error.into())
+                Unjudged::RejectedThisInput(error.into())
             } else {
                 Unjudged::ProviderFailed(error.into())
             }
         })?;
     parse_judgment(&response.content).ok_or_else(|| {
-        Unjudged::ThisCandidate(format!(
+        Unjudged::ModelAnswered(format!(
             "the model's judgment for {} was not the required JSON shape: {}",
             candidate.headline,
             response.content.trim()
@@ -886,10 +908,10 @@ fn judge_manifest(manifest: &Value) -> Result<Stamp, String> {
     }
 }
 
-/// The manifest batch — written LAST in an import request so its stamp
-/// attests the judgments before it, never a torn request. No create
-/// block: at least one judgment batch always precedes it in the same
-/// request, so the artifact `context` exists by the time this lands.
+/// The manifest batch — written LAST in a group of judgments so its
+/// stamp attests the judgments before it, never a torn group. No
+/// create block: at least one judgment batch of the same group always
+/// lands before it, so the artifact `context` exists by then.
 fn manifest_batch(artifact_id: &str, context_id: &str) -> String {
     let header = crate::format::source_header_line(MANIFEST_SOURCE, artifact_id, None);
     let manifest = json!({
