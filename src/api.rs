@@ -8,6 +8,8 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use axum::Json;
+use axum::RequestExt as _;
+use axum::body::HttpBody as _;
 use axum::extract::rejection::JsonRejection;
 use axum::extract::{FromRequest, Request};
 use axum::http::{Method, StatusCode, Uri};
@@ -1138,6 +1140,21 @@ where
     type Rejection = Response;
 
     async fn from_request(request: Request, state: &S) -> Result<Self, Self::Rejection> {
+        let declared = request.body().size_hint().lower();
+        let request = request.with_limited_body();
+        let over_the_cap = request
+            .body()
+            .size_hint()
+            .upper()
+            .is_some_and(|admitted| declared > admitted);
+        if over_the_cap {
+            return Err(coded(
+                StatusCode::PAYLOAD_TOO_LARGE,
+                ErrorCode::PayloadTooLarge,
+                "Failed to buffer the request body: length limit exceeded",
+                Instant::now(),
+            ));
+        }
         match axum::body::Bytes::from_request(request, state).await {
             Ok(bytes) => Ok(Self(bytes)),
             Err(rejection) => Err(coded(

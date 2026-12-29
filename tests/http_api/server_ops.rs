@@ -111,6 +111,39 @@ fn a_body_over_the_configured_limit_is_rejected_with_413() {
     assert_eq!(body["code"], json!("payload_too_large"), "{body}");
 }
 
+fn answer_to_an_import_head_declaring(server: &Server, body_bytes: usize) -> String {
+    use std::io::{Read as _, Write as _};
+
+    let address = server.base.trim_start_matches("http://");
+    let mut stream = std::net::TcpStream::connect(address).expect("the server accepts");
+    stream
+        .set_read_timeout(Some(std::time::Duration::from_secs(10)))
+        .unwrap();
+    write!(
+        stream,
+        "POST /import HTTP/1.1\r\nHost: {address}\r\nContent-Type: application/x-ndjson\r\n\
+         Content-Length: {body_bytes}\r\nExpect: 100-continue\r\n\r\n"
+    )
+    .unwrap();
+    let mut answer = [0u8; 1024];
+    let read = stream
+        .read(&mut answer)
+        .expect("the server answers the head");
+    String::from_utf8_lossy(&answer[..read]).into_owned()
+}
+
+#[test]
+fn an_import_declaring_a_body_over_the_cap_is_refused_before_the_body_is_invited() {
+    let server = Server::start_with_env("bodycap-head", &[("TAGURU_MAX_BODY_BYTES", "1000")]);
+
+    let over = answer_to_an_import_head_declaring(&server, 1001);
+    assert!(over.starts_with("HTTP/1.1 413 "), "{over}");
+    assert!(over.contains(r#""code":"payload_too_large""#), "{over}");
+
+    let at = answer_to_an_import_head_declaring(&server, 1000);
+    assert!(at.starts_with("HTTP/1.1 100 Continue"), "{at}");
+}
+
 #[test]
 fn a_custom_request_timeout_does_not_disturb_fast_requests() {
     // The deadline actually firing is unit-tested in limits.rs; this
