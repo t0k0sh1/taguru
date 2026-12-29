@@ -1061,3 +1061,96 @@ fn productive_assembly_lanes_are_not_counted_as_empty_reads() {
         "empty lanes must count"
     );
 }
+
+fn refused_origin(server: &Server, context: &str, origins: Value) -> String {
+    let (status, body) = server.call(
+        "POST",
+        &format!("/contexts/{context}/evidence"),
+        Some(json!({"origins": origins})),
+    );
+    assert_eq!(status, 400, "{body}");
+    assert_eq!(body["code"], json!("invalid_argument"), "{body}");
+    body["error"].as_str().unwrap().to_string()
+}
+
+#[test]
+fn an_origin_is_held_to_the_name_byte_cap_the_resolve_endpoints_apply() {
+    let server = Server::start("evidence-origin-byte-cap");
+    seed_mixed_corpus(&server, "sake");
+    let id = server.cx("sake");
+
+    let at_the_cap = "x".repeat(1024);
+    let multibyte_at_the_cap = format!("{}a", "字".repeat(341));
+    assert_eq!(multibyte_at_the_cap.len(), 1024);
+    for accepted in [
+        json!([at_the_cap]),
+        json!([multibyte_at_the_cap]),
+        json!(at_the_cap),
+        json!(["青嶺酒造", at_the_cap, multibyte_at_the_cap]),
+    ] {
+        let package = server.ok(
+            "POST",
+            &format!("/contexts/{id}/evidence"),
+            Some(json!({"origins": accepted})),
+        );
+        assert_eq!(
+            package["plan"]["lanes"]["resolve"]["ran"],
+            json!(true),
+            "{package}"
+        );
+    }
+
+    let one_byte_over = "x".repeat(1025);
+    assert_eq!(
+        refused_origin(&server, &id, json!([one_byte_over])),
+        "the cue in origins[0] is 1025 bytes, over the 1024-byte cap; nothing was applied"
+    );
+    assert_eq!(
+        refused_origin(&server, &id, json!(one_byte_over)),
+        "the cue in origins[0] is 1025 bytes, over the 1024-byte cap; nothing was applied"
+    );
+
+    let multibyte_one_byte_over = format!("{}ab", "字".repeat(341));
+    assert_eq!(multibyte_one_byte_over.chars().count(), 343);
+    assert_eq!(
+        refused_origin(&server, &id, json!([multibyte_one_byte_over])),
+        "the cue in origins[0] is 1025 bytes, over the 1024-byte cap; nothing was applied"
+    );
+
+    assert_eq!(
+        refused_origin(
+            &server,
+            &id,
+            json!(["青嶺酒造", at_the_cap, "字".repeat(400), one_byte_over])
+        ),
+        "the cue in origins[2] is 1200 bytes, over the 1024-byte cap; nothing was applied"
+    );
+
+    assert_eq!(
+        refused_origin(
+            &server,
+            "00000000-0000-4000-8000-000000000000",
+            json!([one_byte_over])
+        ),
+        "the cue in origins[0] is 1025 bytes, over the 1024-byte cap; nothing was applied"
+    );
+}
+
+#[test]
+fn the_mcp_tool_refuses_an_origin_over_the_name_byte_cap() {
+    let server = Server::start("evidence-origin-byte-cap-mcp");
+    seed_mixed_corpus(&server, "sake");
+
+    let result = server.call_tool(
+        1,
+        "assemble_evidence",
+        json!({"context_id": server.cx("sake"), "origins": ["青嶺酒造", "x".repeat(1025)]}),
+    );
+
+    assert_eq!(result["isError"], json!(true), "{result}");
+    let text = result["content"][0]["text"].as_str().unwrap();
+    assert!(
+        text.contains("the cue in origins[1] is 1025 bytes, over the 1024-byte cap"),
+        "{text}"
+    );
+}

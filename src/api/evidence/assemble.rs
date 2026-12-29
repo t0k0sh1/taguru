@@ -38,8 +38,8 @@ use crate::api::sources::{
     Citation, LanePlan, NO_QUERY_TERMS_REASON, PassageHit, ZERO_LIMIT_REASON,
 };
 use crate::api::{
-    AppJson, ContextIdPath, MAX_MATCH_LIMIT, access_error, activations_out, associations_out,
-    clamp, deadline_exceeded, not_found, ok, overlong, page,
+    AppJson, ContextIdPath, MAX_MATCH_LIMIT, MAX_NAME_BYTES, access_error, activations_out,
+    associations_out, clamp, deadline_exceeded, not_found, ok, overlong, oversized, page,
 };
 
 use super::budget::{BudgetLimits, BudgetRequest, BudgetUsage};
@@ -80,7 +80,8 @@ pub struct AssembleEvidenceRequest {
     /// Required — the only non-optional field (ADR 0006 §5.1). Reuses
     /// `retrieve`'s own cue-list contract, `origins` cap included
     /// ([`overlong`]'s `MAX_INPUT_ITEMS`, same value as `retrieve`'s
-    /// own `MAX_ORIGIN_CUES`).
+    /// own `MAX_ORIGIN_CUES`). Each cue is held to `MAX_NAME_BYTES`,
+    /// as a `resolve` cue is.
     pub origins: OneOrMany,
     /// Relation labels to query on, alongside the always-run activate
     /// — same as `retrieve`'s `labels`.
@@ -162,6 +163,16 @@ pub async fn assemble_evidence(
 
     let origins = cues(request.origins);
     if let Some(refusal) = overlong("origins", origins.len(), started_at) {
+        return refusal;
+    }
+    if let Some(refusal) = origins.iter().enumerate().find_map(|(at, cue)| {
+        oversized(
+            &format!("the cue in origins[{at}]"),
+            cue,
+            MAX_NAME_BYTES,
+            started_at,
+        )
+    }) {
         return refusal;
     }
     let labels = request.labels.map(cues).unwrap_or_default();

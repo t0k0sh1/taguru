@@ -117,7 +117,11 @@
     <p>
       Every field but <code>origins</code> is optional. <code>origins</code>/<code>labels</code>
       accept a bare string or an array, the same contract <code>retrieve</code>'s own cue list
-      uses, including its <code>MAX_ORIGIN_CUES</code> ceiling. The composed fan-out is the same
+      uses, including its <code>MAX_ORIGIN_CUES</code> ceiling. Each origin is held to the
+      1,024-byte cap a <code>resolve</code> cue has: one origin over it refuses the whole request
+      with <code>400</code> <code>invalid_argument</code> before anything is resolved, and the
+      message names the origin by position (<code>origins[2]</code>). A question longer than
+      that belongs in <code>text_fallback_query</code>. The composed fan-out is the same
       one <code>retrieve</code> already runs — resolve each origin, <code>query</code> only when
       <code>labels</code> pins the facets, <code>activate</code> always, <code>search_passages</code>,
       an opt-in community-summary search, and <code>cite_passage</code> for every located

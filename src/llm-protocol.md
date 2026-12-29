@@ -595,7 +595,7 @@ only under `warn`.
   split the request) / weight not finite
   or |weight| > 1,000,000
   (whole batch refused) / name too long (subject, label, object,
-  source, alias ≤ 1024 bytes — names are headings, not bodies:
+  source, alias, resolve `cue`, each evidence origin ≤ 1024 bytes — names are headings, not bodies:
   passages go to sources, long knowledge gets decomposed; context or
   group name ≤ 64, description ≤ 4096) / group nesting over the cap
   (`over_limit`, at most 3 groups tall) or closing a cycle
