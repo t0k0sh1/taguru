@@ -64,16 +64,16 @@ pub(super) async fn proxy_context_root(
     axum::Extension(deadline): axum::Extension<Deadline>,
     request: Request,
 ) -> Response {
-    proxy_context(state, id, deadline, request, true).await
+    proxy_context(state, id, None, deadline, request).await
 }
 
 pub(super) async fn proxy_context_sub(
     State(state): State<RouterState>,
-    axum::extract::Path((id, _rest)): axum::extract::Path<(String, String)>,
+    axum::extract::Path((id, rest)): axum::extract::Path<(String, String)>,
     axum::Extension(deadline): axum::Extension<Deadline>,
     request: Request,
 ) -> Response {
-    proxy_context(state, id, deadline, request, false).await
+    proxy_context(state, id, Some(rest), deadline, request).await
 }
 
 /// `POST /contexts` — the one `context` verb with no id in its path
@@ -222,9 +222,16 @@ enum Owner {
 /// beside the shards it names. Most callers just answer with the
 /// refusal; a fan-out search instead sends the id to those shards, so
 /// a dead shard degrades to a labeled partial exactly as it did when
-/// the route map placed contexts statically.
+/// the route map placed contexts statically. `Unconfirmed`: one shard
+/// holds it and another gave the probe no answer (timed out, or under
+/// [`config::ProbeSilence`]), so a second copy cannot be ruled out.
+/// Reads go to the holder; a write answers with the refusal.
 pub(super) enum Located {
     Shard(usize),
+    Unconfirmed {
+        holder: usize,
+        refusal: Response,
+    },
     Missing,
     Answered(Response),
     Unreached {
@@ -403,6 +410,7 @@ pub(super) async fn ask_shards(
     let mut refused: Option<ShardAnswer> = None;
     let mut unreached: Vec<String> = Vec::new();
     let mut unreached_shards: Vec<usize> = Vec::new();
+    let mut gave_no_answer: Vec<String> = Vec::new();
     for (shard, outcome) in outcomes {
         match outcome {
             Ok(answer) if answer.status.is_success() => owners.push(shard),
@@ -415,7 +423,11 @@ pub(super) async fn ask_shards(
                 if unanswered.timed_out {
                     map.probe_silence.keep_for(shard, waited);
                 }
-                unreached.push(format!("{}: {}", map.url(shard), unanswered.error));
+                let named = format!("{}: {}", map.url(shard), unanswered.error);
+                if unanswered.timed_out || unanswered.probe_silent {
+                    gave_no_answer.push(named.clone());
+                }
+                unreached.push(named);
                 unreached_shards.push(shard);
             }
         }
@@ -427,7 +439,27 @@ pub(super) async fn ask_shards(
             } else if map.owners.get(id).is_some_and(|cached| cached != *owner) {
                 map.owners.forget(id);
             }
-            Located::Shard(*owner)
+            // An id line, or an earlier verdict every shard answered,
+            // already says which shard is the owner.
+            if gave_no_answer.is_empty()
+                || map.pinned(id) == Some(*owner)
+                || map.owners.get(id) == Some(*owner)
+            {
+                return Located::Shard(*owner);
+            }
+            Located::Unconfirmed {
+                holder: *owner,
+                refusal: api::error(
+                    ErrorCode::ShardUnreachable,
+                    format!(
+                        "context '{id}' is held by shard {}, but these gave no answer and may \
+                         hold a second copy: {}; nothing was applied",
+                        map.url(*owner),
+                        gave_no_answer.join("; ")
+                    ),
+                    started_at,
+                ),
+            }
         }
         [] => {
             if let Some(answer) = refused {
@@ -479,12 +511,15 @@ async fn resolve_owner(
     state: &RouterState,
     map: &RouteMap,
     id: &str,
+    only_reads: bool,
     headers: &HeaderMap,
     deadline: Deadline,
     started_at: Instant,
 ) -> Owner {
     match locate_owner(state, map, id, headers, deadline, started_at).await {
         Located::Shard(shard) => Owner::Shard(shard),
+        Located::Unconfirmed { holder, .. } if only_reads => Owner::Shard(holder),
+        Located::Unconfirmed { refusal, .. } => Owner::Answered(refusal),
         Located::Answered(response) => Owner::Answered(response),
         Located::Unreached { refusal, .. } => Owner::Answered(refusal),
         Located::Missing => Owner::Answered(api::error(
@@ -495,19 +530,35 @@ async fn resolve_owner(
     }
 }
 
+/// Whether a context verb leaves the context as it is, by the role the
+/// shard itself demands for it; an unclassified verb counts as a write.
+fn only_reads(method: &Method, rest: Option<&str>) -> bool {
+    let route = match rest {
+        Some(rest) => format!("/contexts/{{id}}/{rest}"),
+        None => "/contexts/{id}".to_string(),
+    };
+    let method = if *method == Method::HEAD {
+        &Method::GET
+    } else {
+        method
+    };
+    crate::auth::required_role(method, &route) == crate::auth::Role::Read
+}
+
 /// The transparent hop: same method, same path and query, headers
 /// minus the hop-by-hop set, body streamed out and the shard's answer
 /// streamed back — the response is the shard's own bytes, error
-/// shapes included. `root` is whether the path is `/contexts/{id}`
-/// itself, where a successful `DELETE` drops the context.
+/// shapes included. `rest` is the path below `/contexts/{id}`; without
+/// one, a successful `DELETE` drops the context.
 async fn proxy_context(
     state: RouterState,
     id: String,
+    rest: Option<String>,
     deadline: Deadline,
     request: Request,
-    root: bool,
 ) -> Response {
     let started_at = Instant::now();
+    let root = rest.is_none();
     // Before the map is consulted: a dot segment is refused whatever
     // shard the context name would pick, and the refusal names the
     // path as received, encoded segments included.
@@ -522,11 +573,20 @@ async fn proxy_context(
         return refusal;
     }
     let map = state.map();
-    let shard =
-        match resolve_owner(&state, &map, &id, request.headers(), deadline, started_at).await {
-            Owner::Shard(shard) => shard,
-            Owner::Answered(response) => return response,
-        };
+    let shard = match resolve_owner(
+        &state,
+        &map,
+        &id,
+        only_reads(request.method(), rest.as_deref()),
+        request.headers(),
+        deadline,
+        started_at,
+    )
+    .await
+    {
+        Owner::Shard(shard) => shard,
+        Owner::Answered(response) => return response,
+    };
     let (parts, body) = request.into_parts();
     let path_and_query = parts
         .uri
@@ -644,6 +704,29 @@ pub(super) fn forgets_owner(status: StatusCode, root: bool, method: &Method) -> 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_context_verb_only_reads_when_the_shard_demands_no_more_than_the_read_role() {
+        for (method, rest) in [
+            (Method::GET, None),
+            (Method::HEAD, None),
+            (Method::GET, Some("export")),
+            (Method::POST, Some("query")),
+            (Method::POST, Some("sources/lookup")),
+        ] {
+            assert!(only_reads(&method, rest), "{method} {rest:?}");
+        }
+        for (method, rest) in [
+            (Method::PATCH, None),
+            (Method::DELETE, None),
+            (Method::POST, Some("associations")),
+            (Method::POST, Some("sources/retract")),
+            (Method::POST, Some("compact")),
+            (Method::POST, Some("not-a-verb")),
+        ] {
+            assert!(!only_reads(&method, rest), "{method} {rest:?}");
+        }
+    }
 
     #[test]
     fn the_owner_is_forgotten_on_404_409_and_a_context_delete_only() {

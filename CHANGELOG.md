@@ -168,13 +168,14 @@ Entries that change an on-disk format or a response shape say so.
   it. The router remembers which shard holds a context only when every
   shard answered the question; while a shard cannot be asked, a context
   the router has not placed yet is asked for on every request, and a
-  second copy on that shard is the `409` as soon as it answers. Until
-  then requests go to the one shard that said it holds the context, as
-  they did for a shard that refuses connections; a second copy on a
-  shard that takes longer than a quarter of the budget to say so is
-  therefore not seen while it is that slow, and a write that was
-  refused with `409` when the shard answered within the whole budget
-  lands on the other copy. `GET /contexts`, `GET
+  second copy on that shard is the `409` as soon as it answers. When
+  one shard says it holds such a context and another gives no answer,
+  searches and other reads go to the shard that holds it, and a write
+  or an import is refused with `502 shard_unreachable`, because the
+  silent shard may hold a second copy. An id line in the route map
+  naming the holder, or an owner the router already remembers, lets the
+  write through. Such a write used to succeed, or answer `409`, when the
+  slow shard answered within the whole budget. `GET /contexts`, `GET
   /groups` and `POST /flush` through the router
   give each shard nine tenths of the budget too, and answer when it is
   spent. A shard that refuses connections is handled as before. No

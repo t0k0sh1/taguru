@@ -43,7 +43,8 @@
 //! on the owner's 404/409, on a router DELETE, and with every reload):
 //! a steady-state call costs the owner one request, as on a single
 //! instance, and only the first touch of an unpinned id costs one
-//! probe per shard (every touch, while a shard cannot be asked). `group` writes and `/import` always probe
+//! probe per shard (every touch, while a shard cannot be asked; a write
+//! is then refused unless the owner is known). `group` writes and `/import` always probe
 //! ([`proxy::probe_placement`]) — they place data by the verdict, and a
 //! stale one would misplace it — and refuse an id held away from its
 //! id line. `context`-scoped

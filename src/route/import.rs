@@ -92,7 +92,9 @@ pub(super) async fn route_import(
                 let shard = match located {
                     Located::Shard(shard) => shard,
                     Located::Answered(response) => return response,
-                    Located::Unreached { refusal, .. } => return refusal,
+                    Located::Unconfirmed { refusal, .. } | Located::Unreached { refusal, .. } => {
+                        return refusal;
+                    }
                     Located::Missing => match (pinned, &batch.create) {
                         (Some(shard), _) => shard,
                         (None, Some(spec)) => {
@@ -154,7 +156,9 @@ pub(super) async fn route_import(
                 {
                     Located::Shard(shard) => shard,
                     Located::Answered(response) => return response,
-                    Located::Unreached { refusal, .. } => return refusal,
+                    Located::Unconfirmed { refusal, .. } | Located::Unreached { refusal, .. } => {
+                        return refusal;
+                    }
                     // An id no shard holds: the first shard refuses it in
                     // its own words, as for a batch above.
                     Located::Missing => FIRST_SHARD,
@@ -194,7 +198,10 @@ pub(super) async fn route_import(
                     {
                         Located::Shard(shard) => shard,
                         Located::Answered(response) => return response,
-                        Located::Unreached { refusal, .. } => return refusal,
+                        Located::Unconfirmed { refusal, .. }
+                        | Located::Unreached { refusal, .. } => {
+                            return refusal;
+                        }
                         Located::Missing => FIRST_SHARD,
                     }
                 }

@@ -420,6 +420,9 @@ async fn project_body(
                         started_at,
                     )),
                     Located::Answered(response)
+                    | Located::Unconfirmed {
+                        refusal: response, ..
+                    }
                     | Located::Unreached {
                         refusal: response, ..
                     } => refusal.note(response),
