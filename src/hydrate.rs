@@ -144,6 +144,7 @@ pub(crate) async fn prepare_and_claim(
         crate::storage::fsync_parent_dir(data_dir)?;
     }
     let dir_lock = crate::storage::lock_data_dir(data_dir)?;
+    remove_leftover_staging_files(data_dir)?;
     let former = ship::read_replication_record(data_dir)?;
     let hydrator = prepare(store, root, url, data_dir, take_over).await?;
     let mut prepared = Prepared {
@@ -1193,6 +1194,7 @@ pub(crate) async fn prepare_replica(
             );
             std::fs::create_dir_all(data_dir)?;
             crate::storage::fsync_parent_dir(data_dir)?;
+            remove_leftover_staging_files(data_dir)?;
             ship::write_replication_record(
                 data_dir,
                 &ship::ReplicationRecord {
@@ -1236,6 +1238,7 @@ pub(crate) async fn prepare_replica(
     // tail cannot leak through a half-converted directory.
     std::fs::create_dir_all(data_dir)?;
     crate::storage::fsync_parent_dir(data_dir)?;
+    remove_leftover_staging_files(data_dir)?;
     ship::write_replication_record(
         data_dir,
         &ship::ReplicationRecord {
@@ -1389,6 +1392,18 @@ pub(crate) fn holds_data_files(data_dir: &FsPath) -> io::Result<bool> {
         }
     }
     Ok(false)
+}
+
+fn remove_leftover_staging_files(data_dir: &FsPath) -> io::Result<()> {
+    for entry in std::fs::read_dir(data_dir)? {
+        let entry = entry?;
+        if is_staging_file(&entry)?
+            && let Err(error) = std::fs::remove_file(entry.path())
+        {
+            tracing::warn!(%error, file = %entry.path().display(), "could not remove a leftover staging file");
+        }
+    }
+    Ok(())
 }
 
 fn is_staging_file(entry: &std::fs::DirEntry) -> io::Result<bool> {
@@ -3842,6 +3857,47 @@ mod tests {
             let _ = std::fs::remove_dir_all(target);
         }
         let _ = std::fs::remove_dir_all(bucket);
+    }
+
+    fn occupy_the_next_staging_names(dir: &FsPath) {
+        let record = dir.join(ship::REPLICATION_RECORD);
+        let staged = crate::storage::stage_bytes(&record, b"", false).unwrap();
+        let name = staged.to_str().unwrap();
+        let (process, nonce) = name.rsplit_once('-').unwrap();
+        let next: u64 = nonce.parse::<u64>().unwrap() + 1;
+        for nonce in next..next + 100 {
+            std::fs::write(format!("{process}-{nonce}"), b"").unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn starts_cut_off_again_and_again_do_not_use_up_the_staging_names() {
+        let tag = "staged-names-used-up";
+        let (shipped, _writer) = shipped_bucket(tag, true).await;
+        let virgin = scratch(&format!("{tag}-virgin"));
+        for (bucket, contexts) in [(&shipped, vec![CTX_A.to_string()]), (&virgin, vec![])] {
+            let store = local_store(bucket);
+
+            let writer = scratch(&format!("{tag}-writer"));
+            occupy_the_next_staging_names(&writer);
+            let (hydrator, claimed) = claimed_at_boot(&store, &writer, tag, false).await.unwrap();
+            let hydrated = hydrator.map(|hydrator| hydrator.context_stems());
+            assert_eq!(hydrated.unwrap_or_default(), contexts);
+            assert!(claimed.is_some());
+
+            let replica = scratch(&format!("{tag}-replica"));
+            occupy_the_next_staging_names(&replica);
+            let hydrator = prepare_replica(&store, &StorePath::default(), &url_of(tag), &replica)
+                .await
+                .unwrap();
+            assert_eq!(hydrator.context_stems(), contexts);
+            for dir in [writer, replica] {
+                let _ = std::fs::remove_dir_all(dir);
+            }
+        }
+        for dir in [shipped, virgin] {
+            let _ = std::fs::remove_dir_all(dir);
+        }
     }
 
     #[test]
