@@ -702,7 +702,7 @@ fn a_scoped_key_never_replaces_a_backup_with_what_it_can_see_of_it() {
 }
 
 #[test]
-fn a_kept_group_file_loses_only_the_entries_that_were_deleted() {
+fn a_kept_group_file_loses_only_deleted_members_and_takes_the_current_child_groups() {
     let (hidden, seen, removed, deleted) = (
         fixed_id("hidden"),
         fixed_id("seen"),
@@ -710,7 +710,8 @@ fn a_kept_group_file_loses_only_the_entries_that_were_deleted() {
         fixed_id("deleted"),
     );
     let group_id = |n: u8| format!("00000000-0000-4000-9000-0000000014{n:02}");
-    let (group, child, deleted_child) = (group_id(1), group_id(2), group_id(3));
+    let (group, child, turned_child, deleted_child) =
+        (group_id(1), group_id(2), group_id(3), group_id(4));
     let grants = format!(
         r#"{{"bot": {{"role": "admin", "contexts": ["{seen}", "{removed}", "{deleted}"]}}}}"#
     );
@@ -740,12 +741,13 @@ fn a_kept_group_file_loses_only_the_entries_that_were_deleted() {
             + &source_line(&removed, "removed")
             + &source_line(&deleted, "deleted")
             + &group_line(&child, "child", &[], &[])
+            + &group_line(&turned_child, "turned child", &[], &[])
             + &group_line(&deleted_child, "deleted child", &[], &[])
             + &group_line(
                 &group,
                 "older name",
                 &[&hidden, &seen, &removed, &deleted],
-                &[&child, &deleted_child],
+                &[&turned_child, &deleted_child],
             ),
     )
     .unwrap();
@@ -777,10 +779,18 @@ fn a_kept_group_file_loses_only_the_entries_that_were_deleted() {
     change(
         "PATCH",
         &format!("/groups/{group}"),
-        Some(json!({"description": "newer", "remove_context_ids": [removed]})),
+        Some(
+            json!({"description": "newer", "remove_context_ids": [removed],
+                    "add_group_ids": [child], "remove_group_ids": [turned_child]}),
+        ),
+    );
+    change(
+        "PATCH",
+        &format!("/groups/{turned_child}"),
+        Some(json!({"add_group_ids": [group]})),
     );
 
-    let with_a_second_record = complete.clone() + &group_line(&group_id(4), "other", &[], &[]);
+    let with_a_second_record = complete.clone() + &group_line(&group_id(5), "other", &[], &[]);
     std::fs::write(&group_file, &with_a_second_record).unwrap();
     let (code, stdout, stderr) = export("btok");
     assert_eq!(code, 1, "stdout: {stdout}\nstderr: {stderr}");
@@ -798,11 +808,11 @@ fn a_kept_group_file_loses_only_the_entries_that_were_deleted() {
         .find(|line| line.contains(".group.jsonl: kept"))
         .unwrap_or_else(|| panic!("{stdout}"));
     assert!(
-        report.contains(&deleted) && report.contains(&deleted_child),
+        report.contains(&deleted) && report.contains(&child),
         "{report}"
     );
     assert!(
-        ![&hidden, &seen, &removed, &child]
+        ![&hidden, &seen, &removed]
             .iter()
             .any(|id| report.contains(id.as_str())),
         "{report}"
@@ -820,13 +830,16 @@ fn a_kept_group_file_loses_only_the_entries_that_were_deleted() {
 
     let (code, stdout, stderr) = export("btok");
     assert_eq!(code, 0, "stdout: {stdout}\nstderr: {stderr}");
-    assert!(!stdout.contains(&deleted), "{stdout}");
+    assert!(
+        !stdout.contains(&deleted) && !stdout.contains("its child groups"),
+        "{stdout}"
+    );
     assert_eq!(std::fs::read_to_string(&group_file).unwrap(), stripped);
 
     let restored = crate::support::common::scratch_dir("remote-export-kept-restored");
     let (code, stdout, stderr) = run_import(&restored, &[out.to_str().unwrap()]);
     assert_eq!(code, 0, "stdout: {stdout}\nstderr: {stderr}");
-    assert!(stdout.contains("2 of 2 group record(s)"), "{stdout}");
+    assert!(stdout.contains("3 of 3 group record(s)"), "{stdout}");
 
     for dir in [&out, &seed, &restored] {
         let _ = std::fs::remove_dir_all(dir);
@@ -835,16 +848,15 @@ fn a_kept_group_file_loses_only_the_entries_that_were_deleted() {
 
 #[test]
 fn a_kept_group_file_never_lists_what_the_same_run_removed() {
-    let [seen, deleted, hidden] = ["seen", "deleted", "hidden"].map(fixed_id);
+    let [seen, deleted, hidden, unjudged] = ["seen", "deleted", "hidden", "unjudged"].map(fixed_id);
     let [group, child] = [1, 2].map(|n| format!("00000000-0000-4000-9000-0000000014{n:02}"));
-    let record = |contexts: &[&str]| {
+    let record = |contexts: &[&str], groups: &[&str]| {
         json!({"type": "group", "id": group, "name": "g",
-               "context_ids": contexts, "group_ids": [child]})
+               "context_ids": contexts, "group_ids": groups})
         .to_string()
             + "\n"
     };
-    let older = record(&[&seen, &deleted, &hidden]);
-    let export_while_the_child_is = |child_answer: (u16, &'static str)| {
+    let export_over_older_members = |older_members: &[&str]| {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let base = format!("http://{}", listener.local_addr().unwrap());
         let answers = [
@@ -879,7 +891,7 @@ fn a_kept_group_file_never_lists_what_the_same_run_removed() {
             ),
             (
                 format!("/groups/{group}/export"),
-                (200, record(&[&seen, &deleted])),
+                (200, record(&[&seen, &deleted], &[])),
             ),
             (
                 format!("/contexts/{deleted}"),
@@ -890,8 +902,8 @@ fn a_kept_group_file_never_lists_what_the_same_run_removed() {
                 (403, r#"{"code": "forbidden"}"#.into()),
             ),
             (
-                format!("/groups/{child}"),
-                (child_answer.0, child_answer.1.to_string()),
+                format!("/contexts/{unjudged}"),
+                (503, r#"{"code": "overloaded"}"#.into()),
             ),
         ];
         std::thread::spawn(move || {
@@ -918,6 +930,7 @@ fn a_kept_group_file_never_lists_what_the_same_run_removed() {
         });
         let out = batch_dir("remote-export-kept-race");
         let group_file = out.join(format!("{group}.group.jsonl"));
+        let older = record(older_members, &[&child]);
         std::fs::write(&group_file, &older).unwrap();
         let (code, stdout, stderr) = run_cli(
             &["export", "--url", &base, "--out", out.to_str().unwrap()],
@@ -925,21 +938,18 @@ fn a_kept_group_file_never_lists_what_the_same_run_removed() {
         );
         let kept = std::fs::read_to_string(&group_file).unwrap();
         let _ = std::fs::remove_dir_all(&out);
-        (code, format!("{stdout}{stderr}"), kept)
+        (code, format!("{stdout}{stderr}"), older, kept)
     };
 
-    let (code, report, kept) = export_while_the_child_is((404, r#"{"code": "no_group"}"#));
+    let (code, report, _, kept) = export_over_older_members(&[&seen, &deleted, &hidden]);
     assert_eq!(code, 0, "{report}");
+    assert!(report.contains("the group has none now"), "{report}");
     assert!(kept.contains(&seen) && kept.contains(&hidden), "{kept}");
     assert!(!kept.contains(&deleted) && !kept.contains(&child), "{kept}");
 
-    let (code, report, kept) = export_while_the_child_is((200, r#"{"result": {}}"#));
+    let (code, report, older, kept) = export_over_older_members(&[&hidden, &unjudged]);
     assert_eq!(code, 1, "{report}");
-    assert!(report.contains("the listing left it out"), "{report}");
-    assert_eq!(kept, older);
-
-    let (code, report, kept) = export_while_the_child_is((503, r#"{"code": "overloaded"}"#));
-    assert_eq!(code, 1, "{report}");
+    assert!(report.contains("so it stays"), "{report}");
     assert_eq!(kept, older);
 }
 
