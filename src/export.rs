@@ -54,6 +54,7 @@
 //!   only ids the `context` does not hold, so a repeat adds nothing and
 //!   a restore never rewrites a standing note.
 
+use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::io::BufRead;
@@ -69,7 +70,7 @@ use taguru::deadline::{Deadline, DeadlineExceeded};
 use crate::groups::StoredGroup;
 use crate::passages::{Annotation, PassageRecord};
 use crate::registry::{AccessError, AppState, ContextMeta};
-use crate::remote::Api;
+use crate::remote::{Api, ContextPresence};
 
 const USAGE: &str = "\
 usage: taguru export [--config FILE] [--url URL] --out DIR [ID...]
@@ -77,7 +78,9 @@ usage: taguru export [--config FILE] [--url URL] --out DIR [ID...]
 Writes each context back out as a JSONL source stream —
 {out}/{name}.jsonl, its display name as a file stem ({name}.{id}.jsonl
 when several exported contexts share the name, or when their names
-differ only in letter case and DIR's filesystem ignores case), the
+differ only in letter case and DIR's filesystem ignores case; also when
+{name}.jsonl holds the backup of another context that is not known to be
+deleted, which is kept), the
 exact format `taguru import` and POST /import apply. A context's own
 schema (ADR 0009 §13) rides inside that same stream as one schema
 record — no separate file — when the context has one installed and its
@@ -88,8 +91,12 @@ restores groups after every source and schema, so the files re-apply
 in any order). A full export owns DIR's *.jsonl files: one left by a
 previous export whose context or group no longer exists is removed,
 so importing DIR never resurrects a deleted entity; with --url, a file
-whose context the key's grant may be hiding is kept and named. Naming
-context IDs exports just those, groups omitted and nothing removed.
+whose context the key's grant may be hiding is kept and named, and so is
+a group file that lists such a context. Without an older group file, the
+record a key gets lists only the member contexts its grant covers.
+Naming context IDs exports just those, groups omitted and nothing
+removed, except a context's own {name}.{id}.jsonl once {name}.jsonl has
+passed to it from a deleted context.
 Re-importing a stream is idempotent (per-source retract-then-apply;
 per-group replace); `taguru import --dry-run` validates an exported
 file without touching anything.
@@ -965,32 +972,39 @@ fn run_local(out: &std::path::Path, names: Vec<String>) -> i32 {
         return 1;
     }
 
-    let file_names = match context_file_names(&contexts, out) {
-        Ok(file_names) => file_names,
+    let exported = export_contexts(
+        &contexts,
+        out,
+        explicit,
+        |id| {
+            Ok(match id {
+                Some(id) if state.context_id_exists(id) => ContextPresence::Exists,
+                _ => ContextPresence::Gone,
+            })
+        },
+        |id, name, file_name| export_one(&state, id, name, file_name, out),
+    );
+    let ExportedContexts {
+        file_names,
+        failed_ids: failed_context_ids,
+        failures: context_failures,
+        unsettled_files,
+    } = match exported {
+        Ok(exported) => exported,
         Err(error) => {
             eprintln!("taguru: export: cannot write {}: {error}", out.display());
             return 1;
         }
     };
+    failures += context_failures;
     let total = if explicit { total } else { contexts.len() };
-    let mut failed_context_ids: BTreeSet<&str> = BTreeSet::new();
-    for ((id, name), file_name) in contexts.iter().zip(&file_names) {
-        match export_one(&state, id, name, file_name, out) {
-            Ok(report) => println!("{report}"),
-            Err(message) => {
-                eprintln!("taguru: export: context '{name}' ({id}): {message}");
-                failed_context_ids.insert(id);
-                failures += 1;
-            }
-        }
-    }
 
     // Groups ride the FULL export only: a group's truth spans contexts
     // a subset may not carry, and re-importing a partial truth would
     // shrink the group (a restore replaces the record).
     let mut group_count = 0usize;
     let mut group_failures = 0usize;
-    let mut stale_failures = 0usize;
+    let mut stale_failures = unsettled_files;
     if !explicit {
         let (_, all_groups) = state.group_page(None, None, usize::MAX);
         group_count = all_groups.len();
@@ -1017,12 +1031,12 @@ fn run_local(out: &std::path::Path, names: Vec<String>) -> i32 {
         }
         let expected =
             expected_file_names(&file_names, all_groups.iter().map(|view| view.id.as_str()));
-        stale_failures = prune_stale_streams(out, &expected, &failed_context_ids, |_| Ok(true));
+        stale_failures += prune_stale_streams(out, &expected, &failed_context_ids, |_| Ok(true));
     }
 
     println!(
         "{}",
-        summary_line(total - failures, total, group_count, group_failures, out,)
+        summary_line(total - failures, total, group_count, group_failures, 0, out)
     );
     if failures + group_failures + stale_failures > 0 {
         1
@@ -1114,38 +1128,61 @@ fn run_remote(base: &str, out: &std::path::Path, names: Vec<String>) -> i32 {
         return 1;
     }
 
-    let file_names = match context_file_names(&contexts, out) {
-        Ok(file_names) => file_names,
+    let asked: RefCell<BTreeMap<String, Result<ContextPresence, String>>> = RefCell::default();
+    let presence = |id: Option<&str>| {
+        let id = id
+            .filter(|id| crate::registry::is_context_id(id))
+            .map_or_else(|| uuid::Uuid::nil().to_string(), str::to_owned);
+        asked
+            .borrow_mut()
+            .entry(id)
+            .or_insert_with_key(|id| api.context_presence(id))
+            .clone()
+    };
+    let exported = export_contexts(&contexts, out, explicit, presence, |id, name, file_name| {
+        remote_export_one(&api, id, name, file_name, out)
+    });
+    let ExportedContexts {
+        file_names,
+        failed_ids: failed_context_ids,
+        failures: context_failures,
+        unsettled_files,
+    } = match exported {
+        Ok(exported) => exported,
         Err(error) => {
             eprintln!("taguru: export: cannot write {}: {error}", out.display());
             return 1;
         }
     };
+    failures += context_failures;
     let total = if explicit { total } else { contexts.len() };
-    let mut failed_context_ids: BTreeSet<&str> = BTreeSet::new();
-    for ((id, name), file_name) in contexts.iter().zip(&file_names) {
-        match remote_export_one(&api, id, name, file_name, out) {
-            Ok(report) => println!("{report}"),
-            Err(message) => {
-                eprintln!("taguru: export: context '{name}' ({id}): {message}");
-                failed_context_ids.insert(id);
-                failures += 1;
-            }
-        }
-    }
 
     // Same rule as run_local: groups ride the FULL export only.
     let mut group_count = 0usize;
     let mut group_failures = 0usize;
-    let mut stale_failures = 0usize;
+    let mut groups_kept = 0usize;
+    let mut stale_failures = unsettled_files;
     if !explicit {
         match api.list_group_rows() {
             Ok(group_rows) => {
                 group_count = group_rows.len();
+                let listed_ids: BTreeSet<&str> =
+                    contexts.iter().map(|(id, _)| id.as_str()).collect();
+                let member_presence = |id: &str| {
+                    if listed_ids.contains(id) {
+                        Ok(ContextPresence::Exists)
+                    } else {
+                        presence(Some(id))
+                    }
+                };
                 for row in &group_rows {
                     let (id, name) = (&row.id, &row.name);
-                    match remote_export_group(&api, id, name, out) {
-                        Ok(report) => println!("{report}"),
+                    match remote_export_group(&api, id, name, out, member_presence) {
+                        Ok(GroupExport::Written(report)) => println!("{report}"),
+                        Ok(GroupExport::Kept(report)) => {
+                            println!("{report}");
+                            groups_kept += 1;
+                        }
                         Err(message) => {
                             eprintln!("taguru: export: group '{name}' ({id}): {message}");
                             group_failures += 1;
@@ -1154,21 +1191,18 @@ fn run_remote(base: &str, out: &std::path::Path, names: Vec<String>) -> i32 {
                 }
                 let expected =
                     expected_file_names(&file_names, group_rows.iter().map(|row| row.id.as_str()));
-                let listed_ids: BTreeSet<&str> =
-                    contexts.iter().map(|(id, _)| id.as_str()).collect();
-                let unidentified_is_gone = std::cell::OnceCell::new();
-                stale_failures =
+                stale_failures +=
                     prune_stale_streams(out, &expected, &failed_context_ids, |context_id| {
                         match context_id {
                             Some(id) if listed_ids.contains(id) => Ok(true),
-                            Some(id) if crate::registry::is_context_id(id) => {
-                                api.confirms_context_is_gone(id)
-                            }
-                            _ => unidentified_is_gone
-                                .get_or_init(|| {
-                                    api.confirms_context_is_gone(&uuid::Uuid::nil().to_string())
-                                })
-                                .clone(),
+                            _ => match presence(context_id)? {
+                                ContextPresence::Gone => Ok(true),
+                                ContextPresence::HiddenByGrant => Ok(false),
+                                ContextPresence::Exists => {
+                                    Err("its context exists, but the listing left it out"
+                                        .to_string())
+                                }
+                            },
                         }
                     });
             }
@@ -1186,7 +1220,14 @@ fn run_remote(base: &str, out: &std::path::Path, names: Vec<String>) -> i32 {
 
     println!(
         "{}",
-        summary_line(total - failures, total, group_count, group_failures, out,)
+        summary_line(
+            total - failures,
+            total,
+            group_count,
+            group_failures,
+            groups_kept,
+            out
+        )
     );
     if failures + group_failures + stale_failures > 0 {
         1
@@ -1200,7 +1241,8 @@ fn run_remote(base: &str, out: &std::path::Path, names: Vec<String>) -> i32 {
 /// several exported `contexts` would share that file (names are not
 /// unique, issue #961 decision 1, and `out` may ignore letter case):
 /// each of those gets `{stem}.{id}.jsonl` instead, so one twin can
-/// never silently overwrite the other.
+/// never silently overwrite the other. [`export_contexts`] also moves a
+/// `context` to that name when another one's backup is in the way.
 fn context_file_names(
     contexts: &[(String, String)],
     out: &std::path::Path,
@@ -1225,14 +1267,195 @@ fn disambiguated_file_names(
     contexts
         .iter()
         .map(|(id, name)| {
-            let stem = crate::registry::file_stem(name);
             if counts[&collision_key(name)] > 1 {
-                format!("{stem}.{id}.jsonl")
+                file_name_with_id(id, name)
             } else {
-                format!("{stem}.jsonl")
+                format!("{}.jsonl", crate::registry::file_stem(name))
             }
         })
         .collect()
+}
+
+fn file_name_with_id(id: &str, name: &str) -> String {
+    format!("{}.{id}.jsonl", crate::registry::file_stem(name))
+}
+
+struct ExportedContexts<'a> {
+    file_names: Vec<String>,
+    failed_ids: BTreeSet<&'a str>,
+    failures: usize,
+    unsettled_files: usize,
+}
+
+/// Exports every one of `contexts` without replacing the only backup of
+/// another `context` (#1396): one whose `{stem}.jsonl` holds the stream
+/// of a `context` that is neither gone nor exported anew by this run is
+/// written to `{stem}.{id}.jsonl`. `is_subset` says that no
+/// [`prune_stale_streams`] follows to report and clear what stays.
+fn export_contexts<'a>(
+    contexts: &'a [(String, String)],
+    out: &std::path::Path,
+    is_subset: bool,
+    presence: impl Fn(Option<&str>) -> Result<ContextPresence, String>,
+    export: impl Fn(&str, &str, &str) -> Result<String, String>,
+) -> std::io::Result<ExportedContexts<'a>> {
+    let mut file_names = context_file_names(contexts, out)?;
+    let ids_in_run: BTreeSet<&str> = contexts.iter().map(|(id, _)| id.as_str()).collect();
+    let mut written: BTreeSet<&str> = BTreeSet::new();
+    let mut failed_ids: BTreeSet<&str> = BTreeSet::new();
+    let mut failures = 0usize;
+    let mut unsettled_files = 0usize;
+    let mut awaiting_occupant: Vec<(usize, String)> = Vec::new();
+    let report_kept = |path: &std::path::Path| {
+        if is_subset {
+            println!(
+                "{}: kept — it may be the only backup of another context",
+                path.display()
+            );
+        }
+    };
+
+    for (index, (id, name)) in contexts.iter().enumerate() {
+        let name_with_id = file_name_with_id(id, name);
+        let path = out.join(&file_names[index]);
+        let occupant = if file_names[index] == name_with_id {
+            Occupant::None
+        } else {
+            occupant_of(&path, id)
+        };
+        let may_replace = match &occupant {
+            Occupant::None => true,
+            Occupant::Context(other) if ids_in_run.contains(other.as_str()) => {
+                let has_newer_backup = written.contains(other.as_str());
+                if !has_newer_backup {
+                    awaiting_occupant.push((index, other.clone()));
+                }
+                has_newer_backup
+            }
+            Occupant::Context(_) | Occupant::Unidentified => match presence(occupant.id()) {
+                Ok(ContextPresence::Gone) => true,
+                Ok(ContextPresence::Exists | ContextPresence::HiddenByGrant) => {
+                    report_kept(&path);
+                    false
+                }
+                Err(error) => {
+                    if is_subset {
+                        eprintln!(
+                            "taguru: export: cannot tell whether {} is stale, so it stays: {error}",
+                            path.display()
+                        );
+                        unsettled_files += 1;
+                    }
+                    false
+                }
+            },
+        };
+        if !may_replace {
+            file_names[index] = name_with_id.clone();
+        }
+        match export(id, name, &file_names[index]) {
+            Ok(report) => {
+                println!("{report}");
+                written.insert(id);
+                let replaced_occupant = may_replace && !matches!(occupant, Occupant::None);
+                if is_subset && replaced_occupant {
+                    unsettled_files += remove_superseded(&out.join(name_with_id), id, &path);
+                }
+            }
+            Err(message) => {
+                eprintln!("taguru: export: context '{name}' ({id}): {message}");
+                failed_ids.insert(id);
+                failures += 1;
+            }
+        }
+    }
+
+    for (index, occupant) in awaiting_occupant {
+        let (id, name) = &contexts[index];
+        let path = out.join(format!("{}.jsonl", crate::registry::file_stem(name)));
+        if !written.contains(id.as_str()) {
+            continue;
+        }
+        if !written.contains(occupant.as_str()) {
+            report_kept(&path);
+            continue;
+        }
+        let path_with_id = out.join(&file_names[index]);
+        match crate::storage::commit_staged(&path_with_id, &path) {
+            Ok(()) => {
+                println!(
+                    "{}: renamed from {}",
+                    path.display(),
+                    path_with_id.display()
+                );
+                file_names[index] = format!("{}.jsonl", crate::registry::file_stem(name));
+            }
+            Err(error) => {
+                eprintln!(
+                    "taguru: export: context '{name}' ({id}): cannot rename {} to {}: {error}",
+                    path_with_id.display(),
+                    path.display()
+                );
+                failed_ids.insert(id);
+                failures += 1;
+            }
+        }
+    }
+    Ok(ExportedContexts {
+        file_names,
+        failed_ids,
+        failures,
+        unsettled_files,
+    })
+}
+
+enum Occupant {
+    None,
+    Context(String),
+    Unidentified,
+}
+
+impl Occupant {
+    fn id(&self) -> Option<&str> {
+        match self {
+            Occupant::Context(id) => Some(id),
+            Occupant::None | Occupant::Unidentified => None,
+        }
+    }
+}
+
+fn occupant_of(path: &std::path::Path, own_id: &str) -> Occupant {
+    if !path.is_file() {
+        return Occupant::None;
+    }
+    match stream_header(path)["context_id"].as_str() {
+        Some(id) if id == own_id => Occupant::None,
+        Some(id) => Occupant::Context(id.to_string()),
+        None => Occupant::Unidentified,
+    }
+}
+
+fn remove_superseded(older: &std::path::Path, id: &str, newer: &std::path::Path) -> usize {
+    if stream_header(older)["context_id"] != id {
+        return 0;
+    }
+    match crate::storage::remove_persisted_file(older) {
+        Ok(()) => {
+            println!(
+                "{}: removed — {} is the newer backup of the same context",
+                older.display(),
+                newer.display()
+            );
+            0
+        }
+        Err(error) => {
+            eprintln!(
+                "taguru: export: cannot remove superseded {}: {error}",
+                older.display()
+            );
+            1
+        }
+    }
 }
 
 fn ignores_case(dir: &std::path::Path) -> std::io::Result<bool> {
@@ -1310,13 +1533,17 @@ fn remote_export_one(
 
 /// One `group`'s record, fetched from `GET /groups/{id}/export` — the
 /// remote twin of [`export_group_file`]. `id` is the directory row's,
-/// which the record line must carry; `name` labels the report.
+/// which the record line must carry; `name` labels the report. An older
+/// file that lists a `context` the key's grant hides stays: the fetched
+/// record leaves such members out, and importing it would drop them
+/// from the `group` (#1396).
 fn remote_export_group(
     api: &Api,
     id: &str,
     name: &str,
     out: &std::path::Path,
-) -> Result<String, String> {
+    member_presence: impl Fn(&str) -> Result<ContextPresence, String>,
+) -> Result<GroupExport, String> {
     let stream = api.get_raw(&["groups", id, "export"])?;
     // Validated before it touches disk: write_atomic's whole point is
     // that a crash mid-write must never shred a previously-good
@@ -1348,14 +1575,59 @@ fn remote_export_group(
         }
     };
     let path = out.join(group_file_name(id));
+    let older = stream_header(&path);
+    let dropped_members = older["context_ids"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+        .filter(|member| !record.context_ids.iter().any(|kept| kept == member));
+    match any_hidden(dropped_members, member_presence) {
+        Ok(false) => {}
+        Ok(true) => {
+            return Ok(GroupExport::Kept(format!(
+                "{}: kept — it lists a context this key cannot see, so the record this key gets \
+                 of group '{name}' may be incomplete",
+                path.display()
+            )));
+        }
+        Err(error) => {
+            return Err(format!(
+                "cannot tell whether {} lists a context this key cannot see, so it stays: {error}",
+                path.display()
+            ));
+        }
+    }
     crate::storage::write_atomic(&path, stream.as_bytes())
         .map_err(|error| format!("cannot write {}: {error}", path.display()))?;
-    Ok(format!(
+    Ok(GroupExport::Written(format!(
         "{}: group '{name}' → {} member context(s), {} child group(s)",
         path.display(),
         record.context_ids.len(),
         record.group_ids.len()
-    ))
+    )))
+}
+
+enum GroupExport {
+    Written(String),
+    Kept(String),
+}
+
+fn any_hidden<'a>(
+    ids: impl Iterator<Item = &'a str>,
+    presence: impl Fn(&str) -> Result<ContextPresence, String>,
+) -> Result<bool, String> {
+    let mut unanswered = None;
+    for id in ids {
+        match presence(id) {
+            Ok(ContextPresence::HiddenByGrant) => return Ok(true),
+            Ok(ContextPresence::Exists | ContextPresence::Gone) => {}
+            Err(error) => {
+                unanswered.get_or_insert(error);
+            }
+        }
+    }
+    unanswered.map_or(Ok(false), Err)
 }
 
 /// (batches, lines) counted back out of a fetched `context` stream — the
@@ -1535,10 +1807,11 @@ fn summary_line(
     context_total: usize,
     group_count: usize,
     group_failures: usize,
+    groups_kept: usize,
     out: &std::path::Path,
 ) -> String {
     format!(
-        "export: {context_ok} of {context_total} context(s){} written to {}",
+        "export: {context_ok} of {context_total} context(s){} written to {}{}",
         match (group_count, group_failures) {
             (0, 0) => String::new(),
             // `group_count` stays 0 when `list_group_rows()` itself
@@ -1547,9 +1820,16 @@ fn summary_line(
             // say so rather than silently dropping groups as if this
             // were a subset export that never touched them.
             (0, _) => " and groups: enumeration failed".to_string(),
-            (count, failures) => format!(" and {} of {count} group(s)", count - failures),
+            (count, failures) => format!(
+                " and {} of {count} group(s)",
+                count - failures - groups_kept
+            ),
         },
-        out.display()
+        out.display(),
+        match groups_kept {
+            0 => String::new(),
+            kept => format!(", {kept} older group file(s) kept"),
+        }
     )
 }
 
@@ -1815,6 +2095,236 @@ mod tests {
         assert_eq!(fs::read_dir(&dir).unwrap().count(), 0);
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    struct ExportScene {
+        dir: PathBuf,
+        contexts: Vec<(String, String)>,
+        failing: BTreeSet<&'static str>,
+        is_subset: bool,
+    }
+
+    impl ExportScene {
+        fn new(tag: &str, contexts: &[(&str, &str)], backups: &[(&str, &str)]) -> Self {
+            let dir = scratch_dir(tag);
+            fs::create_dir_all(&dir).unwrap();
+            for (file, id) in backups {
+                fs::write(dir.join(file), Self::stream(id, "old")).unwrap();
+            }
+            Self {
+                dir,
+                contexts: contexts
+                    .iter()
+                    .map(|(id, name)| (id.to_string(), name.to_string()))
+                    .collect(),
+                failing: BTreeSet::new(),
+                is_subset: false,
+            }
+        }
+
+        fn stream(id: &str, generation: &str) -> String {
+            format!("{{\"context_id\": \"{id}\"}}\n{generation}\n")
+        }
+
+        fn export(&self) -> ExportedContexts<'_> {
+            export_contexts(
+                &self.contexts,
+                &self.dir,
+                self.is_subset,
+                |id| match id {
+                    Some("gone") => Ok(ContextPresence::Gone),
+                    Some("hidden") => Ok(ContextPresence::HiddenByGrant),
+                    Some("alive") => Ok(ContextPresence::Exists),
+                    _ => Err("stub".to_string()),
+                },
+                |id, _, file_name| {
+                    if self.failing.contains(id) {
+                        return Err("stub".to_string());
+                    }
+                    fs::write(self.dir.join(file_name), Self::stream(id, "new")).unwrap();
+                    Ok(String::new())
+                },
+            )
+            .unwrap()
+        }
+
+        fn files(&self) -> BTreeMap<String, String> {
+            fs::read_dir(&self.dir)
+                .unwrap()
+                .map(|entry| {
+                    let entry = entry.unwrap();
+                    let stream = fs::read_to_string(entry.path()).unwrap();
+                    let (header, generation) = stream.split_once('\n').unwrap();
+                    let header: Value = serde_json::from_str(header).unwrap();
+                    (
+                        entry.file_name().into_string().unwrap(),
+                        format!(
+                            "{} {}",
+                            generation.trim_end(),
+                            header["context_id"].as_str().unwrap_or("unidentified")
+                        ),
+                    )
+                })
+                .collect()
+        }
+    }
+
+    impl Drop for ExportScene {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.dir);
+        }
+    }
+
+    fn files(expected: &[(&str, &str)]) -> BTreeMap<String, String> {
+        expected
+            .iter()
+            .map(|(file, content)| (file.to_string(), content.to_string()))
+            .collect()
+    }
+
+    #[test]
+    fn a_context_never_replaces_the_backup_of_one_that_is_not_gone() {
+        for (occupant, unsettled_in_a_subset) in [("hidden", 0), ("alive", 0), ("unjudged", 1)] {
+            for is_subset in [true, false] {
+                let mut scene = ExportScene::new(
+                    "occupant-stays",
+                    &[("id-1", "sake")],
+                    &[("sake.jsonl", occupant)],
+                );
+                scene.is_subset = is_subset;
+
+                let exported = scene.export();
+
+                assert_eq!(exported.file_names, ["sake.id-1.jsonl"]);
+                assert_eq!(exported.failures, 0);
+                assert_eq!(
+                    exported.unsettled_files,
+                    if is_subset { unsettled_in_a_subset } else { 0 }
+                );
+                assert_eq!(
+                    scene.files(),
+                    files(&[
+                        ("sake.id-1.jsonl", "new id-1"),
+                        ("sake.jsonl", &format!("old {occupant}")),
+                    ])
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_context_replaces_its_own_backup_and_that_of_one_that_is_gone() {
+        for occupant in ["id-1", "gone"] {
+            let mut scene = ExportScene::new(
+                "occupant-goes",
+                &[("id-1", "sake")],
+                &[("sake.jsonl", occupant)],
+            );
+            scene.is_subset = true;
+
+            let exported = scene.export();
+
+            assert_eq!(exported.file_names, ["sake.jsonl"]);
+            assert_eq!((exported.failures, exported.unsettled_files), (0, 0));
+            assert_eq!(scene.files(), files(&[("sake.jsonl", "new id-1")]));
+        }
+    }
+
+    #[test]
+    fn a_subset_that_takes_over_a_file_leaves_no_second_backup_of_the_context() {
+        let backups = [("sake.jsonl", "gone"), ("sake.id-1.jsonl", "id-1")];
+        let mut scene = ExportScene::new("superseded", &[("id-1", "sake")], &backups);
+        scene.is_subset = true;
+        scene.failing = ["id-1"].into();
+        assert_eq!(scene.export().failures, 1);
+        assert_eq!(
+            scene.files(),
+            files(&[("sake.id-1.jsonl", "old id-1"), ("sake.jsonl", "old gone")])
+        );
+
+        scene.failing.clear();
+        assert_eq!(scene.export().unsettled_files, 0);
+        assert_eq!(scene.files(), files(&[("sake.jsonl", "new id-1")]));
+
+        let foreign = [("sake.jsonl", "gone"), ("sake.id-1.jsonl", "alive")];
+        let mut scene = ExportScene::new("superseded-foreign", &[("id-1", "sake")], &foreign);
+        scene.is_subset = true;
+        assert_eq!(scene.export().unsettled_files, 0);
+        assert_eq!(
+            scene.files(),
+            files(&[("sake.id-1.jsonl", "old alive"), ("sake.jsonl", "new id-1")])
+        );
+    }
+
+    #[test]
+    fn a_file_changes_hands_once_its_former_context_has_a_newer_backup() {
+        let contexts = [("id-1", "sake"), ("id-2", "wine")];
+        for backups in [
+            [("sake.jsonl", "id-2"), ("wine.jsonl", "gone")],
+            [("sake.jsonl", "id-1"), ("wine.jsonl", "id-1")],
+            [("sake.jsonl", "id-2"), ("wine.jsonl", "id-1")],
+        ] {
+            let scene = ExportScene::new("handover", &contexts, &backups);
+
+            let exported = scene.export();
+
+            assert_eq!(exported.file_names, ["sake.jsonl", "wine.jsonl"]);
+            assert_eq!(exported.failures, 0);
+            assert_eq!(
+                scene.files(),
+                files(&[("sake.jsonl", "new id-1"), ("wine.jsonl", "new id-2")])
+            );
+        }
+    }
+
+    #[test]
+    fn a_failed_context_keeps_its_backup_under_a_name_another_context_took() {
+        for contexts in [
+            [("id-1", "sake"), ("id-2", "wine")],
+            [("id-2", "wine"), ("id-1", "sake")],
+        ] {
+            let mut scene =
+                ExportScene::new("handover-failed", &contexts, &[("sake.jsonl", "id-2")]);
+            scene.failing = ["id-2"].into();
+
+            let exported = scene.export();
+
+            assert_eq!(exported.failed_ids, ["id-2"].into());
+            assert_eq!(exported.failures, 1);
+            assert_eq!(
+                scene.files(),
+                files(&[("sake.id-1.jsonl", "new id-1"), ("sake.jsonl", "old id-2")])
+            );
+        }
+    }
+
+    #[test]
+    fn a_rename_that_fails_is_a_failure_that_protects_the_context_from_pruning() {
+        let contexts = [("id-1", "sake"), ("id-2", "wine")];
+        let scene = ExportScene::new("handover-rename", &contexts, &[("sake.jsonl", "id-2")]);
+        crate::storage::fail_persistence_ops_after(0);
+
+        let exported = scene.export();
+
+        assert!(!crate::storage::clear_persistence_fault());
+        assert_eq!(exported.failed_ids, ["id-1"].into());
+        assert_eq!(exported.failures, 1);
+        assert_eq!(scene.files()["sake.id-1.jsonl"], "new id-1");
+    }
+
+    #[test]
+    fn a_hidden_member_outweighs_one_that_got_no_answer() {
+        let any_hidden = |ids: &[&str]| {
+            super::any_hidden(ids.iter().copied(), |id| match id {
+                "hidden" => Ok(ContextPresence::HiddenByGrant),
+                "gone" => Ok(ContextPresence::Gone),
+                "alive" => Ok(ContextPresence::Exists),
+                _ => Err("stub".to_string()),
+            })
+        };
+        assert_eq!(any_hidden(&["gone", "alive"]), Ok(false));
+        assert_eq!(any_hidden(&["unjudged", "hidden"]), Ok(true));
+        assert!(any_hidden(&["unjudged", "gone"]).is_err());
     }
 
     #[test]

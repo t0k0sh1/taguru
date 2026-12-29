@@ -3001,6 +3001,71 @@ fn a_full_export_into_the_same_directory_never_loses_a_renamed_context() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+#[test]
+fn a_subset_export_never_replaces_the_backup_of_a_context_with_the_same_name() {
+    let dir = common::scratch_dir("cli-export-subset-twin");
+    std::fs::create_dir_all(&dir).expect("scratch dir must be creatable");
+    let (first, second) = (
+        "cba06b57-36fa-467e-94b0-7b561eae9439",
+        "cef2e28b-43f0-4b6c-8201-abab0785399f",
+    );
+    let source = |id: &str| {
+        format!(
+            "{{\"type\": \"source\", \"context_id\": \"{id}\", \"id\": \"a.md\", \
+             \"create\": {{\"name\": \"sake\", \"description\": \"d\"}}}}\n"
+        )
+    };
+    let both = dir.join("both.jsonl");
+    std::fs::write(&both, source(first) + &source(second)).expect("fixture must be writable");
+    let only_second = dir.join("only-second.jsonl");
+    std::fs::write(&only_second, source(second)).expect("fixture must be writable");
+    let out = dir.join("out");
+    let run_in = |data: &str, args: &[&str]| {
+        let output = Command::new(env!("CARGO_BIN_EXE_taguru"))
+            .args(args)
+            .env("TAGURU_DATA_DIR", dir.join(data))
+            .env_remove("TAGURU_CONFIG")
+            .env_remove("TAGURU_EMBED_URL")
+            .output()
+            .expect("binary must run");
+        assert_eq!(output.status.code(), Some(0), "{output:?}");
+    };
+    let exported = || -> Vec<(String, bool)> {
+        let mut files: Vec<_> = std::fs::read_dir(&out)
+            .expect("export dir must list")
+            .map(|entry| {
+                let entry = entry.unwrap();
+                (
+                    entry.file_name().into_string().unwrap(),
+                    std::fs::read_to_string(entry.path())
+                        .unwrap()
+                        .contains(second),
+                )
+            })
+            .collect();
+        files.sort();
+        files
+    };
+    let out_arg = out.to_str().unwrap();
+
+    run_in("both", &["import", both.to_str().unwrap()]);
+    run_in("both", &["export", "--out", out_arg, first]);
+    run_in("both", &["export", "--out", out_arg, second]);
+    assert_eq!(
+        exported(),
+        [
+            (format!("sake.{second}.jsonl"), true),
+            ("sake.jsonl".to_string(), false)
+        ]
+    );
+
+    run_in("only-second", &["import", only_second.to_str().unwrap()]);
+    run_in("only-second", &["export", "--out", out_arg, second]);
+    assert_eq!(exported(), [("sake.jsonl".to_string(), true)]);
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// An unknown context in an explicit `export` list is a per-item
 /// failure: the named survivors still land, the summary counts them,
 /// and the exit code is nonzero — the offline twin of
