@@ -14,7 +14,7 @@ use std::path::Path;
 
 use serde_json::{Value, json};
 
-use crate::support::{Server, batch_dir, run_cli, run_import};
+use crate::support::{Server, batch_dir, post_import, run_cli, run_import};
 
 /// Every file directly under `dir`, name → bytes — the same
 /// byte-identical comparison `remote_export.rs` uses to pin a remote
@@ -1619,6 +1619,414 @@ fn a_remote_dry_run_agrees_with_the_import_about_a_type_stated_earlier_in_the_re
     );
 
     let _ = std::fs::remove_dir_all(&batches);
+}
+
+fn source_of(context_id: &str, id: &str, create: bool, records: &[Value]) -> String {
+    let mut header = json!({"type": "source", "context_id": context_id, "id": id});
+    if create {
+        header["create"] = json!({"name": "sake", "description": "d"});
+    }
+    std::iter::once(&header)
+        .chain(records)
+        .map(|record| format!("{record}\n"))
+        .collect()
+}
+
+fn fact(subject: &str, label: &str, object: &str) -> Value {
+    json!({"subject": subject, "label": label, "object": object, "weight": 1.0})
+}
+
+fn concept_alias(alias: &str, canonical: &str) -> Value {
+    json!({"alias": alias, "canonical": canonical, "kind": "concept"})
+}
+
+fn passage_filling_a_request() -> Value {
+    json!({"passage": "z".repeat(OVER_HALF_THE_REQUEST_BUDGET)})
+}
+
+/// Runs the dry run and then the import of `content` against `server`
+/// and requires one answer from both: the exit code, the sources
+/// reported, and the refusal's last words. Returns the import's exit
+/// code and its error.
+fn assert_dry_run_agrees_with_the_import(
+    tag: &str,
+    server: &Server,
+    content: &str,
+) -> (i32, String) {
+    let file = stream_file(tag, content);
+    let ((previewed_code, previewed, previewed_stderr), (applied_code, applied, applied_stderr)) =
+        dry_run_then_import(server, &file);
+    assert_eq!(
+        previewed_code, applied_code,
+        "{tag}\ndry run: {previewed_stderr}\nimport: {applied_stderr}"
+    );
+    assert_eq!(previewed["batches"], applied["batches"], "{tag}");
+    let error_of = |report: &Value| report["error"].as_str().unwrap_or_default().to_string();
+    let applied_error = error_of(&applied);
+    if applied_code != 0 {
+        let (status, _) = answer_of(&applied)
+            .split_once(':')
+            .map(|(status, rest)| (status.to_string(), rest.to_string()))
+            .expect("the answer starts with its status");
+        assert!(answer_of(&previewed).starts_with(&status), "{previewed}");
+        let words = applied_error
+            .rsplit_once(" expected ")
+            .or_else(|| applied_error.rsplit_once("concept alias "))
+            .expect("the refusal names an issue")
+            .1;
+        assert!(
+            error_of(&previewed).contains(words),
+            "{tag}\ndry run: {previewed}\nimport: {applied}"
+        );
+    }
+    (applied_code, applied_error)
+}
+
+#[test]
+fn a_remote_dry_run_judges_types_an_earlier_request_states_or_replaces() {
+    let context = "cef2e28b-43f0-4b6c-8201-abab0785399f";
+    let typed = |type_name: &str| fact("田中", "schema:type", type_name);
+    let start = |tag: &str| {
+        let server = Server::start(tag);
+        server.create_with_id(context, json!({"name": "sake", "description": "d"}));
+        server.ok(
+            "PUT",
+            &format!("/contexts/{context}/schema"),
+            Some(json!({
+                "type": "schema", "mode": "strict", "closed_labels": false,
+                "types": {"Brewery": {"is_a": []}, "Person": {"is_a": []}},
+                "relations": {"杜氏": {"domain": ["Brewery"], "range": []}}
+            })),
+        );
+        server
+    };
+    let over_two_requests = |type_name: &str| {
+        source_of(
+            context,
+            "types.md",
+            false,
+            &[typed(type_name), passage_filling_a_request()],
+        ) + &source_of(
+            context,
+            "facts.md",
+            false,
+            &[fact("田中", "杜氏", "高瀬"), passage_filling_a_request()],
+        )
+    };
+
+    let tag = "remote-dryrun-type-violated";
+    let (code, error) =
+        assert_dry_run_agrees_with_the_import(tag, &start(tag), &over_two_requests("Person"));
+    assert_eq!(code, 1);
+    assert!(error.contains("got typed as [Person]"), "{error}");
+
+    let tag = "remote-dryrun-type-corrected";
+    let server = start(tag);
+    let (status, body) = post_import(
+        &server,
+        &source_of(context, "types.md", false, &[typed("Person")]),
+        None,
+    );
+    assert_eq!(status, 200, "{body}");
+    let (code, error) =
+        assert_dry_run_agrees_with_the_import(tag, &server, &over_two_requests("Brewery"));
+    assert_eq!(code, 0, "{error}");
+}
+
+#[test]
+fn a_remote_dry_run_judges_aliases_against_the_names_and_aliases_of_earlier_requests() {
+    let context = "cef2e28b-43f0-4b6c-8201-abab0785399f";
+    let first = source_of(
+        context,
+        "a.md",
+        true,
+        &[
+            fact("X", "r", "Y"),
+            concept_alias("a", "X"),
+            passage_filling_a_request(),
+        ],
+    );
+    for (tag, second, expected) in [
+        (
+            "remote-dryrun-alias-of-an-earlier-name",
+            vec![
+                concept_alias("y", "Y"),
+                json!({"alias": "rel", "canonical": "r", "kind": "label"}),
+            ],
+            0,
+        ),
+        (
+            "remote-dryrun-alias-onto-an-earlier-alias",
+            vec![concept_alias("b", "a")],
+            0,
+        ),
+        (
+            "remote-dryrun-alias-taken-by-an-earlier-request",
+            vec![fact("Z", "r", "W"), concept_alias("a", "Z")],
+            1,
+        ),
+    ] {
+        let mut second = second;
+        second.push(passage_filling_a_request());
+        let content = format!("{first}{}", source_of(context, "b.md", false, &second));
+        let (code, error) =
+            assert_dry_run_agrees_with_the_import(tag, &Server::start(tag), &content);
+        assert_eq!(code, expected, "{tag}: {error}");
+    }
+}
+
+/// Many requests under a small body cap, whose sources lean on each
+/// other: aliases, a source that is only a passage, one that is only a
+/// header, an annotation id two sources bring, two contexts.
+#[test]
+fn a_remote_dry_run_over_many_requests_reports_what_the_import_reports() {
+    let contexts = [
+        "cef2e28b-43f0-4b6c-8201-abab0785399f",
+        "0b0b7f4e-6f6f-4c0a-9d53-2f5c8b1f6a10",
+    ];
+    let note = |id: &str| {
+        json!({"annotation": "a note", "id": id, "text_sha256": "a".repeat(64),
+            "created_at": 1})
+    };
+    let passage = json!({"passage": "z".repeat(1_500)});
+    let mut content = String::new();
+    for (index, id) in ["s0", "s1", "s2", "s3", "s4", "s5"].into_iter().enumerate() {
+        for context in contexts {
+            let mut records = match index {
+                0 => vec![fact("X", "r", "Y"), concept_alias("a", "X")],
+                1 => vec![],
+                2 => vec![concept_alias("b", "a")],
+                3 => vec![fact("b", "r", "Z")],
+                4 => vec![fact("b", "r", "Z"), concept_alias("c", "Z")],
+                _ => vec![concept_alias("a", "b")],
+            };
+            if index != 3 {
+                records.push(passage.clone());
+                records.push(note(if index % 2 == 0 { "even" } else { id }));
+            }
+            content.push_str(&source_of(context, id, index == 0, &records));
+        }
+    }
+    let tag = "remote-dryrun-many-requests";
+    let server = Server::start_with_env(tag, &[("TAGURU_MAX_BODY_BYTES", "4096")]);
+    let file = stream_file(tag, &content);
+
+    let ((previewed_code, previewed, previewed_stderr), (applied_code, applied, applied_stderr)) =
+        dry_run_then_import(&server, &file);
+
+    assert_eq!(applied_code, 0, "{applied}\n{applied_stderr}");
+    assert_eq!(previewed_code, 0, "{previewed}\n{previewed_stderr}");
+    assert_eq!(previewed["batches"], applied["batches"]);
+    assert_eq!(applied["batches"].as_array().unwrap().len(), 12);
+
+    let (code, stdout, stderr) = run_cli(
+        &[
+            "import",
+            "--url",
+            &server.base,
+            "--dry-run",
+            file.to_str().unwrap(),
+        ],
+        &[],
+    );
+    assert_eq!(code, 0, "{stderr}");
+    let reported: usize = stdout
+        .lines()
+        .filter(|line| line.starts_with("request "))
+        .map(|line| {
+            let (_, summary) = line.split_once(": ").unwrap();
+            let (count, _) = summary.split_once(' ').unwrap();
+            count.parse::<usize>().unwrap()
+        })
+        .sum();
+    assert_eq!(reported, 12, "{stdout}");
+}
+
+/// The router cuts a request wherever the shard changes, so each
+/// `context`'s repeated sources have to arrive beside its own ones.
+#[test]
+fn a_remote_dry_run_through_the_router_judges_each_context_against_its_earlier_sources() {
+    let contexts = [
+        "cef2e28b-43f0-4b6c-8201-abab0785399f",
+        "0b0b7f4e-6f6f-4c0a-9d53-2f5c8b1f6a10",
+    ];
+    let shards = [
+        Server::start("remote-dryrun-router-a"),
+        Server::start("remote-dryrun-router-b"),
+    ];
+    let router = Server::start_router(
+        "remote-dryrun-router",
+        &format!(
+            "{} = {}\n{} = {}\n* = {}\n",
+            contexts[0], shards[0].base, contexts[1], shards[1].base, shards[0].base
+        ),
+        &[],
+    );
+    let naming = [fact("X", "r", "Y"), concept_alias("a", "X")];
+    let leaning = [concept_alias("b", "a")];
+    let filling = [passage_filling_a_request()];
+    let content = [
+        source_of(contexts[1], "a.md", true, &naming),
+        source_of(contexts[0], "a.md", true, &naming),
+        source_of(contexts[0], "b.md", false, &filling),
+        source_of(contexts[1], "b.md", false, &filling),
+        source_of(contexts[1], "c.md", false, &leaning),
+        source_of(contexts[0], "c.md", false, &leaning),
+    ]
+    .concat();
+    let (code, error) =
+        assert_dry_run_agrees_with_the_import("remote-dryrun-router", &router, &content);
+    assert_eq!(code, 0, "{error}");
+}
+
+/// The issue of a refusal behind repeated sources is addressed to the
+/// source that has it, not to the one at the same place of the request
+/// the import would send.
+#[test]
+fn a_refusal_behind_repeated_sources_names_the_source_it_is_about() {
+    let context = "cef2e28b-43f0-4b6c-8201-abab0785399f";
+    let content = [
+        source_of(
+            context,
+            "a.md",
+            true,
+            &[
+                fact("X", "r", "Y"),
+                concept_alias("a", "X"),
+                passage_filling_a_request(),
+            ],
+        ),
+        source_of(context, "b.md", false, &[passage_filling_a_request()]),
+        source_of(
+            context,
+            "c.md",
+            false,
+            &[fact("Z", "r", "W"), concept_alias("a", "Z")],
+        ),
+    ]
+    .concat();
+    let tag = "remote-dryrun-refusal-address";
+    let server = Server::start(tag);
+    let file = stream_file(tag, &content);
+
+    let ((previewed_code, _, previewed_stderr), (applied_code, _, applied_stderr)) =
+        dry_run_then_import(&server, &file);
+
+    assert_eq!((previewed_code, applied_code), (1, 1));
+    let issue_line = |stderr: &str| {
+        stderr
+            .lines()
+            .find(|line| {
+                line.contains("already resolves to a different record")
+                    && !line.contains(" answered ")
+            })
+            .unwrap_or_else(|| panic!("the refusal lists its issue: {stderr}"))
+            .to_string()
+    };
+    assert!(
+        issue_line(&previewed_stderr).contains("source 'c.md': concepts['a']"),
+        "{previewed_stderr}"
+    );
+    assert_eq!(issue_line(&previewed_stderr), issue_line(&applied_stderr));
+    assert!(
+        previewed_stderr.contains("also counts the 1 source(s) of earlier requests"),
+        "{previewed_stderr}"
+    );
+}
+
+fn facts_with_long_names(id: &str, bytes: usize) -> Vec<Value> {
+    (0..bytes / 1_000)
+        .map(|index| fact(&format!("{id}-{index}-{}", "x".repeat(920)), "l", "o"))
+        .collect()
+}
+
+#[test]
+fn a_remote_dry_run_that_cannot_repeat_the_earlier_sources_stops_and_says_so() {
+    let context = "cef2e28b-43f0-4b6c-8201-abab0785399f";
+    let content: String = ["a.md", "b.md", "c.md", "d.md"]
+        .iter()
+        .map(|id| source_of(context, id, true, &facts_with_long_names(id, 2_200_000)))
+        .collect();
+    let tag = "remote-dryrun-cannot-repeat";
+    let server = Server::start(tag);
+    let file = stream_file(tag, &content);
+
+    let ((previewed_code, previewed, previewed_stderr), (applied_code, applied, applied_stderr)) =
+        dry_run_then_import(&server, &file);
+
+    assert_eq!(previewed_code, 1, "{previewed_stderr}");
+    let error = previewed["error"].as_str().unwrap();
+    assert!(
+        error.contains("cannot preview the rest of this run, from ")
+            && error.contains("source 'c.md'")
+            && error.contains("The real import repeats nothing and is not affected"),
+        "{error}"
+    );
+    assert!(previewed_stderr.contains(error), "{previewed_stderr}");
+    assert!(
+        previewed_stderr.contains("1 source(s) after this request were never sent, from ")
+            && previewed_stderr.contains(
+                "2 request(s) of the dry run previewed cleanly before this; nothing was applied"
+            ),
+        "{previewed_stderr}"
+    );
+    assert_eq!(applied_code, 0, "{applied_stderr}");
+    assert_eq!(
+        previewed["batches"].as_array().unwrap()[..],
+        applied["batches"].as_array().unwrap()[..2]
+    );
+}
+
+#[test]
+fn a_413_for_the_repeated_sources_is_told_apart_from_a_413_for_the_source_itself() {
+    let context = "cef2e28b-43f0-4b6c-8201-abab0785399f";
+    let cap = [("TAGURU_MAX_BODY_BYTES", "65536")];
+    let first = source_of(context, "a.md", true, &facts_with_long_names("a", 40_000));
+
+    let tag = "remote-dryrun-413-repeated";
+    let server = Server::start_with_env(tag, &cap);
+    let file = stream_file(
+        tag,
+        &format!(
+            "{first}{}",
+            source_of(context, "b.md", false, &facts_with_long_names("b", 40_000))
+        ),
+    );
+    let ((previewed_code, previewed, previewed_stderr), (applied_code, _, applied_stderr)) =
+        dry_run_then_import(&server, &file);
+    assert_eq!(previewed_code, 1, "{previewed_stderr}");
+    assert!(
+        previewed["error"]
+            .as_str()
+            .unwrap()
+            .contains("cannot preview the rest of this run"),
+        "{previewed}"
+    );
+    assert_eq!(previewed["batches"].as_array().unwrap().len(), 1);
+    assert_eq!(applied_code, 0, "{applied_stderr}");
+
+    let tag = "remote-dryrun-413-itself";
+    let server = Server::start_with_env(tag, &cap);
+    let file = stream_file(
+        tag,
+        &format!(
+            "{first}{}",
+            source_of(context, "b.md", false, &facts_with_long_names("b", 80_000))
+        ),
+    );
+    let ((previewed_code, previewed, previewed_stderr), (applied_code, applied, applied_stderr)) =
+        dry_run_then_import(&server, &file);
+    assert_eq!((previewed_code, applied_code), (1, 1), "{previewed_stderr}");
+    assert_eq!(previewed["batches"], applied["batches"]);
+    for stderr in [&previewed_stderr, &applied_stderr] {
+        assert!(
+            stderr.contains("source 'b.md'")
+                && stderr.contains(
+                    "was refused by the server as too large, and cannot be split further"
+                ),
+            "{stderr}"
+        );
+    }
 }
 
 const SAKE: &str = "cef2e28b-43f0-4b6c-8201-abab0785399f";

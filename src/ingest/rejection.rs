@@ -302,23 +302,23 @@ fn predicted_alias_rejection(
     // into a sibling context proves nothing about this one — the real
     // apply would still refuse `UnknownCanonical` here.
     let seeded = seeds.and_then(|seeds| seeds.interned_in(&batch.context_id));
-    let concepts = batch
+    let own_concepts: HashSet<&str> = batch
         .associations
         .iter()
         .flat_map(|op| [op.subject.as_str(), op.object.as_str()])
-        .chain(
-            seeded
-                .into_iter()
-                .flat_map(|seeds| seeds.concepts.iter().map(String::as_str)),
-        );
-    let labels = batch.associations.iter().map(|op| op.label.as_str()).chain(
-        seeded
-            .into_iter()
-            .flat_map(|seeds| seeds.labels.iter().map(String::as_str)),
-    );
+        .collect();
+    let own_labels: HashSet<&str> = batch
+        .associations
+        .iter()
+        .map(|op| op.label.as_str())
+        .collect();
     let check = move |context: &Context| -> Option<AliasRejection> {
         if let Err((alias, canonical, error)) =
-            context.check_concept_aliases(&batch.concepts, concepts)
+            context.check_concept_aliases(&batch.concepts, |spelling| {
+                seeded
+                    .and_then(|seeds| seeds.concepts.canonical(spelling))
+                    .or_else(|| own_concepts.get(spelling).copied())
+            })
         {
             return Some(AliasRejection {
                 namespace: AliasNamespace::Concept,
@@ -327,7 +327,13 @@ fn predicted_alias_rejection(
                 error,
             });
         }
-        if let Err((alias, canonical, error)) = context.check_label_aliases(&batch.labels, labels) {
+        if let Err((alias, canonical, error)) =
+            context.check_label_aliases(&batch.labels, |spelling| {
+                seeded
+                    .and_then(|seeds| seeds.labels.canonical(spelling))
+                    .or_else(|| own_labels.get(spelling).copied())
+            })
+        {
             return Some(AliasRejection {
                 namespace: AliasNamespace::Label,
                 alias: alias.to_string(),
@@ -360,10 +366,7 @@ fn predicted_alias_rejection(
 /// the LAST batch while the canonicals are interned by earlier ones,
 /// so without this a dry run of a stream the real import applies
 /// cleanly refuses with a spurious `UnknownCanonical` — breaking "a
-/// dry run refuses exactly what the real import would". Cross-batch
-/// alias CONFLICTS remain un-predicted (a preview holds no simulated
-/// alias table); that gap only lets a preview pass what the real run
-/// would refuse, the same advisory direction as the capacity caps.
+/// dry run refuses exactly what the real import would".
 #[derive(Default)]
 pub(crate) struct PreviewSeeds {
     /// `context` → what this stream's earlier batches intern there. A
@@ -375,18 +378,48 @@ pub(crate) struct PreviewSeeds {
     contexts: BTreeMap<String, ContextSeeds>,
 }
 
-/// One `context`'s share of a [`PreviewSeeds`]: the names its earlier
-/// batches would intern, the annotation ids they would bring by
-/// source, the sources they would leave with no passage (whose
+/// One `context`'s share of a [`PreviewSeeds`]: the names and aliases
+/// its earlier batches would bring, the annotation ids they would bring
+/// by source, the sources they would leave with no passage (whose
 /// standing annotations the apply drops), and what a schema check of a
 /// later batch reads differently once they have applied.
 #[derive(Default)]
 pub(crate) struct ContextSeeds {
-    concepts: BTreeSet<String>,
-    labels: BTreeSet<String>,
+    concepts: SpellingSeeds,
+    labels: SpellingSeeds,
     annotations: BTreeMap<String, BTreeSet<String>>,
     emptied_sources: BTreeSet<String>,
     schema_view: crate::schema::EarlierWrites,
+}
+
+/// The spellings of one namespace that earlier batches of a previewed
+/// stream make resolvable.
+#[derive(Default)]
+struct SpellingSeeds {
+    names: BTreeSet<String>,
+    /// Alias → the name it ends on, never another key of this map.
+    aliases: BTreeMap<String, String>,
+}
+
+impl SpellingSeeds {
+    fn canonical(&self, spelling: &str) -> Option<&str> {
+        self.aliases
+            .get(spelling)
+            .or_else(|| self.names.get(spelling))
+            .map(String::as_str)
+    }
+
+    /// Takes in one batch that previewed clean, in the order the apply
+    /// writes it: its names first, then its aliases in key order.
+    fn absorb(&mut self, names: BTreeSet<String>, aliases: &BTreeMap<String, String>) {
+        self.names.extend(names);
+        for (alias, canonical) in aliases {
+            let resolved = self.aliases.get(canonical).unwrap_or(canonical).clone();
+            if *alias != resolved {
+                self.aliases.entry(alias.clone()).or_insert(resolved);
+            }
+        }
+    }
 }
 
 impl ContextSeeds {
@@ -401,8 +434,10 @@ impl PreviewSeeds {
     pub(crate) fn absorb(&mut self, state: &AppState, batch: &Batch) {
         let seeds = self.contexts.entry(batch.context_id.clone()).or_default();
         absorb_schema_view(state, batch, &mut seeds.schema_view);
-        seeds.concepts.extend(batch.concept_vocabulary());
-        seeds.labels.extend(batch.label_vocabulary());
+        seeds
+            .concepts
+            .absorb(batch.concept_vocabulary(), &batch.concepts);
+        seeds.labels.absorb(batch.label_vocabulary(), &batch.labels);
         if batch.passage.is_none() {
             seeds.annotations.remove(&batch.source);
             seeds.emptied_sources.insert(batch.source.clone());

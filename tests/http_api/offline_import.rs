@@ -1779,6 +1779,39 @@ fn dry_run_and_a_real_import_reach_the_same_predicted_alias_rejection() {
     assert_eq!(dry_body["code"], real_body["code"]);
 }
 
+/// The aliases an earlier source of the stream declares count for a
+/// later one in the preview as they do in the import.
+#[test]
+fn a_dry_run_judges_an_alias_against_the_aliases_earlier_sources_declare() {
+    let first = "{\"type\": \"source\", \"context_id\": \"cef2e28b-43f0-4b6c-8201-abab0785399f\", \"id\": \"doc-1\", \
+                 \"create\": {\"name\": \"sake\", \"description\": \"d\"}}\n\
+                 {\"subject\": \"X\", \"label\": \"r\", \"object\": \"Y\", \"weight\": 1.0}\n\
+                 {\"alias\": \"a\", \"canonical\": \"X\", \"kind\": \"concept\"}\n\
+                 {\"type\": \"source\", \"context_id\": \"cef2e28b-43f0-4b6c-8201-abab0785399f\", \"id\": \"doc-2\"}\n";
+    for (tag, second, expected) in [
+        (
+            "http-import-dry-run-alias-taken",
+            "{\"subject\": \"Z\", \"label\": \"r\", \"object\": \"W\", \"weight\": 1.0}\n\
+             {\"alias\": \"a\", \"canonical\": \"Z\", \"kind\": \"concept\"}\n",
+            409,
+        ),
+        (
+            "http-import-dry-run-alias-onto-alias",
+            "{\"alias\": \"b\", \"canonical\": \"a\", \"kind\": \"concept\"}\n",
+            200,
+        ),
+    ] {
+        let server = Server::start(tag);
+        let stream = format!("{first}{second}");
+        let (dry_status, dry_body) = post_import_dry_run(&server, &stream, None);
+        let (real_status, real_body) = post_import(&server, &stream, None);
+        assert_eq!(real_status, expected, "{tag}: {real_body}");
+        assert_eq!(dry_status, expected, "{tag}: {dry_body}");
+        assert_eq!(dry_body["issues"], real_body["issues"], "{tag}");
+        assert_eq!(dry_body["result"], real_body["result"], "{tag}");
+    }
+}
+
 /// A stream that mixes batches with a `group` record previews
 /// the batches but skips the group record entirely — the response
 /// omits `groups`, and no group is created.

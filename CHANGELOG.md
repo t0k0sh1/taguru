@@ -195,13 +195,26 @@ Entries that change an on-disk format or a response shape say so.
   and a `warn` schema counts the same violations in both. `taguru import --url --dry-run`
   over more than one request also failed with 404 on every request after
   the one that creates a context, where the real import succeeds; later
-  requests of a dry run now state that context's `create` block again
-  and the report counts it as created once. No request or response shape
-  changed. Still open: across the requests of one `import --url
-  --dry-run` the types and the names an earlier request's sources would
-  add are not carried to a later request, and within one request a
-  preview does not see that two sources declare the same alias for
-  different names (#1329).
+  requests of a dry run now find it and the report counts it as created
+  once. No request or response shape changed (#1329).
+- A dry run now also knows the aliases that earlier sources of the stream
+  declare. Two sources that declare one alias for different names
+  previewed clean and the import answered `409 conflict`; an alias onto
+  an alias an earlier source declares was refused by the preview and
+  accepted by the import (#1329).
+- `taguru import --url --dry-run` of a stream that takes more than one
+  request (4 MiB each) judges a source against the sources of the earlier
+  requests too. A type stated in an earlier request was ignored under a
+  `strict` schema, and an export over one request whose aliases sit on
+  its last source was refused with `the canonical spelling is not
+  interned` although the restore succeeds. Each later request of a dry
+  run now repeats the earlier sources of the contexts it touches, without
+  their passages and other text the verdict does not depend on, and the
+  report leaves the repeated ones out. When they no longer fit into a
+  request, which a stream of several MiB of facts for one context
+  reaches, the dry run stops with `cannot preview the rest of this run`
+  and exits 1 where it used to go on without them. The requests of the
+  real import and the `/import` API are unchanged (#1329).
 - Compacting a context (`POST /contexts/{id}/compact`, `taguru compact`)
   no longer changes the weight sums of its associations. The rebuild
   wrote each association's mean weight times its count where the context

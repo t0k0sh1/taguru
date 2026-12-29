@@ -3581,3 +3581,128 @@ fn display_name_picks_the_registered_name_then_the_create_name_then_the_id() {
 
     let _ = fs::remove_dir_all(&dir);
 }
+
+/// Every pair of sources judged by a dry run of the stream and by the
+/// import of it: the preview refuses the second source exactly where
+/// the apply does, with the same words.
+#[test]
+fn preview_judges_aliases_against_the_aliases_of_earlier_batches() {
+    let fact = |subject: &str, object: &str| {
+        format!(
+            "{{\"subject\": \"{subject}\", \"label\": \"l-{subject}\", \"object\": \"{object}\", \
+             \"weight\": 1.0}}\n"
+        )
+    };
+    let alias = |kind: &str, alias: &str, canonical: &str| {
+        format!(
+            "{{\"alias\": \"{alias}\", \"canonical\": \"{canonical}\", \"kind\": \"{kind}\"}}\n"
+        )
+    };
+    let concept = |spelling: &str, canonical: &str| alias("concept", spelling, canonical);
+    let label = |spelling: &str, canonical: &str| alias("label", spelling, canonical);
+    let refused = Some(AliasError::Conflict);
+    let unknown = Some(AliasError::UnknownCanonical);
+    let cases = [
+        (
+            "one alias for two names",
+            fact("X", "Y") + &concept("a", "X"),
+            fact("Z", "W") + &concept("a", "Z"),
+            refused.clone(),
+        ),
+        (
+            "an alias onto an earlier alias",
+            fact("X", "Y") + &concept("a", "X"),
+            concept("b", "a"),
+            None,
+        ),
+        (
+            "an alias onto the end of an earlier chain, declared again",
+            fact("X", "Y") + &concept("a", "X") + &concept("b", "a"),
+            concept("b", "X") + &concept("c", "b"),
+            None,
+        ),
+        (
+            "an earlier alias declared again",
+            fact("X", "Y") + &concept("a", "X"),
+            concept("a", "X"),
+            None,
+        ),
+        (
+            "a fact that spells an earlier alias names its canonical",
+            fact("X", "Y") + &concept("a", "X"),
+            fact("a", "W") + &concept("a", "X"),
+            None,
+        ),
+        (
+            "a name an earlier fact uses, as an alias",
+            fact("X", "Y"),
+            fact("Z", "W") + &concept("X", "Z"),
+            refused.clone(),
+        ),
+        (
+            "an earlier alias of a stored name",
+            concept("a", "stored"),
+            fact("Z", "W") + &concept("a", "Z"),
+            refused.clone(),
+        ),
+        (
+            "an earlier alias of a stored name, reached through the stored alias",
+            concept("a", "stored alias"),
+            concept("a", "stored") + &concept("b", "a"),
+            None,
+        ),
+        (
+            "one label alias for two labels",
+            fact("X", "Y") + &label("a", "l-X"),
+            fact("Z", "W") + &label("a", "l-Z"),
+            refused,
+        ),
+        (
+            "a label alias onto an earlier label alias",
+            fact("X", "Y") + &label("a", "l-X"),
+            label("b", "a"),
+            None,
+        ),
+        (
+            "a label alias onto an earlier concept alias",
+            fact("X", "Y") + &concept("a", "X"),
+            label("b", "a"),
+            unknown,
+        ),
+    ];
+    for (index, (what, first, second, expected)) in cases.into_iter().enumerate() {
+        let dir = std::env::temp_dir().join(format!(
+            "taguru-ingest-preview-earlier-aliases-{index}-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        let state = AppState::boot(dir.clone(), usize::MAX, None).unwrap();
+        let batch = |source: &str, records: &str| {
+            parse(&format!(
+                "{{\"type\": \"source\", \"context_id\": \
+                 \"cef2e28b-43f0-4b6c-8201-abab0785399f\", \"id\": \"{source}\", \
+                 \"create\": {{\"name\": \"sake\"}}}}\n{records}"
+            ))
+            .unwrap()
+        };
+        let stored = fact("stored", "S") + &concept("stored alias", "stored");
+        apply_batch(&state, &batch("stored.md", &stored), Deadline::unbounded()).unwrap();
+        let (first, second) = (batch("a.md", &first), batch("b.md", &second));
+
+        let mut seeds = PreviewSeeds::default();
+        preview_batch(&state, &first, &seeds).unwrap();
+        seeds.absorb(&state, &first);
+        let refusal_of = |outcome: Result<Applied, ApplyRefusal>| match outcome {
+            Ok(_) => None,
+            Err(ApplyRefusal::Rejected(rejection)) => Some((rejection.text(), rejection.error)),
+            Err(other) => panic!("{what}: {other:?}"),
+        };
+        let previewed = refusal_of(preview_batch(&state, &second, &seeds));
+        apply_batch(&state, &first, Deadline::unbounded()).unwrap();
+        let applied = refusal_of(apply_batch(&state, &second, Deadline::unbounded()));
+
+        assert_eq!(previewed, applied, "{what}");
+        assert_eq!(applied.map(|(_, error)| error), expected, "{what}");
+        let _ = fs::remove_dir_all(&dir);
+    }
+}
