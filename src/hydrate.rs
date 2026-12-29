@@ -908,6 +908,8 @@ struct LandedSidecar {
     extent: ManifestFile,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     content: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    replacement: Option<String>,
 }
 
 impl LandedSidecar {
@@ -915,11 +917,13 @@ impl LandedSidecar {
         Self {
             extent: ManifestFile::of(&bytes),
             content: String::from_utf8(bytes).ok(),
+            replacement: None,
         }
     }
 }
 
 struct ShippedSidecar {
+    asked_for: FamilySig,
     bytes: Vec<u8>,
     moved_to: Option<Manifest>,
 }
@@ -927,13 +931,17 @@ struct ShippedSidecar {
 fn mark_hydrating_durably(data_dir: &FsPath, stems: &[String]) -> io::Result<()> {
     for stem in stems {
         let landed = std::fs::read(meta_path(data_dir, stem)).ok();
-        record_landed_sidecar(data_dir, stem, landed)?;
+        record_landed_sidecar(data_dir, stem, landed.map(LandedSidecar::of).as_ref())?;
     }
     Ok(())
 }
 
-fn record_landed_sidecar(data_dir: &FsPath, stem: &str, landed: Option<Vec<u8>>) -> io::Result<()> {
-    let marker = serde_json::to_vec(&landed.map(LandedSidecar::of))?;
+fn record_landed_sidecar(
+    data_dir: &FsPath,
+    stem: &str,
+    landed: Option<&LandedSidecar>,
+) -> io::Result<()> {
+    let marker = serde_json::to_vec(&landed)?;
     crate::storage::write_atomic(&hydrating_marker_path(data_dir, stem), &marker)
 }
 
@@ -2037,7 +2045,8 @@ impl Hydrator {
 
     async fn shipped_sidecar(&self, stem: &str) -> io::Result<Option<ShippedSidecar>> {
         let name = sidecar_name(stem);
-        let (root, mut sig) = self.slice_of(stem);
+        let (root, asked_for) = self.slice_of(stem);
+        let mut sig = asked_for.clone();
         let mut moved_to = None;
         let mut round = 0usize;
         loop {
@@ -2050,10 +2059,20 @@ impl Hydrator {
                 .and_then(|landed| landed.content);
             if let Some(content) = landed_content {
                 let bytes = content.into_bytes();
-                return Ok(Some(ShippedSidecar { bytes, moved_to }));
+                return Ok(Some(ShippedSidecar {
+                    asked_for,
+                    bytes,
+                    moved_to,
+                }));
             }
             let error = match self.published_bytes(&root, &name, *expect).await {
-                Ok(bytes) => return Ok(Some(ShippedSidecar { bytes, moved_to })),
+                Ok(bytes) => {
+                    return Ok(Some(ShippedSidecar {
+                        asked_for,
+                        bytes,
+                        moved_to,
+                    }));
+                }
                 Err(error) if is_unreadable(&error) => error,
                 Err(error) => return Err(error),
             };
@@ -2077,24 +2096,33 @@ impl Hydrator {
         }
         let marker = recorded_sidecar(&self.data_dir, stem);
         let has_readable_marker = marker.is_some();
-        let landed = marker.flatten();
-        let is_as_recorded = landed.as_ref().is_some_and(|landed| {
-            let shipped = ManifestFile::of(&shipped.bytes);
-            landed.extent.is_same_content(&shipped)
-        });
-        if !sidecar_is_as_landed(&self.data_dir, stem) {
-            let before_local_edits = landed.and_then(|landed| landed.content);
+        let as_landed = sidecar_is_as_landed(&self.data_dir, stem);
+        let mut former = marker.flatten();
+        let landing = LandedSidecar::of(shipped.bytes.clone());
+        let is_as_recorded = former
+            .as_ref()
+            .is_some_and(|former| former.extent.is_same_content(&landing.extent));
+        let mut earlier_contents = Vec::new();
+        if let Some(former) = &mut former {
+            earlier_contents.extend(former.content.clone());
+            earlier_contents.extend(former.replacement.take());
+            if !is_as_recorded {
+                former.replacement.clone_from(&landing.content);
+                record_landed_sidecar(&self.data_dir, stem, Some(former))?;
+            }
+        }
+        if !as_landed {
             crate::registry::merge_shipped_sidecar(
                 &self.data_dir,
                 stem,
-                before_local_edits.as_deref(),
+                &earlier_contents,
                 &shipped.bytes,
             )?;
         } else if !is_as_recorded {
             ship::write_restored_file(&self.data_dir, &sidecar_name(stem), &shipped.bytes)?;
         }
         if has_readable_marker && !is_as_recorded {
-            record_landed_sidecar(&self.data_dir, stem, Some(shipped.bytes))?;
+            record_landed_sidecar(&self.data_dir, stem, Some(&landing))?;
         }
         Ok(())
     }
@@ -2110,11 +2138,12 @@ impl Hydrator {
     pub(crate) fn fetch_moved_sidecar(
         &self,
         stem: &str,
-    ) -> io::Result<impl FnOnce() -> io::Result<()>> {
+    ) -> io::Result<impl FnOnce() -> io::Result<bool>> {
         let shipped = on_a_worker(|| self.shipped_sidecar(stem))?;
         Ok(move || match shipped {
-            Some(shipped) => self.install_shipped_sidecar(stem, shipped),
-            None => Ok(()),
+            Some(shipped) if shipped.asked_for != self.slice_of(stem).1 => Ok(false),
+            Some(shipped) => self.install_shipped_sidecar(stem, shipped).map(|()| true),
+            None => Ok(true),
         })
     }
 
@@ -9516,6 +9545,73 @@ mod tests {
         writer.ship().await;
 
         hydrator.ensure_context(CTX_A).unwrap();
+
+        assert_eq!(installed_type(&state).as_deref(), Ok("A"));
+        writer.clean_up(&target);
+    }
+
+    #[tokio::test]
+    async fn a_sidecar_fetched_before_the_family_moved_again_is_not_installed() {
+        let mut writer = LiveWriter::shipping_schema_a("outdated-fetch").await;
+        let target = scratch("outdated-fetch-target");
+        let policy = LanePolicy::KeepAckedTail;
+        let hydrator = reader_of(&writer, writer.manifest().await, &target, policy);
+        land_shared(&hydrator).await;
+        let state = boot_hydrating(&target, Arc::clone(&hydrator)).unwrap();
+        writer.install_schema("B");
+        writer.ship().await;
+        hydrator.ensure_context(CTX_A).unwrap_err();
+        let install_b = hydrator.fetch_moved_sidecar(CTX_A).unwrap();
+        writer.install_schema("C");
+        writer.ship().await;
+        state.reread_moved_sidecar(CTX_A).unwrap();
+
+        assert!(!install_b().unwrap());
+
+        assert_eq!(installed_type(&state).as_deref(), Ok("C"));
+        writer.clean_up(&target);
+    }
+
+    #[tokio::test]
+    async fn an_install_cut_off_before_the_marker_was_settled_leaves_no_false_edits() {
+        let mut writer = LiveWriter::shipping_schema_a("cut-off-install").await;
+        let target = scratch("cut-off-install-target");
+        let policy = LanePolicy::KeepAckedTail;
+        let hydrator = reader_of(&writer, writer.manifest().await, &target, policy);
+        land_shared(&hydrator).await;
+        let state = boot_hydrating(&target, Arc::clone(&hydrator)).unwrap();
+        let marker = hydrating_marker_path(&target, CTX_A);
+        let mut cut_off = recorded_sidecar(&target, CTX_A).flatten().unwrap();
+        writer.state.rename_context(CTX_A, "shochu").ok().unwrap();
+        writer.install_schema("B");
+        writer.ship().await;
+        hydrator.ensure_context(CTX_A).unwrap_err();
+        state.reread_moved_sidecar(CTX_A).unwrap();
+        cut_off.replacement = recorded_sidecar(&target, CTX_A).flatten().unwrap().content;
+        std::fs::write(&marker, serde_json::to_vec(&Some(cut_off)).unwrap()).unwrap();
+        writer.state.rename_context(CTX_A, "awamori").ok().unwrap();
+        writer.install_schema("C");
+        writer.ship().await;
+        hydrator.ensure_context(CTX_A).unwrap_err();
+
+        state.reread_moved_sidecar(CTX_A).unwrap();
+
+        assert_eq!(state.name_of_stem(CTX_A), "awamori");
+        writer.clean_up(&target);
+    }
+
+    #[tokio::test]
+    async fn a_replica_still_loads_while_a_newer_sidecar_waits_for_its_family() {
+        let writer = LiveWriter::shipping_schema_a("sidecar-first").await;
+        let target = scratch("sidecar-first-target");
+        let policy = LanePolicy::ShippedExact;
+        let hydrator = reader_of(&writer, writer.manifest().await, &target, policy);
+        land_shared(&hydrator).await;
+        let state = boot_hydrating(&target, Arc::clone(&hydrator)).unwrap();
+        hydrator.ensure_context(CTX_A).unwrap();
+        writer.install_schema("B");
+        let sidecar = crate::registry::meta_path(&writer.dir, CTX_A);
+        std::fs::copy(&sidecar, crate::registry::meta_path(&target, CTX_A)).unwrap();
 
         assert_eq!(installed_type(&state).as_deref(), Ok("A"));
         writer.clean_up(&target);

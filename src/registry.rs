@@ -3772,9 +3772,6 @@ fn ensure_hot(
         inner.load_failure = Some((std::time::Instant::now(), error.clone()));
         return Err(error);
     }
-    if hydrator.is_some_and(|hydrator| hydrator.owns_sidecars()) {
-        inner.schema_digest = schema_digest_of(data_dir, stem);
-    }
     // ADR 0009 §5.2's boot-time consistency check, run here rather than
     // only at `scan_data_dir`: a hydrated (replica) family has no local
     // schema file until the line above lands it, so `scan_data_dir`'s
@@ -3785,7 +3782,18 @@ fn ensure_hot(
     // one already passed the same check to get this far) but the only
     // check the replica path gets, so it always runs rather than only
     // when a hydrator is present.
-    match schema::load_schema(data_dir, stem, inner.schema_digest.as_deref(), true) {
+    let mut schema = schema::load_schema(data_dir, stem, inner.schema_digest.as_deref(), true);
+    if schema.is_err()
+        && hydrator.is_some_and(|hydrator| hydrator.owns_sidecars())
+        && let Ok(landed) = readable_meta_file(data_dir, stem)
+        && landed.schema_digest != inner.schema_digest
+    {
+        schema = schema::load_schema(data_dir, stem, landed.schema_digest.as_deref(), true);
+        if schema.is_ok() {
+            inner.schema_digest = landed.schema_digest;
+        }
+    }
+    match schema {
         Ok(schema) => inner.schema = schema.map(Arc::new),
         Err(error) => {
             let error = format!("context '{stem}': {error}");

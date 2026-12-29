@@ -331,7 +331,7 @@ type SidecarFields = serde_json::Map<String, serde_json::Value>;
 pub(crate) fn merge_shipped_sidecar(
     dir: &Path,
     stem: &str,
-    before_local_edits: Option<&str>,
+    earlier_shipped: &[String],
     shipped: &[u8],
 ) -> io::Result<()> {
     let path = meta_path(dir, stem);
@@ -346,8 +346,11 @@ pub(crate) fn merge_shipped_sidecar(
     let Ok(shipped) = serde_json::from_slice::<SidecarFields>(shipped) else {
         return Ok(());
     };
-    let before = before_local_edits.and_then(|before| serde_json::from_str(before).ok());
-    let mut merged = merge_sidecar_fields(before.as_ref(), local.clone(), &shipped);
+    let earlier_shipped: Vec<SidecarFields> = earlier_shipped
+        .iter()
+        .filter_map(|earlier| serde_json::from_str(earlier).ok())
+        .collect();
+    let mut merged = merge_sidecar_fields(&earlier_shipped, local.clone(), &shipped);
     let mut revision = newest_revision(&local, &shipped);
     if merged == local && revision == revision_in(&local) {
         return Ok(());
@@ -374,14 +377,15 @@ fn newest_revision(local: &SidecarFields, shipped: &SidecarFields) -> ContextRev
 }
 
 fn merge_sidecar_fields(
-    before_local_edits: Option<&SidecarFields>,
+    earlier_shipped: &[SidecarFields],
     mut local: SidecarFields,
     shipped: &SidecarFields,
 ) -> SidecarFields {
     let names: Vec<String> = local.keys().chain(shipped.keys()).cloned().collect();
     for name in names {
-        let edited_locally =
-            before_local_edits.is_none_or(|before| before.get(&name) != local.get(&name));
+        let edited_locally = earlier_shipped
+            .iter()
+            .all(|earlier| earlier.get(&name) != local.get(&name));
         if edited_locally && name != "schema_digest" {
             continue;
         }
@@ -711,7 +715,8 @@ mod tests {
         fs::write(meta_path(&dir, "sake"), sidecar("edited", "a", 10, 6)).unwrap();
 
         for base in [&before, &shipped] {
-            merge_shipped_sidecar(&dir, "sake", Some(base), shipped.as_bytes()).unwrap();
+            merge_shipped_sidecar(&dir, "sake", std::slice::from_ref(base), shipped.as_bytes())
+                .unwrap();
 
             let merged = read_meta_file(&dir, "sake");
             assert_eq!(merged.meta.description, "edited");
@@ -719,7 +724,7 @@ mod tests {
             assert_eq!((merged.revision.graph, merged.revision.config), (20, 10));
         }
         fs::write(meta_path(&dir, "sake"), b"{torn").unwrap();
-        merge_shipped_sidecar(&dir, "sake", Some(&before), shipped.as_bytes()).unwrap();
+        merge_shipped_sidecar(&dir, "sake", &[before], shipped.as_bytes()).unwrap();
         assert_eq!(
             read_meta_file(&dir, "sake").schema_digest.as_deref(),
             Some("b")

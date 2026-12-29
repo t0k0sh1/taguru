@@ -115,7 +115,7 @@ Entries that change an on-disk format or a response shape say so.
   context, its sidecar included, from the newer state; a description, name or
   other setting changed locally in the meantime is kept. On a writer, such a
   context can refuse requests until the background hydration has taken it over.
-  The local `.hydrating` marker files gain one optional field (#1392).
+  The local `.hydrating` marker files gain two optional fields (#1392).
 - A context whose write-ahead log is at or over `TAGURU_WAL_MAX_BYTES`
   when the server starts takes writes again. After a period of failing
   flushes, or when the cap was lowered, every write to it, retractions

@@ -128,7 +128,9 @@ impl AppState {
         if !hydrator.awaits_the_registry(stem) {
             return Ok(());
         }
-        install_file()?;
+        if !install_file()? {
+            return Ok(());
+        }
         let sidecar = readable_meta_file(&self.0.data_dir, stem)?;
         hydrator.note_registry_caught_up(stem);
         self.install_sidecar(&entry, inner, sidecar);
