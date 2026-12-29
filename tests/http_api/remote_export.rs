@@ -856,7 +856,7 @@ fn a_kept_group_file_never_lists_what_the_same_run_removed() {
         .to_string()
             + "\n"
     };
-    let export_over_older_members = |older_members: &[&str]| {
+    let export_over_older_members = |older_members: &[&str], current_children: &[&str]| {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let base = format!("http://{}", listener.local_addr().unwrap());
         let answers = [
@@ -891,7 +891,7 @@ fn a_kept_group_file_never_lists_what_the_same_run_removed() {
             ),
             (
                 format!("/groups/{group}/export"),
-                (200, record(&[&seen, &deleted], &[])),
+                (200, record(&[&seen, &deleted], current_children)),
             ),
             (
                 format!("/contexts/{deleted}"),
@@ -941,15 +941,20 @@ fn a_kept_group_file_never_lists_what_the_same_run_removed() {
         (code, format!("{stdout}{stderr}"), older, kept)
     };
 
-    let (code, report, _, kept) = export_over_older_members(&[&seen, &deleted, &hidden]);
+    let (code, report, _, kept) = export_over_older_members(&[&seen, &deleted, &hidden], &[]);
     assert_eq!(code, 0, "{report}");
     assert!(report.contains("the group has none now"), "{report}");
     assert!(kept.contains(&seen) && kept.contains(&hidden), "{kept}");
     assert!(!kept.contains(&deleted) && !kept.contains(&child), "{kept}");
 
-    let (code, report, older, kept) = export_over_older_members(&[&hidden, &unjudged]);
+    let (code, report, older, kept) = export_over_older_members(&[&hidden, &unjudged], &[]);
     assert_eq!(code, 1, "{report}");
     assert!(report.contains("so it stays"), "{report}");
+    assert_eq!(kept, older);
+
+    let (code, report, older, kept) = export_over_older_members(&[&hidden, &deleted], &[&child]);
+    assert_eq!(code, 1, "{report}");
+    assert!(report.contains("the listing left it out"), "{report}");
     assert_eq!(kept, older);
 }
 

@@ -1173,13 +1173,22 @@ fn run_remote(base: &str, out: &std::path::Path, names: Vec<String>) -> i32 {
                 group_count = group_rows.len();
                 let listed_ids: BTreeSet<&str> =
                     contexts.iter().map(|(id, _)| id.as_str()).collect();
+                let listed_group_ids: BTreeSet<&str> =
+                    group_rows.iter().map(|row| row.id.as_str()).collect();
                 let member_presence = |id: &str| match listed_ids.contains(id) {
                     true => Ok(ContextPresence::Exists),
                     false => presence(Some(id)),
                 };
                 for row in &group_rows {
                     let (id, name) = (&row.id, &row.name);
-                    match remote_export_group(&api, id, name, out, member_presence) {
+                    match remote_export_group(
+                        &api,
+                        id,
+                        name,
+                        out,
+                        &listed_group_ids,
+                        member_presence,
+                    ) {
                         Ok(GroupExport::Written(report)) => println!("{report}"),
                         Ok(GroupExport::Kept(report)) => {
                             println!("{report}");
@@ -1559,6 +1568,7 @@ fn remote_export_group(
     id: &str,
     name: &str,
     out: &std::path::Path,
+    listed_group_ids: &BTreeSet<&str>,
     member_presence: impl Fn(&str) -> Result<ContextPresence, String>,
 ) -> Result<GroupExport, String> {
     let stream = api.get_raw(&["groups", id, "export"])?;
@@ -1605,6 +1615,16 @@ fn remote_export_group(
         deleted_beside_hidden(listed_ids(&older, "context_ids"), member_presence)
             .map_err(unsettled)?
     {
+        if let Some(child) = record
+            .group_ids
+            .iter()
+            .find(|child| !listed_group_ids.contains(child.as_str()))
+        {
+            return Err(format!(
+                "its child group '{child}' exists, but the listing left it out, so {} stays",
+                path.display()
+            ));
+        }
         let mut report = format!(
             "{}: kept — it lists a context this key cannot see, so the record this key gets \
              of group '{name}' may be incomplete",

@@ -766,8 +766,9 @@ Entries that change an on-disk format or a response shape say so.
   `groups` could close a cycle with the newer records, so an import of the
   directory into an empty server refused every `group`. The other members,
   the name and the description stay as they were, and the changes are
-  reported. If the server gives no clear answer about a member, or the file
-  cannot be edited safely, it stays unchanged and the export exits 1
+  reported. If the server gives no clear answer about a member, its listing
+  left out a current child `group`, or the file cannot be edited safely, it
+  stays unchanged and the export exits 1
   (#1470, #1473).
 - A full `taguru export --url` with a key whose grant lists `contexts` no
   longer deletes the backups of `contexts` outside that grant. It took
