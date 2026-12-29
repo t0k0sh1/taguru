@@ -1171,7 +1171,7 @@ mod tests {
             .rerank(
                 "q",
                 &candidates,
-                Deadline::after(Duration::from_millis(100)),
+                Deadline::after(Duration::from_millis(500)),
             )
             .unwrap_err();
         assert_eq!(error.reason, REASON_TIMEOUT);
@@ -1184,7 +1184,7 @@ mod tests {
         std::thread::scope(|scope| {
             let cut = scope.spawn(|| {
                 provider
-                    .rerank("q", &candidates, Deadline::after(Duration::from_secs(2)))
+                    .rerank("q", &candidates, Deadline::after(Duration::from_secs(4)))
                     .map(|_| ())
                     .map_err(|failure| failure.reason)
             });

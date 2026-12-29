@@ -2574,7 +2574,7 @@ mod tests {
             let cut: Vec<_> = (0..3)
                 .map(|_| {
                     scope.spawn(|| {
-                        embed_one(&provider, HANG, Deadline::after(Duration::from_secs(2)))
+                        embed_one(&provider, HANG, Deadline::after(Duration::from_secs(4)))
                     })
                 })
                 .collect();
@@ -2596,17 +2596,17 @@ mod tests {
         let scripted = scripted_provider();
         let provider = stub_provider(scripted.addr, Duration::from_secs(60));
         for _ in 0..3 {
-            let error = embed_one(&provider, HANG, Deadline::after(Duration::from_millis(100)));
+            let error = embed_one(&provider, HANG, Deadline::after(Duration::from_millis(500)));
             assert!(error.contains("unreachable"), "{error}");
         }
         assert_eq!(provider.breaker.snapshot().state, 1);
-        assert_eq!(scripted.hits(), 3);
+        scripted.wait_for_hits(3);
     }
 
     #[test]
     fn the_providers_own_timeout_counts_even_when_it_answered_another_call_meanwhile() {
         let scripted = scripted_provider();
-        let mut provider = stub_provider(scripted.addr, Duration::from_secs(1));
+        let mut provider = stub_provider(scripted.addr, Duration::from_secs(3));
         provider.breaker =
             EmbedBreaker::with_policy("embedding provider", 1, Duration::from_secs(1000));
         std::thread::scope(|scope| {

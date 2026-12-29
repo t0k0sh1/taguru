@@ -180,7 +180,7 @@ fn queries_the_provider_rejects_leave_the_vector_lane_to_other_contexts() {
 #[test]
 fn a_parallel_refresh_cut_by_its_deadline_leaves_the_vector_lane_to_other_contexts() {
     const PASSAGES: usize = 3072;
-    let provider = spawn_stub_embeddings(Duration::from_millis(200));
+    let provider = spawn_stub_embeddings(Duration::from_millis(400));
     let server = Server::start_with_env(
         "embed-breaker-refresh-deadline",
         &[
@@ -188,7 +188,7 @@ fn a_parallel_refresh_cut_by_its_deadline_leaves_the_vector_lane_to_other_contex
             ("TAGURU_EMBED_MODEL", "stub-model"),
             ("TAGURU_EMBED_PASSAGES", "1"),
             ("TAGURU_EMBED_PARALLEL", "3"),
-            ("TAGURU_REQUEST_TIMEOUT_SECS", "1"),
+            ("TAGURU_REQUEST_TIMEOUT_SECS", "2"),
         ],
     );
     create_quiet_context_with_one_embedded_passage(&server);

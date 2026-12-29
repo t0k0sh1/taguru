@@ -3,7 +3,8 @@
 //! [`DEFAULT_THRESHOLD`] consecutive attempt failures, then one probe
 //! per [`DEFAULT_COOLDOWN`] until a success closes it. Only an attempt
 //! that says something about the provider counts as a failure — see
-//! [`AttemptFailure`]. Exists so a dead
+//! [`AttemptFailure`] — and a probe that ends without such a verdict
+//! hands its slot to the next caller at once. Exists so a dead
 //! provider costs each request a refusal instead of a full timeout —
 //! the lanes behind it already know how to degrade; this makes the
 //! degradation cheap.
@@ -342,9 +343,10 @@ impl ProviderBreaker {
             .is_some_and(|answered| answered >= instant)
     }
 
-    /// Releases an admitted attempt that produced NO outcome (e.g. a
-    /// shutdown abandon): a claimed probe slot must not wedge the
-    /// breaker half-open forever, and an abandoned wait is no evidence
+    /// Releases an admitted attempt whose outcome is no verdict on the
+    /// provider (a shutdown abandon, or a failure
+    /// [`Self::record_failure`] does not count): a claimed probe slot
+    /// must not wedge the breaker half-open forever, and an abandoned wait is no evidence
     /// about the provider either way. Generation-gated like
     /// [`Self::record`]: a straggler's late abandon must not free a
     /// slot a fresher probe (which reclaimed it after this one went
