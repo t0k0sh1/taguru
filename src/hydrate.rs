@@ -1722,7 +1722,11 @@ impl Hydrator {
             .target
             .as_ref()
             .is_some_and(|target| target.generation == generation);
+        let served_local_files = inner.target.is_none();
         for stem in &stems {
+            if served_local_files && self.data_dir.join(format!("{stem}.ctx")).exists() {
+                inner.landed.insert(stem.clone());
+            }
             let sig = FamilySig::of(&manifest, stem);
             let fresh = matches!(inner.states.get(stem), Some(StemState::Done(have)) if *have == sig)
                 && (same_generation || sig.identifies_content());
@@ -5121,8 +5125,17 @@ mod tests {
         assert_eq!(status.passages.map(|stored| stored.rows), Some(1));
 
         hydrator.retarget(2, current.root.clone(), Manifest::default());
-        hydrator.retarget(3, current.root, newer);
+        hydrator.retarget(3, current.root.clone(), newer);
         assert!(hydrator.ensure_landed_once(CTX_A).is_err());
+
+        let restarted = Hydrator::unprovisioned(
+            local_store(&out_of_reach),
+            target.clone(),
+            LanePolicy::KeepAckedTail,
+        );
+        restarted.retarget(1, current.root, current.manifest);
+        assert!(restarted.ensure_landed_once(CTX_A).is_ok());
+        assert!(!restarted.is_settled(CTX_A));
         drop(state);
         for dir in [writer, target] {
             let _ = std::fs::remove_dir_all(dir);

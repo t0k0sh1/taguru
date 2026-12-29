@@ -1323,6 +1323,15 @@ mod tests {
         assert!(refresh_sake(&state).unwrap_err().contains("provider down"));
         let path = pvectors_path(&dir, &state.stem_of("sake").unwrap());
         assert_eq!(PassageVectorStore::load(&path).dim(), 2);
+        provider.fail_after(usize::MAX);
+        let mismatched = search_sake(&state).lanes;
+        assert!(matches!(
+            mismatched,
+            PassageSearchLanes::Ran {
+                vector: VectorLaneStatus::WidthChanged { .. }
+            }
+        ));
+        assert!(mismatched.transiently_degraded());
 
         provider.width.store(2, Ordering::Relaxed);
         provider.fail_after(usize::MAX);

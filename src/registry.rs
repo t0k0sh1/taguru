@@ -1770,7 +1770,7 @@ impl PassageSearchLanes {
     /// a transiently degraded result must not be pinned into the
     /// retrieval caches, where it would keep serving BM25-only answers
     /// (and canonicalize paraphrases onto them) until an unrelated
-    /// write. `ModelChanged`/`WidthChanged` stay OUT of this exclusion
+    /// write. `ModelChanged` stays OUT of this exclusion
     /// (cacheable) on the premise that a vector publish or a config
     /// change DOES move the key — `refresh_passage_embeddings`
     /// (`registry/embeddings.rs`) calls `bump_config_revision` exactly
@@ -1783,7 +1783,7 @@ impl PassageSearchLanes {
     /// test fails, not silently. #602 item 2: the risk this doc used
     /// to leave unaddressed is a refresh that keeps FAILING rather
     /// than never running — the key then never moves and a
-    /// `ModelChanged`/`WidthChanged` fill stays pinned indefinitely.
+    /// `ModelChanged` fill stays pinned indefinitely.
     /// That is a correct (if stale-until-fixed) answer, not a
     /// correctness bug, and it is observable: `timed_embed_for_refresh`
     /// records every attempt in `taguru_embedding_requests_total{
@@ -1794,7 +1794,9 @@ impl PassageSearchLanes {
         matches!(
             self,
             Self::Ran {
-                vector: VectorLaneStatus::QueryEmbeddingFailed(_) | VectorLaneStatus::Unreadable
+                vector: VectorLaneStatus::QueryEmbeddingFailed(_)
+                    | VectorLaneStatus::Unreadable
+                    | VectorLaneStatus::WidthChanged { .. }
             }
         )
     }

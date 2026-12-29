@@ -391,7 +391,7 @@ mod tests {
     }
 
     /// #602 item 2: `PassageSearchLanes::transiently_degraded()` keeps
-    /// `ModelChanged`/`WidthChanged` OUT of the "must not cache" gate
+    /// `ModelChanged` OUT of the "must not cache" gate
     /// on the premise that a passage vector publish always moves the
     /// `SearchPassages` key (see that method's doc). This pins the
     /// premise directly: if `refresh_passage_embeddings` ever stops
