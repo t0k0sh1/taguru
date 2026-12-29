@@ -639,8 +639,8 @@ impl AppState {
     /// and every cold-load already ran `load_schema` (ADR 0009 §5.2's
     /// consistency check) into [`EntryInner::schema`], and a
     /// `schema_digest` of `None` — set only by `put_schema` below, under
-    /// this same lock — never means anything but "no schema", unless the
-    /// hydrator took the family past what this entry was read from. A
+    /// this same lock — never means anything but "no schema", unless a
+    /// writer's family moved past what this entry was read from. A
     /// digest recorded but not yet checked against its bytes LOCALLY
     /// (a replica mid-hydration, or a rename's freshly registered
     /// entry — see `EntryInner::schema`'s own doc) also falls through to the
@@ -660,7 +660,7 @@ impl AppState {
             let inner = entry.read_unless_deleted()?;
             let hydrator = self.0.hydrator.as_ref();
             let may_have_gained_one =
-                hydrator.is_some_and(|hydrator| hydrator.is_ahead_of_the_registry(&entry.id));
+                hydrator.is_some_and(|hydrator| hydrator.awaits_the_registry(&entry.id));
             if inner.schema.is_some() || (inner.schema_digest.is_none() && !may_have_gained_one) {
                 return Some(Ok(inner.schema.clone()));
             }

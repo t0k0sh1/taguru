@@ -3784,19 +3784,7 @@ fn ensure_hot(
     // one already passed the same check to get this far) but the only
     // check the replica path gets, so it always runs rather than only
     // when a hydrator is present.
-    let mut schema = schema::load_schema(data_dir, stem, inner.schema_digest.as_deref(), true);
-    if schema.is_err()
-        && hydrator.is_some_and(|hydrator| hydrator.owns_sidecars())
-        && let Ok(landed) = readable_meta_file(data_dir, stem)
-        && landed.schema_digest != inner.schema_digest
-    {
-        schema = schema::load_schema(data_dir, stem, landed.schema_digest.as_deref(), true);
-        if schema.is_ok() {
-            inner.schema_digest = landed.schema_digest;
-            inner.invalidate_cache_identity();
-        }
-    }
-    match schema {
+    match schema::load_schema(data_dir, stem, inner.schema_digest.as_deref(), true) {
         Ok(schema) => inner.schema = schema.map(Arc::new),
         Err(error) => {
             let error = format!("context '{stem}': {error}");
