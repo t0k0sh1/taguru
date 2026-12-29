@@ -282,29 +282,14 @@ pub(crate) fn select_with_reorder(
     let tier_width = std::cmp::max(1, limits.max_items / 4);
     let ordered_units = diversity_reorder(units, &meta, tier_width);
 
-    // Every survivor's other-group-members' candidate_ids, computed
-    // once from `meta` before `survivors` is consumed below — a group
-    // member needs every *other* member's id (ADR 0006 §10's
-    // `contradicts`), not its own.
-    let mut contradicts_by_index: Vec<Vec<String>> = vec![Vec::new(); survivors.len()];
-    for idxs in groups_by_key.values() {
-        if idxs.len() < 2 {
-            continue;
-        }
-        let ids: Vec<String> = idxs.iter().map(|&i| meta[i].candidate_id.clone()).collect();
-        for &i in idxs {
-            contradicts_by_index[i] = ids
-                .iter()
-                .filter(|id| **id != meta[i].candidate_id)
-                .cloned()
-                .collect();
-        }
-    }
+    let contradicts_metrics = contradicts_field_metrics(&meta, &groups_by_key);
 
     let mut prepared: Vec<Option<PreparedItem>> = survivors
         .into_iter()
-        .zip(contradicts_by_index)
-        .map(|(fc, contradicts)| Some(prepare_item(fc, contradicts, citation_lookup)))
+        .zip(contradicts_metrics)
+        .map(|(fc, contradicts_metrics)| {
+            Some(prepare_item(fc, contradicts_metrics, citation_lookup))
+        })
         .collect();
 
     let mut items_out = Vec::new();
@@ -380,10 +365,14 @@ pub(crate) fn select_with_reorder(
         for entry in scratch.into_entries() {
             citations.insert(entry.source_id, entry.paragraph, entry.citation);
         }
+        let mut contradicts_by_member = contradicts_of_each_member(unit, &meta).into_iter();
         for &i in idxs {
-            let prepared_item = prepared[i]
+            let mut prepared_item = prepared[i]
                 .take()
                 .expect("each survivor committed at most once");
+            if let Some(contradicts) = contradicts_by_member.next() {
+                prepared_item.item.contradicts = contradicts;
+            }
             items_out.push(prepared_item.item);
         }
     }
@@ -605,6 +594,64 @@ fn build_admission_units(
     units
 }
 
+const CONTRADICTS_FIELD_PREFIX: &str = ",\"contradicts\":";
+
+fn contradicts_field_metrics(
+    meta: &[SurvivorMeta],
+    groups_by_key: &HashMap<(String, String), Vec<usize>>,
+) -> Vec<(usize, u64)> {
+    let mut metrics = vec![(0, 0); meta.len()];
+    for idxs in groups_by_key.values().filter(|idxs| idxs.len() >= 2) {
+        let id_metrics: Vec<(usize, u64)> = idxs
+            .iter()
+            .map(|&i| content_metrics(&meta[i].candidate_id))
+            .collect();
+        let group_bytes: usize = id_metrics.iter().map(|(bytes, _)| bytes).sum();
+        let group_quarters: u64 = id_metrics.iter().map(|(_, quarters)| quarters).sum();
+        let punctuation = CONTRADICTS_FIELD_PREFIX.len() + array_overhead(idxs.len() - 1);
+        for (&i, (own_bytes, own_quarters)) in idxs.iter().zip(&id_metrics) {
+            metrics[i] = (
+                punctuation + group_bytes - own_bytes,
+                punctuation as u64 + group_quarters - own_quarters,
+            );
+        }
+    }
+    metrics
+}
+
+fn contradicts_of_each_member(unit: &AdmissionUnit, meta: &[SurvivorMeta]) -> Vec<Vec<String>> {
+    if !unit.is_group() {
+        return Vec::new();
+    }
+    let mut sorted_group_ids: Vec<&String> = unit
+        .indices()
+        .iter()
+        .map(|&i| &meta[i].candidate_id)
+        .collect();
+    sorted_group_ids.sort();
+    let contradicts_by_member: Vec<Vec<String>> = unit
+        .indices()
+        .iter()
+        .map(|&i| {
+            sorted_group_ids
+                .iter()
+                .filter(|id| ***id != meta[i].candidate_id)
+                .map(|id| (*id).clone())
+                .collect()
+        })
+        .collect();
+    #[cfg(test)]
+    CONTRADICTS_IDS_BUILT.with(|built| {
+        built.set(built.get() + contradicts_by_member.iter().map(Vec::len).sum::<usize>())
+    });
+    contradicts_by_member
+}
+
+#[cfg(test)]
+thread_local! {
+    static CONTRADICTS_IDS_BUILT: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 /// Tier-based round-robin reordering (ADR 0006 §9): a pure ordering
 /// pass, independent of whatever budget admission later decides — it
 /// changes admission *order*, never which candidates end up in
@@ -682,11 +729,9 @@ struct PreparedItem {
 /// whether it will be admitted.
 fn prepare_item(
     fc: FusedCandidate,
-    mut contradicts: Vec<String>,
+    contradicts_metrics: (usize, u64),
     citation_lookup: &HashMap<(String, u32), Citation>,
 ) -> PreparedItem {
-    contradicts.sort();
-
     let FusedCandidate {
         candidate,
         lane_ranks,
@@ -755,14 +800,16 @@ fn prepare_item(
         lane_ranks,
         citation_refs,
         corroboration,
-        contradicts,
+        contradicts: Vec::new(),
         bytes: None,
         estimated_tokens: None,
         association,
         passage,
         community,
     };
-    let (item_bytes, item_quarters) = content_metrics(&item);
+    let (bytes_without_contradicts, quarters_without_contradicts) = content_metrics(&item);
+    let item_bytes = bytes_without_contradicts + contradicts_metrics.0;
+    let item_quarters = quarters_without_contradicts + contradicts_metrics.1;
     item.bytes = Some(item_bytes);
     item.estimated_tokens = Some(tokens_from_quarters(item_quarters));
 
@@ -1020,9 +1067,8 @@ mod tests {
     /// budgets_still_hold` below check the reported `BudgetUsage`
     /// against, catching any internal running-sum drift from what the
     /// output actually serializes to. Each item is measured with its
-    /// own `bytes`/`estimated_tokens` set back to `None` first — the
-    /// same state [`prepare_item`] measures under — so this goes
-    /// through the real f32-shortest serialization `content_metrics`
+    /// own `bytes`/`estimated_tokens` set back to `None` first, so this
+    /// goes through the real f32-shortest serialization `content_metrics`
     /// requires, never a `serde_json::Value`-widened approximation of
     /// it (the regression this recomputation exists to catch: see
     /// `budget::tests::content_metrics_does_not_widen_f32_to_f64_precision`).
@@ -1579,6 +1625,255 @@ mod tests {
             assert_eq!(item.contradicts.len(), 2);
         }
         assert_eq!(result.selection.contradiction_groups, 1);
+    }
+
+    fn contradiction_fixture() -> Vec<EvidenceCandidate> {
+        let activation = ActivationOut {
+            strength: 0.5,
+            path: vec!["hub".to_string(), "y".to_string()],
+            association: association_out("hub", "l", "y", -1.5),
+        };
+        vec![
+            EvidenceCandidate::from_association(
+                "ctx",
+                sourced_association("猫", "is \"a\"", "mammals", 1.0, "s1", 1),
+                1,
+            ),
+            EvidenceCandidate::from_association(
+                "ctx",
+                sourced_association("猫", "is \"a\"", "爬虫類", 1.0, "s1", 1),
+                2,
+            ),
+            EvidenceCandidate::from_association(
+                "ctx",
+                sourced_association("猫", "is \"a\"", "fi\\sh\n\u{1}", 1.0, "s2", 2),
+                3,
+            ),
+            EvidenceCandidate::from_association("ctx", association_out("hub", "l", "x", 1.0), 4),
+            EvidenceCandidate::from_activation("ctx", activation, 5),
+            EvidenceCandidate::from_association("ctx", association_out("solo", "l", "z", 1.0), 6),
+            EvidenceCandidate::from_passage("ctx", passage_hit("p", 0, "a passage"), 7),
+        ]
+    }
+
+    fn contradiction_fixture_lookup() -> HashMap<(String, u32), Citation> {
+        let mut lookup = empty_lookup();
+        lookup.insert(("s1".to_string(), 1), citation_for("s1", None));
+        lookup.insert(("s2".to_string(), 2), citation_for("s2", None));
+        lookup
+    }
+
+    const CAT_MAMMALS: &str = "association\0猫\0is \"a\"\0mammals";
+    const CAT_REPTILES: &str = "association\0猫\0is \"a\"\0爬虫類";
+    const CAT_FISH: &str = "association\0猫\0is \"a\"\0fi\\sh\n\u{1}";
+    const HUB_X: &str = "association\0hub\0l\0x";
+    const HUB_Y: &str = "association\0hub\0l\0y";
+    const SOLO: &str = "association\0solo\0l\0z";
+    const PASSAGE: &str = "passage\0ctx\0p\x000";
+
+    type ItemSummary = (&'static str, usize, usize, Vec<&'static str>);
+
+    fn cat_mammals() -> ItemSummary {
+        (CAT_MAMMALS, 609, 154, vec![CAT_FISH, CAT_REPTILES])
+    }
+
+    fn cat_reptiles() -> ItemSummary {
+        (CAT_REPTILES, 611, 156, vec![CAT_FISH, CAT_MAMMALS])
+    }
+
+    fn cat_fish() -> ItemSummary {
+        (CAT_FISH, 616, 156, vec![CAT_MAMMALS, CAT_REPTILES])
+    }
+
+    fn hub_x() -> ItemSummary {
+        (HUB_X, 306, 77, vec![HUB_Y])
+    }
+
+    fn hub_y() -> ItemSummary {
+        (HUB_Y, 310, 78, vec![HUB_X])
+    }
+
+    fn solo() -> ItemSummary {
+        (SOLO, 255, 64, vec![])
+    }
+
+    fn passage() -> ItemSummary {
+        (PASSAGE, 261, 66, vec![])
+    }
+
+    fn assert_items(result: &SelectedEvidence, expected: &[ItemSummary]) {
+        let actual: Vec<(&str, usize, usize, Vec<&str>)> = result
+            .items
+            .iter()
+            .map(|item| {
+                (
+                    item.candidate_id.as_str(),
+                    item.bytes.unwrap(),
+                    item.estimated_tokens.unwrap(),
+                    item.contradicts.iter().map(String::as_str).collect(),
+                )
+            })
+            .collect();
+        assert_eq!(actual, expected);
+    }
+
+    #[test]
+    fn contradiction_group_members_keep_their_measured_size_and_sorted_contradicts() {
+        let lookup = contradiction_fixture_lookup();
+
+        let (fused, dropped) = super::super::fuse(contradiction_fixture());
+        let generous = select(fused, dropped, &generous_limits(), &lookup);
+        assert_items(
+            &generous,
+            &[
+                cat_mammals(),
+                cat_reptiles(),
+                cat_fish(),
+                hub_x(),
+                hub_y(),
+                solo(),
+                passage(),
+            ],
+        );
+        assert_eq!(generous.budget.bytes_used, 3209);
+        assert_eq!(generous.budget.tokens_used, 809);
+        assert_eq!(generous.selection.contradiction_groups, 2);
+
+        let (fused, dropped) = super::super::fuse(contradiction_fixture());
+        let reversed = select_with_reorder(
+            fused,
+            dropped,
+            &generous_limits(),
+            &lookup,
+            Some(&mut |survivors: &[FusedCandidate]| Some((0..survivors.len()).rev().collect())),
+        );
+        assert_items(
+            &reversed,
+            &[
+                passage(),
+                solo(),
+                hub_y(),
+                hub_x(),
+                cat_fish(),
+                cat_reptiles(),
+                cat_mammals(),
+            ],
+        );
+        assert_eq!(reversed.budget.bytes_used, 3209);
+        assert_eq!(reversed.budget.tokens_used, 809);
+
+        let (fused, dropped) = super::super::fuse(contradiction_fixture());
+        let four_items = select(fused, dropped, &limits(4, 10_000_000, 10_000_000), &lookup);
+        assert_items(
+            &four_items,
+            &[cat_mammals(), cat_reptiles(), cat_fish(), solo()],
+        );
+        assert_eq!(four_items.budget.bytes_used, 2329);
+        assert_eq!(four_items.budget.tokens_used, 589);
+        let omitted: Vec<(&str, &str)> = four_items
+            .omitted
+            .iter()
+            .map(|o| (o.candidate_id.as_str(), o.reason.as_str()))
+            .collect();
+        assert_eq!(
+            omitted,
+            vec![
+                (HUB_X, REASON_CONTRADICTION_GROUP_EXCEEDS_BUDGET),
+                (HUB_Y, REASON_CONTRADICTION_GROUP_EXCEEDS_BUDGET),
+                (PASSAGE, REASON_BUDGET_EXCEEDED),
+            ]
+        );
+    }
+
+    #[test]
+    fn a_contradiction_group_is_admitted_exactly_when_its_serialized_size_fits() {
+        fn cat_group() -> (Vec<FusedCandidate>, usize) {
+            let mut pool = contradiction_fixture();
+            pool.truncate(3);
+            super::super::fuse(pool)
+        }
+        let lookup = contradiction_fixture_lookup();
+
+        let (fused, dropped) = cat_group();
+        let generous = select(fused, dropped, &generous_limits(), &lookup);
+        assert_eq!(generous.items.len(), 3);
+        let SelectedEvidence {
+            items,
+            citations,
+            budget,
+            ..
+        } = generous;
+        let (bytes, tokens) = recomputed_budget_usage(items, &citations);
+        assert_eq!((budget.bytes_used, budget.tokens_used), (bytes, tokens));
+
+        let (fused, dropped) = cat_group();
+        let exact = select(fused, dropped, &limits(3, bytes, tokens), &lookup);
+        assert_eq!(exact.items.len(), 3);
+        assert_eq!(exact.budget.bytes_used, bytes);
+        assert_eq!(exact.budget.tokens_used, tokens);
+
+        for too_small in [
+            limits(3, bytes - 1, tokens),
+            limits(3, bytes, tokens - 1),
+            limits(2, bytes, tokens),
+        ] {
+            let (fused, dropped) = cat_group();
+            let omitted = select(fused, dropped, &too_small, &lookup);
+            assert!(omitted.items.is_empty());
+            assert_eq!(
+                omitted
+                    .omitted_by_reason
+                    .get(REASON_CONTRADICTION_GROUP_EXCEEDS_BUDGET),
+                Some(&3)
+            );
+        }
+    }
+
+    fn hub_with_objects(count: usize) -> (Vec<FusedCandidate>, usize) {
+        super::super::fuse(
+            (0..count)
+                .map(|j| {
+                    EvidenceCandidate::from_association(
+                        "ctx",
+                        association_out("hub", "l", &format!("object {j}"), 1.0),
+                        j + 1,
+                    )
+                })
+                .collect(),
+        )
+    }
+
+    fn contradicts_ids_built_by(select_once: impl FnOnce() -> SelectedEvidence) -> usize {
+        CONTRADICTS_IDS_BUILT.with(|built| built.set(0));
+        select_once();
+        CONTRADICTS_IDS_BUILT.with(|built| built.get())
+    }
+
+    #[test]
+    fn only_an_admitted_contradiction_group_builds_its_contradicts_lists() {
+        for members in [50, 200, 800] {
+            let (fused, dropped) = hub_with_objects(members);
+            let built = contradicts_ids_built_by(|| {
+                let result = select(
+                    fused,
+                    dropped,
+                    &limits(1000, 65536, 10_000_000),
+                    &empty_lookup(),
+                );
+                assert!(result.items.is_empty());
+                assert_eq!(result.omitted_total, members);
+                result
+            });
+            assert_eq!(built, 0, "{members} members");
+        }
+
+        let (fused, dropped) = hub_with_objects(5);
+        let built = contradicts_ids_built_by(|| {
+            let result = select(fused, dropped, &generous_limits(), &empty_lookup());
+            assert_eq!(result.items.len(), 5);
+            result
+        });
+        assert_eq!(built, 20);
     }
 
     // --- Activation and negative-weight candidates preserved ---
