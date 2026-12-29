@@ -69,17 +69,7 @@ pub(super) async fn plan_scatter(
         if map.owners.get(id).is_some() {
             cached.push(id);
         }
-        match locate_owner(
-            state,
-            map,
-            id,
-            headers,
-            deadline,
-            started_at,
-            LoneHolder::Read,
-        )
-        .await
-        {
+        match locate_owner(state, map, id, headers, deadline, started_at).await {
             Located::Shard(shard) => per_shard.entry(shard).or_default().push(id.clone()),
             Located::Missing => refusal.note(api::error(
                 ErrorCode::NoContext,
@@ -91,8 +81,6 @@ pub(super) async fn plan_scatter(
             // send the id to them, where it surfaces as the labeled
             // `unreached` partial (the shard that can answer for it is
             // down) instead of refusing every other target's results.
-            // Or one shard holds it and another gave the probe no
-            // answer: `shards` is then the holder alone.
             Located::Unreached { shards, .. } => {
                 for shard in shards {
                     per_shard.entry(shard).or_default().push(id.clone());
@@ -104,16 +92,8 @@ pub(super) async fn plan_scatter(
     // a cached id would have drawn from its shard must be asked for now.
     if refusal.holds() {
         for id in cached {
-            if let Located::Answered(response) = probe_owner(
-                state,
-                map,
-                id,
-                headers,
-                deadline,
-                started_at,
-                LoneHolder::Read,
-            )
-            .await
+            if let Located::Answered(response) =
+                probe_owner(state, map, id, headers, deadline, started_at).await
             {
                 refusal.note(response)?;
             }
