@@ -1070,6 +1070,8 @@ async fn damage_on_an_idle_writer_is_named_once_and_unnamed_after_the_repair() {
             true => append_corrupt_line(&path),
             false => replace_with_directory(&path),
         }
+        writer.cycle_with(0).await.unwrap_err();
+        assert!(manifest_of(&writer.bucket, 1).await.held_back.is_empty());
         writer.cycle_with(usize::MAX).await.unwrap_err();
         let named = manifest_of(&writer.bucket, 1).await.held_back;
         assert_eq!(named.keys().collect::<Vec<_>>(), ["ctx_a"], "{damaged}");

@@ -887,6 +887,7 @@ impl Shipper {
         let bytes = serde_json::to_vec(&manifest).expect("no unserializable field");
         self.manifest = Some(manifest);
         self.manifest_landed = false;
+        self.manifest_dirty = true;
         self.put(&generation_root.join(COMPLETE_MARKER), bytes)
             .await?;
         self.manifest_landed = true;
