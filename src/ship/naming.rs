@@ -534,7 +534,7 @@ impl SchemaPair {
     }
 }
 
-pub(crate) fn family_stem(name: &str) -> &str {
+pub(super) fn family_stem(name: &str) -> &str {
     name.split_once('.').map_or(name, |(stem, _)| stem)
 }
 
