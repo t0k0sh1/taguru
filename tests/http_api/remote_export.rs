@@ -702,6 +702,248 @@ fn a_scoped_key_never_replaces_a_backup_with_what_it_can_see_of_it() {
 }
 
 #[test]
+fn a_kept_group_file_loses_only_the_entries_that_were_deleted() {
+    let (hidden, seen, removed, deleted) = (
+        fixed_id("hidden"),
+        fixed_id("seen"),
+        fixed_id("removed"),
+        fixed_id("deleted"),
+    );
+    let group_id = |n: u8| format!("00000000-0000-4000-9000-0000000014{n:02}");
+    let (group, child, deleted_child) = (group_id(1), group_id(2), group_id(3));
+    let grants = format!(
+        r#"{{"bot": {{"role": "admin", "contexts": ["{seen}", "{removed}", "{deleted}"]}}}}"#
+    );
+    let server = Server::start_with_env(
+        "remote-export-kept",
+        &[
+            ("TAGURU_API_TOKENS", "adm:atok,bot:btok"),
+            ("TAGURU_KEY_GRANTS", grants.as_str()),
+        ],
+    );
+    let change = |method: &str, path: &str, body: Option<serde_json::Value>| {
+        let (status, answer) = server.call_with_token(method, path, body, Some("atok"));
+        assert_eq!(status, 200, "{method} {path}: {answer}");
+    };
+    let group_line = |id: &str, name: &str, contexts: &[&str], groups: &[&str]| {
+        json!({"type": "group", "id": id, "name": name, "description": name,
+               "context_ids": contexts, "group_ids": groups})
+        .to_string()
+            + "\n"
+    };
+    let seed = batch_dir("remote-export-kept-seed");
+    let seed_file = seed.join("seed.jsonl");
+    std::fs::write(
+        &seed_file,
+        source_line(&hidden, "hidden")
+            + &source_line(&seen, "seen")
+            + &source_line(&removed, "removed")
+            + &source_line(&deleted, "deleted")
+            + &group_line(&child, "child", &[], &[])
+            + &group_line(&deleted_child, "deleted child", &[], &[])
+            + &group_line(
+                &group,
+                "older name",
+                &[&hidden, &seen, &removed, &deleted],
+                &[&child, &deleted_child],
+            ),
+    )
+    .unwrap();
+    let (code, stdout, stderr) = run_cli(
+        &["import", "--url", &server.base, seed_file.to_str().unwrap()],
+        &[("TAGURU_API_TOKEN", "atok")],
+    );
+    assert_eq!(code, 0, "stdout: {stdout}\nstderr: {stderr}");
+    let out = crate::support::common::scratch_dir("remote-export-kept");
+    let export = |token: &str| {
+        run_cli(
+            &[
+                "export",
+                "--url",
+                &server.base,
+                "--out",
+                out.to_str().unwrap(),
+            ],
+            &[("TAGURU_API_TOKEN", token)],
+        )
+    };
+    let (code, stdout, stderr) = export("atok");
+    assert_eq!(code, 0, "stdout: {stdout}\nstderr: {stderr}");
+    let group_file = out.join(format!("{group}.group.jsonl"));
+    let complete = std::fs::read_to_string(&group_file).unwrap();
+
+    change("DELETE", &format!("/contexts/{deleted}"), None);
+    change("DELETE", &format!("/groups/{deleted_child}"), None);
+    change(
+        "PATCH",
+        &format!("/groups/{group}"),
+        Some(json!({"description": "newer", "remove_context_ids": [removed]})),
+    );
+
+    let with_a_second_record = complete.clone() + &group_line(&group_id(4), "other", &[], &[]);
+    std::fs::write(&group_file, &with_a_second_record).unwrap();
+    let (code, stdout, stderr) = export("btok");
+    assert_eq!(code, 1, "stdout: {stdout}\nstderr: {stderr}");
+    assert!(stderr.contains("so it stays"), "{stderr}");
+    assert_eq!(
+        std::fs::read_to_string(&group_file).unwrap(),
+        with_a_second_record
+    );
+
+    std::fs::write(&group_file, &complete).unwrap();
+    let (code, stdout, stderr) = export("btok");
+    assert_eq!(code, 0, "stdout: {stdout}\nstderr: {stderr}");
+    let report = stdout
+        .lines()
+        .find(|line| line.contains(".group.jsonl: kept"))
+        .unwrap_or_else(|| panic!("{stdout}"));
+    assert!(
+        report.contains(&deleted) && report.contains(&deleted_child),
+        "{report}"
+    );
+    assert!(
+        ![&hidden, &seen, &removed, &child]
+            .iter()
+            .any(|id| report.contains(id.as_str())),
+        "{report}"
+    );
+    let stripped = std::fs::read_to_string(&group_file).unwrap();
+    let mut expected: serde_json::Value = serde_json::from_str(&complete).unwrap();
+    let mut members = [&hidden, &seen, &removed];
+    members.sort();
+    expected["context_ids"] = json!(members);
+    expected["group_ids"] = json!([child]);
+    assert_eq!(
+        serde_json::from_str::<serde_json::Value>(&stripped).unwrap(),
+        expected
+    );
+
+    let (code, stdout, stderr) = export("btok");
+    assert_eq!(code, 0, "stdout: {stdout}\nstderr: {stderr}");
+    assert!(!stdout.contains(&deleted), "{stdout}");
+    assert_eq!(std::fs::read_to_string(&group_file).unwrap(), stripped);
+
+    let restored = crate::support::common::scratch_dir("remote-export-kept-restored");
+    let (code, stdout, stderr) = run_import(&restored, &[out.to_str().unwrap()]);
+    assert_eq!(code, 0, "stdout: {stdout}\nstderr: {stderr}");
+    assert!(stdout.contains("2 of 2 group record(s)"), "{stdout}");
+
+    for dir in [&out, &seed, &restored] {
+        let _ = std::fs::remove_dir_all(dir);
+    }
+}
+
+#[test]
+fn a_kept_group_file_never_lists_what_the_same_run_removed() {
+    let [seen, deleted, hidden] = ["seen", "deleted", "hidden"].map(fixed_id);
+    let [group, child] = [1, 2].map(|n| format!("00000000-0000-4000-9000-0000000014{n:02}"));
+    let record = |contexts: &[&str]| {
+        json!({"type": "group", "id": group, "name": "g",
+               "context_ids": contexts, "group_ids": [child]})
+        .to_string()
+            + "\n"
+    };
+    let older = record(&[&seen, &deleted, &hidden]);
+    let export_while_the_child_is = |child_answer: (u16, &'static str)| {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let answers = [
+            ("/health".to_string(), (200, r#"{"status": "ok"}"#.into())),
+            (
+                "/version".to_string(),
+                (200, r#"{"record_formats": ["2026-11-13"]}"#.into()),
+            ),
+            (
+                "/contexts?limit=1000".to_string(),
+                (
+                    200,
+                    json!({"result": {"total": 1, "contexts": [
+                        {"id": seen, "name": "seen", "description": "", "pinned": false,
+                         "loaded": false, "dice_floor": null, "semantic_floor": null,
+                         "stats": {}, "usage": {}}]}})
+                    .to_string(),
+                ),
+            ),
+            (
+                "/groups?limit=1000".to_string(),
+                (
+                    200,
+                    json!({"result": {"total": 1, "groups":
+                        [{"id": group, "name": "g", "description": ""}]}})
+                    .to_string(),
+                ),
+            ),
+            (
+                format!("/contexts/{seen}/export"),
+                (200, source_line(&seen, "seen")),
+            ),
+            (
+                format!("/groups/{group}/export"),
+                (200, record(&[&seen, &deleted])),
+            ),
+            (
+                format!("/contexts/{deleted}"),
+                (404, r#"{"code": "no_context"}"#.into()),
+            ),
+            (
+                format!("/contexts/{hidden}"),
+                (403, r#"{"code": "forbidden"}"#.into()),
+            ),
+            (
+                format!("/groups/{child}"),
+                (child_answer.0, child_answer.1.to_string()),
+            ),
+        ];
+        std::thread::spawn(move || {
+            while let Ok((mut stream, _)) = listener.accept() {
+                let mut buffer = [0u8; 2048];
+                let read = stream.read(&mut buffer).unwrap_or(0);
+                let request = String::from_utf8_lossy(&buffer[..read]).into_owned();
+                let target = request.split(' ').nth(1).unwrap_or_default();
+                let (status, body) = answers
+                    .iter()
+                    .find(|(path, _)| path == target)
+                    .map(|(_, answer)| answer.clone())
+                    .unwrap_or((
+                        200,
+                        r#"{"result": {"total": 1, "contexts": [], "groups": []}}"#.into(),
+                    ));
+                let _ = write!(
+                    stream,
+                    "HTTP/1.1 {status} Answer\r\ncontent-type: application/json\r\n\
+                     content-length: {}\r\nconnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+            }
+        });
+        let out = batch_dir("remote-export-kept-race");
+        let group_file = out.join(format!("{group}.group.jsonl"));
+        std::fs::write(&group_file, &older).unwrap();
+        let (code, stdout, stderr) = run_cli(
+            &["export", "--url", &base, "--out", out.to_str().unwrap()],
+            &[],
+        );
+        let kept = std::fs::read_to_string(&group_file).unwrap();
+        let _ = std::fs::remove_dir_all(&out);
+        (code, format!("{stdout}{stderr}"), kept)
+    };
+
+    let (code, report, kept) = export_while_the_child_is((404, r#"{"code": "no_group"}"#));
+    assert_eq!(code, 0, "{report}");
+    assert!(kept.contains(&seen) && kept.contains(&hidden), "{kept}");
+    assert!(!kept.contains(&deleted) && !kept.contains(&child), "{kept}");
+
+    let (code, report, kept) = export_while_the_child_is((200, r#"{"result": {}}"#));
+    assert_eq!(code, 1, "{report}");
+    assert!(report.contains("the listing left it out"), "{report}");
+    assert_eq!(kept, older);
+
+    let (code, report, kept) = export_while_the_child_is((503, r#"{"code": "overloaded"}"#));
+    assert_eq!(code, 1, "{report}");
+    assert_eq!(kept, older);
+}
+
+#[test]
 fn a_subset_export_never_replaces_the_backup_of_a_context_with_the_same_name() {
     let server = Server::start("remote-export-subset-twin");
     let (first, second) = (fixed_id("sake"), fixed_id("sake-twin"));
