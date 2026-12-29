@@ -34,9 +34,10 @@ fn report_fenced(state: &AppState, generation: Option<u64>, newer_generation: u6
     );
 }
 
-/// Boots the shipper as one background task: claim a generation, then
-/// poll until told to stop (one final cycle after the signal drains
-/// the shutdown flush) — or until fenced, which stops it for good.
+/// Boots the shipper as one background task: claim a generation (unless
+/// the boot already `claimed` one), then poll until told to stop (one
+/// final cycle after the signal drains the shutdown flush) — or until
+/// fenced, which stops it for good.
 ///
 /// Claiming inside the task keeps a slow or unreachable bucket off
 /// the serve path: the server binds and answers while the claim
@@ -54,11 +55,26 @@ pub(crate) fn spawn(
     state: AppState,
     hydration: Option<Arc<crate::hydrate::Hydrator>>,
     take_over: bool,
+    claimed: Option<u64>,
 ) -> ShipperHandle {
     let ReplicateConfig { url, interval } = replicate;
     let (stop, mut stopped) = tokio::sync::watch::channel(false);
     let task = tokio::spawn(async move {
+        let already_claimed = claimed.map(|generation| {
+            Shipper::of_claimed_generation(
+                generation,
+                Arc::clone(&store),
+                root.clone(),
+                data_dir.clone(),
+                Arc::clone(&progress),
+                state.clone(),
+                hydration.clone(),
+            )
+        });
         let mut shipper = loop {
+            if let Some(shipper) = already_claimed {
+                break shipper;
+            }
             match Shipper::claim(
                 Arc::clone(&store),
                 root.clone(),

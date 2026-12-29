@@ -420,10 +420,10 @@ async fn serve(
             }
         );
     }
-    let hydrator = match &replicate {
+    let (hydrator, claimed, retire_on_failure, dir_lock) = match &replicate {
         Some((replicate, store, root)) if replica_mode => {
             match hydrate::prepare_replica(store, root, &replicate.url, &config.data_dir).await {
-                Ok(hydrator) => Some(hydrator),
+                Ok(hydrator) => (Some(hydrator), None, None, None),
                 Err(error) => {
                     tracing::error!(%error, "refusing to start");
                     std::process::exit(1);
@@ -431,15 +431,36 @@ async fn serve(
             }
         }
         Some((replicate, store, root)) => {
-            match hydrate::prepare(store, root, &replicate.url, &config.data_dir, take_over).await {
-                Ok(hydrator) => hydrator,
+            match hydrate::prepare_and_claim(
+                store,
+                root,
+                &replicate.url,
+                &config.data_dir,
+                take_over,
+            )
+            .await
+            {
+                Ok(prepared) => (
+                    prepared.hydrator,
+                    prepared.claimed,
+                    prepared.retire_on_failure,
+                    Some(prepared.dir_lock),
+                ),
                 Err(error) => {
                     tracing::error!(%error, "refusing to start");
                     std::process::exit(1);
                 }
             }
         }
-        None => None,
+        None => (None, None, None, None),
+    };
+    let boot_heartbeat = match (claimed, &replicate) {
+        (Some(generation), Some((_, store, root))) => Some(ship::beat_until_aborted(
+            Arc::clone(store),
+            root,
+            generation,
+        )),
+        _ => None,
     };
     let replica_info = replica_mode.then(|| {
         Arc::new(replica::ReplicaInfo::new(
@@ -456,11 +477,15 @@ async fn serve(
         ship_progress.clone(),
         hydrator.clone(),
         replica_info.clone(),
+        dir_lock,
     ) {
         Ok(state) => state,
         // A held lock or an unreadable directory is an operator
         // problem, not a bug: one line, no backtrace.
         Err(error) => {
+            if let (Some(generation), Some((_, store, root))) = (retire_on_failure, &replicate) {
+                ship::retire_generation(store, root, generation).await;
+            }
             tracing::error!(%error, "data directory is not usable");
             std::process::exit(1);
         }
@@ -531,10 +556,14 @@ async fn serve(
                 state.clone(),
                 hydrator.clone(),
                 take_over,
+                claimed,
             ))
         }
         _ => None,
     };
+    if let Some(heartbeat) = boot_heartbeat {
+        heartbeat.abort();
+    }
     let tailer = match &replicate {
         Some((replicate, store, root)) if replica_mode => {
             info!(
@@ -704,6 +733,9 @@ async fn serve(
                 "cannot bind — is the port already in use, or the address not local? \
                  Set TAGURU_ADDR to change where the server listens"
             );
+            if let (Some(generation), Some((_, store, root))) = (retire_on_failure, &replicate) {
+                ship::retire_generation(store, root, generation).await;
+            }
             std::process::exit(1);
         }
     };

@@ -163,7 +163,8 @@ mod restore;
 mod shipper;
 
 pub(crate) use config::{ReplicateConfig, open_store};
-use error::{ShipError, store_error};
+pub(crate) use error::ShipError;
+use error::store_error;
 pub(crate) use handle::spawn;
 use naming::{
     COMPLETE_MARKER, EntryKind, FENCE_PREFIX, FenceBody, HEARTBEAT_INTERVAL, SchemaPair, classify,
@@ -172,8 +173,8 @@ use naming::{
 pub(crate) use naming::{
     HEARTBEAT_MARKER, Manifest, ManifestFile, ManifestLane, PendingClaim, REPLICATION_RECORD,
     RETIRED_MARKER, ReplicationRecord, TAKEOVER_GRACE, complete_key, fence_key,
-    forget_landed_hydration, gen_root, lane_metric_labels, lane_stem, parent_snapshot_of,
-    read_replication_record, segment_name, write_replication_record,
+    forget_bid_before_serving, forget_landed_hydration, gen_root, lane_metric_labels, lane_stem,
+    parent_snapshot_of, read_replication_record, segment_name, write_replication_record,
 };
 pub(crate) use progress::{FileSig, ShipProgress};
 use progress::{LaneState, ShippedFile};
@@ -181,7 +182,10 @@ pub(crate) use restore::{
     fetch, fetch_lane, newest_complete_generation, newest_complete_generation_below, read_manifest,
     run, verify_file_bytes, write_restored_file,
 };
-pub(crate) use shipper::{FenceInfo, Shipper, fence_holder, landed_claim, newest_fence};
+pub(crate) use shipper::{
+    FenceInfo, OwnClaim, Shipper, beat_until_aborted, claim_next_generation, fence_holder,
+    landed_claim, newest_fence, newest_unseen_generation, own_claim, retire_generation,
+};
 // Re-exported only for the sibling test module below (`use super::*` in
 // ship/tests.rs) — not reachable from outside `#[cfg(test)]` builds.
 #[cfg(test)]

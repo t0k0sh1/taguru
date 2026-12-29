@@ -299,7 +299,8 @@ pub(super) fn run_local(
     };
     // The same knobs serve boots with — one reading for both entrances
     // (cli.rs documents them once).
-    let state = match crate::registry::BootConfig::from_env().boot(embedder, None, None, None, None)
+    let state = match crate::registry::BootConfig::from_env()
+        .boot(embedder, None, None, None, None, None)
     {
         Ok(state) => state,
         Err(error) => {

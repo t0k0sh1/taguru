@@ -34,7 +34,18 @@ impl AppState {
         // directory (a second serve, or an import against a running
         // server) would each cache and flush independently — last
         // writer wins, silently.
-        let dir_lock = lock_data_dir(&data_dir)?;
+        let dir_lock = match options.dir_lock {
+            Some(held) => held,
+            None => lock_data_dir(&data_dir)?,
+        };
+        // A replica accepts no writes, and an empty directory holds none
+        // that a repeated hydration could replace.
+        if options.replica.is_none()
+            && crate::hydrate::holds_data_files(&data_dir)?
+            && let Err(error) = crate::ship::forget_bid_before_serving(&data_dir)
+        {
+            tracing::warn!(%error, "could not update {}", crate::ship::REPLICATION_RECORD);
+        }
         let mut registry = scan_data_dir(&data_dir, options.hydrator.as_deref())?;
         // A lazy bucket boot: the manifest's contexts are real even
         // though their images are not local yet — register them cold
@@ -316,6 +327,13 @@ fn scanned_meta_or_refuse(data_dir: &Path, stem: &str) -> io::Result<MetaFile> {
             ),
         )),
     }
+}
+
+pub(crate) fn refuse_unusable_hydration(data_dir: &Path, stems: &[String]) -> io::Result<()> {
+    for stem in stems {
+        scanned_meta_or_refuse(data_dir, stem)?;
+    }
+    groups::scan_groups(data_dir).map(drop)
 }
 
 /// One boot-time pass over the data directory: crash leftovers of

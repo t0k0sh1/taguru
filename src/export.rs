@@ -915,13 +915,14 @@ fn run_local(out: &std::path::Path, names: Vec<String>) -> i32 {
     // operator; stdout stays reserved for the report lines.
     crate::ingest::init_logging();
     // Export reads; it never embeds, whatever the environment says.
-    let state = match crate::registry::BootConfig::from_env().boot(None, None, None, None, None) {
-        Ok(state) => state,
-        Err(error) => {
-            eprintln!("taguru: export: {error}");
-            return 1;
-        }
-    };
+    let state =
+        match crate::registry::BootConfig::from_env().boot(None, None, None, None, None, None) {
+            Ok(state) => state,
+            Err(error) => {
+                eprintln!("taguru: export: {error}");
+                return 1;
+            }
+        };
 
     // Explicit arguments are context IDS, same as the remote path
     // (#964); the enumeration reads both id and display name from the

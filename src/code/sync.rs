@@ -682,7 +682,7 @@ fn sync(args: &SyncArgs) -> Result<i32, String> {
     // clock.
     config.import_markers_enabled = false;
     let state = config
-        .boot(embedder, None, None, None, None)
+        .boot(embedder, None, None, None, None, None)
         .map_err(|error| error.to_string())?;
 
     let mut failures = 0usize;

@@ -130,6 +130,7 @@ pub(crate) enum QuotaGate {
     Admitted,
 }
 
+pub(crate) use boot::refuse_unusable_hydration;
 pub(crate) use concurrency::{Semaphore, dispatch_chunks_concurrently, parallel_map};
 #[allow(unused_imports)] // consumed by the taguru-code binary only
 pub(crate) use meta_io::stems_named;
@@ -2240,6 +2241,8 @@ pub struct BootOptions {
     /// `BootOptions { .., ..Default::default() }` for an unrelated knob
     /// need no changes.
     pub(crate) reranker: Option<Arc<dyn EvidenceReranker>>,
+    /// The data directory's lock, when the caller already holds it.
+    pub(crate) dir_lock: Option<fs::File>,
 }
 
 impl Default for BootOptions {
@@ -2260,6 +2263,7 @@ impl Default for BootOptions {
             hydrator: None,
             replica: None,
             reranker: None,
+            dir_lock: None,
         }
     }
 }
@@ -2338,6 +2342,7 @@ impl BootConfig {
         ship_progress: Option<Arc<crate::ship::ShipProgress>>,
         hydrator: Option<Arc<crate::hydrate::Hydrator>>,
         replica: Option<Arc<crate::replica::ReplicaInfo>>,
+        dir_lock: Option<fs::File>,
     ) -> io::Result<AppState> {
         AppState::boot_with(
             self.data_dir.clone(),
@@ -2359,6 +2364,7 @@ impl BootConfig {
                 hydrator,
                 replica,
                 reranker,
+                dir_lock,
             },
         )
     }
