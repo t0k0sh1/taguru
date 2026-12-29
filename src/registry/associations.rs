@@ -9,10 +9,39 @@ use crate::passages::PassageOnRetract;
 use crate::storage::{remove_persisted_file, write_atomic};
 use crate::wal::WalOp;
 
+use super::engine::Announcer;
 use super::{
     AccessError, AppState, AssocOp, ChangeKind, ImportMarker, PartialWrite, QuotaGate,
     applied_count, apply_in_order, import_marker_path,
 };
+
+#[cfg(test)]
+thread_local! {
+    static BEFORE_PASSAGE_REMOVAL_CHECKPOINT: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(test)]
+fn arm_before_passage_removal_checkpoint(hook: impl FnOnce() + 'static) {
+    BEFORE_PASSAGE_REMOVAL_CHECKPOINT.with(|cell| *cell.borrow_mut() = Some(Box::new(hook)));
+}
+
+#[cfg(test)]
+fn hit_before_passage_removal_checkpoint() {
+    if let Some(hook) = BEFORE_PASSAGE_REMOVAL_CHECKPOINT.with(|cell| cell.borrow_mut().take()) {
+        hook();
+    }
+}
+
+#[cfg(not(test))]
+#[mutants::skip] // dead under cfg(test) — mirrors passages.rs's hit_before_index_fold_checkpoint
+fn hit_before_passage_removal_checkpoint() {}
+
+fn announce_source_retracted(entry: &super::Entry, source: &str) {
+    entry.changes.lock().push(ChangeKind::SourceRetracted {
+        source_id: source.to_string(),
+    });
+}
 
 impl AppState {
     /// Withdraws one association from a `context` outright — the surgical
@@ -34,7 +63,7 @@ impl AppState {
             label: label.to_string(),
             object: object.to_string(),
         };
-        self.retract_single_op(id, op, |context| {
+        self.retract_single_op(id, op, Announcer::Write, |context| {
             context.retract_association(subject, label, object)
         })
     }
@@ -138,30 +167,35 @@ impl AppState {
         // not removal, and folding a snapshot into `applied` here
         // would advance `graph_revision`/the change feed for a call
         // whose passage-side removal, below, hasn't happened yet and
-        // could still fail (#676 review). The passage side instead
-        // reports its own real outcome directly to the feed, below.
+        // could still fail (#676 review). The feed hears of the
+        // retraction once the passage step has run, below.
         //
         // `Some(0)` folds into the no-op too: `Context::retract_source`
         // answers it for a source still interned (it was seen once, and
         // retraction deliberately keeps the name) whose edges an earlier
         // retract already withdrew — nothing changes, so it must not
         // count as applied. Counted, it advanced `graph_revision` and
-        // pushed a `SourceRetracted` event for a change that never
-        // happened, and a passage coming off right after pushed the same
-        // event again via the `touched == 0` branch below. Filtered here
+        // announced a `SourceRetracted` event for a change that never
+        // happened. Filtered here
         // rather than in `retract_single_op`: `retract_association`'s
         // `Some(0)` (an edge with only unsourced weight, zeroed with no
         // attribution to unlink) IS a real change.
         let touched = self
-            .retract_single_op(id, op, |context| {
+            .retract_single_op(id, op, Announcer::Caller, |context| {
                 context
                     .retract_source(source)
                     .filter(|&touched| touched > 0)
             })?
             .unwrap_or(0);
         if passage == PassageOnRetract::LeaveForReplacement {
+            if touched > 0
+                && let Some(entry) = self.lookup_id(id)
+            {
+                announce_source_retracted(&entry, source);
+            }
             return Ok((touched, false, false));
         }
+        hit_before_passage_removal_checkpoint();
 
         let (passage_removed, passage_removal_errored) = self
             .budgeted_cache_use(id, |entry| {
@@ -171,7 +205,7 @@ impl AppState {
                 // `passage_removed: false` — paired with a `true` third element
                 // so a marker-clearing caller can still tell "nothing to
                 // remove" and "removal genuinely failed" apart.
-                Some(match self.entry_passages(entry, &entry.id) {
+                let outcome = match self.entry_passages(entry, &entry.id) {
                     Ok(store) => match store.retract(source) {
                         Ok(retracted) => {
                             if retracted.passage {
@@ -189,22 +223,6 @@ impl AppState {
                                 entry
                                     .passage_revision
                                     .fetch_max(store.watermark(), Ordering::Relaxed);
-                                // A source whose graph edge was already
-                                // gone (`touched == 0`, retracted
-                                // independently earlier) but whose passage
-                                // genuinely comes off now is still a real
-                                // content change a polling client should
-                                // see. `touched > 0` already got this event
-                                // from `retract_single_op`'s own write
-                                // above (`events_of_ops`) — push it again
-                                // only for the touched-nothing-in-the-graph
-                                // case, or a real graph retraction would
-                                // double up.
-                                if touched == 0 {
-                                    entry.changes.lock().push(ChangeKind::SourceRetracted {
-                                        source_id: source.to_string(),
-                                    });
-                                }
                             }
                             (retracted.passage, false)
                         }
@@ -217,7 +235,12 @@ impl AppState {
                         tracing::warn!("passages for '{id}' unavailable during retract: {error}");
                         (false, true)
                     }
-                })
+                };
+                let (passage_removed, _) = outcome;
+                if touched > 0 || passage_removed {
+                    announce_source_retracted(entry, source);
+                }
+                Some(outcome)
             })
             .unwrap_or((false, false));
         Ok((touched, passage_removed, passage_removal_errored))
@@ -458,11 +481,17 @@ impl AppState {
         &self,
         id: &str,
         op: WalOp,
+        announcer: Announcer,
         operate: impl FnOnce(&mut Context) -> Option<usize>,
     ) -> Result<Option<usize>, AccessError> {
-        self.logged_write(id, std::slice::from_ref(&op), operate, |result| {
-            result.is_some() as usize
-        })
+        self.logged_write_announced_by(
+            id,
+            std::slice::from_ref(&op),
+            QuotaGate::Check,
+            announcer,
+            operate,
+            |result| result.is_some() as usize,
+        )
     }
 }
 
@@ -1211,6 +1240,328 @@ mod tests {
         let cleared = warnings_while(|| state.clear_import_marker(&id, "doc"));
         assert_eq!(cleared, "");
         assert!(!marker.exists());
+    }
+
+    fn feed_cursor(state: &AppState, id: &str) -> String {
+        match state.context_changes(id, None, 100).unwrap() {
+            ChangesOutcome::Page { next, .. } => next,
+            ChangesOutcome::Stale => panic!("a fresh cursor must not be stale"),
+        }
+    }
+
+    fn retractions_since(state: &AppState, id: &str, cursor: &str) -> Vec<String> {
+        match state.context_changes(id, Some(cursor), 1000).unwrap() {
+            ChangesOutcome::Page { events, .. } => events
+                .into_iter()
+                .filter_map(|event| match event.kind {
+                    ChangeKind::SourceRetracted { source_id } => Some(source_id),
+                    _ => None,
+                })
+                .collect(),
+            ChangesOutcome::Stale => panic!("the cursor must still be live"),
+        }
+    }
+
+    fn passage_is_readable(state: &AppState, id: &str, source: &str) -> bool {
+        let (found, _, _) = state
+            .lookup_passages(id, &[source.to_string()])
+            .unwrap()
+            .unwrap();
+        found.contains_key(source)
+    }
+
+    fn sources_found_by_search(state: &AppState, id: &str) -> Vec<String> {
+        state
+            .search_passages(id, "杜氏", 1000, None, None, Deadline::unbounded())
+            .unwrap()
+            .unwrap()
+            .hits
+            .into_iter()
+            .map(|hit| hit.source)
+            .collect()
+    }
+
+    fn passage_search_key(state: &AppState, id: &str) -> crate::registry::RetrievalKey {
+        state
+            .retrieval_key(
+                crate::metrics::RetrievalCacheOp::SearchPassages,
+                &[id.to_string()],
+                Some("params".to_string()),
+            )
+            .unwrap()
+    }
+
+    fn store_passage(state: &AppState, id: &str, source: &str) {
+        state
+            .store_passages(
+                id,
+                plain(BTreeMap::from([(
+                    source.to_string(),
+                    "杜氏は高瀬。".to_string(),
+                )])),
+            )
+            .unwrap()
+            .unwrap();
+    }
+
+    fn add_edge_from(state: &AppState, id: &str, source: &str) {
+        state
+            .add_associations(
+                id,
+                vec![assoc_op("蔵", "杜氏", source, 1.0, Some(source))],
+                Deadline::unbounded(),
+            )
+            .unwrap()
+            .unwrap();
+    }
+
+    #[test]
+    fn a_source_retraction_is_announced_only_after_its_passage_left_the_store_and_the_index() {
+        use std::cell::RefCell;
+        use std::rc::Rc;
+
+        let dir = scratch_dir("retract-announce-order");
+        let state = AppState::boot(dir.clone(), usize::MAX, None).unwrap();
+        state.create("sake", ContextMeta::default()).unwrap();
+        let id = state.id_of("sake");
+        add_edge_from(&state, &id, "doc");
+        store_passage(&state, &id, "doc");
+        assert_eq!(sources_found_by_search(&state, &id), ["doc"]);
+        let cursor = feed_cursor(&state, &id);
+
+        let seen_before_removal = Rc::new(RefCell::new(None));
+        let seen_before_index_fold = Rc::new(RefCell::new(None));
+        arm_before_passage_removal_checkpoint({
+            let (state, id, cursor) = (state.clone(), id.clone(), cursor.clone());
+            let seen = Rc::clone(&seen_before_removal);
+            move || {
+                *seen.borrow_mut() = Some((
+                    retractions_since(&state, &id, &cursor),
+                    passage_is_readable(&state, &id, "doc"),
+                ));
+            }
+        });
+        crate::registry::test_support::arm_before_index_fold_checkpoint({
+            let (state, id, cursor) = (state.clone(), id.clone(), cursor.clone());
+            let seen = Rc::clone(&seen_before_index_fold);
+            move || *seen.borrow_mut() = Some(retractions_since(&state, &id, &cursor))
+        });
+
+        assert_eq!(state.retract_source(&id, "doc").unwrap(), (1, true));
+
+        assert_eq!(
+            seen_before_removal.borrow_mut().take(),
+            Some((Vec::new(), true)),
+            "while the passage is still readable the feed must stay silent"
+        );
+        assert_eq!(
+            seen_before_index_fold.borrow_mut().take(),
+            Some(Vec::new()),
+            "while the search index still holds the passage the feed must stay silent"
+        );
+        assert_eq!(retractions_since(&state, &id, &cursor), ["doc"]);
+        assert!(!passage_is_readable(&state, &id, "doc"));
+        assert_eq!(sources_found_by_search(&state, &id), Vec::<String>::new());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_reader_following_the_feed_never_reads_the_passage_of_an_announced_retraction() {
+        use std::sync::atomic::AtomicBool;
+
+        const SOURCES: usize = 60;
+        let dir = scratch_dir("retract-announce-concurrent");
+        let state = AppState::boot(dir.clone(), usize::MAX, None).unwrap();
+        state.create("sake", ContextMeta::default()).unwrap();
+        let id = state.id_of("sake");
+        let sources: Vec<String> = (0..SOURCES).map(|index| format!("doc-{index}")).collect();
+        for (index, source) in sources.iter().enumerate() {
+            if index % 2 == 0 {
+                add_edge_from(&state, &id, source);
+            }
+            store_passage(&state, &id, source);
+        }
+        assert_eq!(sources_found_by_search(&state, &id).len(), SOURCES);
+        let cursor = feed_cursor(&state, &id);
+        let done = AtomicBool::new(false);
+        let search_key_before_retracting = parking_lot::Mutex::new(BTreeMap::new());
+
+        let followed = std::thread::scope(|scope| {
+            let followers: Vec<_> = (0..3)
+                .map(|_| {
+                    scope.spawn(|| {
+                        let mut cursor = cursor.clone();
+                        let mut announced = Vec::new();
+                        loop {
+                            let finished = done.load(Ordering::Relaxed);
+                            let ChangesOutcome::Page { events, next, .. } =
+                                state.context_changes(&id, Some(&cursor), 1000).unwrap()
+                            else {
+                                panic!("the cursor must still be live");
+                            };
+                            cursor = next;
+                            for event in events {
+                                if let ChangeKind::SourceRetracted { source_id } = event.kind {
+                                    assert!(
+                                        !passage_is_readable(&state, &id, &source_id),
+                                        "'{source_id}' was announced while still readable"
+                                    );
+                                    assert!(
+                                        !sources_found_by_search(&state, &id).contains(&source_id),
+                                        "'{source_id}' was announced while a search still found it"
+                                    );
+                                    assert_ne!(
+                                        search_key_before_retracting.lock().get(&source_id),
+                                        Some(&passage_search_key(&state, &id)),
+                                        "'{source_id}' was announced while a cached search page \
+                                         holding it could still be served"
+                                    );
+                                    announced.push(source_id);
+                                }
+                            }
+                            if finished {
+                                return announced;
+                            }
+                        }
+                    })
+                })
+                .collect();
+            for source in &sources {
+                search_key_before_retracting
+                    .lock()
+                    .insert(source.clone(), passage_search_key(&state, &id));
+                state.retract_source(&id, source).unwrap();
+            }
+            done.store(true, Ordering::Relaxed);
+            followers
+                .into_iter()
+                .map(|follower| follower.join().unwrap())
+                .collect::<Vec<_>>()
+        });
+
+        for announced in followed {
+            assert_eq!(announced, sources, "one event per retraction, in order");
+        }
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn each_kind_of_source_retraction_is_announced_exactly_once() {
+        let dir = scratch_dir("retract-announce-once");
+        let state = AppState::boot(dir.clone(), usize::MAX, None).unwrap();
+        state.create("sake", ContextMeta::default()).unwrap();
+        let id = state.id_of("sake");
+        add_edge_from(&state, &id, "edges-and-passage");
+        store_passage(&state, &id, "edges-and-passage");
+        add_edge_from(&state, &id, "edges-only");
+        store_passage(&state, &id, "passage-only");
+        add_edge_from(&state, &id, "replaced");
+        store_passage(&state, &id, "replaced");
+        store_passage(&state, &id, "replaced-without-edges");
+
+        let announced_by = |source: &str, passage: PassageOnRetract| {
+            let cursor = feed_cursor(&state, &id);
+            let outcome = state.retract_source_unmarked(&id, source, passage).unwrap();
+            (outcome, retractions_since(&state, &id, &cursor))
+        };
+
+        assert_eq!(
+            announced_by("edges-and-passage", PassageOnRetract::Remove),
+            ((1, true, false), vec!["edges-and-passage".to_string()])
+        );
+        assert_eq!(
+            announced_by("edges-only", PassageOnRetract::Remove),
+            ((1, false, false), vec!["edges-only".to_string()])
+        );
+        assert_eq!(
+            announced_by("passage-only", PassageOnRetract::Remove),
+            ((0, true, false), vec!["passage-only".to_string()])
+        );
+        assert_eq!(
+            announced_by("replaced", PassageOnRetract::LeaveForReplacement),
+            ((1, false, false), vec!["replaced".to_string()])
+        );
+        assert_eq!(
+            announced_by(
+                "replaced-without-edges",
+                PassageOnRetract::LeaveForReplacement
+            ),
+            ((0, false, false), Vec::new())
+        );
+        assert_eq!(
+            announced_by("never-stored", PassageOnRetract::Remove),
+            ((0, false, false), Vec::new())
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_retraction_whose_passage_removal_fails_is_announced_once_and_again_when_a_retry_removes_it()
+     {
+        let mut exercised_target_case = false;
+        for failure in 0..24 {
+            let dir = scratch_dir(&format!("retract-announce-fault-{failure}"));
+            let state = AppState::boot(dir.clone(), usize::MAX, None).unwrap();
+            state.create("sake", ContextMeta::default()).unwrap();
+            let id = state.id_of("sake");
+            add_edge_from(&state, &id, "doc");
+            store_passage(&state, &id, "doc");
+            let cursor = feed_cursor(&state, &id);
+
+            fail_persistence_ops_after(failure);
+            let outcome = state.retract_source_unmarked(&id, "doc", PassageOnRetract::Remove);
+            let past_end = clear_persistence_fault();
+
+            match outcome {
+                Err(_) => {
+                    assert_eq!(
+                        retractions_since(&state, &id, &cursor),
+                        Vec::<String>::new(),
+                        "failure {failure}: a refused retraction changed nothing to announce"
+                    );
+                    assert!(passage_is_readable(&state, &id, "doc"));
+                }
+                Ok((touched, passage_removed, passage_removal_errored)) => {
+                    assert_eq!(touched, 1);
+                    assert_eq!(
+                        retractions_since(&state, &id, &cursor),
+                        ["doc"],
+                        "failure {failure}: the graph change is announced exactly once"
+                    );
+                    assert_eq!(passage_is_readable(&state, &id, "doc"), !passage_removed);
+                    if passage_removal_errored {
+                        exercised_target_case = true;
+                        assert!(!passage_removed);
+                        assert_eq!(
+                            state
+                                .retract_source_unmarked(&id, "doc", PassageOnRetract::Remove)
+                                .unwrap(),
+                            (0, true, false)
+                        );
+                        assert_eq!(
+                            retractions_since(&state, &id, &cursor),
+                            ["doc", "doc"],
+                            "failure {failure}: the retry that removes the passage tells \
+                             a follower to read again"
+                        );
+                        assert!(!passage_is_readable(&state, &id, "doc"));
+                    }
+                }
+            }
+
+            drop(state);
+            let _ = fs::remove_dir_all(&dir);
+            if past_end {
+                break;
+            }
+        }
+        assert!(
+            exercised_target_case,
+            "the fault sweep never failed the passage removal after the graph write"
+        );
     }
 
     #[test]
