@@ -434,7 +434,10 @@ Entries that change an on-disk format or a response shape say so.
   `400` `invalid_argument` before anything is resolved; the message names
   the origin by position (`the cue in origins[2] is 1200 bytes, over the
   1024-byte cap`). Send a long question as `text_fallback_query` and
-  keep `origins` to names (#1313).
+  keep `origins` to names. `taguru evaluate --assembly` sends a case's
+  `query` as the origin when the case has no `cues`, so such a case with
+  a `query` over 1024 bytes now fails its evidence lane; give it `cues`
+  (#1313).
 - `taguru serve` no longer starts without authentication when
   `TAGURU_API_TOKEN` or `TAGURU_API_TOKENS` holds a value that is not
   valid UTF-8. Such a value was read as unset, so every request was

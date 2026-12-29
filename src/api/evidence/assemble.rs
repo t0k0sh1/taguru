@@ -80,7 +80,8 @@ pub struct AssembleEvidenceRequest {
     /// Required — the only non-optional field (ADR 0006 §5.1). Reuses
     /// `retrieve`'s own cue-list contract, `origins` cap included
     /// ([`overlong`]'s `MAX_INPUT_ITEMS`, same value as `retrieve`'s
-    /// own `MAX_ORIGIN_CUES`).
+    /// own `MAX_ORIGIN_CUES`). Each cue is held to `MAX_NAME_BYTES`,
+    /// as a `resolve` cue is.
     pub origins: OneOrMany,
     /// Relation labels to query on, alongside the always-run activate
     /// — same as `retrieve`'s `labels`.
