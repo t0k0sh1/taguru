@@ -1352,8 +1352,9 @@ pub(crate) async fn head_stamp(
 }
 
 /// Whether the directory holds nothing but the bookkeeping files a
-/// boot may leave behind (`.taguru.lock`, the replication record). A
-/// missing directory is empty; anything else — one real file — is not.
+/// boot may leave behind (`.taguru.lock`, the replication record, a
+/// staging file no rename published). A missing directory is empty;
+/// anything else — one real file — is not.
 fn essentially_empty(data_dir: &FsPath) -> io::Result<bool> {
     match std::fs::read_dir(data_dir) {
         Ok(entries) => {
@@ -1363,6 +1364,7 @@ fn essentially_empty(data_dir: &FsPath) -> io::Result<bool> {
                 if name != ".taguru.lock"
                     && name != ship::REPLICATION_RECORD
                     && name != SET_ASIDE_LOGS
+                    && !is_staging_file(&entry)?
                 {
                     return Ok(false);
                 }
@@ -1378,13 +1380,8 @@ pub(crate) fn holds_data_files(data_dir: &FsPath) -> io::Result<bool> {
     for entry in std::fs::read_dir(data_dir)? {
         let entry = entry?;
         let name = entry.file_name();
-        let staged = entry
-            .path()
-            .extension()
-            .and_then(|extension| extension.to_str())
-            .is_some_and(crate::storage::is_staging_extension);
         if entry.file_type()?.is_file()
-            && !staged
+            && !is_staging_file(&entry)?
             && name != ".taguru.lock"
             && name != ship::REPLICATION_RECORD
         {
@@ -1392,6 +1389,15 @@ pub(crate) fn holds_data_files(data_dir: &FsPath) -> io::Result<bool> {
         }
     }
     Ok(false)
+}
+
+fn is_staging_file(entry: &std::fs::DirEntry) -> io::Result<bool> {
+    let named_as_staged = entry
+        .path()
+        .extension()
+        .and_then(|extension| extension.to_str())
+        .is_some_and(crate::storage::is_staging_extension);
+    Ok(named_as_staged && entry.file_type()?.is_file())
 }
 
 /// What one shared-hydration pass did, for the boot log.
@@ -3803,6 +3809,39 @@ mod tests {
         std::fs::write(dir.join("ctx_a.ctx"), b"real data").unwrap();
         assert!(!essentially_empty(&dir).unwrap());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_directory_named_like_a_staging_file_is_not_empty() {
+        let dir = scratch("essentially-empty-staging-directory");
+        std::fs::create_dir(dir.join("backup.tmp1-1")).unwrap();
+        assert!(!essentially_empty(&dir).unwrap());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn a_start_cut_off_before_its_first_record_still_hydrates() {
+        let tag = "staged-first-record";
+        let (bucket, _writer) = shipped_bucket(tag, true).await;
+        for replica in [false, true] {
+            let target = scratch(&format!("{tag}-{replica}"));
+            std::fs::write(target.join(".taguru.tmp1-1"), b"").unwrap();
+
+            let hydrator = if replica {
+                let store = local_store(&bucket);
+                prepare_replica(&store, &StorePath::default(), &url_of(tag), &target)
+                    .await
+                    .unwrap()
+            } else {
+                prepared(&bucket, &target, tag)
+                    .await
+                    .expect("the directory holds nothing of its own")
+            };
+
+            assert_eq!(hydrator.context_stems(), [CTX_A], "replica: {replica}");
+            let _ = std::fs::remove_dir_all(target);
+        }
+        let _ = std::fs::remove_dir_all(bucket);
     }
 
     #[test]

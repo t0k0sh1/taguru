@@ -115,6 +115,13 @@ Entries that change an on-disk format or a response shape say so.
   image and empties the log before the cap is judged, and is refused only
   when that fails; the periodic flush then retries, and `/health` reports
   a failed save (#1295).
+- A server killed while it writes its first `.taguru.replication` on an
+  empty directory now takes its state from the bucket when it starts
+  again. The temporary file the kill left behind (`.taguru.tmp…`) counted
+  as data, so the restart took the directory for one with its own state:
+  it served no `context` and no OAuth grants, and shipped that as the
+  newest generation, which a later failover or `taguru restore` then got.
+  A `--replica` refused to start on such a directory (#1406).
 - `taguru import --url` no longer fails with `Broken pipe` where it
   should halve a request the server's body cap refuses. The server
   invited the body of every import (`100 Continue`), read it up to
