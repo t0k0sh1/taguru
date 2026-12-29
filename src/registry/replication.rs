@@ -111,6 +111,10 @@ impl AppState {
             let sidecar = read_meta_file(&self.0.data_dir, stem);
             self.install_sidecar(&entry, inner, sidecar);
         }
+        self.reload_if_pinned(&entry);
+    }
+
+    fn reload_if_pinned(&self, entry: &Entry) {
         let Some(mut inner) = entry.lock_unless_deleted() else {
             return;
         };
@@ -123,10 +127,22 @@ impl AppState {
                 &self.0.metrics,
                 self.0.hydrator.as_deref(),
             ) {
-                tracing::warn!(context = %name, %error, "pinned context not reloaded after tailing");
+                tracing::warn!(context = %name, %error, "pinned context not reloaded after its files landed");
             }
             self.recount_entry(&mut inner);
         }
+    }
+
+    pub(crate) fn fill_in_the_background(&self, hydrator: &Arc<crate::hydrate::Hydrator>) {
+        let (loader, taker) = (self.clone(), self.clone());
+        hydrator.spawn_background_fill(
+            move |stem| {
+                if let Some(entry) = loader.lookup_id(stem) {
+                    loader.reload_if_pinned(&entry);
+                }
+            },
+            move |stem| taker.reread_moved_sidecar(stem),
+        );
     }
 
     pub(crate) fn reread_moved_sidecar(&self, stem: &str) -> io::Result<()> {

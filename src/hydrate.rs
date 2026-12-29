@@ -1990,10 +1990,13 @@ impl Hydrator {
             let Some(snapshot) = ship::parent_snapshot_of(&log) else {
                 continue;
             };
-            let had_a_place =
-                former.lanes.contains_key(&log) || former.files.contains_key(&snapshot);
-            let has_one = lists(refreshed, &log) || lists(refreshed, &snapshot);
-            if had_a_place && !has_one && self.data_dir.join(&log).try_exists()? {
+            let holds_records = |lane: &ManifestLane| lane.len > 0;
+            let was_emptied = former.lanes.get(&log).is_some_and(holds_records)
+                && !refreshed.lanes.get(&log).is_some_and(holds_records);
+            let lost_its_snapshot = former.files.contains_key(&snapshot)
+                && !lists(refreshed, &snapshot)
+                && !lists(refreshed, &log);
+            if (was_emptied || lost_its_snapshot) && self.data_dir.join(&log).try_exists()? {
                 self.clear_log_for_replacement(&log)?;
             }
         }
@@ -2201,6 +2204,7 @@ impl Hydrator {
     /// threads exit when nothing is left to do.
     pub(crate) fn spawn_background_fill(
         self: &Arc<Self>,
+        once_landed: impl Fn(&str) + Send + Sync + 'static,
         reread_sidecar: impl Fn(&str) -> io::Result<()> + Send + Sync + 'static,
     ) {
         let spawn = |name: &str, work: Box<dyn FnOnce(&Self) + Send>| {
@@ -2212,13 +2216,13 @@ impl Hydrator {
         };
         spawn(
             "taguru-hydrate",
-            Box::new(|hydrator| {
+            Box::new(move |hydrator| {
                 let started = Instant::now();
                 let is_fetchable = |has_moved| !has_moved;
                 hydrator.work_until_drained(is_fetchable, |stem| {
                     match hydrator.ensure_context(stem) {
                         Err(error) if is_waiting_for_the_registry(&error) => Ok(()),
-                        landed => landed,
+                        landed => landed.map(|()| once_landed(stem)),
                     }
                 });
                 tracing::info!(
@@ -4103,7 +4107,7 @@ mod tests {
         .expect("an empty directory against a complete generation hydrates");
         assert!(!hydrator.drained());
 
-        hydrator.spawn_background_fill(|_| Ok(()));
+        hydrator.spawn_background_fill(|_| (), |_| Ok(()));
         for _ in 0..150 {
             if hydrator.drained() {
                 break;
@@ -4182,7 +4186,7 @@ mod tests {
         .expect("an empty directory against a complete generation hydrates");
         assert!(!hydrator.drained());
 
-        hydrator.spawn_background_fill(|_| Ok(()));
+        hydrator.spawn_background_fill(|_| (), |_| Ok(()));
         for _ in 0..300 {
             if hydrator.drained() {
                 break;
@@ -4231,7 +4235,7 @@ mod tests {
             manifest,
             LanePolicy::ShippedExact,
         ));
-        hydrator.spawn_background_fill(|_| Ok(()));
+        hydrator.spawn_background_fill(|_| (), |_| Ok(()));
         tokio::time::sleep(Duration::from_millis(1_500)).await;
         let seen = attempts.load(std::sync::atomic::Ordering::SeqCst);
         assert!(
@@ -9233,8 +9237,7 @@ mod tests {
             return;
         }
         let holders = Arc::strong_count(hydrator);
-        let registry = state.clone();
-        hydrator.spawn_background_fill(move |stem| registry.reread_moved_sidecar(stem));
+        state.fill_in_the_background(hydrator);
         let deadline = Instant::now() + Duration::from_secs(20);
         while !hydrator.drained() || Arc::strong_count(hydrator) > holders {
             assert!(Instant::now() < deadline, "the fill never drained");
@@ -9905,8 +9908,7 @@ mod tests {
         hold(CTX_A, StemState::InFlight);
         let image = published_path(&writer.bucket, 1, &format!("{CTX_B}.ctx"));
         std::fs::write(image, b"rotten").unwrap();
-        let registry = state.clone();
-        hydrator.spawn_background_fill(move |stem| registry.reread_moved_sidecar(stem));
+        state.fill_in_the_background(&hydrator);
         std::thread::sleep(Duration::from_millis(1_500));
         writer.install_schema("B");
         writer.ship().await;
@@ -9921,6 +9923,56 @@ mod tests {
 
         assert!(!hydrator.is_settled(CTX_B));
         assert_eq!(installed_type(&state).as_deref(), Ok("B"));
+        writer.clean_up(&target);
+    }
+
+    #[tokio::test]
+    async fn a_local_tail_is_set_aside_when_the_log_it_followed_was_emptied() {
+        let mut writer = LiveWriter::shipping_schema_a("emptied-log").await;
+        let log = format!("{CTX_A}.wal.jsonl");
+        let target = scratch("emptied-log-target");
+        std::fs::copy(writer.dir.join(&log), target.join(&log)).unwrap();
+        wal::append_batch(&target.join(&log), 900, &[associate("tail")]).unwrap();
+        let mut manifest = writer.manifest().await;
+        writer.state.flush_dirty();
+        writer.install_schema("B");
+        writer.ship().await;
+        let newer = writer.manifest().await;
+        assert!(newer.lanes.get(&log).is_none_or(|lane| lane.len == 0));
+        let image = format!("{CTX_A}.ctx");
+        manifest.files.insert(image.clone(), newer.files[&image]);
+        let hydrator = reader_of(&writer, manifest, &target, LanePolicy::KeepAckedTail);
+        land_shared(&hydrator).await;
+        std::fs::copy(writer.dir.join(&image), target.join(&image)).unwrap();
+        let state = boot_hydrating(&target, Arc::clone(&hydrator)).unwrap();
+
+        land_all(&hydrator, &state);
+
+        assert_eq!(recorded_objects(&state), recorded_objects(&writer.state));
+        assert!(target.join(SET_ASIDE_LOGS).exists());
+        writer.clean_up(&target);
+    }
+
+    #[tokio::test]
+    async fn a_pinned_context_that_moved_is_loaded_once_it_landed() {
+        let mut writer = LiveWriter::shipping_schema_a("moved-pinned").await;
+        let pinned = writer
+            .state
+            .update_meta(CTX_A, None, Some(true), None, None);
+        pinned.unwrap().unwrap();
+        writer.ship().await;
+        let target = scratch("moved-pinned-target");
+        let policy = LanePolicy::KeepAckedTail;
+        let hydrator = reader_of(&writer, writer.manifest().await, &target, policy);
+        land_shared(&hydrator).await;
+        writer.install_schema("B");
+        writer.ship().await;
+        let state = boot_hydrating(&target, Arc::clone(&hydrator)).unwrap();
+        assert!(!crate::registry::test_support::loaded_map(&state)["sake"]);
+
+        land_all(&hydrator, &state);
+
+        assert!(crate::registry::test_support::loaded_map(&state)["sake"]);
         writer.clean_up(&target);
     }
 }
