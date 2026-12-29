@@ -92,6 +92,7 @@ impl RouteMap {
                 }
             }
         };
+        let text = crate::config::strip_leading_bom(text);
         for (number, line) in text.lines().enumerate() {
             let number = number + 1;
             let line = line.trim();

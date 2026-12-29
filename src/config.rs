@@ -242,6 +242,10 @@ pub(crate) fn load_config(path: &Path) -> String {
     digest
 }
 
+pub(crate) fn strip_leading_bom(text: &str) -> &str {
+    text.strip_prefix('\u{FEFF}').unwrap_or(text)
+}
+
 /// The `docker run --env-file` dialect: one KEY=VALUE per line, `#`
 /// comments and blank lines ignored, values taken verbatim (no quoting
 /// or expansion). Returned in file order — later duplicates win when
@@ -255,7 +259,7 @@ pub(crate) fn parse_config(text: &str) -> Result<Vec<(String, String)>, String> 
     // "\u{FEFF}TAGURU_ADDR" — which fails the `TAGURU_` typo check
     // silently (it doesn't start with "TAGURU_" either) and then just
     // vanishes as an unrecognized env var, no warning printed at all.
-    let text = text.strip_prefix('\u{FEFF}').unwrap_or(text);
+    let text = strip_leading_bom(text);
     let mut pairs = Vec::new();
     for (index, raw) in text.lines().enumerate() {
         let line = raw.trim();

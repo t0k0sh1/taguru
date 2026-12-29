@@ -462,6 +462,80 @@ mod tests {
     }
 
     #[test]
+    fn a_leading_bom_leaves_the_first_line_of_the_route_map_in_force() {
+        let named = RouteMap::parse("\u{FEFF}sake = http://b:1\n* = http://a:1\n").unwrap();
+        assert_eq!(named.url(named.shard_of("sake").unwrap()), "http://b:1");
+        assert_eq!(named.names.keys().collect::<Vec<_>>(), ["sake"]);
+
+        let pinned =
+            RouteMap::parse(&format!("\u{FEFF}{PINNED} = http://b:1\n* = http://a:1\n")).unwrap();
+        assert_eq!(pinned.url(pinned.pinned(PINNED).unwrap()), "http://b:1");
+        assert_eq!(pinned.owners.get(PINNED), pinned.pinned(PINNED));
+        assert!(pinned.names.is_empty(), "{:?}", pinned.names);
+
+        let fallback = RouteMap::parse("\u{FEFF}* = http://b:1\nsake = http://a:1\n").unwrap();
+        assert_eq!(
+            fallback.url(fallback.shard_of("unmapped").unwrap()),
+            "http://b:1"
+        );
+        assert!(!fallback.names.contains_key("\u{FEFF}*"));
+
+        let commented = RouteMap::parse("\u{FEFF}# fleet\nsake = http://b:1\n").unwrap();
+        assert_eq!(commented.shards, ["http://b:1"]);
+        assert_eq!(commented.names.keys().collect::<Vec<_>>(), ["sake"]);
+    }
+
+    #[test]
+    fn a_route_map_reads_the_same_with_and_without_a_leading_bom() {
+        let text = format!("{PINNED} = http://b:1\nsake = http://a:1\n* = http://c:1\n");
+        let plain = RouteMap::parse(&text).unwrap();
+        let stamped = RouteMap::parse(&format!("\u{FEFF}{text}")).unwrap();
+        assert_eq!(plain.shards, ["http://b:1", "http://a:1", "http://c:1"]);
+        assert_eq!(plain.pinned(PINNED), Some(0));
+        assert_eq!(plain.shard_of("sake"), Some(1));
+        assert_eq!(plain.shard_of("unmapped"), Some(2));
+        assert_eq!(stamped.shards, plain.shards);
+        assert_eq!(stamped.ids, plain.ids);
+        assert_eq!(stamped.names, plain.names);
+        assert_eq!(stamped.fallback, plain.fallback);
+    }
+
+    #[test]
+    fn a_route_map_holding_only_a_bom_names_no_shards() {
+        for text in ["\u{FEFF}", "\u{FEFF}\n", "\u{FEFF}# nothing\n"] {
+            assert_eq!(
+                RouteMap::parse(text).unwrap_err(),
+                RouteMap::parse("").unwrap_err(),
+                "{text:?}"
+            );
+        }
+        assert_eq!(
+            RouteMap::parse("").unwrap_err(),
+            "the route map names no shards"
+        );
+    }
+
+    #[test]
+    fn a_bom_anywhere_but_the_start_of_the_route_map_stays_part_of_its_line() {
+        let doubled = RouteMap::parse("\u{FEFF}\u{FEFF}sake = http://b:1\n").unwrap();
+        assert_eq!(doubled.names.keys().collect::<Vec<_>>(), ["\u{FEFF}sake"]);
+        assert_eq!(doubled.shard_of("sake"), None);
+
+        let later = RouteMap::parse("sake = http://a:1\n\u{FEFF}glossary = http://b:1\n").unwrap();
+        assert_eq!(later.shard_of("\u{FEFF}glossary"), Some(1));
+        assert_eq!(later.shard_of("glossary"), None);
+
+        let inside = RouteMap::parse("sa\u{FEFF}ke = http://a:1\n").unwrap();
+        assert_eq!(inside.shard_of("sa\u{FEFF}ke"), Some(0));
+        assert_eq!(inside.shard_of("sake"), None);
+
+        assert_eq!(
+            RouteMap::parse("sake = http://a:1\n\u{FEFF}# fleet\n").unwrap_err(),
+            "line 2: expected 'context-id = shard-url', 'name = shard-url', or '* = shard-url'"
+        );
+    }
+
+    #[test]
     fn abort_precedence_matches_the_single_instance_check_order() {
         assert!(abort_rank(Some("forbidden")) < abort_rank(Some("no_context")));
         assert!(abort_rank(Some("no_context")) < abort_rank(Some("no_group")));
@@ -478,6 +552,18 @@ mod tests {
                 instructions: OnceLock::new(),
             }),
         }
+    }
+
+    #[test]
+    fn a_reload_reads_a_route_map_saved_with_a_bom() {
+        let state = state_over("sake = http://a:1\n");
+        assert!(server::reload_route_map(
+            &state,
+            "\u{FEFF}sake = http://b:2\n".as_bytes(),
+            "test",
+        ));
+        let fresh = state.map();
+        assert_eq!(fresh.url(fresh.shard_of("sake").unwrap()), "http://b:2");
     }
 
     /// The hot-reload contract (issue #515): a valid rewrite swaps the

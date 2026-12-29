@@ -2936,6 +2936,51 @@ fn an_import_lands_a_pinned_id_on_its_line_not_where_its_name_routes() {
     assert_eq!(shard_a.call("GET", &format!("/contexts/{id}"), None).0, 404);
 }
 
+#[test]
+fn a_route_map_saved_with_a_bom_routes_its_first_line() {
+    let shard_a = Server::start("bom-map-a");
+    let shard_b = Server::start("bom-map-b");
+
+    let named = Server::start_router(
+        "bom-map-named",
+        &format!(
+            "\u{FEFF}alpha = {b}\n* = {a}\n",
+            a = shard_a.base,
+            b = shard_b.base
+        ),
+        &[],
+    );
+    let created = named.ok("POST", "/contexts", Some(json!({"name": "alpha"})));
+    let alpha = created["id"].as_str().unwrap();
+    assert_eq!(
+        shard_b.call("GET", &format!("/contexts/{alpha}"), None).0,
+        200
+    );
+    assert_eq!(
+        shard_a.call("GET", &format!("/contexts/{alpha}"), None).0,
+        404
+    );
+
+    let id = "0190c0de-0000-7000-8000-000000000001";
+    let pinned = Server::start_router(
+        "bom-map-pinned",
+        &format!(
+            "\u{FEFF}{id} = {b}\n* = {a}\n",
+            a = shard_a.base,
+            b = shard_b.base
+        ),
+        &[],
+    );
+    let header = json!({
+        "type": "source", "context_id": id, "id": "doc",
+        "create": {"name": "beta"},
+    });
+    let (status, body) = post_import(&pinned, &format!("{header}\n"), None);
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(shard_b.call("GET", &format!("/contexts/{id}"), None).0, 200);
+    assert_eq!(shard_a.call("GET", &format!("/contexts/{id}"), None).0, 404);
+}
+
 /// ADR 0058 §2.2: a write that PLACES data refuses an id one shard
 /// holds while the map pins it to another — the move is half-done, and
 /// either shard would be a silent guess. Nothing lands anywhere.
