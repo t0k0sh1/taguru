@@ -114,13 +114,14 @@ Entries that change an on-disk format or a response shape say so.
   1, on every rerun as well, while the offline import of the same files
   succeeded. Restoring a full export larger than one request could hit
   this: it holds one file per group, named by the group's id, so a
-  parent often comes before its child. The group records of a run now travel in one request, judged as one set as
-  the offline import judges them, whenever they fit one; the request
-  count grows by one when they do not fit beside the last sources.
-  Group records that exceed a request (more than 4 MiB of them, or a
-  server whose `TAGURU_MAX_BODY_BYTES` answers 413 to them) are split
-  with every child group ahead of the groups that name it. Requests
-  without group records are unchanged (#1330).
+  parent often comes before its child. The group records of a run now
+  travel in one request, judged as one set as the offline import judges
+  them: the last request when they fit beside what it carries, otherwise
+  one of their own, which makes one request more. Only group records of
+  more than 4 MiB, or ones the server answers 413 to on their own, are
+  split, each group behind the child groups it names and otherwise in
+  file order; the groups are then reported in the order they were sent.
+  Requests without group records are unchanged (#1330).
 - A dry run of an import or a promotion (`POST /import?dry_run=true`,
   `POST /contexts/{id}/promote?dry_run=true`, `taguru import --url
   --dry-run`) judges each source against what the sources before it in

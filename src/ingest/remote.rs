@@ -135,8 +135,9 @@ fn batch_index_prefix(path: &str) -> Option<(usize, &str)> {
 /// stream order, then whole schema units, then whole `group` units,
 /// since `groups` restore after every batch of the run. The server
 /// judges the `group` records of one request as one set, so a run's
-/// `group` units share a chunk for as long as they fit one, and are
-/// split children first ([`Chunk::halve`]) when they do not.
+/// `group` units share a chunk unless they are over
+/// [`REMOTE_IMPORT_BUDGET_BYTES`] or the server answers 413 to them
+/// alone, and are then split children first ([`Chunk::halve`]).
 pub(super) struct Chunk {
     pub(super) units: Vec<Unit>,
 }
@@ -195,9 +196,10 @@ impl Chunk {
     /// break the retract-then-apply contract's atomicity boundary).
     ///
     /// The `group` units stay together while anything else can be cut
-    /// off in front of them. A chunk of `group` units alone is put
-    /// children first before it is cut, so that the first half never
-    /// names a child `group` only the second half brings (#1330).
+    /// off in front of them. A chunk of `group` units alone is first
+    /// put in stream order with each `group` behind the child `groups`
+    /// the chunk brings, so that the first half never names a child
+    /// only the second half brings (#1330).
     pub(super) fn halve(mut self) -> (Chunk, Chunk) {
         debug_assert!(self.units.len() > 1, "a lone unit cannot be halved further");
         let split_at = match self.first_group_unit() {
@@ -210,6 +212,10 @@ impl Chunk {
         };
         let tail = self.units.split_off(split_at);
         (Chunk { units: self.units }, Chunk { units: tail })
+    }
+
+    fn carries_groups_only(&self) -> bool {
+        self.first_group_unit() == Some(0)
     }
 
     fn first_group_unit(&self) -> Option<usize> {
@@ -248,37 +254,47 @@ fn children_first(group_units: Vec<Unit>) -> Vec<Unit> {
         .enumerate()
         .filter_map(|(position, nesting)| Some((nesting.as_ref()?.id.as_str(), position)))
         .collect();
-    let mut awaited_children = vec![0usize; group_units.len()];
-    let mut parents_of: Vec<Vec<usize>> = vec![Vec::new(); group_units.len()];
-    for (parent, nesting) in nestings.iter().enumerate() {
-        let children = nesting.iter().flat_map(|nesting| &nesting.group_ids);
-        for child in children.filter_map(|id| position_of.get(id.as_str())) {
-            awaited_children[parent] += 1;
-            parents_of[*child].push(parent);
-        }
-    }
-    let mut height = vec![usize::MAX; group_units.len()];
-    let mut settled: Vec<usize> = (0..group_units.len())
-        .filter(|&position| awaited_children[position] == 0)
+    let children_of: Vec<Vec<usize>> = nestings
+        .iter()
+        .map(|nesting| {
+            let mut children: Vec<usize> = nesting
+                .iter()
+                .flat_map(|nesting| &nesting.group_ids)
+                .filter_map(|id| position_of.get(id.as_str()).copied())
+                .collect();
+            children.sort_unstable();
+            children
+        })
         .collect();
-    let mut level = 0usize;
-    while !settled.is_empty() {
-        let mut next = Vec::new();
-        for position in settled {
-            height[position] = level;
-            for &parent in &parents_of[position] {
-                awaited_children[parent] -= 1;
-                if awaited_children[parent] == 0 {
-                    next.push(parent);
+    let mut reached = vec![false; group_units.len()];
+    let mut order: Vec<usize> = Vec::with_capacity(group_units.len());
+    for start in 0..group_units.len() {
+        if reached[start] {
+            continue;
+        }
+        reached[start] = true;
+        let mut descent = vec![(start, 0usize)];
+        while let Some((position, next_child)) = descent.last_mut() {
+            match children_of[*position].get(*next_child) {
+                Some(&child) => {
+                    *next_child += 1;
+                    if !reached[child] {
+                        reached[child] = true;
+                        descent.push((child, 0));
+                    }
+                }
+                None => {
+                    order.push(*position);
+                    descent.pop();
                 }
             }
         }
-        settled = next;
-        level += 1;
     }
-    let mut by_height: Vec<(usize, Unit)> = height.into_iter().zip(group_units).collect();
-    by_height.sort_by_key(|(height, _)| *height);
-    by_height.into_iter().map(|(_, unit)| unit).collect()
+    let mut slots: Vec<Option<Unit>> = group_units.into_iter().map(Some).collect();
+    order
+        .into_iter()
+        .filter_map(|position| slots[position].take())
+        .collect()
 }
 
 /// The create blocks of the requests a dry run has previewed so far.
@@ -358,7 +374,8 @@ fn batch_header(unit: &Unit) -> Option<(serde_json::Map<String, Value>, &str)> {
 /// `group` units, which close the list, are packed as if they were one
 /// unit: all into the last chunk when they fit beside what it holds,
 /// otherwise all into a chunk of their own, which [`run_remote`]
-/// halves when it is over the budget (#1330). Pulled out of
+/// halves when it is over [`REMOTE_IMPORT_BUDGET_BYTES`] or the server
+/// answers 413 to it (#1330). Pulled out of
 /// [`run_remote`] so the packing rule has a unit test independent of
 /// any network call.
 pub(super) fn pack_chunks(mut units: Vec<Unit>, budget: usize) -> VecDeque<Chunk> {
@@ -797,7 +814,12 @@ pub(super) fn run_remote(
     let mut previewed_creates = PreviewedCreates::default();
 
     while let Some(chunk) = queue.pop_front() {
-        if chunk.size() > budget && chunk.units.len() > 1 {
+        let cut_above = if chunk.carries_groups_only() {
+            REMOTE_IMPORT_BUDGET_BYTES
+        } else {
+            budget
+        };
+        if chunk.size() > cut_above && chunk.units.len() > 1 {
             let (first, second) = chunk.halve();
             queue.push_front(second);
             queue.push_front(first);

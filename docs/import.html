@@ -616,14 +616,16 @@ taguru import --url "$TAGURU_URL" --dry-run backups/   <span class="c"># preview
       </li>
       <li>
         The <code>group</code> records of a run travel in <b>one request</b> — the last one if they fit
-        beside what it carries, otherwise one of their own — so the server judges them as one set, as
-        the offline import does, and a <code>group</code> may come before the child <code>group</code>
-        it names. They are split only when they do not fit a request (more than the byte budget of
-        <code>group</code> records, or a <code>413</code> for them alone), and then every child
-        <code>group</code> is sent ahead of the <code>groups</code> that name it. Each of those requests is
-        judged as a set of its own: a refusal leaves the <code>groups</code> of the requests before it
-        restored, and a set that is valid only as a whole against the <code>groups</code> the server
-        already has can be refused where the offline import accepts it.
+        beside what it carries, otherwise one of their own — so the server judges
+        them as one set, as the offline import does, and a <code>group</code> may come before the child
+        <code>group</code> it names. They are split only when they are more than the 4&nbsp;MiB budget
+        or the server answers <code>413</code> to a request that carries nothing else, and then each
+        <code>group</code> is sent behind the child
+        <code>groups</code> it names, otherwise in file order; the report lists them in the order sent.
+        Each of those requests is judged as a set of its own: a refusal leaves the
+        <code>groups</code> of the requests before it restored, and a set that is valid only as a whole
+        against the <code>groups</code> the server already has can be refused where the offline import
+        accepts it.
       </li>
       <li>
         Before a byte ships, the CLI reads the server's <code>GET /version</code>

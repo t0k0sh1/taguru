@@ -2075,8 +2075,8 @@ fn chunk_halve_cuts_group_units_at_half_the_bytes_of_their_new_order() {
         ],
     };
     let (first, second) = chunk.halve();
-    assert_eq!(labels(&first), vec!["other", "child"]);
-    assert_eq!(labels(&second), vec!["parent"]);
+    assert_eq!(labels(&first), vec!["child", "parent"]);
+    assert_eq!(labels(&second), vec!["other"]);
 }
 
 #[test]
@@ -2093,6 +2093,43 @@ fn chunk_halve_keeps_the_stream_order_of_group_units_that_are_already_children_f
     assert_eq!(
         pieces.iter().map(labels).collect::<Vec<_>>(),
         vec![vec!["leaf-2"], vec!["leaf-1"], vec!["top-2"], vec!["top-1"]]
+    );
+}
+
+#[test]
+fn chunk_halve_keeps_the_stream_order_of_independent_chains_that_are_children_first() {
+    let chunk = Chunk {
+        units: vec![
+            group_unit("z", &[]),
+            group_unit("y", &["z"]),
+            group_unit("a", &["y"]),
+            group_unit("d", &[]),
+            group_unit("c", &["d"]),
+        ],
+    };
+    let pieces = halved_down_to(chunk, 1);
+    assert_eq!(
+        pieces.iter().flat_map(labels).collect::<Vec<_>>(),
+        vec!["z", "y", "a", "d", "c"]
+    );
+}
+
+#[test]
+fn chunk_halve_moves_only_the_children_a_group_comes_before() {
+    let chunk = Chunk {
+        units: vec![
+            group_unit("first", &[]),
+            group_unit("parent", &["late-b", "late-a"]),
+            group_unit("between", &[]),
+            group_unit("late-a", &["later"]),
+            group_unit("late-b", &[]),
+            group_unit("later", &[]),
+        ],
+    };
+    let (first, second) = chunk.halve();
+    assert_eq!(
+        [labels(&first), labels(&second)].concat(),
+        vec!["first", "later", "late-a", "late-b", "parent", "between"]
     );
 }
 
@@ -2146,7 +2183,7 @@ fn halving_group_units_never_sends_a_group_before_a_child_of_the_same_stream() {
 }
 
 #[test]
-fn chunk_halve_sends_the_groups_of_a_nesting_loop_last_in_stream_order() {
+fn chunk_halve_sends_every_group_of_a_nesting_loop_once() {
     let chunk = Chunk {
         units: vec![
             group_unit("above-the-loop", &["loop-a"]),
@@ -2161,12 +2198,12 @@ fn chunk_halve_sends_the_groups_of_a_nesting_loop_last_in_stream_order() {
     assert_eq!(
         [labels(&first), labels(&second)].concat(),
         vec![
-            "child",
-            "parent",
-            "above-the-loop",
+            "loop-b",
             "loop-a",
+            "above-the-loop",
             "own-child",
-            "loop-b"
+            "child",
+            "parent"
         ]
     );
 }

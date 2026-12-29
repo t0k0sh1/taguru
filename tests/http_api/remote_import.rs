@@ -1622,7 +1622,7 @@ fn a_remote_dry_run_agrees_with_the_import_about_a_type_stated_earlier_in_the_re
 }
 
 const SAKE: &str = "cef2e28b-43f0-4b6c-8201-abab0785399f";
-const ONE_RECORD_PER_REQUEST: (&str, &str) = ("TAGURU_MAX_BODY_BYTES", "260");
+const TINY_BODY_CAP: (&str, &str) = ("TAGURU_MAX_BODY_BYTES", "260");
 
 fn nested_group_id(name: &str) -> String {
     let mut tail = String::new();
@@ -1809,7 +1809,7 @@ fn assert_remote_matches_offline_one_record_per_request(
     assert_eq!(offline.code, 0, "{}", offline.stderr);
     assert_eq!(offline.nesting.len(), sent_in_order.len());
 
-    let server = Server::start_with_env(tag, &[ONE_RECORD_PER_REQUEST]);
+    let server = Server::start_with_env(tag, &[TINY_BODY_CAP]);
     let (code, stdout, stderr) = remote_import(&server, &file);
     assert_eq!(code, 0, "stdout: {stdout}\nstderr: {stderr}");
     assert_eq!(restored_group_names(&stdout), sent_in_order, "{stdout}");
@@ -1857,7 +1857,7 @@ fn a_diamond_of_groups_sent_one_per_request_restores_the_shared_child_first() {
 #[test]
 fn a_parent_group_naming_a_child_the_server_already_has_restores_alone() {
     let tag = "remote-import-nested-standing-child";
-    let server = Server::start_with_env(tag, &[ONE_RECORD_PER_REQUEST]);
+    let server = Server::start_with_env(tag, &[TINY_BODY_CAP]);
     let standing = server.create_group("standing", None);
     let parent = json!({"type": "group", "id": nested_group_id("parent"), "name": "parent",
         "group_ids": [standing, nested_group_id("fresh")]});
@@ -1947,7 +1947,7 @@ fn a_run_refused_between_its_group_requests_converges_when_the_corrected_stream_
         group_line("leaf", &[SAKE], &[]),
     ]
     .concat();
-    let server = Server::start_with_env(tag, &[ONE_RECORD_PER_REQUEST]);
+    let server = Server::start_with_env(tag, &[TINY_BODY_CAP]);
     let broken = stream_file(tag, &naming_an_absent_child);
     let (code, stdout, stderr) = remote_import(&server, &broken);
     assert_eq!(code, 1, "stdout: {stdout}\nstderr: {stderr}");
@@ -1993,10 +1993,114 @@ fn a_run_refused_between_its_group_requests_converges_when_the_corrected_stream_
 }
 
 #[test]
+fn group_records_over_the_servers_body_cap_are_split_with_every_child_ahead_of_its_parent() {
+    let tag = "remote-import-nested-groups-over-cap";
+    let parents = 8;
+    let children = 100;
+    let child_name = |index: usize| format!("child-{index:04}");
+    let parent_name = |index: usize| format!("parent-{index}");
+    let mut content = String::new();
+    for index in 0..parents {
+        let child = child_name(children - 1 - index);
+        content.push_str(&format!(
+            "{}\n",
+            json!({"type": "group", "id": nested_group_id(&format!("p{index}")),
+                "name": parent_name(index),
+                "group_ids": [numbered_group_id(&child)]})
+        ));
+    }
+    for index in 0..children {
+        let name = child_name(index);
+        content.push_str(&format!(
+            "{}\n",
+            json!({"type": "group", "id": numbered_group_id(&name), "name": name,
+                "description": "d".repeat(4_000)})
+        ));
+    }
+    let file = stream_file(tag, &content);
+    let offline = offline_import_of(tag, &file);
+    assert_eq!(offline.code, 0, "{}", offline.stderr);
+
+    let server = Server::start_with_env(tag, &[("TAGURU_MAX_BODY_BYTES", "150000")]);
+    let (code, stdout, stderr) = remote_import(&server, &file);
+    assert_eq!(code, 0, "stdout: {stdout}\nstderr: {stderr}");
+    assert!(
+        stdout.contains(&format!(
+            "import: {0} of {0} group record(s) restored",
+            parents + children
+        )),
+        "{stdout}"
+    );
+    assert!(
+        stdout.matches("schema/group record(s) only").count() >= 3,
+        "{stdout}"
+    );
+    let sent = restored_group_names(&stdout);
+    let sent_at = |name: &str| {
+        sent.iter()
+            .position(|sent| *sent == name)
+            .unwrap_or_else(|| panic!("{name} was not restored: {stdout}"))
+    };
+    for index in 0..parents {
+        assert!(
+            sent_at(&child_name(children - 1 - index)) < sent_at(&parent_name(index)),
+            "{stdout}"
+        );
+    }
+    assert_eq!(sent[..2], ["child-0099", "parent-0"]);
+    assert_eq!(sent[parents * 2], "child-0000");
+    assert_eq!(nesting_by_group_name(&server), offline.nesting);
+}
+
+#[test]
+fn group_records_are_sent_whole_after_a_413_for_a_request_that_carried_sources_too() {
+    let tag = "remote-import-nested-whole-after-413";
+    let server = Server::start_with_env(tag, &[("TAGURU_MAX_BODY_BYTES", "3000")]);
+    let standing = stream_file(
+        &format!("{tag}-standing"),
+        &[
+            group_line("a", &[], &["b"]),
+            group_line("b", &[], &["c"]),
+            group_line("c", &[], &[]),
+        ]
+        .concat(),
+    );
+    let (code, stdout, stderr) = remote_import(&server, &standing);
+    assert_eq!(code, 0, "stdout: {stdout}\nstderr: {stderr}");
+
+    let source = format!(
+        "{}\n{}\n",
+        json!({"type": "source", "context_id": SAKE, "id": "a.md",
+            "create": {"name": "sake", "description": "d"}}),
+        json!({"passage": "z".repeat(2_500)}),
+    );
+    let moving_a_off_b = [
+        source,
+        group_line("c", &[], &["d"]),
+        group_line("d", &[], &[]),
+        group_line("a", &[], &["z"]),
+        group_line("z", &[], &[]),
+    ]
+    .concat();
+    let file = stream_file(tag, &moving_a_off_b);
+    let (code, stdout, stderr) = remote_import(&server, &file);
+    assert_eq!(code, 0, "stdout: {stdout}\nstderr: {stderr}");
+    assert!(
+        stdout.contains("import: 1 source(s) applied across 1 context(s) in 2 request(s)"),
+        "{stdout}"
+    );
+    assert_eq!(restored_group_names(&stdout), vec!["c", "d", "a", "z"]);
+    let nesting = nesting_by_group_name(&server);
+    assert_eq!(nesting["a"]["group_ids"], json!([nested_group_id("z")]));
+    assert_eq!(nesting["b"]["group_ids"], json!([nested_group_id("c")]));
+    assert_eq!(nesting["c"]["group_ids"], json!([nested_group_id("d")]));
+}
+
+#[test]
 fn group_records_over_the_request_budget_are_split_with_every_child_ahead_of_its_parent() {
     let tag = "remote-import-nested-groups-over-budget";
-    let parents = 8;
-    let children = 1_100;
+    let parents = 4;
+    let children = 1_040;
     let child_name = |index: usize| format!("child-{index:04}");
     let mut content = String::new();
     for index in 0..parents {
@@ -2031,18 +2135,24 @@ fn group_records_over_the_request_budget_are_split_with_every_child_ahead_of_its
     );
     assert!(stdout.contains("in 2 request(s)"), "{stdout}");
     let sent = restored_group_names(&stdout);
-    assert_eq!(sent[0], "child-0000");
     assert_eq!(
-        sent[children..],
+        sent[..9],
         [
-            "parent-0", "parent-1", "parent-2", "parent-3", "parent-4", "parent-5", "parent-6",
-            "parent-7"
+            "child-1039",
+            "parent-0",
+            "child-1038",
+            "parent-1",
+            "child-1037",
+            "parent-2",
+            "child-1036",
+            "parent-3",
+            "child-0000"
         ]
     );
-    let last_parent = server.ok("GET", &format!("/groups/{}", nested_group_id("p7")), None);
+    let last_parent = server.ok("GET", &format!("/groups/{}", nested_group_id("p3")), None);
     assert_eq!(
         last_parent["group_ids"],
-        json!([numbered_group_id(&child_name(children - 8))])
+        json!([numbered_group_id(&child_name(children - 4))])
     );
     assert_eq!(
         server.ok("GET", "/groups", None)["total"],
