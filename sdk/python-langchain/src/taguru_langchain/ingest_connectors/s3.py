@@ -47,7 +47,8 @@ from pathlib import Path
 from typing import Final, Literal, TextIO, cast, get_args
 
 from ..checkpoints import CheckpointStore
-from ..ingest import TaguruIngester, _normalize_stop
+from ..ingest import TaguruIngester, _normalize_stop, _take_applied_outcome
+from ._failures import IngestFailures, failure_after_import, failure_message
 from .bridge import ingest_connector_document
 from .checkpoint import ConnectorCheckpoint
 from .document import (
@@ -186,7 +187,7 @@ def _mapped_tags(store: ObjectStore, key: str) -> tuple[tuple[str, ...], int]:
     never a failed object over a tags-only gap."""
     try:
         raw_tags = store.object_tags(key)
-    except (TransientStoreError, PermanentStoreError, ObjectNotFoundError):
+    except Exception:  # noqa: BLE001 - a tags-only gap must not fail the object
         return (), 0
     formatted = sorted(f"{name}={value}" if value else name for name, value in raw_tags.items())
     kept: list[str] = []
@@ -553,6 +554,7 @@ def _handle_deletions(
     seen_sources: frozenset[str],
     listing_failed: bool,
     unlisted: tuple[str, ...],
+    holds_documents: bool,
     deletion_policy: DeletionPolicy,
     dry_run: bool,
 ) -> tuple[int, int]:
@@ -591,29 +593,30 @@ def _handle_deletions(
         # A listing failure other than "no such context" propagates out of
         # context_id(), so the sweep reports the real cause (403, 503, …).
         context_id = ingester.context_id()
-        if context_id is None:
+        if context_id is None and (deleted or holds_documents):
             raise ValueError(
                 f"context {ingester.context!r} does not resolve to a context — nothing to "
                 "retract from"
             )
-        context = ingester.client.context(context_id)
-        for source in deleted:
-            retract(source)
-            retracted += 1
-        if deletion_policy == "mirror":
-            # Beyond the inventory diff (which only sees what THIS
-            # connector itself previously listed), reconcile against the
-            # server's own source list under this prefix — so `mirror`
-            # self-heals even on a first run with no prior inventory at
-            # all (ADR 0007 §9).
-            mirror_prefix = f"{store.base_uri}/{prefix}"
-            for source in context.iter_sources(prefix=mirror_prefix):
-                if source in seen_sources or source in deleted:
-                    continue
-                if source.startswith(unlisted_sources):
-                    continue
+        if context_id is not None:
+            context = ingester.client.context(context_id)
+            for source in deleted:
                 retract(source)
                 retracted += 1
+            if deletion_policy == "mirror":
+                # Beyond the inventory diff (which only sees what THIS
+                # connector itself previously listed), reconcile against the
+                # server's own source list under this prefix — so `mirror`
+                # self-heals even on a first run with no prior inventory at
+                # all (ADR 0007 §9).
+                mirror_prefix = f"{store.base_uri}/{prefix}"
+                for source in context.iter_sources(prefix=mirror_prefix):
+                    if source in seen_sources or source in deleted:
+                        continue
+                    if source.startswith(unlisted_sources):
+                        continue
+                    retract(source)
+                    retracted += 1
 
     _save_inventory(checkpoints, store, prefix, seen_sources | unverified)
 
@@ -668,6 +671,39 @@ def sync_object_storage(
     prefixes are neither detected as deleted nor retracted, and everything
     else is synced as usual.
 
+    One document that cannot be ingested costs only itself: it is reported
+    as one ``failed`` event carrying the error's message, it is not
+    recorded as done (so the next run tries it again), it is never taken
+    for a deleted object, and the run goes on. That covers an object whose
+    read fails (a read failure never stops a run), a document the model
+    would not extract (its attempts ran out, a refusal, the passage cap)
+    and an import the server rejects or times out on (400, 408, 409, 413,
+    415, 422). An error no document can get past still raises at the first
+    document: ``AuthenticationError``, ``PermissionDeniedError``,
+    ``NotFoundError`` (the context is missing), ``IncompatibleServerError``,
+    ``StorageFullError`` and ``UnexpectedStatusError``. Any other error
+    from the ingest (a rate limit, a 5xx, a transport failure once the
+    client's own retries are spent, an exception from the model provider)
+    fails its document too, but the fifth in a row is raised instead: a
+    server or provider that is down ends the run rather than failing every
+    document left. The row counts only documents that reached the ingest
+    and ends at a document that is imported; unchanged documents and the
+    failures named above neither extend nor end it. A run that raises
+    detects and retracts no deletions.
+
+    A document whose import was applied before a later step raised (the
+    embedding refresh, for example) is ``imported``, not ``failed``: it is
+    recorded as done, it ends a row of failures, and its ``imported``
+    event carries a diagnostic that names the failure, as it does when
+    the embedding provider fails the refresh. An error no document can
+    get past is raised after the document is recorded.
+
+    Under ``"mirror"``, a context that does not exist yet holds nothing to
+    reconcile against: nothing is retracted and the run returns its
+    report. A context that does not resolve still raises when the run
+    detected a deletion, or found a document unchanged or imported one,
+    since the server should then hold documents.
+
     ``dry_run`` tallies every listed object as would-be-``parsed`` or
     ``unchanged`` — never ``discovered``, since the report's counts
     reflect each source's LAST phase only; the full ``discovered`` →
@@ -699,12 +735,13 @@ def sync_object_storage(
     object_checkpoint = S3ObjectCheckpoint(checkpoints)
     connector_checkpoint = ConnectorCheckpoint(checkpoints)
     registry = SourceIdRegistry()
+    failures = IngestFailures()
 
     # A `with` block, not a bare construct-then-close: `events_out`'s file
     # handle must close even when something below raises (a deletion-policy
-    # `ValueError`, a connector bug `read_object_result` doesn't catch, an
-    # `ingest_connector_document` failure) — `recorder.close()` at the end
-    # of a straight-line function body never runs in that case.
+    # `ValueError`, an `ingest_connector_document` failure that stops the
+    # run) — `recorder.close()` at the end of a straight-line function body
+    # never runs in that case.
     with RunRecorder(connector=PARSER_NAME, events_out=events_out) as recorder:
         listing_failed = False
         unlisted: tuple[str, ...] = ()
@@ -752,6 +789,7 @@ def sync_object_storage(
         # Pass 2: fetch/parse/import (or, under dry_run, just the cheap
         # fingerprint comparison the listing already carries).
         interrupted = False
+        holds_documents = False
         for source, meta in work:
             if stop():
                 interrupted = True
@@ -760,6 +798,7 @@ def sync_object_storage(
             fingerprint = object_fingerprint(meta)
             if fingerprint is not None and object_checkpoint.load(source) == fingerprint:
                 recorder.record(source, "unchanged")
+                holds_documents = True
                 continue
 
             if dry_run:
@@ -777,11 +816,13 @@ def sync_object_storage(
                     ),
                 )
                 continue
-            except (TransientStoreError, PermanentStoreError) as error:
+            except Exception as error:  # noqa: BLE001 - one object's read must not abort the sync
                 recorder.record(
                     source,
                     "failed",
-                    diagnostic=Diagnostic(code="unreadable", message=str(error), source=source),
+                    diagnostic=Diagnostic(
+                        code="unreadable", message=failure_message(error), source=source
+                    ),
                 )
                 continue
 
@@ -808,10 +849,27 @@ def sync_object_storage(
                 if fingerprint is not None:
                     object_checkpoint.save(source, fingerprint)
                 recorder.record(source, "unchanged")
+                holds_documents = True
                 continue
 
-            with recorder.attached(ingester):
-                outcome = ingest_connector_document(ingester, document, should_stop=should_stop)
+            raised_after_import: Exception | None = None
+            try:
+                with recorder.attached(ingester):
+                    outcome = ingest_connector_document(ingester, document, should_stop=should_stop)
+            except Exception as error:
+                applied = _take_applied_outcome(ingester, error, source)
+                if applied is None:
+                    if not failures.costs_only_the_document(error):
+                        raise
+                    recorder.record(
+                        source,
+                        "failed",
+                        diagnostic=Diagnostic(
+                            code="unreadable", message=failure_message(error), source=source
+                        ),
+                    )
+                    continue
+                outcome, raised_after_import = applied, error
 
             recorder.add_dropped(
                 locators=outcome.locators_dropped, sections=outcome.sections_dropped
@@ -821,7 +879,7 @@ def sync_object_storage(
                 recorder.record(source, "skipped")
                 interrupted = True
                 break
-            if not outcome.ok:
+            if raised_after_import is None and not outcome.ok:
                 recorder.record(
                     source,
                     "failed",
@@ -833,10 +891,19 @@ def sync_object_storage(
                 )
                 continue
 
+            failures.imported()
+            holds_documents = True
             connector_checkpoint.save(document)
             if fingerprint is not None:
                 object_checkpoint.save(source, fingerprint)
-            recorder.record(source, "imported", parser=document.fingerprint_inputs.parser)
+            recorder.record(
+                source,
+                "imported",
+                parser=document.fingerprint_inputs.parser,
+                diagnostic=failure_after_import(source, outcome, raised_after_import),
+            )
+            if raised_after_import is not None and failures.stops_the_run(raised_after_import):
+                raise raised_after_import
 
         deleted, retracted = _handle_deletions(
             store=store,
@@ -848,6 +915,7 @@ def sync_object_storage(
             seen_sources=frozenset(seen_sources),
             listing_failed=listing_failed,
             unlisted=unlisted,
+            holds_documents=holds_documents,
             deletion_policy=deletion_policy,
             dry_run=dry_run,
         )

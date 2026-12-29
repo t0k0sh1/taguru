@@ -18,7 +18,16 @@ from pathlib import Path
 
 import pytest
 from langchain_core.language_models.fake_chat_models import FakeListChatModel
-from taguru import AsyncTaguru, Taguru
+from taguru import (
+    AsyncTaguru,
+    AuthenticationError,
+    IncompatibleServerError,
+    NotFoundError,
+    PermissionDeniedError,
+    ServerError,
+    Taguru,
+    TransportError,
+)
 
 from taguru_langchain import TaguruIngester
 from taguru_langchain.ingest import IngestOutcome
@@ -38,6 +47,7 @@ from taguru_langchain.ingest_connectors.references import (
 from taguru_langchain.ingest_connectors.text import TextFileConnector
 
 from .._httpd import Route, serve
+from .conftest import FakeServer
 from .test_checkpoints import RecordingCheckpointStore
 
 EMPTY_ANSWER = json.dumps({"associations": [], "aliases": [], "questions": []})
@@ -610,16 +620,161 @@ def test_ingest_failure_is_reported_failed_and_the_run_continues(tmp_path: Path)
 
 
 class _RaisingIngester:
-    """An ingester whose `ingest_text` raises — unlike a connector's own
-    `read()`, `sync_references` does not wrap the bridge call in a
-    try/except, so this exercises `RunRecorder` being managed by a `with`
-    block: `events_out`'s file handle must still close."""
-
-    def __init__(self) -> None:
+    def __init__(self, *errors: Exception) -> None:
         self.on_event: Callable[[object], None] | None = None
+        self._errors = errors
+        self.calls = 0
 
     def ingest_text(self, text: str, **kwargs: object) -> IngestOutcome:
-        raise RuntimeError("ingester exploded")
+        self.calls += 1
+        raise self._errors[(self.calls - 1) % len(self._errors)]
+
+
+_ERRORS_NO_DOCUMENT_CAN_GET_PAST = [
+    AuthenticationError("wrong key", status=401),
+    PermissionDeniedError("key lacks the write role", status=403),
+    NotFoundError("context not found", status=404),
+    IncompatibleServerError(
+        "no shared http_contract",
+        sdk_version="0.13.1",
+        server_version="0.1.0",
+        supported_contracts=(2,),
+        server_contracts=(1,),
+    ),
+]
+
+
+@pytest.mark.parametrize("error", _ERRORS_NO_DOCUMENT_CAN_GET_PAST, ids=lambda e: type(e).__name__)
+def test_an_error_no_document_can_get_past_stops_the_run_at_the_first_document(
+    tmp_path: Path, error: Exception
+) -> None:
+    references = [_write(tmp_path, f"{name}.md", f"paragraph {name}.") for name in "ab"]
+    raising = _RaisingIngester(error)
+
+    with pytest.raises(type(error)):
+        sync_references(
+            references,
+            ingester=raising,  # type: ignore[arg-type]
+            checkpoints=RecordingCheckpointStore(),
+        )
+
+    assert raising.calls == 1
+
+
+def test_a_refresh_that_fails_after_the_import_leaves_the_reference_imported(
+    tmp_path: Path, sync_client: Taguru, async_client: AsyncTaguru, fake_server: FakeServer
+) -> None:
+    references = [_write(tmp_path, f"{index}.md", f"paragraph {index}.") for index in range(6)]
+    checkpoints = RecordingCheckpointStore()
+    fake_server.embeddings_refresh_status = 500
+
+    report = sync_references(
+        references, ingester=_ingester(sync_client, async_client), checkpoints=checkpoints
+    )
+
+    assert (report.imported, report.failed) == (6, 0)
+    assert [
+        event.diagnostic.message if event.diagnostic is not None else None
+        for event in report.events
+        if event.phase == "imported"
+    ] == ["imported, but a step after the import failed: provider failed"] * 6
+
+    again = sync_references(
+        references, ingester=_ingester(sync_client, async_client), checkpoints=checkpoints
+    )
+
+    assert (again.unchanged, again.imported, again.failed) == (6, 0, 0)
+    assert len(fake_server.imported) == 6
+
+
+def test_an_ingester_that_keeps_raising_stops_the_run_at_the_fifth_document_in_a_row(
+    tmp_path: Path,
+) -> None:
+    references = [_write(tmp_path, f"{index}.md", f"paragraph {index}.") for index in range(7)]
+    raising = _RaisingIngester(RuntimeError("the model provider is down"))
+
+    with pytest.raises(RuntimeError, match="the model provider is down"):
+        sync_references(
+            references,
+            ingester=raising,  # type: ignore[arg-type]
+            checkpoints=RecordingCheckpointStore(),
+        )
+
+    assert raising.calls == 5
+
+
+def test_errors_of_different_types_in_a_row_stop_the_run_at_the_fifth_document(
+    tmp_path: Path,
+) -> None:
+    references = [_write(tmp_path, f"{index}.md", f"paragraph {index}.") for index in range(7)]
+    raising = _RaisingIngester(
+        TransportError("connection refused"), ServerError("bad gateway", status=500)
+    )
+
+    with pytest.raises(TransportError, match="connection refused"):
+        sync_references(
+            references,
+            ingester=raising,  # type: ignore[arg-type]
+            checkpoints=RecordingCheckpointStore(),
+        )
+
+    assert raising.calls == 5
+
+
+def test_four_documents_in_a_row_that_raise_cost_only_themselves(tmp_path: Path) -> None:
+    references = [_write(tmp_path, f"{index}.md", f"paragraph {index}.") for index in range(4)]
+    raising = _RaisingIngester(RuntimeError("the model provider timed out"))
+
+    report = sync_references(
+        references,
+        ingester=raising,  # type: ignore[arg-type]
+        checkpoints=RecordingCheckpointStore(),
+    )
+
+    assert report.failed == 4
+    failed = [event for event in report.events if event.phase == "failed"]
+    assert all(
+        event.diagnostic is not None and event.diagnostic.message == "the model provider timed out"
+        for event in failed
+    )
+
+
+def test_a_document_the_model_cannot_extract_fails_only_that_document(
+    tmp_path: Path, sync_client: Taguru, fake_server: FakeServer
+) -> None:
+    a = _write(tmp_path, "a.md", "paragraph one.")
+    b = _write(tmp_path, "b.md", "paragraph two.")
+    checkpoints = RecordingCheckpointStore()
+
+    report = sync_references(
+        [a, b],
+        ingester=TaguruIngester(
+            context="sake",
+            llm=FakeListChatModel(responses=["not json", "not json", EMPTY_ANSWER]),
+            client=sync_client,
+        ),
+        checkpoints=checkpoints,
+    )
+
+    assert report.failed == 1
+    assert report.imported == 1
+    failed = [event for event in report.events if event.phase == "failed"]
+    assert len(failed) == 1
+    assert failed[0].source.endswith("/a.md")
+    assert failed[0].diagnostic is not None
+    assert "the model would not produce the JSON object" in failed[0].diagnostic.message
+
+    retried = sync_references(
+        [a, b],
+        ingester=TaguruIngester(
+            context="sake", llm=FakeListChatModel(responses=[EMPTY_ANSWER]), client=sync_client
+        ),
+        checkpoints=checkpoints,
+    )
+
+    assert retried.imported == 1
+    assert retried.unchanged == 1
+    assert len(fake_server.imported) == 2
 
 
 def test_events_out_is_closed_even_when_ingest_raises(
@@ -639,10 +794,12 @@ def test_events_out_is_closed_even_when_ingest_raises(
 
     monkeypatch.setattr(references_module.RunRecorder, "close", recording_close)
 
-    with pytest.raises(RuntimeError, match="ingester exploded"):
+    with pytest.raises(PermissionDeniedError, match="key lacks the write role"):
         sync_references(
             [reference],
-            ingester=_RaisingIngester(),  # type: ignore[arg-type]
+            ingester=_RaisingIngester(  # type: ignore[arg-type]
+                PermissionDeniedError("key lacks the write role", status=403)
+            ),
             checkpoints=RecordingCheckpointStore(),
             events_out=events_path,
         )

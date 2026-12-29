@@ -113,6 +113,23 @@ DEFAULT_MAX_ATTEMPTS = 2
 MAX_ATTEMPTS_CEILING = 10
 
 
+class _DocumentRejected(ValueError):
+    pass
+
+
+def _take_applied_outcome(
+    ingester: object, error: BaseException, source: str
+) -> IngestOutcome | None:
+    applied: tuple[BaseException, IngestOutcome] | None = getattr(
+        ingester, "_applied_before_failure", None
+    )
+    if applied is None:
+        return None
+    ingester._applied_before_failure = None  # type: ignore[attr-defined]
+    raised, outcome = applied
+    return outcome if raised is error and outcome.source == source else None
+
+
 @dataclass
 class IngestOutcome:
     """What one document's ingest amounted to.
@@ -432,7 +449,7 @@ def _finish_stage_two(
             # Its position in this run, as every Stage 2 label: a reused
             # piece carries the chunk_index of the run that wrote it.
             record_index, issues = failure
-            raise ValueError(
+            raise _DocumentRejected(
                 f"chunk {record_index + 1}/{chunk_total}: still has {len(issues)} cross-chunk "
                 f"issue(s) after correction: {'; '.join(issues)}"
             )
@@ -634,6 +651,7 @@ class TaguruIngester:
         self.vocabulary_cap = vocabulary_cap
         self.refresh_embeddings = refresh_embeddings
         self.raise_on_error = raise_on_error
+        self._applied_before_failure: tuple[BaseException, IngestOutcome] | None = None
         self.lossy = lossy
         self.on_event = on_event
         self.checkpoint_store = checkpoint_store
@@ -981,8 +999,9 @@ class TaguruIngester:
             raise ValueError("this ingester was built with only an async client")
         stop = _normalize_stop(should_stop)
         outcome = IngestOutcome(source=source, ok=False)
+        self._applied_before_failure = None
         if self.include_passage and len(text.encode("utf-8")) > MAX_PASSAGE_BYTES:
-            raise ValueError(f"document exceeds the {MAX_PASSAGE_BYTES}-byte passage cap")
+            raise _DocumentRejected(f"document exceeds the {MAX_PASSAGE_BYTES}-byte passage cap")
         self._emit(DocumentStarted(source=source, text_bytes=len(text.encode("utf-8"))))
 
         vocabulary = self._fetch_vocabulary(dry_run=dry_run)
@@ -1083,7 +1102,7 @@ class TaguruIngester:
                             length_limited=False,
                         )
                     )
-                    raise ValueError(message)
+                    raise _DocumentRejected(message)
 
                 if result.kind == "empty" and empty_corrected:
                     diagnosis = _diagnosis(result)
@@ -1099,7 +1118,7 @@ class TaguruIngester:
                             length_limited=False,
                         )
                     )
-                    raise ValueError(diagnosis)
+                    raise _DocumentRejected(diagnosis)
                 if result.kind == "empty":
                     empty_corrected = True
 
@@ -1122,7 +1141,7 @@ class TaguruIngester:
                 prior_bad_answer = result.content
 
             if record is None:
-                raise ValueError(last_diagnosis)
+                raise _DocumentRejected(last_diagnosis)
             records.append(record)
             self._record_checkpoint(checkpoints, source, piece, record)
             self._emit(
@@ -1162,40 +1181,44 @@ class TaguruIngester:
         self._emit(ImportStarted(source=source))
         import_started_at = time.monotonic()
         applied = self.client.import_batches(ndjson)
-        self._emit(
-            ImportCompleted(source=source, elapsed_seconds=time.monotonic() - import_started_at)
-        )
         self._record(outcome, applied.batches[0])
-        outcome.ok = True
-        self._delete_checkpoints(source, checkpoints)
+        try:
+            self._emit(
+                ImportCompleted(source=source, elapsed_seconds=time.monotonic() - import_started_at)
+            )
+            outcome.ok = True
+            self._delete_checkpoints(source, checkpoints)
 
-        if self.refresh_embeddings:
-            self._emit(EmbeddingRefreshStarted(source=source))
-            try:
-                # The import above just created (or found) the context
-                # by name; the refresh addresses it by id.
-                context_id = self.context_id()
-                if context_id is None:
-                    raise NotFoundError(f"context {self.context!r} not found", status=404)
-                refresh_result = self.client.context(context_id).refresh_embeddings()
-                self._emit(
-                    EmbeddingRefreshCompleted(
-                        source=source,
-                        configured=True,
-                        embedded=refresh_result.embedded,
-                        total=refresh_result.total,
-                    )
-                )
-            except EmbeddingUnavailableError as error:
-                if error.reason == "provider_error":
-                    outcome.embeddings_refresh_warning = error.message
-                    self._emit(EmbeddingRefreshWarning(source=source, message=error.message))
-                else:
+            if self.refresh_embeddings:
+                self._emit(EmbeddingRefreshStarted(source=source))
+                try:
+                    # The import above just created (or found) the context
+                    # by name; the refresh addresses it by id.
+                    context_id = self.context_id()
+                    if context_id is None:
+                        raise NotFoundError(f"context {self.context!r} not found", status=404)
+                    refresh_result = self.client.context(context_id).refresh_embeddings()
                     self._emit(
                         EmbeddingRefreshCompleted(
-                            source=source, configured=False, embedded=0, total=0
+                            source=source,
+                            configured=True,
+                            embedded=refresh_result.embedded,
+                            total=refresh_result.total,
                         )
                     )
+                except EmbeddingUnavailableError as error:
+                    if error.reason == "provider_error":
+                        outcome.embeddings_refresh_warning = error.message
+                        self._emit(EmbeddingRefreshWarning(source=source, message=error.message))
+                    else:
+                        self._emit(
+                            EmbeddingRefreshCompleted(
+                                source=source, configured=False, embedded=0, total=0
+                            )
+                        )
+        except Exception as error:
+            self._applied_before_failure = (error, outcome)
+            raise
         return outcome
 
     def ingest_documents(
@@ -1441,7 +1464,7 @@ class TaguruIngester:
                     validation_issues=result.issues,
                 )
             )
-            raise ValueError(message)
+            raise _DocumentRejected(message)
 
         _finish_stage_two(records, schema, chunk_total)
 
@@ -1468,8 +1491,9 @@ class TaguruIngester:
             raise ValueError("this ingester was built with only a sync client")
         stop = _normalize_stop(should_stop)
         outcome = IngestOutcome(source=source, ok=False)
+        self._applied_before_failure = None
         if self.include_passage and len(text.encode("utf-8")) > MAX_PASSAGE_BYTES:
-            raise ValueError(f"document exceeds the {MAX_PASSAGE_BYTES}-byte passage cap")
+            raise _DocumentRejected(f"document exceeds the {MAX_PASSAGE_BYTES}-byte passage cap")
         self._emit(DocumentStarted(source=source, text_bytes=len(text.encode("utf-8"))))
 
         vocabulary = await self._afetch_vocabulary(dry_run=dry_run)
@@ -1570,7 +1594,7 @@ class TaguruIngester:
                             length_limited=False,
                         )
                     )
-                    raise ValueError(message)
+                    raise _DocumentRejected(message)
 
                 if result.kind == "empty" and empty_corrected:
                     diagnosis = _diagnosis(result)
@@ -1586,7 +1610,7 @@ class TaguruIngester:
                             length_limited=False,
                         )
                     )
-                    raise ValueError(diagnosis)
+                    raise _DocumentRejected(diagnosis)
                 if result.kind == "empty":
                     empty_corrected = True
 
@@ -1609,7 +1633,7 @@ class TaguruIngester:
                 prior_bad_answer = result.content
 
             if record is None:
-                raise ValueError(last_diagnosis)
+                raise _DocumentRejected(last_diagnosis)
             records.append(record)
             await self._arecord_checkpoint(checkpoints, source, piece, record)
             self._emit(
@@ -1649,39 +1673,45 @@ class TaguruIngester:
         self._emit(ImportStarted(source=source))
         import_started_at = time.monotonic()
         applied = await self.async_client.import_batches(ndjson)
-        self._emit(
-            ImportCompleted(source=source, elapsed_seconds=time.monotonic() - import_started_at)
-        )
         self._record(outcome, applied.batches[0])
-        outcome.ok = True
-        await self._adelete_checkpoints(source, checkpoints)
+        try:
+            self._emit(
+                ImportCompleted(source=source, elapsed_seconds=time.monotonic() - import_started_at)
+            )
+            outcome.ok = True
+            await self._adelete_checkpoints(source, checkpoints)
 
-        if self.refresh_embeddings:
-            self._emit(EmbeddingRefreshStarted(source=source))
-            try:
-                # Same id resolution as the sync path.
-                context_id = await self.acontext_id()
-                if context_id is None:
-                    raise NotFoundError(f"context {self.context!r} not found", status=404)
-                refresh_result = await self.async_client.context(context_id).refresh_embeddings()
-                self._emit(
-                    EmbeddingRefreshCompleted(
-                        source=source,
-                        configured=True,
-                        embedded=refresh_result.embedded,
-                        total=refresh_result.total,
-                    )
-                )
-            except EmbeddingUnavailableError as error:
-                if error.reason == "provider_error":
-                    outcome.embeddings_refresh_warning = error.message
-                    self._emit(EmbeddingRefreshWarning(source=source, message=error.message))
-                else:
+            if self.refresh_embeddings:
+                self._emit(EmbeddingRefreshStarted(source=source))
+                try:
+                    # Same id resolution as the sync path.
+                    context_id = await self.acontext_id()
+                    if context_id is None:
+                        raise NotFoundError(f"context {self.context!r} not found", status=404)
+                    refresh_result = await self.async_client.context(
+                        context_id
+                    ).refresh_embeddings()
                     self._emit(
                         EmbeddingRefreshCompleted(
-                            source=source, configured=False, embedded=0, total=0
+                            source=source,
+                            configured=True,
+                            embedded=refresh_result.embedded,
+                            total=refresh_result.total,
                         )
                     )
+                except EmbeddingUnavailableError as error:
+                    if error.reason == "provider_error":
+                        outcome.embeddings_refresh_warning = error.message
+                        self._emit(EmbeddingRefreshWarning(source=source, message=error.message))
+                    else:
+                        self._emit(
+                            EmbeddingRefreshCompleted(
+                                source=source, configured=False, embedded=0, total=0
+                            )
+                        )
+        except Exception as error:
+            self._applied_before_failure = (error, outcome)
+            raise
         return outcome
 
     async def aingest_documents(
@@ -1959,7 +1989,7 @@ class TaguruIngester:
                     validation_issues=result.issues,
                 )
             )
-            raise ValueError(message)
+            raise _DocumentRejected(message)
 
         _finish_stage_two(records, schema, chunk_total)
 

@@ -513,7 +513,31 @@ cached = checkpoint.load(source, fresh_fingerprint)  <span class="c"># None on a
       source list, so it self-heals even on a first run with no prior listing to diff against.
       A run whose object-store listing fails counts one <code>failed</code> event, and detects and
       retracts no deletions. Each unreadable subdirectory of a <code>file://</code> store also counts
-      one <code>failed</code> event, and only the sources below it are left alone.
+      one <code>failed</code> event, and only the sources below it are left alone. Under
+      <code>"mirror"</code>, a <code>context</code> that does not exist yet holds nothing to
+      reconcile against: nothing is retracted and the run returns its report; it still raises
+      when the run detected a deletion, found a document unchanged or imported one.
+    </p>
+    <p>
+      One document that cannot be ingested costs only itself: it counts one <code>failed</code>
+      event carrying the error's message, it is not recorded as done (the next run tries it
+      again), it is never taken for a deleted object, and the run — or a
+      <code>watch_directory</code> watch — goes on. That covers an object whose read fails, a
+      document the model would not extract and an import the server rejects or times out on
+      (400, 408, 409, 413, 415, 422). <code>AuthenticationError</code>,
+      <code>PermissionDeniedError</code>, <code>NotFoundError</code> (the <code>context</code>
+      is missing), <code>IncompatibleServerError</code>, <code>StorageFullError</code> and
+      <code>UnexpectedStatusError</code> still raise at the first document. Any other error
+      from the ingest (a rate limit, a 5xx, a transport failure, an exception from the model
+      provider) fails its document too, but the fifth in a row — counting only documents that
+      reached the ingest, with none imported in between — is raised instead, so a server or
+      provider that is down ends the run rather than failing every document left. A document
+      whose import was applied before a later step raised (the embedding refresh, for example)
+      is <code>imported</code>, not <code>failed</code>: it is recorded as done and its
+      <code>imported</code> event carries a diagnostic naming the failure, with the code
+      <code>unreadable</code> the drivers use for every failure that is not a connector's own
+      — the event's phase, not the code, says whether the document was imported.
+      <code>sync_references</code> follows the same rule.
     </p>
   </section>
 

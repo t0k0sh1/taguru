@@ -71,7 +71,7 @@ export class FakeServer {
    * 200 (success — served with embeddingsRefreshResult), or 502 (provider
    * error). Mirrors the Python conftest's FakeServer knob of the same
    * name. */
-  embeddingsRefreshStatus: 200 | 501 | 502 = 501;
+  embeddingsRefreshStatus = 501;
   /** The body /embeddings/refresh returns when embeddingsRefreshStatus is
    * 200. */
   embeddingsRefreshResult: { embedded: number; total: number } = { embedded: 0, total: 0 };

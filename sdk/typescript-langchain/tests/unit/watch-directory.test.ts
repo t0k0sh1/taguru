@@ -48,6 +48,7 @@ const EMPTY_ANSWER = JSON.stringify({
 
 class FakeServer {
   imported: string[] = [];
+  embeddingsRefreshStatus = 501;
   retracted: string[] = [];
   sources: string[] = [];
 
@@ -165,7 +166,7 @@ class FakeServer {
     if (path.endsWith("/embeddings/refresh")) {
       return new Response(
         JSON.stringify({ status: "error", error: "no provider", time: 0.001 }),
-        { status: 501 },
+        { status: this.embeddingsRefreshStatus },
       );
     }
     throw new Error(`unrouted path: ${path}`);
@@ -230,6 +231,39 @@ describe("watchDirectory", () => {
     await expect(
       watch(dir, ingester(new FakeServer()), { intervalSecs: -1.0 }),
     ).rejects.toThrow(/intervalSecs/);
+  });
+
+  test("a document that cannot be ingested does not end the watch", async () => {
+    writeFileSync(join(dir, "a.md"), "alpha paragraph.");
+    writeFileSync(join(dir, "b.md"), "beta paragraph.");
+    const server = new FakeServer();
+    const llm = new FakeListChatModel({
+      responses: ["not json", "not json", EMPTY_ANSWER, EMPTY_ANSWER],
+    });
+    const watcher = await watch(dir, ingester(server, { llm }));
+
+    const first = await watcher.next();
+    expect(first.value!.failed).toBe(1);
+    expect(first.value!.imported).toBe(1);
+
+    const second = await watcher.next();
+    expect(second.value!.imported).toBe(1);
+    expect(second.value!.unchanged).toBe(1);
+    expect(server.imported.length).toBe(2);
+  });
+
+  test("a refresh that fails after the import is not ingested again on the next pass", async () => {
+    writeFileSync(join(dir, "a.md"), "alpha paragraph.");
+    const server = new FakeServer();
+    server.embeddingsRefreshStatus = 500;
+    const watcher = await watch(dir, ingester(server));
+
+    const first = await watcher.next();
+    expect([first.value!.imported, first.value!.failed]).toEqual([1, 0]);
+
+    const second = await watcher.next();
+    expect([second.value!.unchanged, second.value!.imported, second.value!.failed]).toEqual([1, 0, 0]);
+    expect(server.imported.length).toBe(1);
   });
 
   test("each pass yields a report and a quiet pass is all unchanged", async () => {

@@ -366,7 +366,25 @@ never fetched; one whose bytes are unchanged despite a metadata bump is
 fetched but never re-ingested. Deleted objects are never retracted by
 default — `report.deletedDetected` names them; `deletionPolicy:
 "retract"` and `"mirror"` are explicit opt-ins, and `dryRun: true`
-touches nothing. `syncReferences` is the non-S3 twin for local-file and
+touches nothing. One document that cannot be ingested costs only itself:
+it counts one `failed` event carrying the error's message, it is not
+recorded as done (the next run tries it again), it is never taken for a
+deleted object, and the run — or a `watchDirectory` watch — goes on. That
+covers an object whose read fails, a document the model would not extract
+and an import the server rejects or times out on (400, 408, 409, 413, 415,
+422). `AuthenticationError`, `PermissionDeniedError`, `NotFoundError` (the
+context is missing), `IncompatibleServerError`, `StorageFullError` and
+`UnexpectedStatusError` still throw at the first document. Any other error
+from the ingest (a rate limit, a 5xx, a transport failure, an exception
+from the model provider) fails its document too, but the fifth in a row —
+counting only documents that reached the ingest, with none imported in
+between — is thrown instead, so a server or provider that is down ends the
+run rather than failing every document left. A document whose import was
+applied before a later step threw (the embedding refresh, for example) is
+`imported`, not `failed`: it is recorded as done and its `imported` event
+carries a diagnostic naming the failure. `syncReferences` follows the
+same rule;
+it is the non-S3 twin for local-file and
 `http(s)://` reference lists, and `watchDirectory` (issue #414) runs the
 same sync over a local directory on an interval. Both drivers return the
 same `RunReport` (ADR 0007 §11): last-phase-only counts over

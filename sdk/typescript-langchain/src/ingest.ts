@@ -224,6 +224,28 @@ async function schemaDigest(schema: SchemaDocument | null): Promise<string> {
   return sha256Hex(stableStringify(schema));
 }
 
+export class DocumentRejected extends Error {}
+
+interface AppliedBeforeFailure {
+  raised: unknown;
+  outcome: IngestOutcome;
+}
+
+const appliedBeforeFailure = new WeakMap<object, AppliedBeforeFailure>();
+
+export function takeAppliedOutcome(
+  ingester: TaguruIngester,
+  error: unknown,
+  source: string,
+): IngestOutcome | null {
+  const applied = appliedBeforeFailure.get(ingester);
+  if (applied === undefined) {
+    return null;
+  }
+  appliedBeforeFailure.delete(ingester);
+  return applied.raised === error && applied.outcome.source === source ? applied.outcome : null;
+}
+
 function normalizeStop(shouldStop: ShouldStop | undefined): () => boolean {
   if (shouldStop === undefined) {
     return () => false;
@@ -603,7 +625,7 @@ function finishStageTwo(
       // Its position in this run, as every Stage 2 label: a reused piece
       // carries the chunkIndex of the run that wrote it.
       const [recordIndex, issues] = failure;
-      throw new Error(
+      throw new DocumentRejected(
         `chunk ${recordIndex + 1}/${chunkTotal}: still has ${issues.length} cross-chunk ` +
           `issue(s) after correction: ${issues.join("; ")}`,
       );
@@ -873,7 +895,7 @@ export class TaguruIngester {
         stage: "cross_chunk",
         validation_issues: result.issues,
       });
-      throw new Error(message);
+      throw new DocumentRejected(message);
     }
 
     finishStageTwo(records, schema, chunkTotal);
@@ -906,8 +928,9 @@ export class TaguruIngester {
   ): Promise<IngestOutcome> {
     const stop = normalizeStop(options.should_stop);
     const outcome = emptyOutcome(options.source);
+    appliedBeforeFailure.delete(this);
     if (this.include_passage && Buffer.byteLength(text, "utf-8") > MAX_PASSAGE_BYTES) {
-      throw new Error(`document exceeds the ${MAX_PASSAGE_BYTES}-byte passage cap`);
+      throw new DocumentRejected(`document exceeds the ${MAX_PASSAGE_BYTES}-byte passage cap`);
     }
     this.emit({
       kind: "document_started",
@@ -1036,7 +1059,7 @@ export class TaguruIngester {
             stage: "item",
             validation_issues: null,
           });
-          throw new Error(message);
+          throw new DocumentRejected(message);
         }
 
         if (result.kind === "empty" && emptyCorrected) {
@@ -1054,7 +1077,7 @@ export class TaguruIngester {
             stage: "item",
             validation_issues: null,
           });
-          throw new Error(message);
+          throw new DocumentRejected(message);
         }
         if (result.kind === "empty") {
           emptyCorrected = true;
@@ -1080,7 +1103,7 @@ export class TaguruIngester {
       }
 
       if (chunkRecord === null) {
-        throw new Error(lastDiagnosis);
+        throw new DocumentRejected(lastDiagnosis);
       }
       records.push(chunkRecord);
       await this.recordCheckpoint(checkpoints, options.source, chunks[index]!, chunkRecord);
@@ -1134,56 +1157,61 @@ export class TaguruIngester {
     const importStartedAt = performance.now();
     const applied = await this.client.importBatches(ndjson);
     record(outcome, applied.batches[0]!);
-    outcome.ok = true;
-    this.emit({
-      kind: "import_completed",
-      source: options.source,
-      elapsed_seconds: (performance.now() - importStartedAt) / 1000,
-    });
-    // Deletion happens here — after the import lands, before the
-    // best-effort embeddings refresh below — so a refresh warning can
-    // never resurrect a checkpoint this document no longer needs.
-    await this.deleteCheckpoints(options.source, checkpoints);
+    try {
+      outcome.ok = true;
+      this.emit({
+        kind: "import_completed",
+        source: options.source,
+        elapsed_seconds: (performance.now() - importStartedAt) / 1000,
+      });
+      // Deletion happens here — after the import lands, before the
+      // best-effort embeddings refresh below — so a refresh warning can
+      // never resurrect a checkpoint this document no longer needs.
+      await this.deleteCheckpoints(options.source, checkpoints);
 
-    if (this.refresh_embeddings) {
-      this.emit({ kind: "embedding_refresh_started", source: options.source });
-      try {
-        // The import above just created (or found) the context by
-        // name; the refresh addresses it by id.
-        const refreshContextId = await this.contextId();
-        if (refreshContextId === null) {
-          throw new NotFoundError(`context ${JSON.stringify(this.context)} not found`, {
-            status: 404,
-          });
-        }
-        const refreshResult = await this.client.context(refreshContextId).refreshEmbeddings();
-        this.emit({
-          kind: "embedding_refresh_completed",
-          source: options.source,
-          configured: true,
-          embedded: refreshResult.embedded,
-          total: refreshResult.total,
-        });
-      } catch (error) {
-        if (error instanceof EmbeddingUnavailableError && error.reason === "provider_error") {
-          outcome.embeddings_refresh_warning = error.message;
-          this.emit({
-            kind: "embedding_refresh_warning",
-            source: options.source,
-            message: error.message,
-          });
-        } else if (error instanceof EmbeddingUnavailableError) {
+      if (this.refresh_embeddings) {
+        this.emit({ kind: "embedding_refresh_started", source: options.source });
+        try {
+          // The import above just created (or found) the context by
+          // name; the refresh addresses it by id.
+          const refreshContextId = await this.contextId();
+          if (refreshContextId === null) {
+            throw new NotFoundError(`context ${JSON.stringify(this.context)} not found`, {
+              status: 404,
+            });
+          }
+          const refreshResult = await this.client.context(refreshContextId).refreshEmbeddings();
           this.emit({
             kind: "embedding_refresh_completed",
             source: options.source,
-            configured: false,
-            embedded: 0,
-            total: 0,
+            configured: true,
+            embedded: refreshResult.embedded,
+            total: refreshResult.total,
           });
-        } else {
-          throw error;
+        } catch (error) {
+          if (error instanceof EmbeddingUnavailableError && error.reason === "provider_error") {
+            outcome.embeddings_refresh_warning = error.message;
+            this.emit({
+              kind: "embedding_refresh_warning",
+              source: options.source,
+              message: error.message,
+            });
+          } else if (error instanceof EmbeddingUnavailableError) {
+            this.emit({
+              kind: "embedding_refresh_completed",
+              source: options.source,
+              configured: false,
+              embedded: 0,
+              total: 0,
+            });
+          } else {
+            throw error;
+          }
         }
       }
+    } catch (error) {
+      appliedBeforeFailure.set(this, { raised: error, outcome });
+      throw error;
     }
     return outcome;
   }
