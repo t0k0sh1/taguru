@@ -250,7 +250,8 @@ impl<T: Transport> Transport for AnswerAfterFailedSend<T> {
         match self.transport.transmit_output(amount, timeout) {
             Err(ureq::Error::Io(failure)) => {
                 self.send_failed = true;
-                self.unanswered_send_failure = Some(failure);
+                let answer_began = !self.transport.buffers().input().is_empty();
+                self.unanswered_send_failure = (!answer_began).then_some(failure);
                 Ok(())
             }
             sent => sent,
@@ -665,14 +666,20 @@ impl Api {
             .map_err(|error| ImportFailure::Transport(format!("{url}: {error}")))?;
         let status = response.status().as_u16();
         let retry_after = retry_after_header(&response);
-        let text = response
+        let text = match response
             .body_mut()
             .with_config()
             .limit(REMOTE_RESPONSE_CAP_BYTES)
             .read_to_string()
-            .map_err(|error| {
-                ImportFailure::Transport(format!("{url}: unreadable response: {error}"))
-            })?;
+        {
+            Ok(text) => text,
+            Err(_) if status == 413 => String::new(),
+            Err(error) => {
+                return Err(ImportFailure::Transport(format!(
+                    "{url}: unreadable response: {error}"
+                )));
+            }
+        };
         let parsed: Value = serde_json::from_str(&text).unwrap_or(Value::Null);
         if status == 413 {
             return Err(ImportFailure::TooLarge(status_error(
@@ -2100,6 +2107,19 @@ mod tests {
     }
 
     #[test]
+    fn an_answer_already_buffered_when_the_send_fails_ends_where_the_connection_ends() {
+        let mut transport = ScriptedTransport::new(
+            vec![Err(io_failure(std::io::ErrorKind::BrokenPipe))],
+            vec![Ok(false)],
+        );
+        transport.buffers().input_append_buf()[..4].copy_from_slice(b"HTTP");
+        transport.buffers().input_appended(4);
+        transport.transmit_output(1, any_timeout()).unwrap();
+        assert!(matches!(transport.await_input(any_timeout()), Ok(false)));
+        assert!(!transport.is_open());
+    }
+
+    #[test]
     fn a_send_that_failed_without_an_answer_reports_its_own_failure() {
         for unanswered in [
             Ok(false),
@@ -2216,6 +2236,45 @@ mod tests {
                     assert!(message.contains("too big"), "{message}")
                 }
                 other => panic!("expected TooLarge for {size} byte(s), got {other:?}"),
+            }
+        }
+    }
+
+    fn answers_with_a_body_cut_short(status_line: &'static str) -> String {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        std::thread::spawn(move || {
+            let Ok((mut stream, _)) = listener.accept() else {
+                return;
+            };
+            read_request_head(&mut stream);
+            let _ = stream.write_all(
+                format!("{status_line}\r\ncontent-length: 500\r\n\r\n{{\"status\"").as_bytes(),
+            );
+        });
+        format!("http://{addr}")
+    }
+
+    #[test]
+    fn a_413_whose_body_is_cut_short_is_still_too_large() {
+        let base = answers_with_a_body_cut_short("HTTP/1.1 413 Payload Too Large");
+        match Api::new(base).import_chunk("{}\n", false) {
+            Err(ImportFailure::TooLarge(message)) => {
+                assert!(message.contains("413"), "{message}")
+            }
+            other => panic!("expected TooLarge, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn any_other_answer_whose_body_is_cut_short_is_a_transport_failure() {
+        for status_line in ["HTTP/1.1 200 OK", "HTTP/1.1 400 Bad Request"] {
+            let base = answers_with_a_body_cut_short(status_line);
+            match Api::new(base).import_chunk("{}\n", false) {
+                Err(ImportFailure::Transport(message)) => {
+                    assert!(message.contains("unreadable response"), "{message}")
+                }
+                other => panic!("expected Transport for {status_line}, got {other:?}"),
             }
         }
     }

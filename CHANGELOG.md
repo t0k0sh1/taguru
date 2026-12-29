@@ -117,14 +117,16 @@ Entries that change an on-disk format or a response shape say so.
   documented. Whether the write failed depended on how much of the
   request the operating system buffered, so the same import could
   succeed on one run and fail on the next. Both sides changed. The
-  server now answers 413 to a `POST /import` whose `Content-Length` is
-  over the cap before it invites or reads the body, so a client that
-  sends `Expect: 100-continue`, as `taguru import --url` does, never
-  uploads it. The commands that talk to a running server now read the
-  answer the server sent when writing a request fails, so the 413 of an
-  older server, or of a proxy that closes early, is halved as well; when
-  no answer arrived the failed write is reported as before and nothing
-  is sent again (#1454).
+  server now answers 413 to a request that waits for `100 Continue`, as
+  `taguru import --url` does, as soon as its `Content-Length` is over the
+  cap, so the body is never invited or uploaded; a request sent without
+  `Expect` is read up to the cap as before. The commands that talk to a
+  running server now read the answer the server sent when writing a
+  request fails, so the 413 of an older server is halved as well, also
+  when the connection closes inside the 413's body; when no answer
+  arrived the failed write is reported as before and nothing is sent
+  again. Over HTTPS the answer cannot be read after a failed write, so
+  there the fix is the server's (#1454).
 - `taguru import --url` no longer fails on a group that comes before
   the child group it names. The group records were packed into requests
   in file order, and the server judges the groups of each request as a

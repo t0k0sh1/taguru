@@ -19,7 +19,7 @@ exclude = ["/docs", "/deploy", "/.github", "/Dockerfile", "/.dockerignore"]
 
 [dependencies]
 axum = "0.8.9"
-ureq = { version = "3.3.0", features = ["json"] }
+ureq = { version = "3.6.0", features = ["json"] }
 unicode-normalization = "0.1.25"
 serde = { version = "1.0.228", features = ["derive"] }
 # raw_value backs the retrieval cache: a cached response is stored as

@@ -1140,14 +1140,14 @@ where
     type Rejection = Response;
 
     async fn from_request(request: Request, state: &S) -> Result<Self, Self::Rejection> {
+        let awaits_continue = request
+            .headers()
+            .get(axum::http::header::EXPECT)
+            .is_some_and(|expect| expect.as_bytes().eq_ignore_ascii_case(b"100-continue"));
         let declared = request.body().size_hint().lower();
         let request = request.with_limited_body();
-        let over_the_cap = request
-            .body()
-            .size_hint()
-            .upper()
-            .is_some_and(|admitted| declared > admitted);
-        if over_the_cap {
+        let admitted = request.body().size_hint().upper();
+        if refused_before_its_body_is_invited(awaits_continue, declared, admitted) {
             return Err(coded(
                 StatusCode::PAYLOAD_TOO_LARGE,
                 ErrorCode::PayloadTooLarge,
@@ -1165,6 +1165,19 @@ where
             )),
         }
     }
+}
+
+/// Only a client that sent `Expect: 100-continue` is still holding its
+/// body back (RFC 9110 §10.1.1), so only it gains from a 413 that comes
+/// before the body is read. A client that is already writing reads the
+/// 413 more reliably when the server has taken the body up to the cap
+/// first, as it always did.
+fn refused_before_its_body_is_invited(
+    awaits_continue: bool,
+    declared: u64,
+    admitted: Option<u64>,
+) -> bool {
+    awaits_continue && admitted.is_some_and(|admitted| declared > admitted)
 }
 
 /// axum's Query extractor with rejections reshaped into the
@@ -2561,6 +2574,15 @@ mod tests {
     /// 0xFF). `AppPath` must answer it in the shared [`ApiError`] JSON
     /// shape — a 400 carrying `status: "error"` — not axum's bare
     /// `text/plain` "Invalid URL", which was the last off-shape axis.
+    #[test]
+    fn only_a_body_still_held_back_and_over_the_cap_is_refused_before_it_is_invited() {
+        assert!(refused_before_its_body_is_invited(true, 1001, Some(1000)));
+        assert!(!refused_before_its_body_is_invited(true, 1000, Some(1000)));
+        assert!(!refused_before_its_body_is_invited(true, 999, Some(1000)));
+        assert!(!refused_before_its_body_is_invited(false, 1001, Some(1000)));
+        assert!(!refused_before_its_body_is_invited(true, 1001, None));
+    }
+
     #[tokio::test]
     async fn apppath_reshapes_an_invalid_utf8_segment_into_the_api_error_body() {
         use axum::Router;
