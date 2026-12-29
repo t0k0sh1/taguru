@@ -473,19 +473,20 @@ fn landing_audit(
         DEFAULT_COSINE_FLOOR,
         DEFAULT_EVIDENCE_CAP,
         100,
+        None,
         hidden,
         deadline,
     )
     .map_err(audit_skip_reason)?;
     let contradiction = state
         .read_context(into, |context| {
-            contradiction_section(context, &effective, 100, deadline)
+            contradiction_section(context, &effective, 100, None, deadline)
         })
         .and_then(std::convert::identity)
         .map_err(audit_skip_reason)?;
     let staleness = state
         .read_context(into, |context| {
-            staleness_section(context, &effective, 0, 100, deadline)
+            staleness_section(context, &effective, 0, 100, None, deadline)
         })
         .and_then(std::convert::identity)
         .map_err(audit_skip_reason)?;

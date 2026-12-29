@@ -39,7 +39,10 @@ candidate keyed by its content fingerprint. The derived context's id
 comes from the source's id (so renaming the source never detaches it);
 its display name defaults to 'NAME::consolidation'. Incremental by that fingerprint: a candidate already
 judged — accepted OR dismissed — is reused without an LLM call, until
-its evidence changes and its fingerprint moves with it.
+its evidence changes and its fingerprint moves with it. Every
+candidate a check reports is judged, however many: a check with more
+than one page of them is listed page by page, and a listing that
+changes on the way fails the run (exit 1) before anything is judged.
 
 Judgments are proposals, never applications: an accepted judgment
 names its suggested action (alias / retract / negative weight /
@@ -226,20 +229,7 @@ fn drive(
         .map(str::trim)
         .filter(|check| !check.is_empty())
         .collect();
-    let audit_value = api.post(
-        &["contexts", context, "consolidation", "audit"],
-        &json!({"checks": checks}),
-    )?;
-    let audit: ConsolidationAudit = serde_json::from_value(audit_value)
-        .map_err(|error| format!("unrecognized audit response: {error}"))?;
-    if audit.detector != CONSOLIDATION_DETECTOR {
-        return Err(format!(
-            "the server's detector ({}) is not this build's ({CONSOLIDATION_DETECTOR}) — \
-             fingerprints would be incomparable; upgrade whichever side is behind",
-            audit.detector
-        ));
-    }
-    let candidates = flatten(&audit);
+    let candidates = list_candidates(&api, context, &checks)?;
 
     // The stored judgments this run can reuse. A manifest whose
     // detector differs marks every stored judgment incomparable —
@@ -349,7 +339,7 @@ fn drive(
     // The manifest travels LAST, the communities ordering: its
     // presence at the new stamp means every judgment before it landed.
     batches.push(manifest_batch(&artifact_id, context));
-    for chunk in crate::remote::pack_import_chunks(&batches) {
+    for chunk in import_chunks(&batches) {
         api.import(&chunk)?;
     }
     report.push_str(&format!(
@@ -362,12 +352,122 @@ fn drive(
     Ok(report)
 }
 
-/// Flattens every present section into the one candidate list the
-/// judge walks — headline for the report, full wire shape for the
-/// prompt.
-fn flatten(audit: &ConsolidationAudit) -> Vec<Candidate> {
+/// The server applies one `POST /import` inside a single request
+/// budget (`TAGURU_REQUEST_TIMEOUT_SECS`), source file after source
+/// file: 1,000 judgments in one request ran past the default 30 s
+/// (issue #1326).
+const IMPORT_BATCHES_PER_REQUEST: usize = 100;
+
+fn import_chunks(batches: &[String]) -> Vec<String> {
+    batches
+        .chunks(IMPORT_BATCHES_PER_REQUEST)
+        .flat_map(crate::remote::pack_import_chunks)
+        .collect()
+}
+
+fn audit_page(api: &Api, context: &str, body: &Value) -> Result<ConsolidationAudit, String> {
+    let audit_value = api.post(&["contexts", context, "consolidation", "audit"], body)?;
+    let audit: ConsolidationAudit = serde_json::from_value(audit_value)
+        .map_err(|error| format!("unrecognized audit response: {error}"))?;
+    if audit.detector != CONSOLIDATION_DETECTOR {
+        return Err(format!(
+            "the server's detector ({}) is not this build's ({CONSOLIDATION_DETECTOR}) — \
+             fingerprints would be incomparable; upgrade whichever side is behind",
+            audit.detector
+        ));
+    }
+    Ok(audit)
+}
+
+fn list_candidates(api: &Api, context: &str, checks: &[&str]) -> Result<Vec<Candidate>, String> {
+    let first = audit_page(
+        api,
+        context,
+        &json!({"checks": checks, "limit": crate::api::MAX_MATCH_LIMIT}),
+    )?;
     let mut candidates = Vec::new();
+    for section in sections(&first) {
+        if section.candidates.len() == section.total {
+            candidates.extend(section.candidates);
+        } else {
+            candidates.extend(walk_section(api, context, section.kind)?);
+        }
+    }
+    Ok(candidates)
+}
+
+fn walk_section(api: &Api, context: &str, kind: &'static str) -> Result<Vec<Candidate>, String> {
+    let mut walked: Vec<Candidate> = Vec::new();
+    let mut after = String::new();
+    loop {
+        let page = audit_page(
+            api,
+            context,
+            &json!({
+                "checks": [kind],
+                "limit": crate::api::MAX_MATCH_LIMIT,
+                "after": {kind: after},
+            }),
+        )?;
+        let section = sections(&page)
+            .into_iter()
+            .find(|section| section.kind == kind)
+            .ok_or_else(|| format!("the audit left out the {kind} check it was asked for"))?;
+        let advances = section
+            .candidates
+            .iter()
+            .try_fold(after.as_str(), |previous, candidate| {
+                (candidate.fingerprint.as_str() > previous)
+                    .then_some(candidate.fingerprint.as_str())
+            })
+            .is_some();
+        if !advances {
+            return Err(format!(
+                "the server did not page its {kind} candidates past '{after}': {} of {} \
+                 were listed and the rest cannot be reached, so nothing was judged — a \
+                 server older than this client serves only a check's first page; upgrade it",
+                walked.len(),
+                section.total
+            ));
+        }
+        let Some(last) = section.candidates.last() else {
+            return listed_whole(kind, walked, section.total);
+        };
+        after = last.fingerprint.clone();
+        walked.extend(section.candidates);
+        if walked.len() >= section.total {
+            return listed_whole(kind, walked, section.total);
+        }
+    }
+}
+
+fn listed_whole(
+    kind: &str,
+    walked: Vec<Candidate>,
+    total: usize,
+) -> Result<Vec<Candidate>, String> {
+    if walked.len() == total {
+        return Ok(walked);
+    }
+    Err(format!(
+        "the {kind} candidates changed while they were listed ({} listed, {total} \
+         reported), so nothing was judged — run again",
+        walked.len()
+    ))
+}
+
+struct Section {
+    kind: &'static str,
+    total: usize,
+    candidates: Vec<Candidate>,
+}
+
+/// Flattens every present section into the candidates the judge
+/// walks — headline for the report, full wire shape for the prompt.
+fn sections(audit: &ConsolidationAudit) -> Vec<Section> {
+    let mut sections = Vec::new();
     if let Some(merge) = &audit.merge {
+        let mut candidates = Vec::new();
         for pair in &merge.candidates {
             candidates.push(Candidate {
                 fingerprint: pair.fingerprint.clone(),
@@ -376,8 +476,14 @@ fn flatten(audit: &ConsolidationAudit) -> Vec<Candidate> {
                 payload: serde_json::to_value(pair).unwrap_or_default(),
             });
         }
+        sections.push(Section {
+            kind: "merge",
+            total: merge.total,
+            candidates,
+        });
     }
     if let Some(contradiction) = &audit.contradiction {
+        let mut candidates = Vec::new();
         for candidate in &contradiction.candidates {
             let (fingerprint, headline) = match candidate {
                 ContradictionCandidate::Objects {
@@ -405,8 +511,14 @@ fn flatten(audit: &ConsolidationAudit) -> Vec<Candidate> {
                 payload: serde_json::to_value(candidate).unwrap_or_default(),
             });
         }
+        sections.push(Section {
+            kind: "contradiction",
+            total: contradiction.total,
+            candidates,
+        });
     }
     if let Some(staleness) = &audit.staleness {
+        let mut candidates = Vec::new();
         for stale in &staleness.candidates {
             candidates.push(Candidate {
                 fingerprint: stale.fingerprint.clone(),
@@ -418,8 +530,13 @@ fn flatten(audit: &ConsolidationAudit) -> Vec<Candidate> {
                 payload: serde_json::to_value(stale).unwrap_or_default(),
             });
         }
+        sections.push(Section {
+            kind: "staleness",
+            total: staleness.total,
+            candidates,
+        });
     }
-    candidates
+    sections
 }
 
 /// What the judgment artifact's stored manifest is to this run.
@@ -477,14 +594,22 @@ fn stored_judgments(
             .iter()
             .map(|candidate| judgment_source(&candidate.fingerprint)),
     );
-    let body = json!({ "source_ids": wanted });
-    // An id nothing answers to is a first run.
-    let found = match api.post_envelope(&["contexts", artifact_id, "sources", "lookup"], &body) {
-        Ok(result) => result,
-        Err(ApiFailure::NotFound { .. }) => return Ok((StoredManifest::Absent, BTreeSet::new())),
-        Err(ApiFailure::Other(error)) => return Err(error),
-    };
-    let passages = found["passages"].as_object().cloned().unwrap_or_default();
+    let mut passages = serde_json::Map::new();
+    for source_ids in wanted.chunks(crate::api::MAX_INPUT_ITEMS) {
+        let body = json!({ "source_ids": source_ids });
+        // An id nothing answers to is a first run.
+        let found = match api.post_envelope(&["contexts", artifact_id, "sources", "lookup"], &body)
+        {
+            Ok(result) => result,
+            Err(ApiFailure::NotFound { .. }) => {
+                return Ok((StoredManifest::Absent, BTreeSet::new()));
+            }
+            Err(ApiFailure::Other(error)) => return Err(error),
+        };
+        if let Some(found) = found["passages"].as_object() {
+            passages.extend(found.clone());
+        }
+    }
     let manifest = match passages.get(MANIFEST_SOURCE).and_then(Value::as_str) {
         Some(text) => {
             let manifest: Value = serde_json::from_str(text)
@@ -779,6 +904,19 @@ mod tests {
             ..candidate
         };
         assert_eq!(judgment_subject(&short), "a ↔ b");
+    }
+
+    #[test]
+    fn import_requests_are_bounded_by_batch_count_and_keep_their_order() {
+        let batches: Vec<String> = (0..250).map(|n| format!("batch-{n}")).collect();
+        let chunks = import_chunks(&batches);
+        let sizes: Vec<usize> = chunks.iter().map(|chunk| chunk.lines().count()).collect();
+        assert_eq!(sizes, [100, 100, 50]);
+        assert_eq!(chunks.join("\n"), batches.join("\n"));
+
+        let exact: Vec<String> = (0..100).map(|n| format!("batch-{n}")).collect();
+        assert_eq!(import_chunks(&exact).len(), 1);
+        assert!(import_chunks(&[]).is_empty());
     }
 
     #[test]

@@ -891,3 +891,723 @@ fn a_subset_run_over_an_earlier_manifest_leaves_no_stale_judgment_behind() {
     );
     assert_eq!(*calls.lock().unwrap(), 10);
 }
+
+fn seed_stale(server: &Server, name: &str, count: usize) -> String {
+    let id = server.create_context(name);
+    let mut edges: Vec<Value> = (0..count)
+        .map(|n| {
+            json!({"subject": "蔵", "label": format!("銘柄{n:05}"), "object": "酒",
+                   "weight": 1.0, "source_id": "old"})
+        })
+        .collect();
+    edges.push(json!({"subject": "蔵", "label": "杜氏", "object": "高瀬",
+                      "weight": 1.0, "source_id": "new"}));
+    for chunk in edges.chunks(1000) {
+        server.ok(
+            "POST",
+            &format!("/contexts/{id}/associations"),
+            Some(json!(chunk)),
+        );
+    }
+    server.ok(
+        "POST",
+        &format!("/contexts/{id}/sources"),
+        Some(json!({
+            "passages": {"old": "旧情報。", "new": "新情報。"},
+            "dates": {"old": 1000, "new": 2000}
+        })),
+    );
+    id
+}
+
+#[test]
+fn every_candidate_of_a_section_is_judged_whatever_the_count() {
+    let server = Server::start_with_env("consolidation-counts", &[("TAGURU_WAL", "0")]);
+    let calls = Arc::new(Mutex::new(0usize));
+    let chat_url = stub_judge(Arc::clone(&calls));
+    let extract_env = [
+        ("TAGURU_EXTRACT_URL", chat_url.as_str()),
+        ("TAGURU_EXTRACT_MODEL", "stub-model"),
+    ];
+    for count in [0usize, 1, 100, 101, 250] {
+        let id = seed_stale(&server, &format!("stale-{count}"), count);
+        let args = ["--context", id.as_str(), "--checks", "staleness"];
+        let before = *calls.lock().unwrap();
+
+        let (code, stdout, stderr) = run_consolidation(
+            &[&args[..], &["--dry-run", &server.base]].concat(),
+            &extract_env,
+        );
+        assert_eq!(code, 0, "{count}: {stdout}\n{stderr}");
+        assert!(
+            stdout.contains(&format!(
+                "dry run: {count} to judge, 0 reused, nothing written"
+            )),
+            "{count}: {stdout}"
+        );
+        assert_eq!(
+            *calls.lock().unwrap(),
+            before,
+            "{count}: a dry run judges nothing"
+        );
+
+        let (code, stdout, stderr) =
+            run_consolidation(&[&args[..], &[&server.base]].concat(), &extract_env);
+        assert_eq!(code, 0, "{count}: {stdout}\n{stderr}");
+        let first_run = if count == 0 {
+            "judgments up to date (0 reused, no LLM calls)".to_string()
+        } else {
+            format!("judged {count} ({count} apply, 0 dismiss), 0 reused")
+        };
+        assert!(stdout.contains(&first_run), "{count}: {stdout}");
+        assert_eq!(*calls.lock().unwrap(), before + count, "{count}");
+
+        let (code, stdout, stderr) =
+            run_consolidation(&[&args[..], &[&server.base]].concat(), &extract_env);
+        assert_eq!(code, 0, "{count}: {stdout}\n{stderr}");
+        assert!(
+            stdout.contains(&format!(
+                "judgments up to date ({count} reused, no LLM calls)"
+            )),
+            "{count}: {stdout}"
+        );
+        assert_eq!(*calls.lock().unwrap(), before + count, "{count}");
+    }
+}
+
+fn fingerprints(section: &Value) -> Vec<String> {
+    section["candidates"]
+        .as_array()
+        .expect("candidates")
+        .iter()
+        .map(|candidate| candidate["fingerprint"].as_str().unwrap().to_string())
+        .collect()
+}
+
+fn walk(server: &Server, id: &str, check: &str, limit: usize) -> (Vec<String>, usize) {
+    let mut walked = Vec::new();
+    let mut after = String::new();
+    let mut pages = 0;
+    loop {
+        let report = server.ok(
+            "POST",
+            &format!("/contexts/{id}/consolidation/audit"),
+            Some(json!({"checks": [check], "limit": limit, "after": {check: after}})),
+        );
+        pages += 1;
+        let page = fingerprints(&report[check]);
+        let Some(last) = page.last() else {
+            return (walked, pages);
+        };
+        after = last.clone();
+        walked.extend(page);
+    }
+}
+
+#[test]
+fn a_request_without_after_answers_its_ranked_first_page_as_before() {
+    let server = Server::start("consolidation-ranked-page");
+    let id = seed_stale(&server, "stale", 250);
+    let path = format!("/contexts/{id}/consolidation/audit");
+
+    let default = server.ok("POST", &path, Some(json!({"checks": ["staleness"]})));
+    assert_eq!(default["staleness"]["total"], json!(250));
+    let labels: Vec<&str> = default["staleness"]["candidates"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|candidate| candidate["label"].as_str().unwrap())
+        .collect();
+    let ranked: Vec<String> = (0..100).map(|n| format!("銘柄{n:05}")).collect();
+    assert_eq!(
+        labels, ranked,
+        "equal gaps rank by (subject, label, object)"
+    );
+
+    let cut = server.ok(
+        "POST",
+        &path,
+        Some(json!({"checks": ["staleness"], "limit": 3})),
+    );
+    assert_eq!(cut["staleness"]["total"], json!(250));
+    assert_eq!(
+        fingerprints(&cut["staleness"]),
+        fingerprints(&default["staleness"])[..3]
+    );
+}
+
+#[test]
+fn after_walks_every_candidate_once_in_fingerprint_order() {
+    let server = Server::start("consolidation-walk");
+    let id = seed_stale(&server, "stale", 250);
+    let path = format!("/contexts/{id}/consolidation/audit");
+    let whole = server.ok(
+        "POST",
+        &path,
+        Some(json!({"checks": ["staleness"], "limit": 1000})),
+    );
+    let mut expected = fingerprints(&whole["staleness"]);
+    assert_eq!(expected.len(), 250);
+    expected.sort();
+
+    let (walked, pages) = walk(&server, &id, "staleness", 100);
+    assert_eq!(walked, expected, "ascending, none skipped, none repeated");
+    assert_eq!(pages, 4, "100 + 100 + 50, then the empty page that ends it");
+
+    let page = server.ok(
+        "POST",
+        &path,
+        Some(json!({"checks": ["staleness"], "limit": 100, "after": {"staleness": expected[99]}})),
+    );
+    assert_eq!(
+        page["staleness"]["total"],
+        json!(250),
+        "total names the whole check on every page"
+    );
+    assert_eq!(fingerprints(&page["staleness"]), expected[100..200]);
+
+    let (exact, pages) = walk(&server, &id, "staleness", 250);
+    assert_eq!(exact, expected);
+    assert_eq!(
+        pages, 2,
+        "a page of exactly the remainder, then the empty one"
+    );
+}
+
+#[test]
+fn a_walk_skips_no_candidate_when_the_ranking_moves_between_pages() {
+    let server = Server::start("consolidation-walk-rerank");
+    let id = server.create_context("rerank");
+    let associations = format!("/contexts/{id}/associations");
+    let path = format!("/contexts/{id}/consolidation/audit");
+    let mut edges = Vec::new();
+    for n in 0..30 {
+        for object in ["甲", "乙"] {
+            edges.push(
+                json!({"subject": format!("蔵a{n:02}"), "label": "杜氏", "object": object,
+                              "weight": 1.0, "source_id": "doc"}),
+            );
+            edges.push(
+                json!({"subject": format!("蔵b{n:02}"), "label": "産地", "object": object,
+                              "weight": 1.0, "source_id": "doc"}),
+            );
+        }
+    }
+    edges.push(
+        json!({"subject": "蔵a-single", "label": "杜氏", "object": "甲",
+                      "weight": 1.0, "source_id": "doc"}),
+    );
+    server.ok("POST", &associations, Some(json!(edges)));
+
+    let ranked = |limit: usize| {
+        server.ok(
+            "POST",
+            &path,
+            Some(json!({"checks": ["contradiction"], "limit": limit})),
+        )["contradiction"]
+            .clone()
+    };
+    let before = ranked(1000);
+    assert_eq!(before["total"], json!(60));
+    assert_eq!(before["candidates"][0]["label"], json!("杜氏"));
+    let mut expected = fingerprints(&before);
+    expected.sort();
+
+    let first = server.ok(
+        "POST",
+        &path,
+        Some(json!({"checks": ["contradiction"], "limit": 25, "after": {"contradiction": ""}})),
+    );
+    let mut walked = fingerprints(&first["contradiction"]);
+    assert_eq!(walked.len(), 25);
+
+    let singles: Vec<Value> = (0..200)
+        .map(|n| {
+            json!({"subject": format!("蔵c{n:03}"), "label": "産地", "object": "甲",
+                   "weight": 1.0, "source_id": "doc"})
+        })
+        .collect();
+    server.ok("POST", &associations, Some(json!(singles)));
+    let after = ranked(1000);
+    assert_eq!(
+        after["candidates"][0]["label"],
+        json!("産地"),
+        "the ranking moved: {after}"
+    );
+    let mut unmoved = fingerprints(&after);
+    unmoved.sort();
+    assert_eq!(unmoved, expected, "no candidate's own evidence moved");
+
+    loop {
+        let page = server.ok(
+            "POST",
+            &path,
+            Some(json!({"checks": ["contradiction"], "limit": 25,
+                        "after": {"contradiction": walked.last().unwrap()}})),
+        );
+        let page = fingerprints(&page["contradiction"]);
+        if page.is_empty() {
+            break;
+        }
+        walked.extend(page);
+    }
+    assert_eq!(walked, expected, "every candidate exactly once");
+}
+
+#[test]
+fn each_check_walks_under_its_own_cursor() {
+    let server = Server::start("consolidation-walk-sections");
+    seed(&server);
+    let path = format!("/contexts/{}/consolidation/audit", server.cx("sake"));
+    let ranked = audit(
+        &server,
+        json!({"checks": ["merge", "contradiction", "staleness"]}),
+    );
+    let walked = audit(
+        &server,
+        json!({"checks": ["merge", "contradiction", "staleness"],
+               "after": {"contradiction": "", "staleness": ""}}),
+    );
+    assert_eq!(
+        walked["merge"], ranked["merge"],
+        "a check without a cursor stays ranked"
+    );
+    for check in ["contradiction", "staleness"] {
+        let mut expected = fingerprints(&ranked[check]);
+        expected.sort();
+        assert!(expected.len() >= 2, "{check}: {ranked}");
+        assert_eq!(fingerprints(&walked[check]), expected, "{check}");
+        assert_eq!(walked[check]["total"], ranked[check]["total"], "{check}");
+
+        let rest = audit(
+            &server,
+            json!({"checks": [check], "after": {check: expected[0]}}),
+        );
+        assert_eq!(fingerprints(&rest[check]), expected[1..], "{check}");
+    }
+    let contested = walked["contradiction"]["candidates"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|candidate| candidate["kind"] == json!("contested"))
+        .count();
+    assert_eq!(contested, 1, "both kinds are walked: {walked}");
+
+    let via_tool = server.call_tool(
+        7,
+        "audit_consolidation",
+        json!({"context_id": server.cx("sake"), "checks": ["staleness"],
+               "after": {"staleness": ""}}),
+    );
+    let text = via_tool["content"][0]["text"].as_str().unwrap();
+    let via_tool: Value = serde_json::from_str(text).unwrap();
+    assert_eq!(
+        fingerprints(&via_tool["result"]["staleness"]),
+        fingerprints(&walked["staleness"]),
+        "the MCP tool forwards `after`"
+    );
+
+    for (body, code) in [
+        (
+            json!({"checks": ["staleness"], "after": {"merge": ""}}),
+            "invalid_argument",
+        ),
+        (
+            json!({"checks": ["staleness"], "after": {"staleness": "ABCDEF0123456789"}}),
+            "invalid_argument",
+        ),
+        (
+            json!({"checks": ["staleness"], "after": {"staleness": "abc"}}),
+            "invalid_argument",
+        ),
+        (
+            json!({"checks": ["staleness"], "after": {"staleness": "0123456789abcdefg"}}),
+            "invalid_argument",
+        ),
+        (
+            json!({"checks": ["staleness"], "after": {"stale": ""}}),
+            "malformed_request",
+        ),
+    ] {
+        let (status, answer) = server.call("POST", &path, Some(body.clone()));
+        assert!(status == 400 || status == 422, "{body}: {status} {answer}");
+        assert_eq!(answer["code"], json!(code), "{body}: {answer}");
+    }
+}
+
+#[test]
+fn a_check_past_one_audit_page_is_judged_whole() {
+    let server = Server::start_with_env("consolidation-walked-run", &[("TAGURU_WAL", "0")]);
+    let calls = Arc::new(Mutex::new(0usize));
+    let chat_url = stub_judge(Arc::clone(&calls));
+    let extract_env = [
+        ("TAGURU_EXTRACT_URL", chat_url.as_str()),
+        ("TAGURU_EXTRACT_MODEL", "stub-model"),
+    ];
+    for count in [1000usize, 2500] {
+        let id = seed_stale(&server, &format!("stale-{count}"), count);
+        let (code, stdout, stderr) = run_consolidation(
+            &[
+                "--context",
+                &id,
+                "--checks",
+                "staleness",
+                "--dry-run",
+                &server.base,
+            ],
+            &extract_env,
+        );
+        assert_eq!(code, 0, "{count}: {stderr}");
+        assert_eq!(
+            stdout.lines().last(),
+            Some(format!("dry run: {count} to judge, 0 reused, nothing written").as_str()),
+            "{count}"
+        );
+        assert_eq!(stdout.matches("would judge staleness").count(), count);
+    }
+
+    let id = seed_stale(&server, "mixed", 1001);
+    server.ok(
+        "POST",
+        &format!("/contexts/{id}/associations"),
+        Some(json!([
+            {"subject": "蔵X", "label": "杜氏", "object": "甲", "weight": 1.0, "source_id": "old"},
+            {"subject": "蔵X", "label": "杜氏", "object": "乙", "weight": 1.0, "source_id": "old"},
+            {"subject": "蔵Y", "label": "行う", "object": "大量生産", "weight": 1.0, "source_id": "new"},
+            {"subject": "蔵Y", "label": "行う", "object": "大量生産", "weight": -2.0, "source_id": "new2"},
+        ])),
+    );
+    let report = server.ok(
+        "POST",
+        &format!("/contexts/{id}/consolidation/audit"),
+        Some(json!({"checks": ["merge", "contradiction", "staleness"]})),
+    );
+    assert_eq!(report["staleness"]["total"], json!(1001));
+    assert_eq!(report["contradiction"]["total"], json!(2));
+    let count = 1003 + report["merge"]["total"].as_u64().unwrap() as usize;
+
+    let (code, stdout, stderr) =
+        run_consolidation(&["--context", &id, "--dry-run", &server.base], &extract_env);
+    assert_eq!(code, 0, "{stderr}");
+    assert_eq!(
+        stdout.lines().last(),
+        Some(format!("dry run: {count} to judge, 0 reused, nothing written").as_str())
+    );
+    assert_eq!(stdout.matches("would judge staleness").count(), 1001);
+    assert_eq!(stdout.matches("would judge contradiction").count(), 2);
+    assert_eq!(*calls.lock().unwrap(), 0, "a dry run judges nothing");
+
+    let (code, stdout, stderr) = run_consolidation(&["--context", &id, &server.base], &extract_env);
+    assert_eq!(code, 0, "{stderr}");
+    assert!(
+        stdout.contains(&format!(
+            "judged {count} ({count} apply, 0 dismiss), 0 reused"
+        )),
+        "{}",
+        stdout.lines().last().unwrap_or("")
+    );
+    assert_eq!(*calls.lock().unwrap(), count);
+
+    let (code, stdout, stderr) = run_consolidation(&["--context", &id, &server.base], &extract_env);
+    assert_eq!(code, 0, "{stderr}");
+    assert_eq!(
+        stdout.trim_end(),
+        format!("judgments up to date ({count} reused, no LLM calls)")
+    );
+    let (code, stdout, stderr) =
+        run_consolidation(&["--context", &id, "--dry-run", &server.base], &extract_env);
+    assert_eq!(code, 0, "{stderr}");
+    assert_eq!(
+        stdout.trim_end(),
+        format!("dry run: 0 to judge, {count} reused, nothing written")
+    );
+    assert_eq!(
+        *calls.lock().unwrap(),
+        count,
+        "a complete run leaves nothing to judge"
+    );
+}
+
+fn stub_judge_failing_at(calls: Arc<Mutex<usize>>, failing: usize) -> String {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            let Ok(mut stream) = stream else { continue };
+            let mut reader = BufReader::new(stream.try_clone().unwrap());
+            let mut content_length = 0usize;
+            loop {
+                let mut line = String::new();
+                if reader.read_line(&mut line).is_err() || line.trim().is_empty() {
+                    break;
+                }
+                if let Some(value) = line.to_ascii_lowercase().strip_prefix("content-length:") {
+                    content_length = value.trim().parse().unwrap_or(0);
+                }
+            }
+            let mut body = vec![0u8; content_length];
+            if reader.read_exact(&mut body).is_err() {
+                continue;
+            }
+            let call = {
+                let mut calls = calls.lock().unwrap();
+                *calls += 1;
+                *calls
+            };
+            let content = if call == failing {
+                "判定できません"
+            } else {
+                "{\"verdict\": \"apply\", \"action\": \"alias\", \"rationale\": \"同一の蔵\"}"
+            };
+            let payload =
+                json!({"choices": [{"message": {"role": "assistant", "content": content}}]})
+                    .to_string();
+            let response = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{payload}",
+                payload.len(),
+            );
+            let _ = stream.write_all(response.as_bytes());
+        }
+    });
+    url
+}
+
+fn judged_and_reused(stdout: &str) -> (usize, usize) {
+    let summary = stdout
+        .lines()
+        .find(|line| line.starts_with("judged "))
+        .unwrap_or_else(|| panic!("no summary line: {stdout}"));
+    let number_before = |marker: &str| -> usize {
+        let head = &summary[..summary.find(marker).expect(marker)];
+        head.rsplit(|c: char| !c.is_ascii_digit())
+            .next()
+            .unwrap()
+            .parse()
+            .unwrap()
+    };
+    (number_before(" ("), number_before(" reused"))
+}
+
+#[test]
+fn a_run_after_an_interrupted_one_judges_what_is_left() {
+    let server = Server::start("consolidation-interrupted");
+    seed(&server);
+    let calls = Arc::new(Mutex::new(0usize));
+    let chat_url = stub_judge_failing_at(Arc::clone(&calls), 3);
+    let extract_env = [
+        ("TAGURU_EXTRACT_URL", chat_url.as_str()),
+        ("TAGURU_EXTRACT_MODEL", "stub-model"),
+    ];
+    let args = ["--context", &server.cx("sake"), &server.base];
+
+    let (code, stdout, stderr) = run_consolidation(&args, &extract_env);
+    assert_eq!(code, 1, "{stdout}");
+    assert!(
+        stderr.contains("was not the required JSON shape"),
+        "{stderr}"
+    );
+    assert!(!stdout.contains("up to date"), "{stdout}");
+    assert_eq!(*calls.lock().unwrap(), 3);
+
+    let (code, stdout, stderr) = run_consolidation(&args, &extract_env);
+    assert_eq!(code, 0, "{stderr}");
+    let (judged, reused) = judged_and_reused(&stdout);
+    assert_eq!(judged + reused, 5, "{stdout}");
+    assert!(
+        judged >= 3,
+        "the failed candidate and those after it: {stdout}"
+    );
+    assert_eq!(*calls.lock().unwrap(), 3 + judged);
+
+    let (code, stdout, _) = run_consolidation(&args, &extract_env);
+    assert_eq!(code, 0);
+    assert_eq!(
+        stdout.trim_end(),
+        "judgments up to date (5 reused, no LLM calls)"
+    );
+    assert_eq!(*calls.lock().unwrap(), 3 + judged);
+}
+
+type RecordedRequests = Arc<Mutex<Vec<(String, String)>>>;
+
+fn scripted_server(responses: Vec<String>) -> (String, RecordedRequests) {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    let requests = Arc::new(Mutex::new(Vec::new()));
+    let seen = Arc::clone(&requests);
+    std::thread::spawn(move || {
+        for body in responses {
+            let Ok((stream, _)) = listener.accept() else {
+                return;
+            };
+            let mut reader = BufReader::new(stream.try_clone().unwrap());
+            let mut request_line = String::new();
+            let _ = reader.read_line(&mut request_line);
+            let mut content_length = 0usize;
+            loop {
+                let mut line = String::new();
+                if reader.read_line(&mut line).is_err() || line.trim().is_empty() {
+                    break;
+                }
+                if let Some(value) = line.to_ascii_lowercase().strip_prefix("content-length:") {
+                    content_length = value.trim().parse().unwrap_or(0);
+                }
+            }
+            let mut sent = vec![0u8; content_length];
+            let _ = reader.read_exact(&mut sent);
+            seen.lock().unwrap().push((
+                request_line.trim().to_string(),
+                String::from_utf8_lossy(&sent).into_owned(),
+            ));
+            let response = format!(
+                "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            let _ = (&stream).write_all(response.as_bytes());
+        }
+    });
+    (base, requests)
+}
+
+fn staleness_page(total: usize, fingerprints: &[&str]) -> String {
+    let candidates: Vec<Value> = fingerprints
+        .iter()
+        .map(|fingerprint| {
+            json!({"subject": "蔵", "label": "銘柄", "object": fingerprint, "latest": 1000,
+                   "neighborhood_latest": 2000, "gap": 1000, "source_ids": ["old"],
+                   "fingerprint": fingerprint})
+        })
+        .collect();
+    json!({"result": {"detector": "consolidation/1",
+                      "staleness": {"total": total, "undatable": 0, "candidates": candidates}}})
+    .to_string()
+}
+
+fn preamble() -> Vec<String> {
+    vec![
+        json!({"status": "ok"}).to_string(),
+        json!({"result": {"id": "sake-id", "name": "sake"}}).to_string(),
+    ]
+}
+
+const FP1: &str = "1111111111111111";
+const FP2: &str = "2222222222222222";
+const FP3: &str = "3333333333333333";
+const FP4: &str = "4444444444444444";
+
+#[test]
+fn a_server_that_does_not_page_fails_the_run_naming_what_is_out_of_reach() {
+    for dry_run in [false, true] {
+        let mut responses = preamble();
+        responses.extend([
+            staleness_page(3, &[FP2]),
+            staleness_page(3, &[FP2]),
+            staleness_page(3, &[FP2]),
+        ]);
+        let (base, requests) = scripted_server(responses);
+        let mut args = vec!["--context", "sake-id", "--checks", "staleness"];
+        if dry_run {
+            args.push("--dry-run");
+        }
+        args.extend(["--url", base.as_str()]);
+        let (code, stdout, stderr) = run_consolidation(&args, &[]);
+        assert_eq!(code, 1, "{stdout}\n{stderr}");
+        assert_eq!(stdout, "", "nothing is reported as judged or up to date");
+        assert!(
+            stderr.contains(&format!(
+                "did not page its staleness candidates past '{FP2}': 1 of 3 were listed"
+            )),
+            "{stderr}"
+        );
+        let requests = requests.lock().unwrap();
+        assert_eq!(requests.len(), 5, "{requests:?}");
+        let sent: Vec<Value> = requests[2..]
+            .iter()
+            .map(|(line, body)| {
+                assert!(
+                    line.starts_with("POST /contexts/sake-id/consolidation/audit"),
+                    "{line}"
+                );
+                serde_json::from_str(body).unwrap()
+            })
+            .collect();
+        assert_eq!(sent[0], json!({"checks": ["staleness"], "limit": 1000}));
+        assert_eq!(
+            sent[1],
+            json!({"checks": ["staleness"], "limit": 1000, "after": {"staleness": ""}})
+        );
+        assert_eq!(
+            sent[2],
+            json!({"checks": ["staleness"], "limit": 1000, "after": {"staleness": FP2}})
+        );
+    }
+}
+
+#[test]
+fn a_listing_that_does_not_add_up_to_its_total_fails_the_run() {
+    for (pages, complaint) in [
+        (
+            vec![staleness_page(3, &[FP1, FP2]), staleness_page(3, &[])],
+            "the staleness candidates changed while they were listed (2 listed, 3 reported)",
+        ),
+        (
+            vec![
+                staleness_page(3, &[FP1, FP2]),
+                staleness_page(3, &[FP3, FP4]),
+            ],
+            "the staleness candidates changed while they were listed (4 listed, 3 reported)",
+        ),
+        (
+            vec![staleness_page(3, &[FP2, FP1])],
+            "did not page its staleness candidates past '': 0 of 3 were listed",
+        ),
+    ] {
+        let mut responses = preamble();
+        responses.push(staleness_page(3, &[FP1]));
+        responses.extend(pages);
+        let (base, _requests) = scripted_server(responses);
+        let (code, stdout, stderr) = run_consolidation(
+            &[
+                "--context",
+                "sake-id",
+                "--checks",
+                "staleness",
+                "--dry-run",
+                "--url",
+                &base,
+            ],
+            &[],
+        );
+        assert_eq!(code, 1, "{complaint}: {stdout}\n{stderr}");
+        assert_eq!(stdout, "", "{complaint}");
+        assert!(stderr.contains(complaint), "{stderr}");
+        assert!(stderr.contains("nothing was judged"), "{stderr}");
+    }
+
+    let mut responses = preamble();
+    responses.extend([
+        staleness_page(3, &[FP1]),
+        staleness_page(3, &[FP1, FP2]),
+        staleness_page(2, &[]),
+        json!({"result": {"passages": {}, "missing": []}}).to_string(),
+    ]);
+    let (base, requests) = scripted_server(responses);
+    let (code, stdout, stderr) = run_consolidation(
+        &[
+            "--context",
+            "sake-id",
+            "--checks",
+            "staleness",
+            "--dry-run",
+            "--url",
+            &base,
+        ],
+        &[],
+    );
+    assert_eq!(code, 0, "{stderr}");
+    assert_eq!(
+        stdout.lines().last(),
+        Some("dry run: 2 to judge, 0 reused, nothing written")
+    );
+    assert_eq!(requests.lock().unwrap().len(), 6);
+}

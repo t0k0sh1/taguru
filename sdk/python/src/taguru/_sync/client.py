@@ -1724,6 +1724,7 @@ class Context:
         checks: Sequence[str],
         *,
         limit: int | None = None,
+        after: Mapping[str, str] | None = None,
         evidence_cap: int | None = None,
         dice_floor: float | None = None,
         cosine_floor: float | None = None,
@@ -1737,11 +1738,19 @@ class Context:
         Candidates, never verdicts: apply through ordinary writes.
         The response is served as parsed JSON in the endpoint's own
         shape.
+
+        Each section is its ranked first ``limit`` candidates beside its
+        exact ``total``. ``after`` walks EVERY candidate of a check
+        instead: map the check's name to ``""`` to start, then to the
+        ``fingerprint`` of the last candidate received, until ``total``
+        candidates are held. A walked check answers in ascending
+        fingerprint order, not ranked.
         """
         body = drop_none(
             {
                 "checks": list(checks),
                 "limit": limit,
+                "after": dict(after) if after is not None else None,
                 "evidence_cap": evidence_cap,
                 "dice_floor": dice_floor,
                 "cosine_floor": cosine_floor,
