@@ -1988,7 +1988,7 @@ impl Hydrator {
         (target.root.clone(), FamilySig::of(&target.manifest, stem))
     }
 
-    fn follow_family(&self, stem: &str, refreshed: &Manifest) -> io::Result<()> {
+    fn clear_logs_without_a_successor(&self, stem: &str, refreshed: &Manifest) -> io::Result<()> {
         let (_, former) = self.slice_of(stem);
         for log in crate::registry::context_files(stem) {
             let Some(snapshot) = ship::parent_snapshot_of(&log) else {
@@ -2003,6 +2003,13 @@ impl Hydrator {
             if (was_emptied || lost_its_snapshot) && self.data_dir.join(&log).try_exists()? {
                 self.clear_log_for_replacement(&log)?;
             }
+        }
+        Ok(())
+    }
+
+    fn follow_family(&self, stem: &str, refreshed: &Manifest) -> io::Result<()> {
+        if self.registry_owns_sidecars() {
+            self.clear_logs_without_a_successor(stem, refreshed)?;
         }
         let mut inner = self.inner.lock();
         if let Some(target) = &mut inner.target {
@@ -2595,20 +2602,27 @@ impl Hydrator {
         let shipped = self.shipped_sidecar(stem).await?;
         self.install_shipped_sidecar(stem, shipped)?;
         let (_, sig) = self.slice_of(stem);
-        self.remove_files_beside(stem, &sig)
+        self.remove_unlisted_snapshots(stem, &sig)?;
+        self.remove_unlisted_logs(stem, &sig)
     }
 
-    fn remove_files_beside(&self, stem: &str, sig: &FamilySig) -> io::Result<()> {
+    fn remove_unlisted_snapshots(&self, stem: &str, sig: &FamilySig) -> io::Result<()> {
         for name in crate::registry::context_files(stem) {
-            let listed = sig.files.contains_key(&name) || sig.lanes.contains_key(&name);
-            let may_hold_local_work = landed_by_hydrate_shared(&name)
-                || self.registry_owns_sidecars()
-                    && ship::parent_snapshot_of(&name).is_some()
-                    && !self.is_shipped_copy(&name);
-            if listed || may_hold_local_work {
-                continue;
+            let is_a_log = ship::parent_snapshot_of(&name).is_some();
+            if !is_a_log && !landed_by_hydrate_shared(&name) && !sig.files.contains_key(&name) {
+                remove_if_present(&self.data_dir.join(&name))?;
             }
-            remove_if_present(&self.data_dir.join(&name))?;
+        }
+        Ok(())
+    }
+
+    fn remove_unlisted_logs(&self, stem: &str, sig: &FamilySig) -> io::Result<()> {
+        for name in crate::registry::context_files(stem) {
+            let is_a_log = ship::parent_snapshot_of(&name).is_some();
+            let holds_no_local_work = self.owns_sidecars() || self.is_shipped_copy(&name);
+            if is_a_log && holds_no_local_work && !sig.lanes.contains_key(&name) {
+                remove_if_present(&self.data_dir.join(&name))?;
+            }
         }
         Ok(())
     }
@@ -2622,7 +2636,7 @@ impl Hydrator {
     }
 
     fn clear_log_for_replacement(&self, name: &str) -> io::Result<()> {
-        match self.owns_sidecars() || self.is_shipped_copy(name) {
+        match self.is_shipped_copy(name) {
             true => crate::storage::remove_persisted_file(self.data_dir.join(name)),
             false => set_log_aside(&self.data_dir, name),
         }
@@ -2639,7 +2653,7 @@ impl Hydrator {
     ) -> io::Result<(usize, usize)> {
         let mut fetched = 0usize;
         let mut reused = 0usize;
-        self.remove_files_beside(stem, sig)?;
+        self.remove_unlisted_snapshots(stem, sig)?;
         for name in sig.names_with_the_logs_last(stem) {
             if landed_by_hydrate_shared(&name) {
                 continue;
@@ -2656,6 +2670,7 @@ impl Hydrator {
                 false => reused += 1,
             }
         }
+        self.remove_unlisted_logs(stem, sig)?;
         Ok((fetched, reused))
     }
 
@@ -10084,6 +10099,52 @@ mod tests {
 
         assert!(error.to_string().contains("panicked"), "{error}");
         hydrator.ensure_context(CTX_A).unwrap();
+        writer.clean_up(&target);
+    }
+
+    #[tokio::test]
+    async fn a_replica_keeps_its_log_until_the_snapshot_that_replaces_it_has_landed() {
+        let mut writer = LiveWriter::shipping_schema_a("log-kept").await;
+        let manifest = writer.manifest().await;
+        let target = scratch("log-kept-target");
+        let (image, log) = (format!("{CTX_A}.ctx"), format!("{CTX_A}.wal.jsonl"));
+        for name in [&image, &log] {
+            std::fs::copy(writer.dir.join(name), target.join(name)).unwrap();
+        }
+        let before = std::fs::read(target.join(&log)).unwrap();
+        writer.state.flush_dirty();
+        writer.install_schema("B");
+        writer.ship().await;
+        let store = InterruptedStore {
+            inner: local_store(&writer.bucket),
+            at: published_key(&writer.bucket, 1, &image),
+            interruption: Arc::new(Mutex::new(Some(Box::new(|| {
+                Err(object_store::Error::Generic {
+                    store: "test",
+                    source: "outage".into(),
+                })
+            })))),
+        };
+        let hydrator = Hydrator::new(
+            Arc::new(store),
+            1,
+            ship::gen_root(&StorePath::default(), 1),
+            target.clone(),
+            manifest,
+            LanePolicy::ShippedExact,
+        );
+
+        hydrator.ensure_context(CTX_A).unwrap_err();
+        assert_eq!(std::fs::read(target.join(&log)).unwrap(), before);
+
+        hydrator.ensure_context(CTX_A).unwrap();
+        let shipped = std::fs::read(writer.dir.join(&image)).unwrap();
+        assert_eq!(std::fs::read(target.join(&image)).unwrap(), shipped);
+        assert!(
+            std::fs::read(target.join(&log))
+                .unwrap_or_default()
+                .is_empty()
+        );
         writer.clean_up(&target);
     }
 }
