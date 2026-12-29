@@ -108,7 +108,8 @@ impl AppState {
             return;
         };
         if let Some(inner) = entry.lock_unless_deleted() {
-            self.reread_sidecar(&entry, inner);
+            let sidecar = read_meta_file(&self.0.data_dir, stem);
+            self.install_sidecar(&entry, inner, sidecar);
         }
     }
 
@@ -116,17 +117,21 @@ impl AppState {
         let (Some(entry), Some(hydrator)) = (self.lookup_id(stem), &self.0.hydrator) else {
             return Ok(());
         };
+        let _serialized = entry.rename.lock();
         if let Some(inner) = entry.lock_unless_deleted() {
             hydrator.land_moved_sidecar_under_entry_lock(stem)?;
-            self.reread_sidecar(&entry, inner);
+            let sidecar = readable_meta_file(&self.0.data_dir, stem)?;
+            hydrator.note_registry_caught_up(stem);
+            self.install_sidecar(&entry, inner, sidecar);
         }
         Ok(())
     }
 
-    fn reread_sidecar(
+    fn install_sidecar(
         &self,
         entry: &Entry,
         mut inner: parking_lot::RwLockWriteGuard<'_, EntryInner>,
+        sidecar: MetaFile,
     ) {
         let stem = entry.id.as_str();
         let MetaFile {
@@ -137,7 +142,7 @@ impl AppState {
             usage: _,
             revision,
             schema_digest,
-        } = read_meta_file(&self.0.data_dir, stem);
+        } = sidecar;
         // An upstream rename arrives as a meta change like any other
         // (the stem — the id — never moves): swap the display name and
         // re-index it below, once `inner` is released (registry after
@@ -226,10 +231,10 @@ impl AppState {
         drop(inner);
         if let Some(renamed_from) = renamed_from {
             let renamed_to = entry.inner.read().name.clone();
-            self.0
-                .registry
-                .write()
-                .reindex(&entry.id, &renamed_from, &renamed_to);
+            let mut registry = self.0.registry.write();
+            if registry.get_id(&entry.id).is_some() {
+                registry.reindex(&entry.id, &renamed_from, &renamed_to);
+            }
         }
     }
 

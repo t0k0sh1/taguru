@@ -902,10 +902,29 @@ async fn resume_from(
     Ok(Some(Arc::new(hydrator)))
 }
 
+#[derive(Debug, serde::Serialize, serde::Deserialize)]
+struct LandedSidecar {
+    #[serde(flatten)]
+    extent: ManifestFile,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    content: Option<String>,
+}
+
+impl LandedSidecar {
+    fn on_disk(data_dir: &FsPath, stem: &str) -> Option<Self> {
+        let bytes = std::fs::read(meta_path(data_dir, stem)).ok()?;
+        Some(Self {
+            extent: ManifestFile::of(&bytes),
+            content: String::from_utf8(bytes).ok(),
+        })
+    }
+}
+
 fn mark_hydrating_durably(data_dir: &FsPath, stems: &[String]) -> io::Result<()> {
     for stem in stems {
-        let landed = serde_json::to_vec(&sidecar_extent(data_dir, stem))?;
-        crate::storage::write_atomic(&hydrating_marker_path(data_dir, stem), &landed)?;
+        let landed = LandedSidecar::on_disk(data_dir, stem);
+        let marker = serde_json::to_vec(&landed)?;
+        crate::storage::write_atomic(&hydrating_marker_path(data_dir, stem), &marker)?;
     }
     Ok(())
 }
@@ -949,6 +968,14 @@ fn log_continues_from(log: &[u8], watermark: u64) -> bool {
 
 fn has_diverged(local: &[u8], shipped: &[u8]) -> bool {
     !shipped.starts_with(local)
+}
+
+fn remove_if_present(path: &FsPath) -> io::Result<bool> {
+    match crate::storage::remove_persisted_file(path) {
+        Ok(()) => Ok(true),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(false),
+        Err(error) => Err(error),
+    }
 }
 
 fn lists(manifest: &Manifest, name: &str) -> bool {
@@ -1008,7 +1035,7 @@ fn set_log_aside(data_dir: &FsPath, name: &str) -> io::Result<()> {
     Ok(())
 }
 
-fn recorded_sidecar(data_dir: &FsPath, stem: &str) -> Option<Option<ManifestFile>> {
+fn recorded_sidecar(data_dir: &FsPath, stem: &str) -> Option<Option<LandedSidecar>> {
     let marker = std::fs::read(hydrating_marker_path(data_dir, stem)).ok()?;
     serde_json::from_slice(&marker).ok()
 }
@@ -1018,7 +1045,7 @@ fn sidecar_is_as_landed(data_dir: &FsPath, stem: &str) -> bool {
         recorded_sidecar(data_dir, stem),
         sidecar_extent(data_dir, stem),
     ) {
-        (Some(Some(landed)), Some(local)) => landed.is_consistent_with(&local),
+        (Some(Some(landed)), Some(local)) => landed.extent.is_consistent_with(&local),
         (Some(None), None) => true,
         _ => false,
     }
@@ -1900,10 +1927,13 @@ impl Hydrator {
         !self.registry_owns_sidecars()
     }
 
-    fn lineage_lists(&self, name: &str) -> bool {
+    fn remove_unless_listed(&self, name: &str) -> io::Result<bool> {
         let inner = self.inner.lock();
         let target = inner.target.as_ref();
-        target.is_some_and(|target| lists(&target.manifest, name))
+        if target.is_some_and(|target| lists(&target.manifest, name)) {
+            return Ok(false);
+        }
+        remove_if_present(&self.data_dir.join(name))
     }
 
     fn slice_of(&self, stem: &str) -> (StorePath, FamilySig) {
@@ -2004,6 +2034,7 @@ impl Hydrator {
             }
             return Ok(());
         }
+        let landed = recorded_sidecar(&self.data_dir, stem).flatten();
         let name = sidecar_name(stem);
         let mut round = 0usize;
         loop {
@@ -2011,15 +2042,20 @@ impl Hydrator {
             let Some(expect) = sig.files.get(&name) else {
                 return Ok(());
             };
-            if recorded_sidecar(&self.data_dir, stem)
-                .flatten()
-                .is_some_and(|landed| landed.is_same_content(expect))
+            if let Some(landed) = &landed
+                && landed.extent.is_same_content(expect)
             {
                 return Ok(());
             }
             let error = match self.published_bytes(&root, &name, *expect).await {
                 Ok(shipped) => {
-                    return crate::registry::adopt_schema_digest(&self.data_dir, stem, &shipped);
+                    let before_local_edits = landed.and_then(|landed| landed.content);
+                    return crate::registry::merge_shipped_sidecar(
+                        &self.data_dir,
+                        stem,
+                        before_local_edits.as_deref(),
+                        &shipped,
+                    );
                 }
                 Err(error) if is_unreadable(&error) => error,
                 Err(error) => return Err(error),
@@ -2045,9 +2081,11 @@ impl Hydrator {
         if !self.awaits_the_registry(stem) {
             return Ok(());
         }
-        on_a_worker(|| self.land_sidecar_under_local_edits(stem))?;
+        on_a_worker(|| self.land_sidecar_under_local_edits(stem))
+    }
+
+    pub(crate) fn note_registry_caught_up(&self, stem: &str) {
         self.inner.lock().moved_under_the_registry.remove(stem);
-        Ok(())
     }
 
     pub(crate) fn ensure_landed_once(&self, stem: &str) -> io::Result<()> {
@@ -2164,7 +2202,12 @@ impl Hydrator {
         let beside_the_lineage = self.kept_local_tails(&manifest)?;
         for entry in std::fs::read_dir(&self.data_dir)? {
             let entry = entry?;
-            if !entry.metadata()?.is_file() {
+            let is_file = match entry.metadata() {
+                Ok(metadata) => metadata.is_file(),
+                Err(error) if error.kind() == io::ErrorKind::NotFound => false,
+                Err(error) => return Err(error),
+            };
+            if !is_file {
                 continue;
             }
             let Ok(name) = entry.file_name().into_string() else {
@@ -2181,17 +2224,17 @@ impl Hydrator {
             };
             if name == ".taguru.lock"
                 || name == ship::REPLICATION_RECORD
-                || self.lineage_lists(&name)
                 || beside_the_lineage.contains(&name)
             {
                 continue;
             }
-            tracing::info!(
-                file = %name,
-                "removing a local file the bucket lineage does not carry"
-            );
-            std::fs::remove_file(entry.path())?;
-            report.removed += 1;
+            if self.remove_unless_listed(&name)? {
+                tracing::info!(
+                    file = %name,
+                    "removed a local file the bucket lineage does not carry"
+                );
+                report.removed += 1;
+            }
         }
         for (name, expect) in &manifest.files {
             if family.contains(name) && !landed_by_hydrate_shared(name) {
@@ -2427,14 +2470,13 @@ impl Hydrator {
         for name in crate::registry::context_files(stem) {
             let listed = sig.files.contains_key(&name) || sig.lanes.contains_key(&name);
             let may_hold_local_work = landed_by_hydrate_shared(&name)
-                || ship::parent_snapshot_of(&name).is_some() && !self.is_shipped_copy(&name);
+                || self.registry_owns_sidecars()
+                    && ship::parent_snapshot_of(&name).is_some()
+                    && !self.is_shipped_copy(&name);
             if listed || may_hold_local_work {
                 continue;
             }
-            let relic = self.data_dir.join(&name);
-            if relic.try_exists()? {
-                crate::storage::remove_persisted_file(&relic)?;
-            }
+            remove_if_present(&self.data_dir.join(&name))?;
         }
         Ok(())
     }
@@ -2588,7 +2630,9 @@ impl Hydrator {
         let stem = ship::family_stem(name);
         let image = image_name(stem);
         let (_, sig) = self.slice_of(stem);
-        if !sig.files.contains_key(&image) {
+        let of_a_family = sig.files.contains_key(&image)
+            && crate::registry::context_files(stem).contains(&name.to_string());
+        if !of_a_family {
             return entry.copied().map(Ok);
         }
         if !refreshed.files.contains_key(&image) {
@@ -9275,6 +9319,77 @@ mod tests {
 
         let second = hydrator.retarget(1, root, writer.manifest().await);
         assert!(second.stale.is_empty());
+        writer.clean_up(&target);
+    }
+
+    #[tokio::test]
+    async fn a_replica_drops_an_old_log_that_the_newer_family_does_not_list() {
+        let mut writer = LiveWriter::shipping_schema_a("replica-old-log").await;
+        let target = scratch("replica-old-log-target");
+        let log = format!("{CTX_A}.wal.jsonl");
+        std::fs::copy(writer.dir.join(&log), target.join(&log)).unwrap();
+        let policy = LanePolicy::ShippedExact;
+        let hydrator = reader_of(&writer, writer.manifest().await, &target, policy);
+        std::fs::remove_file(writer.dir.join(&log)).unwrap();
+        writer.install_schema("B");
+        writer.ship().await;
+        assert!(!writer.manifest().await.lanes.contains_key(&log));
+
+        hydrator.hydrate_shared().await.unwrap();
+        hydrator.ensure_context(CTX_A).unwrap();
+
+        assert!(!target.join(&log).exists());
+        writer.clean_up(&target);
+    }
+
+    #[tokio::test]
+    async fn an_import_marker_replaced_with_its_family_does_not_stop_the_boot() {
+        let mut writer = LiveWriter::shipping_schema_a("moved-import-marker").await;
+        let marker = crate::registry::import_marker_path(&writer.dir, CTX_A, "a.md");
+        std::fs::write(&marker, b"{\"first\": 1}").unwrap();
+        writer.ship().await;
+        let target = scratch("moved-import-marker-target");
+        let policy = LanePolicy::ShippedExact;
+        let hydrator = reader_of(&writer, writer.manifest().await, &target, policy);
+        std::fs::write(&marker, b"{\"second\": 2}").unwrap();
+        writer.install_schema("B");
+        writer.ship().await;
+
+        hydrator.hydrate_shared().await.unwrap();
+
+        let landed = std::fs::read(target.join(marker.file_name().unwrap())).unwrap();
+        assert_eq!(landed, b"{\"second\": 2}");
+        writer.clean_up(&target);
+    }
+
+    #[tokio::test]
+    async fn an_edit_of_one_field_keeps_what_the_former_writer_changed_in_the_others() {
+        let mut writer = LiveWriter::shipping_schema_a("merged-meta").await;
+        let target = scratch("merged-meta-target");
+        let policy = LanePolicy::KeepAckedTail;
+        let hydrator = reader_of(&writer, writer.manifest().await, &target, policy);
+        land_shared(&hydrator).await;
+        let state = boot_hydrating(&target, Arc::clone(&hydrator)).unwrap();
+        let patched = Some("patched".to_string());
+        let updated = state.update_meta(CTX_A, patched, None, None, None);
+        updated.unwrap().unwrap();
+        writer.state.rename_context(CTX_A, "shochu").ok().unwrap();
+        let elsewhere = Some("elsewhere".to_string());
+        let updated = writer
+            .state
+            .update_meta(CTX_A, elsewhere, None, Some(0.5), None);
+        updated.unwrap().unwrap();
+        writer.install_schema("B");
+        writer.ship().await;
+
+        land_all(&hydrator, &state);
+
+        assert_eq!(installed_type(&state).as_deref(), Ok("B"));
+        assert_eq!(state.name_of_stem(CTX_A), "shochu");
+        let served = state.update_meta(CTX_A, None, None, None, None);
+        let served = served.unwrap().unwrap();
+        assert_eq!(served.description, "patched");
+        assert_eq!(served.dice_floor, Some(0.5));
         writer.clean_up(&target);
     }
 }

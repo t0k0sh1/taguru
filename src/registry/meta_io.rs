@@ -171,16 +171,20 @@ pub(super) fn write_meta(
 /// delete it if the `context` has no schema) so its recorded digest
 /// agrees with the file on disk again.
 pub(super) fn read_meta_file(dir: &Path, stem: &str) -> MetaFile {
+    readable_meta_file(dir, stem).unwrap_or_else(|error| {
+        tracing::warn!("sidecar for '{stem}' unreadable, falling back to defaults: {error}");
+        MetaFile::degraded()
+    })
+}
+
+pub(super) fn readable_meta_file(dir: &Path, stem: &str) -> io::Result<MetaFile> {
     match fs::read(meta_path(dir, stem)) {
-        Ok(bytes) => serde_json::from_slice(&bytes).unwrap_or_else(|error| {
+        Ok(bytes) => Ok(serde_json::from_slice(&bytes).unwrap_or_else(|error| {
             tracing::warn!("ignoring corrupt sidecar for '{stem}': {error}");
             MetaFile::degraded()
-        }),
-        Err(error) if error.kind() == io::ErrorKind::NotFound => MetaFile::default(),
-        Err(error) => {
-            tracing::warn!("sidecar for '{stem}' unreadable, falling back to defaults: {error}");
-            MetaFile::degraded()
-        }
+        })),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(MetaFile::default()),
+        Err(error) => Err(error),
     }
 }
 
@@ -322,7 +326,14 @@ pub(crate) fn schema_digest_in(sidecar: &[u8]) -> Option<String> {
         .schema_digest
 }
 
-pub(crate) fn adopt_schema_digest(dir: &Path, stem: &str, shipped: &[u8]) -> io::Result<()> {
+type SidecarFields = serde_json::Map<String, serde_json::Value>;
+
+pub(crate) fn merge_shipped_sidecar(
+    dir: &Path,
+    stem: &str,
+    before_local_edits: Option<&str>,
+    shipped: &[u8],
+) -> io::Result<()> {
     let path = meta_path(dir, stem);
     let local = match fs::read(&path) {
         Ok(local) => local,
@@ -330,17 +341,38 @@ pub(crate) fn adopt_schema_digest(dir: &Path, stem: &str, shipped: &[u8]) -> io:
         Err(error) => return Err(error),
     };
     let parsed = (
-        serde_json::from_slice::<MetaFile>(&local),
-        serde_json::from_slice::<MetaFile>(shipped),
+        serde_json::from_slice::<SidecarFields>(&local),
+        serde_json::from_slice::<SidecarFields>(shipped),
     );
-    let (Ok(mut local), Ok(shipped)) = parsed else {
+    let (Ok(local), Ok(shipped)) = parsed else {
         return Ok(());
     };
-    if local.schema_digest == shipped.schema_digest {
+    let before = before_local_edits.and_then(|before| serde_json::from_str(before).ok());
+    let merged = merge_sidecar_fields(before.as_ref(), local.clone(), &shipped);
+    if merged == local {
         return Ok(());
     }
-    local.schema_digest = shipped.schema_digest;
-    write_atomic(&path, &serde_json::to_vec_pretty(&local)?)
+    write_atomic(&path, &serde_json::to_vec_pretty(&merged)?)
+}
+
+fn merge_sidecar_fields(
+    before_local_edits: Option<&SidecarFields>,
+    mut local: SidecarFields,
+    shipped: &SidecarFields,
+) -> SidecarFields {
+    let names: Vec<String> = local.keys().chain(shipped.keys()).cloned().collect();
+    for name in names {
+        let edited_locally =
+            before_local_edits.is_none_or(|before| before.get(&name) != local.get(&name));
+        if edited_locally && name != "schema_digest" {
+            continue;
+        }
+        match shipped.get(&name) {
+            Some(value) => local.insert(name, value.clone()),
+            None => local.remove(&name),
+        };
+    }
+    local
 }
 
 /// One `context`'s whole file family, by stem — the delete loop and the
