@@ -117,6 +117,24 @@ class _DocumentRejected(ValueError):
     pass
 
 
+_APPLIED_OUTCOME_ATTRIBUTE = "_taguru_applied_outcome"
+
+
+def _remember_applied(error: BaseException, outcome: IngestOutcome) -> None:
+    try:
+        setattr(error, _APPLIED_OUTCOME_ATTRIBUTE, outcome)
+    except AttributeError:
+        pass
+
+
+def _take_applied_outcome(error: BaseException, source: str) -> IngestOutcome | None:
+    outcome: IngestOutcome | None = getattr(error, _APPLIED_OUTCOME_ATTRIBUTE, None)
+    if outcome is None:
+        return None
+    delattr(error, _APPLIED_OUTCOME_ATTRIBUTE)
+    return outcome if outcome.source == source else None
+
+
 @dataclass
 class IngestOutcome:
     """What one document's ingest amounted to.
@@ -1166,40 +1184,44 @@ class TaguruIngester:
         self._emit(ImportStarted(source=source))
         import_started_at = time.monotonic()
         applied = self.client.import_batches(ndjson)
-        self._emit(
-            ImportCompleted(source=source, elapsed_seconds=time.monotonic() - import_started_at)
-        )
-        self._record(outcome, applied.batches[0])
-        outcome.ok = True
-        self._delete_checkpoints(source, checkpoints)
+        try:
+            self._emit(
+                ImportCompleted(source=source, elapsed_seconds=time.monotonic() - import_started_at)
+            )
+            self._record(outcome, applied.batches[0])
+            outcome.ok = True
+            self._delete_checkpoints(source, checkpoints)
 
-        if self.refresh_embeddings:
-            self._emit(EmbeddingRefreshStarted(source=source))
-            try:
-                # The import above just created (or found) the context
-                # by name; the refresh addresses it by id.
-                context_id = self.context_id()
-                if context_id is None:
-                    raise NotFoundError(f"context {self.context!r} not found", status=404)
-                refresh_result = self.client.context(context_id).refresh_embeddings()
-                self._emit(
-                    EmbeddingRefreshCompleted(
-                        source=source,
-                        configured=True,
-                        embedded=refresh_result.embedded,
-                        total=refresh_result.total,
-                    )
-                )
-            except EmbeddingUnavailableError as error:
-                if error.reason == "provider_error":
-                    outcome.embeddings_refresh_warning = error.message
-                    self._emit(EmbeddingRefreshWarning(source=source, message=error.message))
-                else:
+            if self.refresh_embeddings:
+                self._emit(EmbeddingRefreshStarted(source=source))
+                try:
+                    # The import above just created (or found) the context
+                    # by name; the refresh addresses it by id.
+                    context_id = self.context_id()
+                    if context_id is None:
+                        raise NotFoundError(f"context {self.context!r} not found", status=404)
+                    refresh_result = self.client.context(context_id).refresh_embeddings()
                     self._emit(
                         EmbeddingRefreshCompleted(
-                            source=source, configured=False, embedded=0, total=0
+                            source=source,
+                            configured=True,
+                            embedded=refresh_result.embedded,
+                            total=refresh_result.total,
                         )
                     )
+                except EmbeddingUnavailableError as error:
+                    if error.reason == "provider_error":
+                        outcome.embeddings_refresh_warning = error.message
+                        self._emit(EmbeddingRefreshWarning(source=source, message=error.message))
+                    else:
+                        self._emit(
+                            EmbeddingRefreshCompleted(
+                                source=source, configured=False, embedded=0, total=0
+                            )
+                        )
+        except Exception as error:
+            _remember_applied(error, outcome)
+            raise
         return outcome
 
     def ingest_documents(
@@ -1653,39 +1675,45 @@ class TaguruIngester:
         self._emit(ImportStarted(source=source))
         import_started_at = time.monotonic()
         applied = await self.async_client.import_batches(ndjson)
-        self._emit(
-            ImportCompleted(source=source, elapsed_seconds=time.monotonic() - import_started_at)
-        )
-        self._record(outcome, applied.batches[0])
-        outcome.ok = True
-        await self._adelete_checkpoints(source, checkpoints)
+        try:
+            self._emit(
+                ImportCompleted(source=source, elapsed_seconds=time.monotonic() - import_started_at)
+            )
+            self._record(outcome, applied.batches[0])
+            outcome.ok = True
+            await self._adelete_checkpoints(source, checkpoints)
 
-        if self.refresh_embeddings:
-            self._emit(EmbeddingRefreshStarted(source=source))
-            try:
-                # Same id resolution as the sync path.
-                context_id = await self.acontext_id()
-                if context_id is None:
-                    raise NotFoundError(f"context {self.context!r} not found", status=404)
-                refresh_result = await self.async_client.context(context_id).refresh_embeddings()
-                self._emit(
-                    EmbeddingRefreshCompleted(
-                        source=source,
-                        configured=True,
-                        embedded=refresh_result.embedded,
-                        total=refresh_result.total,
-                    )
-                )
-            except EmbeddingUnavailableError as error:
-                if error.reason == "provider_error":
-                    outcome.embeddings_refresh_warning = error.message
-                    self._emit(EmbeddingRefreshWarning(source=source, message=error.message))
-                else:
+            if self.refresh_embeddings:
+                self._emit(EmbeddingRefreshStarted(source=source))
+                try:
+                    # Same id resolution as the sync path.
+                    context_id = await self.acontext_id()
+                    if context_id is None:
+                        raise NotFoundError(f"context {self.context!r} not found", status=404)
+                    refresh_result = await self.async_client.context(
+                        context_id
+                    ).refresh_embeddings()
                     self._emit(
                         EmbeddingRefreshCompleted(
-                            source=source, configured=False, embedded=0, total=0
+                            source=source,
+                            configured=True,
+                            embedded=refresh_result.embedded,
+                            total=refresh_result.total,
                         )
                     )
+                except EmbeddingUnavailableError as error:
+                    if error.reason == "provider_error":
+                        outcome.embeddings_refresh_warning = error.message
+                        self._emit(EmbeddingRefreshWarning(source=source, message=error.message))
+                    else:
+                        self._emit(
+                            EmbeddingRefreshCompleted(
+                                source=source, configured=False, embedded=0, total=0
+                            )
+                        )
+        except Exception as error:
+            _remember_applied(error, outcome)
+            raise
         return outcome
 
     async def aingest_documents(

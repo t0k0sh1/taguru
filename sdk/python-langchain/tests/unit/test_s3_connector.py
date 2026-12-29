@@ -36,6 +36,7 @@ from taguru_langchain.ingest_connectors import (
     ImageConnector,
     ObjectNotFoundError,
     PermanentStoreError,
+    RunReport,
     S3Connector,
     S3ObjectCheckpoint,
     TransientStoreError,
@@ -904,6 +905,183 @@ def test_documents_the_server_keeps_rejecting_do_not_stop_a_later_run_of_unchang
     assert second.failed == 5
     assert second.unchanged == 7
     assert second.imported == 1
+
+
+def _imported_diagnostics(report: RunReport) -> list[str | None]:
+    return [
+        event.diagnostic.message if event.diagnostic is not None else None
+        for event in report.events
+        if event.phase == "imported"
+    ]
+
+
+def test_a_refresh_that_fails_after_the_import_leaves_the_document_imported(
+    sync_client: Taguru, async_client: AsyncTaguru, fake_server: FakeServer
+) -> None:
+    store = FakeObjectStore("reports")
+    for index in range(6):
+        store.put(f"{index}.md", b"content %d" % index, etag=f"e{index}")
+    checkpoints = RecordingCheckpointStore()
+    fake_server.embeddings_refresh_status = 500
+
+    report = sync_object_storage(
+        store, "", ingester=_ingester(sync_client, async_client), checkpoints=checkpoints
+    )
+
+    assert (report.imported, report.failed) == (6, 0)
+    assert (
+        _imported_diagnostics(report)
+        == ["imported, but a step after the import failed: provider failed"] * 6
+    )
+    assert len(fake_server.imported) == 6
+
+    again = sync_object_storage(
+        store, "", ingester=_ingester(sync_client, async_client), checkpoints=checkpoints
+    )
+
+    assert (again.unchanged, again.imported, again.failed) == (6, 0, 0)
+    assert len(fake_server.imported) == 6
+
+
+def test_a_document_imported_before_its_refresh_fails_ends_a_run_of_failures(
+    sync_client: Taguru, async_client: AsyncTaguru, fake_server: FakeServer
+) -> None:
+    store = FakeObjectStore("reports")
+    for index in range(9):
+        store.put(f"{index}.md", b"content %d" % index)
+    fake_server.embeddings_refresh_status = 500
+    fake_server.import_status_by_source = {
+        f"s3://reports/{index}.md": 500 for index in range(9) if index != 4
+    }
+
+    report = sync_object_storage(
+        store,
+        "",
+        ingester=_ingester(sync_client, async_client),
+        checkpoints=RecordingCheckpointStore(),
+    )
+
+    assert (report.failed, report.imported) == (8, 1)
+
+
+def test_a_refresh_no_document_can_get_past_stops_the_run_with_the_document_imported(
+    sync_client: Taguru, async_client: AsyncTaguru, fake_server: FakeServer, tmp_path: Path
+) -> None:
+    store = FakeObjectStore("reports")
+    store.put("a.md", b"alpha", etag="a1")
+    store.put("b.md", b"beta", etag="b1")
+    checkpoints = RecordingCheckpointStore()
+    fake_server.embeddings_refresh_status = 403
+    events_path = tmp_path / "events.jsonl"
+
+    with pytest.raises(PermissionDeniedError):
+        sync_object_storage(
+            store,
+            "",
+            ingester=_ingester(sync_client, async_client),
+            checkpoints=checkpoints,
+            events_out=events_path,
+        )
+
+    assert _import_attempts(fake_server) == 1
+    assert S3ObjectCheckpoint(checkpoints).load("s3://reports/a.md") is not None
+    assert S3ObjectCheckpoint(checkpoints).load("s3://reports/b.md") is None
+    events = [json.loads(line) for line in events_path.read_text().splitlines()]
+    assert [
+        (event["source"], event["diagnostic"]["message"])
+        for event in events
+        if event["phase"] == "imported"
+    ] == [("s3://reports/a.md", "imported, but a step after the import failed: provider failed")]
+
+
+def test_a_refresh_the_provider_fails_is_named_on_the_imported_event(
+    sync_client: Taguru, async_client: AsyncTaguru, fake_server: FakeServer
+) -> None:
+    store = FakeObjectStore("reports")
+    store.put("a.md", b"alpha")
+    fake_server.embeddings_refresh_status = 502
+
+    report = sync_object_storage(
+        store,
+        "",
+        ingester=_ingester(sync_client, async_client),
+        checkpoints=RecordingCheckpointStore(),
+    )
+
+    assert (report.imported, report.failed) == (1, 0)
+    assert _imported_diagnostics(report) == [
+        "imported, but a step after the import failed: provider failed"
+    ]
+
+
+def test_an_import_without_a_later_failure_carries_no_diagnostic(
+    sync_client: Taguru, async_client: AsyncTaguru, fake_server: FakeServer
+) -> None:
+    store = FakeObjectStore("reports")
+    store.put("a.md", b"alpha")
+
+    report = sync_object_storage(
+        store,
+        "",
+        ingester=_ingester(sync_client, async_client),
+        checkpoints=RecordingCheckpointStore(),
+    )
+
+    assert _imported_diagnostics(report) == [None]
+
+
+def test_mirror_returns_the_report_when_the_context_does_not_exist_yet(
+    sync_client: Taguru, fake_server: FakeServer
+) -> None:
+    store = FakeObjectStore("reports")
+    store.put("a.md", b"alpha")
+    checkpoints = RecordingCheckpointStore()
+
+    report = sync_object_storage(
+        store,
+        "",
+        ingester=TaguruIngester(
+            context="not-created-yet",
+            llm=FakeListChatModel(responses=["not json"]),
+            client=sync_client,
+        ),
+        checkpoints=checkpoints,
+        deletion_policy="mirror",
+    )
+
+    assert (report.failed, report.retracted, report.deleted_detected) == (1, 0, 0)
+    assert fake_server.retracted == []
+
+
+@pytest.mark.parametrize("deletion_policy", ["retract", "mirror"])
+def test_a_deletion_still_raises_when_the_context_it_was_imported_into_is_gone(
+    sync_client: Taguru,
+    async_client: AsyncTaguru,
+    fake_server: FakeServer,
+    deletion_policy: DeletionPolicy,
+) -> None:
+    store = FakeObjectStore("reports")
+    store.put("a.md", b"alpha")
+    checkpoints = RecordingCheckpointStore()
+    sync_object_storage(
+        store, "", ingester=_ingester(sync_client, async_client), checkpoints=checkpoints
+    )
+    store.delete("a.md")
+
+    with pytest.raises(ValueError, match="does not resolve to a context"):
+        sync_object_storage(
+            store,
+            "",
+            ingester=TaguruIngester(
+                context="not-created-yet",
+                llm=FakeListChatModel(responses=[EMPTY_ANSWER]),
+                client=sync_client,
+            ),
+            checkpoints=checkpoints,
+            deletion_policy=deletion_policy,
+        )
+
+    assert fake_server.retracted == []
 
 
 @pytest.mark.parametrize("deletion_policy", ["retract", "mirror"])

@@ -15,7 +15,8 @@ from taguru import (
     ValidationError,
 )
 
-from ..ingest import _DocumentRejected
+from ..ingest import IngestOutcome, _DocumentRejected
+from .document import Diagnostic
 
 MAX_CONSECUTIVE_FAILURES: Final = 5
 
@@ -43,8 +44,12 @@ class IngestFailures:
     def imported(self) -> None:
         self._streak = 0
 
+    @staticmethod
+    def stops_the_run(error: Exception) -> bool:
+        return isinstance(error, _STOPS_THE_RUN)
+
     def costs_only_the_document(self, error: Exception) -> bool:
-        if isinstance(error, _STOPS_THE_RUN):
+        if self.stops_the_run(error):
             return False
         if isinstance(error, _COSTS_ONLY_THE_DOCUMENT):
             return True
@@ -54,3 +59,16 @@ class IngestFailures:
 
 def failure_message(error: Exception) -> str:
     return str(error) or type(error).__name__
+
+
+def failure_after_import(
+    source: str, outcome: IngestOutcome, error: Exception | None
+) -> Diagnostic | None:
+    reason = failure_message(error) if error is not None else outcome.embeddings_refresh_warning
+    if reason is None:
+        return None
+    return Diagnostic(
+        code="unreadable",
+        message=f"imported, but a step after the import failed: {reason}",
+        source=source,
+    )

@@ -68,11 +68,11 @@
  */
 
 import type { CheckpointStore } from "../checkpoints.js";
-import type { IngestOutcome, ShouldStop, TaguruIngester } from "../ingest.js";
+import { takeAppliedOutcome, type IngestOutcome, type ShouldStop, type TaguruIngester } from "../ingest.js";
 import { ingestConnectorDocument, normalizeStop } from "./bridge.js";
 import { ConnectorCheckpoint, FileProbe, FileProbeCheckpoint } from "./checkpoint.js";
 import { type ConnectorDocument, Diagnostic, type DiagnosticCode } from "./document.js";
-import { failureMessage, IngestFailures } from "./failures.js";
+import { failureAfterImport, failureMessage, IngestFailures } from "./failures.js";
 import { DocxConnector } from "./docx.js";
 import { HtmlConnector } from "./html.js";
 import { RunRecorder, type RunReport, type SourceEventSinkTarget } from "./observability.js";
@@ -664,18 +664,24 @@ export async function syncReferences(
       }
 
       let outcome: IngestOutcome;
+      let raisedAfterImport: { raised: unknown } | null = null;
       try {
         outcome = await recorder.attached(options.ingester, () =>
           ingestConnectorDocument(options.ingester, document, { shouldStop: options.shouldStop }),
         );
       } catch (error) {
-        if (!failures.costsOnlyTheDocument(error)) {
-          throw error;
+        const applied = takeAppliedOutcome(error, source);
+        if (applied === null) {
+          if (!failures.costsOnlyTheDocument(error)) {
+            throw error;
+          }
+          recorder.record(source, "failed", {
+            diagnostic: new Diagnostic({ code: "unreadable", message: failureMessage(error), source }),
+          });
+          continue;
         }
-        recorder.record(source, "failed", {
-          diagnostic: new Diagnostic({ code: "unreadable", message: failureMessage(error), source }),
-        });
-        continue;
+        outcome = applied;
+        raisedAfterImport = { raised: error };
       }
 
       recorder.addDropped({
@@ -688,7 +694,7 @@ export async function syncReferences(
         interrupted = true;
         break;
       }
-      if (!outcome.ok) {
+      if (raisedAfterImport === null && !outcome.ok) {
         recorder.record(source, "failed", {
           diagnostic: new Diagnostic({
             code: "unreadable",
@@ -702,7 +708,13 @@ export async function syncReferences(
       failures.imported();
       await connectorCheckpoint.save(document);
       await saveFileProbe(fileProbeCheckpoint, plan, document);
-      recorder.record(source, "imported", { parser: document.fingerprintInputs.parser });
+      recorder.record(source, "imported", {
+        parser: document.fingerprintInputs.parser,
+        diagnostic: failureAfterImport(source, outcome, raisedAfterImport),
+      });
+      if (raisedAfterImport !== null && IngestFailures.stopsTheRun(raisedAfterImport.raised)) {
+        throw raisedAfterImport.raised;
+      }
     }
 
     return recorder.finish({ interrupted });

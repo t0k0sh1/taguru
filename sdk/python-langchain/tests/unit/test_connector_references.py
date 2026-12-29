@@ -661,6 +661,32 @@ def test_an_error_no_document_can_get_past_stops_the_run_at_the_first_document(
     assert raising.calls == 1
 
 
+def test_a_refresh_that_fails_after_the_import_leaves_the_reference_imported(
+    tmp_path: Path, sync_client: Taguru, async_client: AsyncTaguru, fake_server: FakeServer
+) -> None:
+    references = [_write(tmp_path, f"{index}.md", f"paragraph {index}.") for index in range(6)]
+    checkpoints = RecordingCheckpointStore()
+    fake_server.embeddings_refresh_status = 500
+
+    report = sync_references(
+        references, ingester=_ingester(sync_client, async_client), checkpoints=checkpoints
+    )
+
+    assert (report.imported, report.failed) == (6, 0)
+    assert [
+        event.diagnostic.message if event.diagnostic is not None else None
+        for event in report.events
+        if event.phase == "imported"
+    ] == ["imported, but a step after the import failed: provider failed"] * 6
+
+    again = sync_references(
+        references, ingester=_ingester(sync_client, async_client), checkpoints=checkpoints
+    )
+
+    assert (again.unchanged, again.imported, again.failed) == (6, 0, 0)
+    assert len(fake_server.imported) == 6
+
+
 def test_an_ingester_that_keeps_raising_stops_the_run_at_the_fifth_document_in_a_row(
     tmp_path: Path,
 ) -> None:

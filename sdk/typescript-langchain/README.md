@@ -379,7 +379,10 @@ from the ingest (a rate limit, a 5xx, a transport failure, an exception
 from the model provider) fails its document too, but the fifth in a row —
 counting only documents that reached the ingest, with none imported in
 between — is thrown instead, so a server or provider that is down ends the
-run rather than failing every document left. `syncReferences` follows the
+run rather than failing every document left. A document whose import was
+applied before a later step threw (the embedding refresh, for example) is
+`imported`, not `failed`: it is recorded as done and its `imported` event
+carries a diagnostic naming the failure. `syncReferences` follows the
 same rule;
 it is the non-S3 twin for local-file and
 `http(s)://` reference lists, and `watchDirectory` (issue #414) runs the

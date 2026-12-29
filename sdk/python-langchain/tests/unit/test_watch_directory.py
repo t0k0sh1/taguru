@@ -79,6 +79,21 @@ def test_a_document_that_cannot_be_ingested_does_not_end_the_watch(
     assert len(fake_server.imported) == 2
 
 
+def test_a_refresh_that_fails_after_the_import_is_not_ingested_again_on_the_next_pass(
+    tmp_path: Path, sync_client: Taguru, async_client: AsyncTaguru, fake_server: FakeServer
+) -> None:
+    (tmp_path / "a.md").write_bytes(b"alpha paragraph.")
+    fake_server.embeddings_refresh_status = 500
+    watcher = _watch(tmp_path, _ingester(sync_client, async_client))
+
+    first = next(watcher)
+    assert (first.imported, first.failed) == (1, 0)
+
+    second = next(watcher)
+    assert (second.unchanged, second.imported, second.failed) == (1, 0, 0)
+    assert len(fake_server.imported) == 1
+
+
 def test_each_pass_yields_a_report_and_a_quiet_pass_is_all_unchanged(
     tmp_path: Path, sync_client: Taguru, async_client: AsyncTaguru, fake_server: FakeServer
 ) -> None:

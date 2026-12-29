@@ -226,6 +226,17 @@ async function schemaDigest(schema: SchemaDocument | null): Promise<string> {
 
 export class DocumentRejected extends Error {}
 
+const appliedBeforeFailure = new WeakMap<object, IngestOutcome>();
+
+export function takeAppliedOutcome(error: unknown, source: string): IngestOutcome | null {
+  if (typeof error !== "object" || error === null) {
+    return null;
+  }
+  const outcome = appliedBeforeFailure.get(error);
+  appliedBeforeFailure.delete(error);
+  return outcome !== undefined && outcome.source === source ? outcome : null;
+}
+
 function normalizeStop(shouldStop: ShouldStop | undefined): () => boolean {
   if (shouldStop === undefined) {
     return () => false;
@@ -1135,57 +1146,64 @@ export class TaguruIngester {
     this.emit({ kind: "import_started", source: options.source });
     const importStartedAt = performance.now();
     const applied = await this.client.importBatches(ndjson);
-    record(outcome, applied.batches[0]!);
-    outcome.ok = true;
-    this.emit({
-      kind: "import_completed",
-      source: options.source,
-      elapsed_seconds: (performance.now() - importStartedAt) / 1000,
-    });
-    // Deletion happens here — after the import lands, before the
-    // best-effort embeddings refresh below — so a refresh warning can
-    // never resurrect a checkpoint this document no longer needs.
-    await this.deleteCheckpoints(options.source, checkpoints);
+    try {
+      record(outcome, applied.batches[0]!);
+      outcome.ok = true;
+      this.emit({
+        kind: "import_completed",
+        source: options.source,
+        elapsed_seconds: (performance.now() - importStartedAt) / 1000,
+      });
+      // Deletion happens here — after the import lands, before the
+      // best-effort embeddings refresh below — so a refresh warning can
+      // never resurrect a checkpoint this document no longer needs.
+      await this.deleteCheckpoints(options.source, checkpoints);
 
-    if (this.refresh_embeddings) {
-      this.emit({ kind: "embedding_refresh_started", source: options.source });
-      try {
-        // The import above just created (or found) the context by
-        // name; the refresh addresses it by id.
-        const refreshContextId = await this.contextId();
-        if (refreshContextId === null) {
-          throw new NotFoundError(`context ${JSON.stringify(this.context)} not found`, {
-            status: 404,
-          });
-        }
-        const refreshResult = await this.client.context(refreshContextId).refreshEmbeddings();
-        this.emit({
-          kind: "embedding_refresh_completed",
-          source: options.source,
-          configured: true,
-          embedded: refreshResult.embedded,
-          total: refreshResult.total,
-        });
-      } catch (error) {
-        if (error instanceof EmbeddingUnavailableError && error.reason === "provider_error") {
-          outcome.embeddings_refresh_warning = error.message;
-          this.emit({
-            kind: "embedding_refresh_warning",
-            source: options.source,
-            message: error.message,
-          });
-        } else if (error instanceof EmbeddingUnavailableError) {
+      if (this.refresh_embeddings) {
+        this.emit({ kind: "embedding_refresh_started", source: options.source });
+        try {
+          // The import above just created (or found) the context by
+          // name; the refresh addresses it by id.
+          const refreshContextId = await this.contextId();
+          if (refreshContextId === null) {
+            throw new NotFoundError(`context ${JSON.stringify(this.context)} not found`, {
+              status: 404,
+            });
+          }
+          const refreshResult = await this.client.context(refreshContextId).refreshEmbeddings();
           this.emit({
             kind: "embedding_refresh_completed",
             source: options.source,
-            configured: false,
-            embedded: 0,
-            total: 0,
+            configured: true,
+            embedded: refreshResult.embedded,
+            total: refreshResult.total,
           });
-        } else {
-          throw error;
+        } catch (error) {
+          if (error instanceof EmbeddingUnavailableError && error.reason === "provider_error") {
+            outcome.embeddings_refresh_warning = error.message;
+            this.emit({
+              kind: "embedding_refresh_warning",
+              source: options.source,
+              message: error.message,
+            });
+          } else if (error instanceof EmbeddingUnavailableError) {
+            this.emit({
+              kind: "embedding_refresh_completed",
+              source: options.source,
+              configured: false,
+              embedded: 0,
+              total: 0,
+            });
+          } else {
+            throw error;
+          }
         }
       }
+    } catch (error) {
+      if (typeof error === "object" && error !== null) {
+        appliedBeforeFailure.set(error, outcome);
+      }
+      throw error;
     }
     return outcome;
   }

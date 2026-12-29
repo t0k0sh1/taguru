@@ -528,7 +528,10 @@ cached = checkpoint.load(source, fresh_fingerprint)  <span class="c"># None on a
       from the ingest (a rate limit, a 5xx, a transport failure, an exception from the model
       provider) fails its document too, but the fifth in a row — counting only documents that
       reached the ingest, with none imported in between — is raised instead, so a server or
-      provider that is down ends the run rather than failing every document left.
+      provider that is down ends the run rather than failing every document left. A document
+      whose import was applied before a later step raised (the embedding refresh, for example)
+      is <code>imported</code>, not <code>failed</code>: it is recorded as done and its
+      <code>imported</code> event carries a diagnostic naming the failure.
       <code>sync_references</code> follows the same rule.
     </p>
   </section>

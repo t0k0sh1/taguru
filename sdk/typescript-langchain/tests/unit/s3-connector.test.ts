@@ -136,7 +136,7 @@ class FakeServer {
   importStatusBySource: Record<string, number> = {};
   importAttempts = 0;
   importResultOverride: Record<string, unknown> | null = null;
-  embeddingsRefreshStatus: 200 | 501 | 502 = 501;
+  embeddingsRefreshStatus = 501;
   schemaDocument: Record<string, unknown> | null = null;
   /** The context's current source list, and every source `retractSource`
    * has been asked to withdraw (in call order) — backs `syncObjectStorage`'s
@@ -316,6 +316,12 @@ function eightDocuments(): FakeObjectStore {
     store.put(`${index}.md`, enc(`content ${index}`));
   }
   return store;
+}
+
+function importedDiagnostics(report: { events: readonly SourceEvent[] }): (string | null)[] {
+  return report.events
+    .filter((event) => event.phase === "imported")
+    .map((event) => event.diagnostic?.message ?? null);
 }
 
 function failedEvents(report: { events: readonly SourceEvent[] }): SourceEvent[] {
@@ -1014,6 +1020,151 @@ describe("syncObjectStorage", () => {
     expect(second.unchanged).toBe(7);
     expect(second.imported).toBe(1);
   });
+
+  test("a refresh that fails after the import leaves the document imported", async () => {
+    const server = new FakeServer();
+    const store = new FakeObjectStore("reports");
+    for (let index = 0; index < 6; index += 1) {
+      store.put(`${index}.md`, enc(`content ${index}`), { etag: `e${index}` });
+    }
+    const checkpoints = new RecordingCheckpointStore();
+    server.embeddingsRefreshStatus = 500;
+
+    const report = await syncObjectStorage(store, "", { ingester: ingester(server), checkpoints });
+
+    expect([report.imported, report.failed]).toEqual([6, 0]);
+    expect(importedDiagnostics(report)).toEqual(
+      Array(6).fill("imported, but a step after the import failed: no provider"),
+    );
+    expect(server.imported.length).toBe(6);
+
+    const again = await syncObjectStorage(store, "", { ingester: ingester(server), checkpoints });
+
+    expect([again.unchanged, again.imported, again.failed]).toEqual([6, 0, 0]);
+    expect(server.imported.length).toBe(6);
+  });
+
+  test("a document imported before its refresh fails ends a run of failures", async () => {
+    const server = new FakeServer();
+    const store = new FakeObjectStore("reports");
+    server.embeddingsRefreshStatus = 500;
+    for (let index = 0; index < 9; index += 1) {
+      store.put(`${index}.md`, enc(`content ${index}`));
+      if (index !== 4) {
+        server.importStatusBySource[`s3://reports/${index}.md`] = 500;
+      }
+    }
+
+    const report = await syncObjectStorage(store, "", {
+      ingester: ingester(server),
+      checkpoints: new RecordingCheckpointStore(),
+    });
+
+    expect([report.failed, report.imported]).toEqual([8, 1]);
+  });
+
+  test("a refresh no document can get past stops the run with the document imported", async () => {
+    const server = new FakeServer();
+    const store = new FakeObjectStore("reports");
+    store.put("a.md", enc("alpha"), { etag: "a1" });
+    store.put("b.md", enc("beta"), { etag: "b1" });
+    const checkpoints = new RecordingCheckpointStore();
+    server.embeddingsRefreshStatus = 403;
+    const dir = mkdtempSync(join(tmpdir(), "taguru-s3-late-stop-"));
+    try {
+      await expect(
+        syncObjectStorage(store, "", {
+          ingester: ingester(server),
+          checkpoints,
+          eventsOut: join(dir, "events.jsonl"),
+        }),
+      ).rejects.toBeInstanceOf(PermissionDeniedError);
+
+      expect(server.importAttempts).toBe(1);
+      expect(await new S3ObjectCheckpoint(checkpoints).load("s3://reports/a.md")).not.toBeNull();
+      expect(await new S3ObjectCheckpoint(checkpoints).load("s3://reports/b.md")).toBeNull();
+      const events = readFileSync(join(dir, "events.jsonl"), "utf-8")
+        .split("\n")
+        .filter((line) => line !== "")
+        .map((line) => JSON.parse(line) as { source: string; phase: string; diagnostic: { message: string } | null });
+      expect(
+        events
+          .filter((event) => event.phase === "imported")
+          .map((event) => [event.source, event.diagnostic?.message]),
+      ).toEqual([["s3://reports/a.md", "imported, but a step after the import failed: no provider"]]);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  test("a refresh the provider fails is named on the imported event", async () => {
+    const server = new FakeServer();
+    const store = new FakeObjectStore("reports");
+    store.put("a.md", enc("alpha"));
+    server.embeddingsRefreshStatus = 502;
+
+    const report = await syncObjectStorage(store, "", {
+      ingester: ingester(server),
+      checkpoints: new RecordingCheckpointStore(),
+    });
+
+    expect([report.imported, report.failed]).toEqual([1, 0]);
+    expect(importedDiagnostics(report)).toEqual([
+      "imported, but a step after the import failed: provider failure",
+    ]);
+  });
+
+  test("an import without a later failure carries no diagnostic", async () => {
+    const store = new FakeObjectStore("reports");
+    store.put("a.md", enc("alpha"));
+
+    const report = await syncObjectStorage(store, "", {
+      ingester: ingester(new FakeServer()),
+      checkpoints: new RecordingCheckpointStore(),
+    });
+
+    expect(importedDiagnostics(report)).toEqual([null]);
+  });
+
+  test("mirror returns the report when the context does not exist yet", async () => {
+    const server = new FakeServer();
+    const store = new FakeObjectStore("reports");
+    store.put("a.md", enc("alpha"));
+
+    const report = await syncObjectStorage(store, "", {
+      ingester: ingester(server, {
+        context: "not-created-yet",
+        llm: new FakeListChatModel({ responses: ["not json"] }),
+      }),
+      checkpoints: new RecordingCheckpointStore(),
+      deletionPolicy: "mirror",
+    });
+
+    expect([report.failed, report.retracted, report.deletedDetected]).toEqual([1, 0, 0]);
+    expect(server.retracted).toEqual([]);
+  });
+
+  test.each(["retract", "mirror"] as const)(
+    "a deletion still raises under %s when the context it was imported into is gone",
+    async (deletionPolicy) => {
+      const server = new FakeServer();
+      const store = new FakeObjectStore("reports");
+      store.put("a.md", enc("alpha"));
+      const checkpoints = new RecordingCheckpointStore();
+      await syncObjectStorage(store, "", { ingester: ingester(server), checkpoints });
+      store.delete("a.md");
+
+      await expect(
+        syncObjectStorage(store, "", {
+          ingester: ingester(server, { context: "not-created-yet" }),
+          checkpoints,
+          deletionPolicy,
+        }),
+      ).rejects.toThrow("does not resolve to a context");
+
+      expect(server.retracted).toEqual([]);
+    },
+  );
 
   test.each(["retract", "mirror"] as const)(
     "a document that fails to ingest is never retracted under %s",

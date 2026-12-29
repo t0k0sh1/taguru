@@ -11,7 +11,8 @@ import {
   ValidationError,
 } from "taguru";
 
-import { DocumentRejected } from "../ingest.js";
+import { DocumentRejected, type IngestOutcome } from "../ingest.js";
+import { Diagnostic } from "./document.js";
 
 export const MAX_CONSECUTIVE_FAILURES = 5;
 
@@ -38,8 +39,12 @@ export class IngestFailures {
     this.streak = 0;
   }
 
+  static stopsTheRun(error: unknown): boolean {
+    return STOPS_THE_RUN.some((fatal) => error instanceof fatal);
+  }
+
   costsOnlyTheDocument(error: unknown): boolean {
-    if (STOPS_THE_RUN.some((fatal) => error instanceof fatal)) {
+    if (IngestFailures.stopsTheRun(error)) {
       return false;
     }
     if (COSTS_ONLY_THE_DOCUMENT.some((scoped) => error instanceof scoped)) {
@@ -55,4 +60,20 @@ export function failureMessage(error: unknown): string {
     return error.message || error.name;
   }
   return String(error);
+}
+
+export function failureAfterImport(
+  source: string,
+  outcome: IngestOutcome,
+  error: { raised: unknown } | null,
+): Diagnostic | null {
+  const reason = error !== null ? failureMessage(error.raised) : outcome.embeddings_refresh_warning;
+  if (reason === null) {
+    return null;
+  }
+  return new Diagnostic({
+    code: "unreadable",
+    message: `imported, but a step after the import failed: ${reason}`,
+    source,
+  });
 }

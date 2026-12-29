@@ -60,10 +60,10 @@
 import type { Taguru } from "taguru";
 
 import type { CheckpointStore } from "../checkpoints.js";
-import type { IngestOutcome, ShouldStop, TaguruIngester } from "../ingest.js";
+import { takeAppliedOutcome, type IngestOutcome, type ShouldStop, type TaguruIngester } from "../ingest.js";
 import { ingestConnectorDocument, normalizeStop } from "./bridge.js";
 import { ConnectorCheckpoint } from "./checkpoint.js";
-import { failureMessage, IngestFailures } from "./failures.js";
+import { failureAfterImport, failureMessage, IngestFailures } from "./failures.js";
 import {
   byteLen,
   ConnectorDocument,
@@ -769,41 +769,43 @@ async function handleDeletions(options: {
   if (deletionPolicy === "mirror" || (deletionPolicy === "retract" && deleted.size > 0)) {
     const client = clientOf(ingester);
     const contextId = await ingester.contextId();
-    if (contextId === null) {
+    if (contextId === null && deleted.size > 0) {
       throw new Error(
         `context ${JSON.stringify(ingester.context)} does not resolve to a context — ` +
           "nothing to retract from",
       );
     }
-    const context = client.context(contextId);
+    if (contextId !== null) {
+      const context = client.context(contextId);
 
-    const retract = async (source: string): Promise<void> => {
-      await context.retractSource(source);
-      // Without this, an object deleted then recreated elsewhere with the
-      // SAME (size, lastModified) — the fingerprint tier a non-versioned
-      // bucket falls back to — would read as "unchanged" on the very next
-      // pass (Layer 1) and never be re-ingested, even though the server
-      // no longer has its passage at all.
-      await objectCheckpoint.delete(source);
-      await connectorCheckpoint.delete(source);
-    };
+      const retract = async (source: string): Promise<void> => {
+        await context.retractSource(source);
+        // Without this, an object deleted then recreated elsewhere with the
+        // SAME (size, lastModified) — the fingerprint tier a non-versioned
+        // bucket falls back to — would read as "unchanged" on the very next
+        // pass (Layer 1) and never be re-ingested, even though the server
+        // no longer has its passage at all.
+        await objectCheckpoint.delete(source);
+        await connectorCheckpoint.delete(source);
+      };
 
-    for (const source of deleted) {
-      await retract(source);
-      retracted += 1;
-    }
-    if (deletionPolicy === "mirror") {
-      // Beyond the inventory diff (which only sees what THIS connector
-      // itself previously listed), reconcile against the server's own
-      // source list under this prefix — so `mirror` self-heals even on a
-      // first run with no prior inventory at all (ADR 0007 §9).
-      const mirrorPrefix = `${store.baseUri}/${prefix}`;
-      for await (const source of context.iterSources({ prefix: mirrorPrefix })) {
-        if (seenSources.has(source) || deleted.has(source) || isUnlisted(source)) {
-          continue;
-        }
+      for (const source of deleted) {
         await retract(source);
         retracted += 1;
+      }
+      if (deletionPolicy === "mirror") {
+        // Beyond the inventory diff (which only sees what THIS connector
+        // itself previously listed), reconcile against the server's own
+        // source list under this prefix — so `mirror` self-heals even on a
+        // first run with no prior inventory at all (ADR 0007 §9).
+        const mirrorPrefix = `${store.baseUri}/${prefix}`;
+        for await (const source of context.iterSources({ prefix: mirrorPrefix })) {
+          if (seenSources.has(source) || deleted.has(source) || isUnlisted(source)) {
+            continue;
+          }
+          await retract(source);
+          retracted += 1;
+        }
       }
     }
   }
@@ -859,6 +861,17 @@ async function handleDeletions(options: {
  * documents that reached the ingest and ends at a document that is
  * imported; unchanged documents and the failures named above neither extend
  * nor end it. A run that throws detects and retracts no deletions.
+ *
+ * A document whose import was applied before a later step threw (the
+ * embedding refresh, for example) is `imported`, not `failed`: it is
+ * recorded as done, it ends a row of failures, and its `imported` event
+ * carries a diagnostic that names the failure, as it does when the
+ * embedding provider fails the refresh. An error no document can get past
+ * is thrown after the document is recorded.
+ *
+ * Under `"mirror"`, a context that does not exist yet holds nothing to
+ * reconcile against: nothing is retracted and the run returns its report. A
+ * deletion detected while the context does not resolve still throws.
  *
  * `dryRun` tallies every listed object as would-be-`parsed` or
  * `unchanged` — never `discovered`, since the report's counts reflect
@@ -1008,18 +1021,24 @@ export async function syncObjectStorage(
       }
 
       let outcome: IngestOutcome;
+      let raisedAfterImport: { raised: unknown } | null = null;
       try {
         outcome = await recorder.attached(options.ingester, () =>
           ingestConnectorDocument(options.ingester, document, { shouldStop: options.shouldStop }),
         );
       } catch (error) {
-        if (!failures.costsOnlyTheDocument(error)) {
-          throw error;
+        const applied = takeAppliedOutcome(error, source);
+        if (applied === null) {
+          if (!failures.costsOnlyTheDocument(error)) {
+            throw error;
+          }
+          recorder.record(source, "failed", {
+            diagnostic: new Diagnostic({ code: "unreadable", message: failureMessage(error), source }),
+          });
+          continue;
         }
-        recorder.record(source, "failed", {
-          diagnostic: new Diagnostic({ code: "unreadable", message: failureMessage(error), source }),
-        });
-        continue;
+        outcome = applied;
+        raisedAfterImport = { raised: error };
       }
 
       recorder.addDropped({
@@ -1032,7 +1051,7 @@ export async function syncObjectStorage(
         interrupted = true;
         break;
       }
-      if (!outcome.ok) {
+      if (raisedAfterImport === null && !outcome.ok) {
         recorder.record(source, "failed", {
           diagnostic: new Diagnostic({
             code: "unreadable",
@@ -1048,7 +1067,13 @@ export async function syncObjectStorage(
       if (fingerprint !== null) {
         await objectCheckpoint.save(source, fingerprint);
       }
-      recorder.record(source, "imported", { parser: document.fingerprintInputs.parser });
+      recorder.record(source, "imported", {
+        parser: document.fingerprintInputs.parser,
+        diagnostic: failureAfterImport(source, outcome, raisedAfterImport),
+      });
+      if (raisedAfterImport !== null && IngestFailures.stopsTheRun(raisedAfterImport.raised)) {
+        throw raisedAfterImport.raised;
+      }
     }
 
     const [deleted, retracted] = await handleDeletions({

@@ -47,8 +47,8 @@ from pathlib import Path
 from typing import Final, Literal, TextIO, cast, get_args
 
 from ..checkpoints import CheckpointStore
-from ..ingest import TaguruIngester, _normalize_stop
-from ._failures import IngestFailures, failure_message
+from ..ingest import TaguruIngester, _normalize_stop, _take_applied_outcome
+from ._failures import IngestFailures, failure_after_import, failure_message
 from .bridge import ingest_connector_document
 from .checkpoint import ConnectorCheckpoint
 from .document import (
@@ -592,29 +592,30 @@ def _handle_deletions(
         # A listing failure other than "no such context" propagates out of
         # context_id(), so the sweep reports the real cause (403, 503, …).
         context_id = ingester.context_id()
-        if context_id is None:
+        if context_id is None and deleted:
             raise ValueError(
                 f"context {ingester.context!r} does not resolve to a context — nothing to "
                 "retract from"
             )
-        context = ingester.client.context(context_id)
-        for source in deleted:
-            retract(source)
-            retracted += 1
-        if deletion_policy == "mirror":
-            # Beyond the inventory diff (which only sees what THIS
-            # connector itself previously listed), reconcile against the
-            # server's own source list under this prefix — so `mirror`
-            # self-heals even on a first run with no prior inventory at
-            # all (ADR 0007 §9).
-            mirror_prefix = f"{store.base_uri}/{prefix}"
-            for source in context.iter_sources(prefix=mirror_prefix):
-                if source in seen_sources or source in deleted:
-                    continue
-                if source.startswith(unlisted_sources):
-                    continue
+        if context_id is not None:
+            context = ingester.client.context(context_id)
+            for source in deleted:
                 retract(source)
                 retracted += 1
+            if deletion_policy == "mirror":
+                # Beyond the inventory diff (which only sees what THIS
+                # connector itself previously listed), reconcile against the
+                # server's own source list under this prefix — so `mirror`
+                # self-heals even on a first run with no prior inventory at
+                # all (ADR 0007 §9).
+                mirror_prefix = f"{store.base_uri}/{prefix}"
+                for source in context.iter_sources(prefix=mirror_prefix):
+                    if source in seen_sources or source in deleted:
+                        continue
+                    if source.startswith(unlisted_sources):
+                        continue
+                    retract(source)
+                    retracted += 1
 
     _save_inventory(checkpoints, store, prefix, seen_sources | unverified)
 
@@ -688,6 +689,18 @@ def sync_object_storage(
     and ends at a document that is imported; unchanged documents and the
     failures named above neither extend nor end it. A run that raises
     detects and retracts no deletions.
+
+    A document whose import was applied before a later step raised (the
+    embedding refresh, for example) is ``imported``, not ``failed``: it is
+    recorded as done, it ends a row of failures, and its ``imported``
+    event carries a diagnostic that names the failure, as it does when
+    the embedding provider fails the refresh. An error no document can
+    get past is raised after the document is recorded.
+
+    Under ``"mirror"``, a context that does not exist yet holds nothing to
+    reconcile against: nothing is retracted and the run returns its
+    report. A deletion detected while the context does not resolve still
+    raises.
 
     ``dry_run`` tallies every listed object as would-be-``parsed`` or
     ``unchanged`` — never ``discovered``, since the report's counts
@@ -834,20 +847,24 @@ def sync_object_storage(
                 recorder.record(source, "unchanged")
                 continue
 
+            raised_after_import: Exception | None = None
             try:
                 with recorder.attached(ingester):
                     outcome = ingest_connector_document(ingester, document, should_stop=should_stop)
             except Exception as error:
-                if not failures.costs_only_the_document(error):
-                    raise
-                recorder.record(
-                    source,
-                    "failed",
-                    diagnostic=Diagnostic(
-                        code="unreadable", message=failure_message(error), source=source
-                    ),
-                )
-                continue
+                applied = _take_applied_outcome(error, source)
+                if applied is None:
+                    if not failures.costs_only_the_document(error):
+                        raise
+                    recorder.record(
+                        source,
+                        "failed",
+                        diagnostic=Diagnostic(
+                            code="unreadable", message=failure_message(error), source=source
+                        ),
+                    )
+                    continue
+                outcome, raised_after_import = applied, error
 
             recorder.add_dropped(
                 locators=outcome.locators_dropped, sections=outcome.sections_dropped
@@ -857,7 +874,7 @@ def sync_object_storage(
                 recorder.record(source, "skipped")
                 interrupted = True
                 break
-            if not outcome.ok:
+            if raised_after_import is None and not outcome.ok:
                 recorder.record(
                     source,
                     "failed",
@@ -873,7 +890,14 @@ def sync_object_storage(
             connector_checkpoint.save(document)
             if fingerprint is not None:
                 object_checkpoint.save(source, fingerprint)
-            recorder.record(source, "imported", parser=document.fingerprint_inputs.parser)
+            recorder.record(
+                source,
+                "imported",
+                parser=document.fingerprint_inputs.parser,
+                diagnostic=failure_after_import(source, outcome, raised_after_import),
+            )
+            if raised_after_import is not None and failures.stops_the_run(raised_after_import):
+                raise raised_after_import
 
         deleted, retracted = _handle_deletions(
             store=store,

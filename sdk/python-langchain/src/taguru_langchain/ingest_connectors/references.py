@@ -51,8 +51,8 @@ from typing import Final, Literal, TextIO
 from urllib.parse import urlsplit
 
 from ..checkpoints import CheckpointStore
-from ..ingest import TaguruIngester, _normalize_stop
-from ._failures import IngestFailures, failure_message
+from ..ingest import TaguruIngester, _normalize_stop, _take_applied_outcome
+from ._failures import IngestFailures, failure_after_import, failure_message
 from .bridge import ingest_connector_document
 from .checkpoint import ConnectorCheckpoint, FileProbe, FileProbeCheckpoint
 from .document import ConnectorDocument, Diagnostic, DiagnosticCode
@@ -541,20 +541,24 @@ def sync_references(
                 recorder.record(source, "unchanged")
                 continue
 
+            raised_after_import: Exception | None = None
             try:
                 with recorder.attached(ingester):
                     outcome = ingest_connector_document(ingester, document, should_stop=should_stop)
             except Exception as error:
-                if not failures.costs_only_the_document(error):
-                    raise
-                recorder.record(
-                    source,
-                    "failed",
-                    diagnostic=Diagnostic(
-                        code="unreadable", message=failure_message(error), source=source
-                    ),
-                )
-                continue
+                applied = _take_applied_outcome(error, source)
+                if applied is None:
+                    if not failures.costs_only_the_document(error):
+                        raise
+                    recorder.record(
+                        source,
+                        "failed",
+                        diagnostic=Diagnostic(
+                            code="unreadable", message=failure_message(error), source=source
+                        ),
+                    )
+                    continue
+                outcome, raised_after_import = applied, error
 
             recorder.add_dropped(
                 locators=outcome.locators_dropped, sections=outcome.sections_dropped
@@ -564,7 +568,7 @@ def sync_references(
                 recorder.record(source, "skipped")
                 interrupted = True
                 break
-            if not outcome.ok:
+            if raised_after_import is None and not outcome.ok:
                 recorder.record(
                     source,
                     "failed",
@@ -577,7 +581,14 @@ def sync_references(
             failures.imported()
             connector_checkpoint.save(document)
             _save_file_probe(file_probe_checkpoint, plan, document)
-            recorder.record(source, "imported", parser=document.fingerprint_inputs.parser)
+            recorder.record(
+                source,
+                "imported",
+                parser=document.fingerprint_inputs.parser,
+                diagnostic=failure_after_import(source, outcome, raised_after_import),
+            )
+            if raised_after_import is not None and failures.stops_the_run(raised_after_import):
+                raise raised_after_import
 
         return recorder.finish(interrupted=interrupted)
 

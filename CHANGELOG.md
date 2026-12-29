@@ -125,7 +125,14 @@ Entries that change an on-disk format or a response shape say so.
   provider) fails its document too, and the fifth in a row, counting only
   documents that reached the ingest and with none imported in between, is
   raised instead of the first, so a server or
-  provider that is down still ends the run. In Python, `S3ObjectStore` now
+  provider that is down still ends the run. A document whose import was
+  applied before a later step raised (the embedding refresh, for example)
+  is `imported`, not `failed`: it is recorded as done, and its `imported`
+  event carries a diagnostic naming the failure, as it now does when the
+  embedding provider fails the refresh. Under `deletion_policy="mirror"`, a
+  run against a context that does not exist yet returns its report instead
+  of raising; a deletion detected while the context does not resolve still
+  raises. In Python, `S3ObjectStore` now
   raises `TransientStoreError` for a body cut off while it is read and for
   every connection failure, in `object_tags` too, and `GCSObjectStore` for
   a `RetryError`; these escaped as the library's own exceptions (#1302).

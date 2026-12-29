@@ -736,6 +736,29 @@ describe("syncReferences / planReferences (ADR 0007 §11, issue #353)", () => {
     },
   );
 
+  it("a refresh that fails after the import leaves the reference imported", async () => {
+    const references = [0, 1, 2, 3, 4, 5].map((index) =>
+      write(dir, `${index}.md`, `paragraph ${index}.`),
+    );
+    const server = new FakeServer();
+    server.embeddingsRefreshStatus = 500;
+    const checkpoints = new RecordingCheckpointStore();
+
+    const report = await syncReferences(references, { ingester: ingester(server), checkpoints });
+
+    expect([report.imported, report.failed]).toEqual([6, 0]);
+    expect(
+      report.events
+        .filter((event) => event.phase === "imported")
+        .map((event) => event.diagnostic?.message ?? null),
+    ).toEqual(Array(6).fill("imported, but a step after the import failed: no provider"));
+
+    const again = await syncReferences(references, { ingester: ingester(server), checkpoints });
+
+    expect([again.unchanged, again.imported, again.failed]).toEqual([6, 0, 0]);
+    expect(server.imported.length).toBe(6);
+  });
+
   it("an ingester that keeps raising stops the run at the fifth document in a row", async () => {
     const references = [0, 1, 2, 3, 4, 5, 6].map((index) =>
       write(dir, `${index}.md`, `paragraph ${index}.`),
