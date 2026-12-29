@@ -376,13 +376,15 @@ async function createExclusively(path: string, content: string): Promise<boolean
     throw error;
   }
   try {
-    await handle.writeFile(content, "utf-8");
+    try {
+      await handle.writeFile(content, "utf-8");
+    } finally {
+      await handle.close();
+    }
   } catch (error) {
     const { rm } = await import("node:fs/promises");
     await rm(path, { force: true }).catch(() => {});
     throw error;
-  } finally {
-    await handle.close();
   }
   return true;
 }
@@ -598,10 +600,10 @@ export class FilesystemCheckpointStore implements CheckpointStore {
         throw new CheckpointLockedError(source);
       }
       if (holderHeartbeat !== null) {
-        await rm(holderHeartbeat, { force: true });
+        await rm(holderHeartbeat, { force: true }).catch(() => {});
       }
     } finally {
-      await rm(takeoverPath, { force: true });
+      await rm(takeoverPath, { force: true }).catch(() => {});
     }
   }
 
@@ -656,6 +658,7 @@ export class FilesystemCheckpointStore implements CheckpointStore {
         if ((error as NodeJS.ErrnoException).code === "ENOENT") {
           return;
         }
+        this.locks.set(source, lockPath);
         throw error;
       }
       if (parseLockHolder(content)?.details?.id === this.id) {

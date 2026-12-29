@@ -6,7 +6,7 @@
 import { spawn, type ChildProcess } from "node:child_process";
 import { once } from "node:events";
 import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync } from "node:fs";
-import { mkdir, open, rm, utimes, writeFile } from "node:fs/promises";
+import { mkdir, open, rm, utimes, writeFile, type FileHandle } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
@@ -214,6 +214,21 @@ describe("a leftover lock whose holder is gone is taken over", () => {
     expect(decode(await store.load(SOURCE))).toBe("next run");
     await store.close();
   });
+
+  it("when another process that held it exited and was not reaped yet", async () => {
+    const script =
+      `"${process.execPath}" "${join(childDir, "holder.mjs")}" "${dir}" "${SOURCE}" exit & ` +
+      `exec "${process.execPath}" -e "setInterval(() => {}, 1000)"`;
+    const parentThatNeverWaits = spawn("sh", ["-c", script], {
+      stdio: ["ignore", "pipe", "inherit"],
+    });
+    children.push(parentThatNeverWaits);
+    await once(parentThatNeverWaits.stdout!, "data");
+    const store = new FilesystemCheckpointStore(dir);
+    await vi.waitFor(() => store.save(SOURCE, encode("next run")), { timeout: 10_000 });
+    expect(decode(await store.load(SOURCE))).toBe("next run");
+    await store.close();
+  });
 });
 
 describe("a lock whose holder is alive still rejects", () => {
@@ -227,21 +242,6 @@ describe("a lock whose holder is alive still rejects", () => {
     await expect(second.delete(SOURCE)).rejects.toThrow(CheckpointLockedError);
     expect(decode(await first.load(SOURCE))).toBe("one");
     await first.close();
-  });
-
-  it("another process that exited is not reaped yet: it no longer holds", async () => {
-    const script =
-      `"${process.execPath}" "${join(childDir, "holder.mjs")}" "${dir}" "${SOURCE}" exit & ` +
-      `exec "${process.execPath}" -e "setInterval(() => {}, 1000)"`;
-    const parentThatNeverWaits = spawn("sh", ["-c", script], {
-      stdio: ["ignore", "pipe", "inherit"],
-    });
-    children.push(parentThatNeverWaits);
-    await once(parentThatNeverWaits.stdout!, "data");
-    const store = new FilesystemCheckpointStore(dir);
-    await vi.waitFor(() => store.save(SOURCE, encode("next run")), { timeout: 10_000 });
-    expect(decode(await store.load(SOURCE))).toBe("next run");
-    await store.close();
   });
 
   it("another process whose time zone differs from this one's", async () => {
@@ -363,6 +363,28 @@ describe("a lock whose holder this process cannot look up", () => {
 });
 
 describe("a lock file that is not a complete record", () => {
+  it("is not left behind when writing it fails", async () => {
+    const lockPath = await lockPathOf();
+    const store = new FilesystemCheckpointStore(dir);
+    const actual = await vi.importActual<typeof import("node:fs/promises")>("node:fs/promises");
+    vi.mocked(open).mockImplementation(async (path, ...rest) => {
+      const handle = await actual.open(path, ...rest);
+      if (String(path) === lockPath && rest[0] === "wx") {
+        handle.writeFile = (() =>
+          Promise.reject(new Error("simulated full disk"))) as FileHandle["writeFile"];
+      }
+      return handle;
+    });
+    try {
+      await expect(store.save(SOURCE, encode("x"))).rejects.toThrow("simulated full disk");
+    } finally {
+      vi.mocked(open).mockImplementation(actual.open);
+    }
+    expect(leftInDirectory()).toEqual([]);
+    await store.save(SOURCE, encode("next try"));
+    await store.close();
+  });
+
   it("rejects while it is empty and recent: its holder is still writing it", async () => {
     await leaveLock("");
     const store = new FilesystemCheckpointStore(dir);
@@ -481,6 +503,44 @@ describe("taking a leftover lock over", () => {
     expect(readLock(lockPath).pid).toBe(String(process.pid));
     await store.close();
     expect(leftInDirectory()).toEqual([]);
+  });
+
+  it("rejects when another run created the lock right after its holder released it", async () => {
+    const lockPath = await leaveLock(lockOf(await pidOfExitedProcess()));
+    const first = new FilesystemCheckpointStore(dir);
+    const second = new FilesystemCheckpointStore(dir);
+    const actual = await vi.importActual<typeof import("node:fs/promises")>("node:fs/promises");
+    let step: "start" | "released" | "second created it" = "start";
+    vi.mocked(open).mockImplementation(async (path, ...rest) => {
+      if (step === "start" && String(path).endsWith(".takeover")) {
+        step = "released";
+        await rm(lockPath);
+      } else if (step === "released" && String(path) === lockPath && rest[0] === "wx") {
+        step = "second created it";
+        await second.save(SOURCE, encode("second"));
+      }
+      return actual.open(path, ...rest);
+    });
+    try {
+      await expect(first.save(SOURCE, encode("first"))).rejects.toThrow(CheckpointLockedError);
+    } finally {
+      vi.mocked(open).mockImplementation(actual.open);
+    }
+    expect(step).toBe("second created it");
+    expect(decode(await second.load(SOURCE))).toBe("second");
+    await second.close();
+    expect(leftInDirectory()).toEqual([]);
+  });
+
+  it("holds the lock though the former holder's .alive file cannot be removed", async () => {
+    await leaveLock(lockOf(await pidOfExitedProcess()));
+    await mkdir(join(alivePathOf(FORMER_HOLDER), "not a file"), { recursive: true });
+    const store = new FilesystemCheckpointStore(dir);
+    await store.save(SOURCE, encode("next run"));
+    await store.save(SOURCE, encode("and again"));
+    expect(decode(await store.load(SOURCE))).toBe("and again");
+    await store.close();
+    expect(existsSync(await lockPathOf())).toBe(false);
   });
 
   it("rejects while another run is in the middle of it", async () => {
