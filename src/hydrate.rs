@@ -922,12 +922,6 @@ impl LandedSidecar {
     }
 }
 
-struct ShippedSidecar {
-    asked_for: FamilySig,
-    bytes: Vec<u8>,
-    moved_to: Option<Manifest>,
-}
-
 fn mark_hydrating_durably(data_dir: &FsPath, stems: &[String]) -> io::Result<()> {
     for stem in stems {
         let landed = std::fs::read(meta_path(data_dir, stem)).ok();
@@ -1526,14 +1520,11 @@ impl FamilySig {
         sig
     }
 
-    fn names_with_the_longest_download_last(&self, stem: &str) -> Vec<String> {
+    fn names_with_the_logs_last(&self, stem: &str) -> Vec<String> {
         let mut names = crate::registry::context_files(stem).to_vec();
         names.sort_by_key(|name| {
-            let snapshot = ship::parent_snapshot_of(name);
-            let follows_a_snapshot = snapshot.is_some();
-            let ranked_as = snapshot.as_ref().unwrap_or(name);
-            let len = self.files.get(ranked_as).map(|file| file.len);
-            (len, ranked_as.clone(), follows_a_snapshot)
+            let is_a_log = ship::parent_snapshot_of(name).is_some();
+            (is_a_log, self.files.get(name).map(|file| file.len))
         });
         names
     }
@@ -2073,13 +2064,11 @@ impl Hydrator {
         landed
     }
 
-    async fn shipped_sidecar(&self, stem: &str) -> io::Result<Option<ShippedSidecar>> {
+    async fn shipped_sidecar(&self, stem: &str) -> io::Result<Option<Vec<u8>>> {
         let name = sidecar_name(stem);
-        let (root, asked_for) = self.slice_of(stem);
-        let mut sig = asked_for.clone();
-        let mut moved_to = None;
         let mut round = 0usize;
         loop {
+            let (root, sig) = self.slice_of(stem);
             let Some(expect) = sig.files.get(&name) else {
                 return Ok(None);
             };
@@ -2088,21 +2077,10 @@ impl Hydrator {
                 .filter(|landed| landed.extent.is_same_content(expect))
                 .and_then(|landed| landed.content);
             if let Some(content) = landed_content {
-                let bytes = content.into_bytes();
-                return Ok(Some(ShippedSidecar {
-                    asked_for,
-                    bytes,
-                    moved_to,
-                }));
+                return Ok(Some(content.into_bytes()));
             }
             let error = match self.published_bytes(&root, &name, *expect).await {
-                Ok(bytes) => {
-                    return Ok(Some(ShippedSidecar {
-                        asked_for,
-                        bytes,
-                        moved_to,
-                    }));
-                }
+                Ok(bytes) => return Ok(Some(bytes)),
                 Err(error) if is_unreadable(&error) => error,
                 Err(error) => return Err(error),
             };
@@ -2113,22 +2091,18 @@ impl Hydrator {
                 })
                 .await?;
             if let Some(refreshed) = refreshed {
-                sig = FamilySig::of(&refreshed, stem);
-                moved_to = Some(refreshed);
+                self.follow_family(stem, &refreshed);
             }
             round += 1;
         }
     }
 
-    fn install_shipped_sidecar(&self, stem: &str, shipped: ShippedSidecar) -> io::Result<()> {
-        if let Some(refreshed) = &shipped.moved_to {
-            self.follow_family(stem, refreshed);
-        }
+    fn install_shipped_sidecar(&self, stem: &str, shipped: Vec<u8>) -> io::Result<()> {
         let marker = recorded_sidecar(&self.data_dir, stem);
         let has_readable_marker = marker.is_some();
         let as_landed = sidecar_is_as_landed(&self.data_dir, stem);
         let mut former = marker.flatten();
-        let landing = LandedSidecar::of(shipped.bytes.clone());
+        let landing = LandedSidecar::of(shipped.clone());
         let is_as_recorded = former
             .as_ref()
             .is_some_and(|former| former.extent.is_same_content(&landing.extent));
@@ -2137,7 +2111,11 @@ impl Hydrator {
             earlier_contents.extend(former.content.clone());
             earlier_contents.extend(former.replacements.clone());
             if !is_as_recorded {
-                former.replacements.extend(landing.content.clone());
+                let replacement = landing.content.iter();
+                let is_new = |content: &&String| !earlier_contents.contains(content);
+                former
+                    .replacements
+                    .extend(replacement.filter(is_new).cloned());
                 record_landed_sidecar(&self.data_dir, stem, Some(former))?;
             }
         }
@@ -2146,10 +2124,10 @@ impl Hydrator {
                 &self.data_dir,
                 stem,
                 &earlier_contents,
-                &shipped.bytes,
+                &shipped,
             )?;
         } else if !is_as_recorded {
-            ship::write_restored_file(&self.data_dir, &sidecar_name(stem), &shipped.bytes)?;
+            ship::write_restored_file(&self.data_dir, &sidecar_name(stem), &shipped)?;
         }
         if has_readable_marker && !is_as_recorded {
             record_landed_sidecar(&self.data_dir, stem, Some(&landing))?;
@@ -2161,20 +2139,21 @@ impl Hydrator {
         self.waits_for_the_registry(&self.inner.lock(), stem)
     }
 
-    pub(crate) fn may_bring_a_schema(&self, stem: &str) -> bool {
-        let unsettled = self.registry_owns_sidecars() && !self.is_settled(stem);
-        unsettled || self.inner.lock().moved_under_the_registry.contains(stem)
+    pub(crate) fn is_ahead_of_the_registry(&self, stem: &str) -> bool {
+        self.inner.lock().moved_under_the_registry.contains(stem)
     }
 
-    pub(crate) fn fetch_moved_sidecar(
+    pub(crate) fn fetch_moved_sidecar(&self, stem: &str) -> io::Result<Option<Vec<u8>>> {
+        on_a_worker(|| self.shipped_sidecar(stem))
+    }
+
+    pub(crate) fn install_moved_sidecar(
         &self,
         stem: &str,
-    ) -> io::Result<impl FnOnce() -> io::Result<bool>> {
-        let shipped = on_a_worker(|| self.shipped_sidecar(stem))?;
-        Ok(move || match shipped {
-            Some(shipped) if shipped.asked_for != self.slice_of(stem).1 => Ok(false),
-            Some(shipped) => self.install_shipped_sidecar(stem, shipped).map(|()| true),
-            None => Ok(true),
+        shipped: Option<Vec<u8>>,
+    ) -> io::Result<()> {
+        shipped.map_or(Ok(()), |shipped| {
+            self.install_shipped_sidecar(stem, shipped)
         })
     }
 
@@ -2605,7 +2584,7 @@ impl Hydrator {
         let mut fetched = 0usize;
         let mut reused = 0usize;
         self.remove_files_beside(stem, sig)?;
-        for name in sig.names_with_the_longest_download_last(stem) {
+        for name in sig.names_with_the_logs_last(stem) {
             if landed_by_hydrate_shared(&name) {
                 continue;
             }
@@ -9553,7 +9532,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_first_schema_that_came_with_the_newer_family_is_reported_at_once() {
+    async fn a_first_schema_that_came_with_the_newer_family_is_reported() {
         for policy in [LanePolicy::KeepAckedTail, LanePolicy::ShippedExact] {
             let tag = format!("first-schema-{policy:?}");
             let mut writer = LiveWriter::shipping_schema_a(&tag).await;
@@ -9576,35 +9555,14 @@ mod tests {
             writer.record("白鷹");
             writer.state.flush_dirty();
             writer.ship().await;
-            if hydrator.owns_sidecars() {
-                hydrator.ensure_context(CTX_A).unwrap();
+            match hydrator.owns_sidecars() {
+                true => hydrator.ensure_context(CTX_A).unwrap(),
+                false => land_all(&hydrator, &state),
             }
 
             assert_eq!(installed_type(&state).as_deref(), Ok("A"), "{policy:?}");
             writer.clean_up(&target);
         }
-    }
-
-    #[tokio::test]
-    async fn a_sidecar_fetched_before_the_family_moved_again_is_not_installed() {
-        let mut writer = LiveWriter::shipping_schema_a("outdated-fetch").await;
-        let target = scratch("outdated-fetch-target");
-        let policy = LanePolicy::KeepAckedTail;
-        let hydrator = reader_of(&writer, writer.manifest().await, &target, policy);
-        land_shared(&hydrator).await;
-        let state = boot_hydrating(&target, Arc::clone(&hydrator)).unwrap();
-        writer.install_schema("B");
-        writer.ship().await;
-        hydrator.ensure_context(CTX_A).unwrap_err();
-        let install_b = hydrator.fetch_moved_sidecar(CTX_A).unwrap();
-        writer.install_schema("C");
-        writer.ship().await;
-        state.reread_moved_sidecar(CTX_A).unwrap();
-
-        assert!(!install_b().unwrap());
-
-        assert_eq!(installed_type(&state).as_deref(), Ok("C"));
-        writer.clean_up(&target);
     }
 
     #[tokio::test]
@@ -9651,28 +9609,6 @@ mod tests {
         std::fs::copy(&sidecar, crate::registry::meta_path(&target, CTX_A)).unwrap();
 
         assert_eq!(installed_type(&state).as_deref(), Ok("A"));
-        writer.clean_up(&target);
-    }
-
-    #[tokio::test]
-    async fn a_moved_family_that_another_caller_took_over_is_fetched_not_refused() {
-        let mut writer = LiveWriter::shipping_schema_a("taken-over-elsewhere").await;
-        let target = scratch("taken-over-elsewhere-target");
-        let policy = LanePolicy::KeepAckedTail;
-        let hydrator = reader_of(&writer, writer.manifest().await, &target, policy);
-        land_shared(&hydrator).await;
-        let state = boot_hydrating(&target, Arc::clone(&hydrator)).unwrap();
-        writer.install_schema("B");
-        writer.ship().await;
-        let outdated = hydrator.ensure_context(CTX_A);
-        assert!(is_waiting_for_the_registry(outdated.as_ref().unwrap_err()));
-        state.reread_moved_sidecar(CTX_A).unwrap();
-        assert!(!hydrator.is_settled(CTX_A));
-
-        let fetched = state.retried_after_a_reread(&hydrator, CTX_A, outdated);
-
-        assert!(fetched.is_ok());
-        assert!(hydrator.is_settled(CTX_A));
         writer.clean_up(&target);
     }
 
@@ -9761,59 +9697,90 @@ mod tests {
     }
 
     #[test]
-    fn a_log_lands_right_after_its_snapshot_and_the_longest_pair_last() {
+    fn the_logs_land_after_every_snapshot_and_the_longest_file_last_before_them() {
         let extent = |len| ManifestFile {
             len,
             ..ManifestFile::default()
         };
-        let names = |sig: FamilySig| {
-            sig.names_with_the_longest_download_last("s")
-                .into_iter()
-                .filter(|name| sig.files.contains_key(name) || name.ends_with(".wal.jsonl"))
-                .collect::<Vec<_>>()
+        let order_of = |image, passages| {
+            let sig = FamilySig {
+                files: BTreeMap::from([
+                    ("s.ctx".to_string(), extent(image)),
+                    ("s.passages.bin".to_string(), extent(passages)),
+                    ("s.schema.json".to_string(), extent(5)),
+                ]),
+                lanes: BTreeMap::new(),
+            };
+            let mut order = sig.names_with_the_logs_last("s");
+            order.retain(|name| sig.files.contains_key(name) || name.ends_with(".wal.jsonl"));
+            order.join(" ")
         };
-        let sized = |image, passages| FamilySig {
-            files: BTreeMap::from([
-                ("s.ctx".to_string(), extent(image)),
-                ("s.passages.bin".to_string(), extent(passages)),
-                ("s.schema.json".to_string(), extent(5)),
-            ]),
-            lanes: BTreeMap::new(),
-        };
-        let (graph, passages) = (
-            ["s.ctx", "s.wal.jsonl"],
-            ["s.passages.bin", "s.passages.wal.jsonl"],
-        );
+        let logs = "s.passages.wal.jsonl s.wal.jsonl";
 
-        assert_eq!(
-            names(sized(90, 50)),
-            [&["s.schema.json"][..], &passages, &graph].concat()
-        );
-        assert_eq!(
-            names(sized(50, 90)),
-            [&["s.schema.json"][..], &graph, &passages].concat()
-        );
-        assert_eq!(
-            names(sized(50, 50)),
-            [&["s.schema.json"][..], &graph, &passages].concat()
-        );
+        let long_image = format!("s.schema.json s.passages.bin s.ctx {logs}");
+        assert_eq!(order_of(90, 50), long_image);
+        let long_passages = format!("s.schema.json s.ctx s.passages.bin {logs}");
+        assert_eq!(order_of(50, 90), long_passages);
     }
 
     #[tokio::test]
-    async fn an_outage_costs_a_pending_context_one_failed_fetch() {
-        let tag = "one-failed-fetch";
+    async fn requests_fetch_nothing_for_a_family_that_waits_for_the_take_over() {
+        let mut writer = LiveWriter::shipping_schema_a("waiting-in-an-outage").await;
+        let target = scratch("waiting-in-an-outage-target");
+        let gets = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let store = CountingGetStore {
+            inner: local_store(&writer.bucket),
+            gets: Arc::clone(&gets),
+        };
+        let hydrator = Arc::new(Hydrator::new(
+            Arc::new(store),
+            1,
+            ship::gen_root(&StorePath::default(), 1),
+            target.clone(),
+            writer.manifest().await,
+            LanePolicy::KeepAckedTail,
+        ));
+        land_shared(&hydrator).await;
+        let quota = crate::registry::ContextQuota {
+            storage_bytes: Some(1),
+            cache_bytes: None,
+        };
+        let options = crate::registry::BootOptions {
+            hydrator: Some(Arc::clone(&hydrator)),
+            context_quotas: HashMap::from([(CTX_A.to_string(), quota)]),
+            ..crate::registry::BootOptions::default()
+        };
+        let state = AppState::boot_with(target.clone(), usize::MAX, None, options).unwrap();
+        writer.install_schema("B");
+        writer.ship().await;
+        hydrator.ensure_context(CTX_A).unwrap_err();
+        let before = gets.load(std::sync::atomic::Ordering::Relaxed);
+
+        for _ in 0..3 {
+            assert!(matches!(state.schema_of(CTX_A), Some(Err(_))));
+            let _ = state.storage_quota_refusal(CTX_A);
+            assert!(!matches!(associate_one(&state, "花"), Ok(Ok(_))));
+            state.embeddings_status(CTX_A).unwrap();
+        }
+
+        assert_eq!(gets.load(std::sync::atomic::Ordering::Relaxed), before);
+        land_all(&hydrator, &state);
+        assert_eq!(installed_type(&state).as_deref(), Ok("B"));
+        let (used, _) = state.storage_quota_refusal(CTX_A).unwrap();
+        assert_eq!(used, family_bytes(&target));
+        writer.clean_up(&target);
+    }
+
+    #[tokio::test]
+    async fn a_pending_context_without_a_schema_says_so_during_an_outage() {
+        let tag = "schema-free-outage";
         let (bucket, _writer) = shipped_bucket(tag, true).await;
         let target = scratch(&format!("{tag}-target"));
         let hydrator = prepared(&bucket, &target, tag).await.unwrap();
         let state = boot_hydrating(&target, hydrator).unwrap();
         std::fs::remove_dir_all(&bucket).unwrap();
 
-        let refusal = |answer: Option<Result<_, String>>| answer.unwrap().unwrap_err();
-        let first = refusal(state.schema_of(CTX_A).map(|answer| answer.map(|_| ())));
-        let second = refusal(state.schema_of(CTX_A).map(|answer| answer.map(|_| ())));
-
-        assert!(!first.contains("quarantined"), "{first}");
-        assert!(second.contains("quarantined"), "{second}");
+        assert!(matches!(state.schema_of(CTX_A), Some(Ok(None))));
         let _ = std::fs::remove_dir_all(target);
     }
 }

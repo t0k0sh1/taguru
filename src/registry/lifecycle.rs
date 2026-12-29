@@ -660,28 +660,11 @@ impl AppState {
             let inner = entry.read_unless_deleted()?;
             let hydrator = self.0.hydrator.as_ref();
             let may_have_gained_one =
-                hydrator.is_some_and(|hydrator| hydrator.may_bring_a_schema(&entry.id));
+                hydrator.is_some_and(|hydrator| hydrator.is_ahead_of_the_registry(&entry.id));
             if inner.schema.is_some() || (inner.schema_digest.is_none() && !may_have_gained_one) {
                 return Some(Ok(inner.schema.clone()));
             }
         }
-        let mut outcome = self.load_schema_of(&entry)?;
-        let Some(hydrator) = &self.0.hydrator else {
-            return Some(outcome);
-        };
-        if outcome.is_err()
-            && hydrator.awaits_the_registry(&entry.id)
-            && self.reread_moved_sidecar(&entry.id).is_ok()
-        {
-            outcome = self.load_schema_of(&entry)?;
-        }
-        Some(outcome)
-    }
-
-    fn load_schema_of(
-        &self,
-        entry: &Entry,
-    ) -> Option<Result<Option<Arc<schema::InstalledSchema>>, String>> {
         let outcome = {
             let mut guard = entry.lock_unless_deleted()?;
             let inner = &mut *guard;

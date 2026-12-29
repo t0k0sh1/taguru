@@ -113,20 +113,6 @@ impl AppState {
         }
     }
 
-    pub(crate) fn retried_after_a_reread(
-        &self,
-        hydrator: &crate::hydrate::Hydrator,
-        stem: &str,
-        fetched: io::Result<()>,
-    ) -> io::Result<()> {
-        match fetched {
-            Err(error) if crate::hydrate::is_waiting_for_the_registry(&error) => self
-                .reread_moved_sidecar(stem)
-                .and_then(|()| hydrator.ensure_context(stem)),
-            settled => settled,
-        }
-    }
-
     pub(crate) fn reread_moved_sidecar(&self, stem: &str) -> io::Result<()> {
         self.take_over_moved_sidecar(stem).inspect_err(|error| {
             tracing::warn!(
@@ -145,17 +131,12 @@ impl AppState {
         if !hydrator.awaits_the_registry(stem) {
             return Ok(());
         }
-        let install_file = hydrator.fetch_moved_sidecar(stem)?;
+        let shipped = hydrator.fetch_moved_sidecar(stem)?;
         let _serialized = entry.rename.lock();
         let Some(inner) = entry.lock_unless_deleted() else {
             return Ok(());
         };
-        if !hydrator.awaits_the_registry(stem) {
-            return Ok(());
-        }
-        if !install_file()? {
-            return Ok(());
-        }
+        hydrator.install_moved_sidecar(stem, shipped)?;
         let sidecar = readable_meta_file(&self.0.data_dir, stem)?;
         hydrator.note_registry_caught_up(stem);
         self.install_sidecar(&entry, inner, sidecar);
