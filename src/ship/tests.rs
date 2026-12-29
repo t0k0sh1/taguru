@@ -1055,6 +1055,41 @@ async fn a_context_recreated_in_the_generation_that_deleted_it_does_not_get_its_
 }
 
 #[tokio::test]
+async fn damage_on_an_idle_writer_is_named_once_and_unnamed_after_the_repair() {
+    for damaged in ["ctx_a.wal.jsonl", "ctx_a.meta.json"] {
+        let tag = format!("idle-{damaged}");
+        let mut writer = RationedWriter::with_two_shipped_contexts(&tag).await;
+        let path = writer.dir.join(damaged);
+        if !path.exists() {
+            std::fs::write(&path, b"{}").unwrap();
+            writer.cycle_with(usize::MAX).await.unwrap();
+        }
+        let expected = contents(&writer.dir);
+        let healthy = std::fs::read(&path).unwrap();
+        match damaged.ends_with(".wal.jsonl") {
+            true => append_corrupt_line(&path),
+            false => replace_with_directory(&path),
+        }
+        writer.cycle_with(usize::MAX).await.unwrap_err();
+        let named = manifest_of(&writer.bucket, 1).await.held_back;
+        assert_eq!(named.keys().collect::<Vec<_>>(), ["ctx_a"], "{damaged}");
+        assert_eq!(writer.restored().await, expected, "{damaged}");
+        for _ in 0..2 {
+            writer.cycle_with(0).await.unwrap_err();
+            assert_eq!(manifest_of(&writer.bucket, 1).await.held_back, named);
+        }
+
+        if path.is_dir() {
+            std::fs::remove_dir(&path).unwrap();
+        }
+        std::fs::write(&path, healthy).unwrap();
+        writer.cycle_with(usize::MAX).await.unwrap();
+        assert!(manifest_of(&writer.bucket, 1).await.held_back.is_empty());
+        assert_eq!(writer.restored().await, contents(&writer.dir));
+    }
+}
+
+#[tokio::test]
 async fn a_shutdown_names_every_context_it_carries() {
     let mut writer = RationedWriter::with_two_shipped_contexts("carry-shutdown").await;
     let expected = contents(&writer.dir);

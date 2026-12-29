@@ -622,7 +622,7 @@ impl Shipper {
         // THIS cycle uploaded nothing new — see the field's doc.
         if !scan.hydration_drained
             || manifest_withheld
-            || (self.baseline_complete && !self.manifest_dirty)
+            || (self.baseline_complete && !self.manifest_dirty && self.names_all_unshippable())
         {
             return Ok(());
         }
@@ -653,17 +653,18 @@ impl Shipper {
             }
         };
         let mut manifest = self.manifest_keeping(&kept_as_published, &published);
-        for stem in self.unshippable_since.keys() {
-            if self.is_context(stem) {
-                let held_back = manifest.held_back.entry(stem.clone());
-                held_back.or_insert_with(epoch_secs);
-            }
+        let named = self.manifest.as_ref().map(|it| &it.held_back);
+        for stem in self.unshippable_contexts() {
+            let since = named.and_then(|named| named.get(stem)).copied();
+            let held_back = manifest.held_back.entry(stem.clone());
+            held_back.or_insert_with(|| since.unwrap_or_else(epoch_secs));
         }
+        let names_a_context = !manifest.held_back.is_empty();
         if !self.manifest_landed || self.manifest.as_ref() != Some(&manifest) {
             self.put_manifest(manifest).await?;
             cycle.shipped = true;
         }
-        self.manifest_dirty = !nothing_kept;
+        self.manifest_dirty = !nothing_kept || names_a_context;
         self.manifest_withheld_since = None;
         if !self.baseline_complete {
             self.baseline_complete = true;
@@ -692,16 +693,28 @@ impl Shipper {
 
     fn note_unshippable(&mut self, cycle: &Cycle) {
         let kept = cycle.stems_kept_as_published();
+        let damaged = &cycle.damaged_stems;
         self.unshippable_since
-            .retain(|stem, _| kept.contains(stem.as_str()));
+            .retain(|stem, _| kept.contains(stem.as_str()) || damaged.contains(stem));
         let store_works = cycle.store_answered || self.is_stopping();
         let refused = cycle.refused_stem.iter().filter(|_| store_works);
-        let known = cycle.damaged_stems.iter().chain(refused);
-        for stem in known.filter(|stem| kept.contains(stem.as_str())) {
+        for stem in damaged.iter().chain(refused) {
             self.unshippable_since
                 .entry(stem.clone())
                 .or_insert_with(Instant::now);
         }
+    }
+
+    fn unshippable_contexts(&self) -> impl Iterator<Item = &String> {
+        let stems = self.unshippable_since.keys();
+        stems.filter(|stem| self.is_context(stem))
+    }
+
+    fn names_all_unshippable(&self) -> bool {
+        self.manifest.as_ref().is_none_or(|manifest| {
+            self.unshippable_contexts()
+                .all(|stem| manifest.held_back.contains_key(stem))
+        })
     }
 
     fn is_context(&self, stem: &str) -> bool {
