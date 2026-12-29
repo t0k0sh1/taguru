@@ -208,7 +208,8 @@ impl AppState {
         Ok(state)
     }
 
-    /// Loads every pinned `context` now — in parallel, because this runs
+    /// Loads every pinned `context` now, and again once a lazy hydration
+    /// has landed every family — in parallel, because the first run is
     /// before the listener binds and its wall-clock IS the downtime a
     /// single-writer deploy pays (stop-then-start; see the README's
     /// rollout note), and chatty on purpose: a boot that spends
@@ -216,7 +217,7 @@ impl AppState {
     /// until "server ready". Entries have independent locks, so the
     /// workers never contend with each other. Uses [`parallel_map`],
     /// which generalizes exactly this divide-the-queue shape.
-    fn preload_pinned(&self) {
+    pub(super) fn preload_pinned(&self) {
         let pinned: Vec<Arc<Entry>> = self
             .snapshot()
             .into_iter()
@@ -226,10 +227,13 @@ impl AppState {
             .map(|n| n.get())
             .unwrap_or(1);
         parallel_map(pinned, workers, |entry| {
-            let mut inner = entry.inner.write();
-            if !inner.meta.pinned {
+            let Some(mut inner) = entry.lock_unless_deleted() else {
+                return;
+            };
+            if !inner.meta.pinned || matches!(inner.slot, Slot::Hot(_)) {
                 return;
             }
+            inner.load_failure = None;
             let name = inner.name.clone();
             let preload_started = std::time::Instant::now();
             match ensure_hot(
@@ -248,6 +252,7 @@ impl AppState {
                     tracing::warn!("pinned context '{name}' not preloaded: {error}");
                 }
             }
+            self.recount_entry(&mut inner);
         });
     }
 }

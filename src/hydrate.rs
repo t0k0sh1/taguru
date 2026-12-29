@@ -78,6 +78,7 @@ use std::path::{Path as FsPath, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime};
 
+use futures_util::FutureExt;
 use object_store::ObjectStore;
 use object_store::path::Path as StorePath;
 use parking_lot::{Condvar, Mutex};
@@ -924,6 +925,11 @@ impl LandedSidecar {
     }
 }
 
+struct ShippedSidecar {
+    bytes: Option<Vec<u8>>,
+    moved_to: Option<Manifest>,
+}
+
 fn mark_hydrating_durably(data_dir: &FsPath, stems: &[String]) -> io::Result<()> {
     for stem in stems {
         let landed = std::fs::read(meta_path(data_dir, stem)).ok();
@@ -1674,6 +1680,8 @@ pub(crate) fn is_waiting_for_the_registry(error: &io::Error) -> bool {
         .is_some_and(|inner| inner.is::<AwaitsTheRegistry>())
 }
 
+const WORKER_PANICKED: &str = "the hydration worker panicked; the family will be retried";
+
 const KEEPS_MOVING: &str =
     "the writer shipped newer files of this context each time it was hydrated";
 
@@ -1693,11 +1701,7 @@ fn on_a_worker<T: Send, F: Future<Output = io::Result<T>>>(
             // — re-panicking here would strand the stem InFlight forever,
             // deadlocking every thread parked on `settled` (a veto, a
             // coalescing touch, the fill).
-            .unwrap_or_else(|_| {
-                Err(io::Error::other(
-                    "the hydration worker panicked; the family will be retried",
-                ))
-            })
+            .unwrap_or_else(|_| Err(io::Error::other(WORKER_PANICKED)))
     })
 }
 
@@ -2072,7 +2076,10 @@ impl Hydrator {
             let held = inner.states.insert(stem.to_string(), StemState::InFlight);
             held.unwrap_or(StemState::Pending)
         };
-        let landed = self.land_sidecar(stem).await;
+        let landed = std::panic::AssertUnwindSafe(self.land_sidecar(stem))
+            .catch_unwind()
+            .await
+            .unwrap_or_else(|_| Err(io::Error::other(WORKER_PANICKED)));
         let (_, sig) = self.slice_of(stem);
         let state = match held {
             StemState::Done(have) if have != sig => StemState::Pending,
@@ -2083,23 +2090,24 @@ impl Hydrator {
         landed
     }
 
-    async fn shipped_sidecar(&self, stem: &str) -> io::Result<Option<Vec<u8>>> {
+    async fn shipped_sidecar(&self, stem: &str) -> io::Result<ShippedSidecar> {
         let name = sidecar_name(stem);
+        let (root, mut sig) = self.slice_of(stem);
+        let mut moved_to = None;
         let mut round = 0usize;
-        loop {
-            let (root, sig) = self.slice_of(stem);
+        let bytes = loop {
             let Some(expect) = sig.files.get(&name) else {
-                return Ok(None);
+                break None;
             };
             let landed = recorded_sidecar(&self.data_dir, stem).flatten();
             let landed_content = landed
                 .filter(|landed| landed.extent.is_same_content(expect))
                 .and_then(|landed| landed.content);
             if let Some(content) = landed_content {
-                return Ok(Some(content.into_bytes()));
+                break Some(content.into_bytes());
             }
             let error = match self.published_bytes(&root, &name, *expect).await {
-                Ok(bytes) => return Ok(Some(bytes)),
+                Ok(bytes) => break Some(bytes),
                 Err(error) if is_unreadable(&error) => error,
                 Err(error) => return Err(error),
             };
@@ -2110,13 +2118,21 @@ impl Hydrator {
                 })
                 .await?;
             if let Some(refreshed) = refreshed {
-                self.follow_family(stem, &refreshed)?;
+                sig = FamilySig::of(&refreshed, stem);
+                moved_to = Some(refreshed);
             }
             round += 1;
-        }
+        };
+        Ok(ShippedSidecar { bytes, moved_to })
     }
 
-    fn install_shipped_sidecar(&self, stem: &str, shipped: Vec<u8>) -> io::Result<()> {
+    fn install_shipped_sidecar(&self, stem: &str, shipped: ShippedSidecar) -> io::Result<()> {
+        if let Some(refreshed) = &shipped.moved_to {
+            self.follow_family(stem, refreshed)?;
+        }
+        let Some(shipped) = shipped.bytes else {
+            return Ok(());
+        };
         let marker = recorded_sidecar(&self.data_dir, stem);
         let has_readable_marker = marker.is_some();
         let as_landed = sidecar_is_as_landed(&self.data_dir, stem);
@@ -2162,18 +2178,12 @@ impl Hydrator {
         self.registry_owns_sidecars() && !self.is_settled(stem)
     }
 
-    pub(crate) fn fetch_moved_sidecar(&self, stem: &str) -> io::Result<Option<Vec<u8>>> {
-        on_a_worker(|| self.shipped_sidecar(stem))
-    }
-
-    pub(crate) fn install_moved_sidecar(
+    pub(crate) fn fetch_moved_sidecar(
         &self,
         stem: &str,
-        shipped: Option<Vec<u8>>,
-    ) -> io::Result<()> {
-        shipped.map_or(Ok(()), |shipped| {
-            self.install_shipped_sidecar(stem, shipped)
-        })
+    ) -> io::Result<impl FnOnce() -> io::Result<()>> {
+        let shipped = on_a_worker(|| self.shipped_sidecar(stem))?;
+        Ok(move || self.install_shipped_sidecar(stem, shipped))
     }
 
     pub(crate) fn note_registry_caught_up(&self, stem: &str) {
@@ -2205,7 +2215,7 @@ impl Hydrator {
     /// threads exit when nothing is left to do.
     pub(crate) fn spawn_background_fill(
         self: &Arc<Self>,
-        once_landed: impl Fn(&str) + Send + Sync + 'static,
+        once_drained: impl FnOnce() + Send + 'static,
         reread_sidecar: impl Fn(&str) -> io::Result<()> + Send + Sync + 'static,
     ) {
         let spawn = |name: &str, work: Box<dyn FnOnce(&Self) + Send>| {
@@ -2223,13 +2233,14 @@ impl Hydrator {
                 hydrator.work_until_drained(is_fetchable, |stem| {
                     match hydrator.ensure_context(stem) {
                         Err(error) if is_waiting_for_the_registry(&error) => Ok(()),
-                        landed => landed.map(|()| once_landed(stem)),
+                        landed => landed,
                     }
                 });
                 tracing::info!(
                     ms = started.elapsed().as_millis() as u64,
                     "background hydration complete — every family is local",
                 );
+                once_drained();
             }),
         );
         spawn(
@@ -2581,9 +2592,8 @@ impl Hydrator {
     }
 
     async fn catch_up_owed_family(&self, stem: &str) -> io::Result<()> {
-        if let Some(shipped) = self.shipped_sidecar(stem).await? {
-            self.install_shipped_sidecar(stem, shipped)?;
-        }
+        let shipped = self.shipped_sidecar(stem).await?;
+        self.install_shipped_sidecar(stem, shipped)?;
         let (_, sig) = self.slice_of(stem);
         self.remove_files_beside(stem, &sig)
     }
@@ -4108,7 +4118,7 @@ mod tests {
         .expect("an empty directory against a complete generation hydrates");
         assert!(!hydrator.drained());
 
-        hydrator.spawn_background_fill(|_| (), |_| Ok(()));
+        hydrator.spawn_background_fill(|| (), |_| Ok(()));
         for _ in 0..150 {
             if hydrator.drained() {
                 break;
@@ -4187,7 +4197,7 @@ mod tests {
         .expect("an empty directory against a complete generation hydrates");
         assert!(!hydrator.drained());
 
-        hydrator.spawn_background_fill(|_| (), |_| Ok(()));
+        hydrator.spawn_background_fill(|| (), |_| Ok(()));
         for _ in 0..300 {
             if hydrator.drained() {
                 break;
@@ -4236,7 +4246,7 @@ mod tests {
             manifest,
             LanePolicy::ShippedExact,
         ));
-        hydrator.spawn_background_fill(|_| (), |_| Ok(()));
+        hydrator.spawn_background_fill(|| (), |_| Ok(()));
         tokio::time::sleep(Duration::from_millis(1_500)).await;
         let seen = attempts.load(std::sync::atomic::Ordering::SeqCst);
         assert!(
@@ -9999,6 +10009,81 @@ mod tests {
         }
 
         assert_eq!(installed_type(&state).as_deref(), Ok("B"));
+        writer.clean_up(&target);
+    }
+
+    #[tokio::test]
+    async fn a_pinned_context_that_failed_to_preload_is_loaded_once_all_have_landed() {
+        let mut writer = LiveWriter::shipping_schema_a("pinned-outage").await;
+        let pinned = writer
+            .state
+            .update_meta(CTX_A, None, Some(true), None, None);
+        pinned.unwrap().unwrap();
+        writer.ship().await;
+        let target = scratch("pinned-outage-target");
+        let policy = LanePolicy::KeepAckedTail;
+        let hydrator = reader_of(&writer, writer.manifest().await, &target, policy);
+        land_shared(&hydrator).await;
+        let out_of_reach = scratch("pinned-outage-away").join("bucket");
+        std::fs::rename(&writer.bucket, &out_of_reach).unwrap();
+        let state = boot_hydrating(&target, Arc::clone(&hydrator)).unwrap();
+        std::fs::rename(&out_of_reach, &writer.bucket).unwrap();
+        hydrator.ensure_context(CTX_A).unwrap();
+        assert!(!crate::registry::test_support::loaded_map(&state)["sake"]);
+
+        land_all(&hydrator, &state);
+
+        assert!(crate::registry::test_support::loaded_map(&state)["sake"]);
+        writer.clean_up(&target);
+    }
+
+    #[tokio::test]
+    async fn a_take_over_touches_no_file_before_it_is_installed() {
+        let mut writer = LiveWriter::shipping_schema_a("untouched-files").await;
+        let log = format!("{CTX_A}.wal.jsonl");
+        let target = scratch("untouched-files-target");
+        let policy = LanePolicy::KeepAckedTail;
+        let hydrator = reader_of(&writer, writer.manifest().await, &target, policy);
+        land_shared(&hydrator).await;
+        writer.install_schema("B");
+        writer.ship().await;
+        hydrator.ensure_context(CTX_A).unwrap_err();
+        assert!(hydrator.awaits_the_registry(CTX_A));
+        std::fs::write(target.join(&log), b"of a recreated context").unwrap();
+        writer.state.flush_dirty();
+        writer.install_schema("C");
+        writer.ship().await;
+
+        let install = hydrator.fetch_moved_sidecar(CTX_A).unwrap();
+
+        assert!(target.join(&log).exists());
+        install().unwrap();
+        assert!(!target.join(&log).exists());
+        writer.clean_up(&target);
+    }
+
+    #[tokio::test]
+    async fn a_panic_in_the_shared_pass_leaves_no_context_in_flight() {
+        let writer = LiveWriter::shipping_schema_a("shared-panic").await;
+        let store = InterruptedStore {
+            inner: local_store(&writer.bucket),
+            at: published_key(&writer.bucket, 1, &sidecar_name(CTX_A)),
+            interruption: Arc::new(Mutex::new(Some(Box::new(|| panic!("in the store"))))),
+        };
+        let target = scratch("shared-panic-target");
+        let hydrator = Hydrator::new(
+            Arc::new(store),
+            1,
+            ship::gen_root(&StorePath::default(), 1),
+            target.clone(),
+            writer.manifest().await,
+            LanePolicy::ShippedExact,
+        );
+
+        let error = hydrator.hydrate_shared().await.unwrap_err();
+
+        assert!(error.to_string().contains("panicked"), "{error}");
+        hydrator.ensure_context(CTX_A).unwrap();
         writer.clean_up(&target);
     }
 }
