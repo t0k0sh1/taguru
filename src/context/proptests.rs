@@ -64,12 +64,6 @@ fn build_context(
     context
 }
 
-fn within_reaccumulation_error(left: f64, right: f64, terms: u64) -> bool {
-    let scale = left.abs().max(right.abs()).max(1.0);
-    let tolerance = f64::EPSILON * scale * terms.max(1) as f64 * 8.0;
-    (left - right).abs() <= tolerance
-}
-
 /// Checks the semantic compaction contract independently of the
 /// rebuilt `context`'s record layout or allocation sizes.
 fn assert_live_content_is_exact(source: &Context, compacted: &Context) {
@@ -87,21 +81,13 @@ fn assert_live_content_is_exact(source: &Context, compacted: &Context) {
             (&before.subject, &before.label, &before.object)
         );
         assert_eq!(after.count, before.count);
-        assert!(within_reaccumulation_error(
-            after.weight * after.count as f64,
-            before.weight * before.count as f64,
-            before.count,
-        ));
+        assert_eq!(after.weight.to_bits(), before.weight.to_bits());
         assert_eq!(after.attributions.len(), before.attributions.len());
         for (before, after) in before.attributions.iter().zip(&after.attributions) {
             assert_eq!(after.source, before.source);
             assert_eq!(after.count, before.count);
             assert_eq!(after.paragraph, before.paragraph);
-            assert!(within_reaccumulation_error(
-                after.weight,
-                before.weight,
-                before.count,
-            ));
+            assert_eq!(after.weight.to_bits(), before.weight.to_bits());
         }
     }
 

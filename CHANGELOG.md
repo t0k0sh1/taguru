@@ -105,6 +105,26 @@ Entries that change an on-disk format or a response shape say so.
 
 ### Fixed
 
+- Compacting a context (`POST /contexts/{id}/compact`, `taguru compact`)
+  no longer changes the weight sums of its associations. The rebuild
+  wrote each association's mean weight times its count where the context
+  held the sum itself, and for some weights the product is not the sum:
+  assertions of 0.5, 0.5 and 0.8 hold 1.8, and compaction stored
+  1.7999999999999998. The knowledge was the same, but the fingerprints of
+  communities and of contested associations are taken over that sum, so
+  after a compaction `taguru communities` summarized the affected
+  communities and their ancestors again and `taguru consolidation` judged
+  the affected candidates again, although nothing had been written. The
+  rebuild now carries the stored sum over bit for bit, and a retraction
+  after it leaves the same weights as one without it. Dropping a
+  retracted association could move fingerprints too: the rebuild numbered
+  concepts and labels in the order the remaining associations name them,
+  the community partition breaks ties by that order, and so a compaction
+  could put a concept into another community. The concepts and labels
+  that remain now keep their order. The image format is unchanged. A
+  context that an earlier version compacted keeps the sums and the order
+  that version stored: its fingerprints changed once then and stay as
+  they are now (#1328).
 - `taguru consolidation` judges every candidate a check reports. It took
   the audit's default page, the first 100 candidates of each check, and
   never read `total`: with more than 100 candidates in one check the rest
