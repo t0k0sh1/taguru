@@ -41,11 +41,13 @@ import { ALPHABETIC_RANGES, ALPHANUMERIC_RANGES, LOWERCASE } from "./unicode-tab
 // header on each (labeledDocument). 10 (#1147, ADR 0060 §2.7): the
 // discipline gains the table rule and its one-row worked example. 11
 // (#1190, ADR 0066): the table rule is stated only for a segment that
-// holds a table. A schema DOCUMENT's own content changing without a
+// holds a table. 12 (#1300): a paragraph cut where a line ends exactly at
+// a piece's room opens its next piece with the next line, not with the
+// line break. A schema DOCUMENT's own content changing without a
 // prompt revision is instead covered by the checkpoint's schema digest
 // (checkpoints.ts) — the same division fact_budget (a computation input)
 // and PROMPT_VERSION (the prompt's wording) already draw.
-export const PROMPT_VERSION = 11;
+export const PROMPT_VERSION = 12;
 // The file-format revision every record this module writes is stamped
 // with (taguru ADR 0042; src/format.rs FORMAT_VERSION): a date, in the
 // record's `version` column beside its `type`.
@@ -273,8 +275,8 @@ export function labeledDocument(text: string, cap: number): string {
     // the label from).
     const pieceCap = Math.max(cap - byteLen(label), 1);
     for (const piece of splitOversizedWithHeader(paragraph, pieceCap)) {
-      // Pieces are cut just after a newline, so an interior piece ends
-      // in one; trim it, or joining blocks with "\n\n" would blur the
+      // A piece cut just after a newline ends in one; trim it, or
+      // joining blocks with "\n\n" would blur the
       // paragraph boundary into a triple break.
       blocks.push(`${label}${piece.replace(/\n+$/, "")}`);
     }
@@ -331,12 +333,8 @@ function splitOversized(paragraph: string, cap: number): string[] {
   const pieces: string[] = [];
   let rest = paragraph;
   while (byteLen(rest) > cap) {
-    const bytes = Buffer.from(rest, "utf-8").subarray(0, cap);
-    let window = bytes.toString("utf-8");
-    // A byte cut can land mid-codepoint; drop the replacement tail.
-    while (window.endsWith("�")) {
-      window = window.slice(0, -1);
-    }
+    const bytes = Buffer.from(rest, "utf-8");
+    const window = bytes.subarray(0, floorCharBoundary(bytes, cap)).toString("utf-8");
     const newline = window.lastIndexOf("\n");
     let cut = newline !== -1 ? newline + 1 : window.length;
     if (cut === 0) {
@@ -345,8 +343,12 @@ function splitOversized(paragraph: string, cap: number): string[] {
       const codePoint = rest.codePointAt(0);
       cut = codePoint !== undefined && codePoint > 0xffff ? 2 : 1;
     }
-    pieces.push(rest.slice(0, cut));
+    const piece = rest.slice(0, cut);
+    pieces.push(piece);
     rest = rest.slice(cut);
+    if (!piece.endsWith("\n")) {
+      rest = withoutLeadingLineBreak(rest);
+    }
   }
   if (rest) {
     pieces.push(rest);
@@ -354,14 +356,19 @@ function splitOversized(paragraph: string, cap: number): string[] {
   return pieces;
 }
 
+function withoutLeadingLineBreak(text: string): string {
+  if (text.startsWith("\r\n")) {
+    return text.slice(2);
+  }
+  return text.startsWith("\n") ? text.slice(1) : text;
+}
+
 // -- corrective turns (mirror extract.rs corrective_assistant_turn and friends) ----
 
 /**
  * The largest byte index <= min(index, bytes.length) that does not land
- * inside a multi-byte UTF-8 sequence (extract.rs floor_char_boundary).
- * Unlike splitOversized's decode-then-strip-"�" cut above, this never eats
- * a legitimate U+FFFD the model itself emitted — only bytes the cut left
- * incomplete.
+ * inside a multi-byte UTF-8 sequence (extract.rs floor_char_boundary). It
+ * never eats a legitimate U+FFFD — only bytes the cut left incomplete.
  */
 function floorCharBoundary(bytes: Uint8Array, index: number): number {
   let i = Math.min(index, bytes.length);

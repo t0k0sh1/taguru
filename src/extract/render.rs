@@ -206,13 +206,24 @@ pub(super) fn split_oversized(paragraph: &str, cap: usize) -> Vec<&str> {
                 .map(char::len_utf8)
                 .unwrap_or(rest.len());
         }
-        pieces.push(&rest[..cut]);
-        rest = &rest[cut..];
+        let (piece, after) = rest.split_at(cut);
+        pieces.push(piece);
+        rest = if piece.ends_with('\n') {
+            after
+        } else {
+            without_leading_line_break(after)
+        };
     }
     if !rest.is_empty() {
         pieces.push(rest);
     }
     pieces
+}
+
+fn without_leading_line_break(text: &str) -> &str {
+    text.strip_prefix("\r\n")
+        .or_else(|| text.strip_prefix('\n'))
+        .unwrap_or(text)
 }
 
 pub(super) fn floor_char_boundary(text: &str, index: usize) -> usize {

@@ -4677,6 +4677,40 @@ fn length_limited_escalates_once_with_a_neutral_resend_when_a_budget_is_set() {
     let _ = std::fs::remove_dir_all(&out);
 }
 
+#[test]
+fn a_table_row_ending_exactly_at_the_chunk_cap_is_planned_without_a_panic() {
+    let docs = batch_dir("extract-exact-row-docs");
+    let doc = docs.join("t.md");
+    std::fs::write(
+        &doc,
+        format!(
+            "| name | val |\n| --- | --- |\n| {} | 1 |\n| second | row |\n| third | row |\n",
+            "x".repeat(471)
+        ),
+    )
+    .unwrap();
+    let out = batch_dir("extract-exact-row-out");
+
+    let (code, stdout, stderr) = run_extract(
+        &out,
+        &[],
+        &[
+            "--dry-run",
+            "--context",
+            "2e7d2c03-a950-4ae2-a5ec-f5b5356885a5",
+            "--chunk-bytes",
+            "512",
+            doc.to_str().unwrap(),
+        ],
+    );
+
+    assert_eq!(code, 0, "stdout: {stdout}\nstderr: {stderr}");
+    assert_eq!(chunk_count_from_dry_run(&stdout), 2, "{stdout}");
+
+    let _ = std::fs::remove_dir_all(&docs);
+    let _ = std::fs::remove_dir_all(&out);
+}
+
 /// ADR 0020 (#762): `--chunk-bytes` / TAGURU_EXTRACT_CHUNK_BYTES set the
 /// chunk cap — visible in --dry-run's chunk count — the flag winning
 /// over the variable, and both refusing anything under the split floor.
@@ -9448,7 +9482,7 @@ fn attempts_log_keeps_every_completions_full_prompt_and_answer() {
     // a diagnostic snapshot of this run's compute inputs.
     let settings = &records[1];
     assert_eq!(settings["model"], "stub-model");
-    assert_eq!(settings["prompt_version"], 11);
+    assert_eq!(settings["prompt_version"], 12);
     assert_eq!(settings["questions_n"], 0);
     assert_eq!(settings["fact_budget"], 0);
     assert_eq!(settings["structured_output"], "");

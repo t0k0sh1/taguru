@@ -558,6 +558,27 @@ Entries that change an on-disk format or a response shape say so.
 - An offline `taguru import` exits 1 whenever restoring its `group`
   records fails. When the last record's file was in place but the fsync
   of its directory failed, the run printed the error and exited 0.
+- `taguru extract` no longer panics, and `TaguruIngester` (Python and
+  TypeScript) no longer sends table rows to the model without their
+  paragraph label and header, when a paragraph larger than one chunk is
+  cut where a line ends exactly at the room a piece has. The next piece
+  began with that line's break; under a repeated table header this made
+  a blank line, which the chunker reads as a paragraph boundary. The
+  command exited 101 at `labeled_segment prefixes every block with its
+  [N] label` and left the run's later files unprocessed; the SDKs sent
+  the table's remaining rows as an unlabeled block, so facts and
+  questions drawn from them had no paragraph to cite. It takes a row, or
+  what earlier cuts left of one, exactly as long as the chunk size less
+  the label and the header: about 24 KB with the default 24 KiB chunks.
+  The piece after such a cut now opens with the next line, in a CRLF
+  document too. The TypeScript package also keeps a U+FFFD character
+  that ends exactly at a cut on the piece before it, as the command and
+  the Python package do; it moved to the
+  next piece. The chunks the model reads change for a document that has
+  such a cut, so `PROMPT_VERSION` moves from 11 to 12 in all three:
+  `taguru extract` re-extracts every segment on its next run, and an
+  SDK checkpoint written before is not resumed. Stored passages and
+  paragraph numbers do not change (#1300).
 
 ### Changed
 

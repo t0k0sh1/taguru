@@ -1919,8 +1919,8 @@ pub(super) fn labeled_segment(text: &str, cap: usize) -> String {
         // no piece to strip the label from).
         let piece_cap = cap.saturating_sub(label.len()).max(1);
         for piece in split_oversized_with_header(content, piece_cap) {
-            // Pieces are cut just after a newline, so an interior
-            // piece ends in one; trim it, or joining blocks with "\n\n"
+            // A piece cut just after a newline ends in one; trim it,
+            // or joining blocks with "\n\n"
             // would blur the paragraph boundary into a triple break. A
             // whole (non-oversized) paragraph's span carries no trailing
             // newline, so the common path is untouched.
