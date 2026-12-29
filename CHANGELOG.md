@@ -105,6 +105,23 @@ Entries that change an on-disk format or a response shape say so.
 
 ### Fixed
 
+- `taguru import --url` no longer fails on a group that comes before
+  the child group it names. The group records were packed into requests
+  in file order, and the server judges the groups of each request as a
+  set of their own: when a request ended between a group and its child,
+  the sources landed, the group was refused with 404 (`names child group
+  …, which neither exists nor rides this stream`) and the command exited
+  1, on every rerun as well, while the offline import of the same files
+  succeeded. Restoring a full export larger than one request could hit
+  this: it holds one file per group, named by the group's id, so a
+  parent often comes before its child. The group records of a run now
+  travel in one request, judged as one set as the offline import judges
+  them: the last request when they fit beside what it carries, otherwise
+  one of their own, which makes one request more. Only group records of
+  more than 4 MiB, or of a size the server's body cap refuses (413), are
+  split, each group behind the child groups it names and otherwise in
+  file order; the groups are then reported in the order they were sent.
+  Requests without group records are unchanged (#1330).
 - A dry run of an import or a promotion (`POST /import?dry_run=true`,
   `POST /contexts/{id}/promote?dry_run=true`, `taguru import --url
   --dry-run`) judges each source against what the sources before it in

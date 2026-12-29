@@ -1863,6 +1863,359 @@ fn chunk_halve_splits_where_the_running_total_first_reaches_half() {
     assert_eq!(second.units[0].label, "c");
 }
 
+fn group_unit(id: &str, children: &[&str]) -> Unit {
+    Unit {
+        text: crate::export::render_group(&crate::groups::StoredGroup {
+            id: id.to_string(),
+            name: format!("name of {id}"),
+            description: String::new(),
+            context_ids: BTreeSet::new(),
+            group_ids: children.iter().map(|child| child.to_string()).collect(),
+        }),
+        label: id.to_string(),
+        kind: UnitKind::Group,
+    }
+}
+
+fn sized(mut unit: Unit, bytes: usize) -> Unit {
+    let padding = bytes
+        .checked_sub(unit.text.len())
+        .expect("the unit is already longer than the requested size");
+    unit.text.push_str(&" ".repeat(padding));
+    unit
+}
+
+fn labels(chunk: &Chunk) -> Vec<&str> {
+    chunk.units.iter().map(|unit| unit.label.as_str()).collect()
+}
+
+fn labels_of_each(queue: &VecDeque<Chunk>) -> Vec<Vec<&str>> {
+    queue.iter().map(labels).collect()
+}
+
+fn halved_down_to(chunk: Chunk, budget: usize) -> Vec<Chunk> {
+    if chunk.size() <= budget || chunk.units.len() == 1 {
+        return vec![chunk];
+    }
+    let (first, second) = chunk.halve();
+    let mut pieces = halved_down_to(first, budget);
+    pieces.extend(halved_down_to(second, budget));
+    pieces
+}
+
+fn assert_no_piece_names_a_later_child(pieces: &[Chunk], nesting: &[(&str, &[&str])]) {
+    let mut sent: BTreeSet<&str> = BTreeSet::new();
+    for piece in pieces {
+        let riding: BTreeSet<&str> = labels(piece).into_iter().collect();
+        for label in labels(piece) {
+            let (_, children) = nesting
+                .iter()
+                .find(|(id, _)| *id == label)
+                .expect("every unit is one of the nested groups");
+            for child in *children {
+                assert!(
+                    sent.contains(child) || riding.contains(child),
+                    "{label} is sent before its child {child}: {:?}",
+                    pieces.iter().map(labels).collect::<Vec<_>>()
+                );
+            }
+        }
+        sent.extend(riding);
+    }
+}
+
+#[test]
+fn pack_chunks_keeps_the_group_units_in_the_last_chunk_when_they_fit_beside_it() {
+    let units = vec![
+        unit("a", 600),
+        unit("b", 600),
+        sized(group_unit("parent", &["child"]), 200),
+        sized(group_unit("child", &[]), 200),
+    ];
+    let queue = pack_chunks(units, 1000);
+    assert_eq!(
+        labels_of_each(&queue),
+        vec![vec!["a"], vec!["b", "parent", "child"]]
+    );
+}
+
+#[test]
+fn pack_chunks_moves_every_group_unit_to_a_chunk_of_its_own_when_one_would_not_fit() {
+    let units = vec![
+        unit("a", 600),
+        sized(group_unit("parent", &["child"]), 300),
+        sized(group_unit("child", &[]), 300),
+    ];
+    let queue = pack_chunks(units, 1000);
+    assert_eq!(
+        labels_of_each(&queue),
+        vec![vec!["a"], vec!["parent", "child"]]
+    );
+
+    let exactly_full = vec![
+        unit("a", 400),
+        sized(group_unit("parent", &["child"]), 300),
+        sized(group_unit("child", &[]), 300),
+    ];
+    assert_eq!(
+        labels_of_each(&pack_chunks(exactly_full, 1000)),
+        vec![vec!["a", "parent", "child"]]
+    );
+}
+
+#[test]
+fn pack_chunks_leaves_group_units_over_the_budget_in_one_chunk_for_the_halving() {
+    let units = vec![
+        unit("a", 100),
+        sized(group_unit("parent", &["child"]), 800),
+        sized(group_unit("child", &[]), 800),
+    ];
+    let queue = pack_chunks(units, 1000);
+    assert_eq!(
+        labels_of_each(&queue),
+        vec![vec!["a"], vec!["parent", "child"]]
+    );
+    assert_eq!(queue[1].size(), 1600);
+}
+
+#[test]
+fn pack_chunks_of_group_units_alone_is_one_chunk() {
+    let units = vec![group_unit("parent", &["child"]), group_unit("child", &[])];
+    assert_eq!(
+        labels_of_each(&pack_chunks(units, 10)),
+        vec![vec!["parent", "child"]]
+    );
+}
+
+#[test]
+fn pack_chunks_without_group_units_sends_the_bodies_it_always_sent() {
+    let texts = ["{\"a\":1}\n", "{\"b\":2}", "{\"c\":3}\n", "{\"d\":4}\n"];
+    let units = |kinds: [UnitKind; 4]| -> Vec<Unit> {
+        texts
+            .iter()
+            .zip(kinds)
+            .map(|(text, kind)| Unit {
+                text: text.to_string(),
+                label: text.to_string(),
+                kind,
+            })
+            .collect()
+    };
+    let bodies =
+        |queue: VecDeque<Chunk>| -> Vec<String> { queue.iter().map(Chunk::body).collect() };
+    let batch = UnitKind::Batch;
+    assert_eq!(
+        bodies(pack_chunks(
+            units([batch, batch, batch, UnitKind::Schema]),
+            16
+        )),
+        vec!["{\"a\":1}\n{\"b\":2}\n", "{\"c\":3}\n{\"d\":4}\n"]
+    );
+    assert_eq!(
+        bodies(pack_chunks(units([batch; 4]), 15)),
+        vec!["{\"a\":1}\n{\"b\":2}\n", "{\"c\":3}\n", "{\"d\":4}\n"]
+    );
+    assert_eq!(
+        bodies(pack_chunks(units([batch; 4]), 1000)),
+        vec!["{\"a\":1}\n{\"b\":2}\n{\"c\":3}\n{\"d\":4}\n"]
+    );
+}
+
+#[test]
+fn chunk_halve_cuts_in_front_of_the_group_units_rather_than_between_them() {
+    let chunk = Chunk {
+        units: vec![
+            unit("a", 100),
+            labeled_sized("schema", UnitKind::Schema, 100),
+            sized(group_unit("parent", &["child"]), 1000),
+            sized(group_unit("child", &[]), 1000),
+        ],
+    };
+    let (first, second) = chunk.halve();
+    assert_eq!(labels(&first), vec!["a", "schema"]);
+    assert_eq!(labels(&second), vec!["parent", "child"]);
+}
+
+#[test]
+fn chunk_halve_still_cuts_at_half_the_bytes_when_that_is_in_front_of_the_group_units() {
+    let chunk = Chunk {
+        units: vec![
+            unit("a", 1000),
+            unit("b", 1000),
+            unit("c", 1000),
+            sized(group_unit("parent", &["child"]), 500),
+            sized(group_unit("child", &[]), 500),
+        ],
+    };
+    let (first, second) = chunk.halve();
+    assert_eq!(labels(&first), vec!["a", "b"]);
+    assert_eq!(labels(&second), vec!["c", "parent", "child"]);
+}
+
+#[test]
+fn chunk_halve_of_group_units_alone_sends_a_child_before_its_parent() {
+    let chunk = Chunk {
+        units: vec![
+            sized(group_unit("parent", &["child"]), 100),
+            sized(group_unit("child", &[]), 100),
+        ],
+    };
+    let (first, second) = chunk.halve();
+    assert_eq!(labels(&first), vec!["child"]);
+    assert_eq!(labels(&second), vec!["parent"]);
+}
+
+#[test]
+fn chunk_halve_cuts_group_units_at_half_the_bytes_of_their_new_order() {
+    let chunk = Chunk {
+        units: vec![
+            sized(group_unit("parent", &["child"]), 300),
+            sized(group_unit("other", &[]), 100),
+            sized(group_unit("child", &[]), 100),
+        ],
+    };
+    let (first, second) = chunk.halve();
+    assert_eq!(labels(&first), vec!["child", "parent"]);
+    assert_eq!(labels(&second), vec!["other"]);
+}
+
+#[test]
+fn chunk_halve_keeps_the_stream_order_of_group_units_that_are_already_children_first() {
+    let chunk = Chunk {
+        units: vec![
+            group_unit("leaf-2", &[]),
+            group_unit("leaf-1", &["outside-the-stream"]),
+            group_unit("top-2", &["leaf-1"]),
+            group_unit("top-1", &["leaf-2", "leaf-1"]),
+        ],
+    };
+    let pieces = halved_down_to(chunk, 1);
+    assert_eq!(
+        pieces.iter().map(labels).collect::<Vec<_>>(),
+        vec![vec!["leaf-2"], vec!["leaf-1"], vec!["top-2"], vec!["top-1"]]
+    );
+}
+
+#[test]
+fn chunk_halve_keeps_the_stream_order_of_independent_chains_that_are_children_first() {
+    let chunk = Chunk {
+        units: vec![
+            group_unit("z", &[]),
+            group_unit("y", &["z"]),
+            group_unit("a", &["y"]),
+            group_unit("d", &[]),
+            group_unit("c", &["d"]),
+        ],
+    };
+    let pieces = halved_down_to(chunk, 1);
+    assert_eq!(
+        pieces.iter().flat_map(labels).collect::<Vec<_>>(),
+        vec!["z", "y", "a", "d", "c"]
+    );
+}
+
+#[test]
+fn chunk_halve_moves_only_the_children_a_group_comes_before() {
+    let chunk = Chunk {
+        units: vec![
+            group_unit("first", &[]),
+            group_unit("parent", &["late-b", "late-a"]),
+            group_unit("between", &[]),
+            group_unit("late-a", &["later"]),
+            group_unit("late-b", &[]),
+            group_unit("later", &[]),
+        ],
+    };
+    let (first, second) = chunk.halve();
+    assert_eq!(
+        [labels(&first), labels(&second)].concat(),
+        vec!["first", "later", "late-a", "late-b", "parent", "between"]
+    );
+}
+
+#[test]
+fn halving_group_units_never_sends_a_group_before_a_child_of_the_same_stream() {
+    let shapes: [&[(&str, &[&str])]; 4] = [
+        &[("top", &["middle"]), ("middle", &["leaf"]), ("leaf", &[])],
+        &[
+            ("top", &["left", "right"]),
+            ("left", &["bottom"]),
+            ("right", &["bottom"]),
+            ("bottom", &[]),
+        ],
+        &[
+            ("a-top", &["a-leaf", "shared"]),
+            ("b-top", &["b-middle"]),
+            ("a-leaf", &[]),
+            ("b-middle", &["shared", "b-leaf"]),
+            ("shared", &[]),
+            ("b-leaf", &[]),
+        ],
+        &[
+            ("deep-4", &["deep-3"]),
+            ("deep-3", &["deep-2"]),
+            ("deep-2", &["deep-1"]),
+            ("deep-1", &["deep-0"]),
+            ("deep-0", &[]),
+        ],
+    ];
+    for nesting in shapes {
+        let largest = nesting
+            .iter()
+            .map(|(id, children)| group_unit(id, children).text.len())
+            .max()
+            .unwrap();
+        for budget in [1, largest, largest * 2, largest * 3] {
+            let chunk = Chunk {
+                units: nesting
+                    .iter()
+                    .map(|(id, children)| group_unit(id, children))
+                    .collect(),
+            };
+            let pieces = halved_down_to(chunk, budget);
+            assert_eq!(
+                pieces.iter().map(|piece| piece.units.len()).sum::<usize>(),
+                nesting.len()
+            );
+            assert_no_piece_names_a_later_child(&pieces, nesting);
+        }
+    }
+}
+
+#[test]
+fn chunk_halve_sends_every_group_of_a_nesting_loop_once() {
+    let chunk = Chunk {
+        units: vec![
+            group_unit("above-the-loop", &["loop-a"]),
+            group_unit("loop-a", &["loop-b"]),
+            group_unit("own-child", &["own-child"]),
+            group_unit("loop-b", &["loop-a"]),
+            group_unit("parent", &["child"]),
+            group_unit("child", &[]),
+        ],
+    };
+    let (first, second) = chunk.halve();
+    assert_eq!(
+        [labels(&first), labels(&second)].concat(),
+        vec![
+            "loop-b",
+            "loop-a",
+            "above-the-loop",
+            "own-child",
+            "child",
+            "parent"
+        ]
+    );
+}
+
+fn labeled_sized(label: &str, kind: UnitKind, bytes: usize) -> Unit {
+    Unit {
+        text: "x".repeat(bytes),
+        label: label.to_string(),
+        kind,
+    }
+}
+
 #[test]
 fn chunk_body_guarantees_a_trailing_newline_per_unit() {
     let chunk = Chunk {

@@ -131,10 +131,14 @@ fn batch_index_prefix(path: &str) -> Option<(usize, &str)> {
     Some((index, rest))
 }
 
-/// One `POST /import` request's worth of units, in stream order — a
-/// prefix of whole batch units followed (only in the last chunk that
-/// carries any) by whole `group` units, since `groups` restore after
-/// every batch of the run.
+/// One `POST /import` request's worth of units — whole batch units in
+/// stream order, then whole schema units, then whole `group` units,
+/// since `groups` restore after every batch of the run. The server
+/// judges the `group` records of one request as one set, so a run's
+/// `group` units share a chunk unless they are over
+/// [`REMOTE_IMPORT_BUDGET_BYTES`] or over what the server's 413
+/// answers show it takes, and are then split children first
+/// ([`Chunk::halve`]).
 pub(super) struct Chunk {
     pub(super) units: Vec<Unit>,
 }
@@ -191,21 +195,107 @@ impl Chunk {
     /// unit: a lone oversized unit is refused before it ever reaches a
     /// chunk (splitting a batch's own record set client-side would
     /// break the retract-then-apply contract's atomicity boundary).
+    ///
+    /// The `group` units stay together while anything else can be cut
+    /// off in front of them. A chunk of `group` units alone is first
+    /// put in stream order with each `group` behind the child `groups`
+    /// the chunk brings, so that the first half never names a child
+    /// only the second half brings (#1330).
     pub(super) fn halve(mut self) -> (Chunk, Chunk) {
         debug_assert!(self.units.len() > 1, "a lone unit cannot be halved further");
-        let total = self.size();
-        let mut running = 0usize;
-        let mut split_at = 1;
-        for (index, unit) in self.units.iter().enumerate() {
-            running += unit.len();
-            if running * 2 >= total {
-                split_at = (index + 1).clamp(1, self.units.len() - 1);
-                break;
+        let split_at = match self.first_group_unit() {
+            Some(0) => {
+                self.units = children_first(std::mem::take(&mut self.units));
+                self.unit_boundary_nearest_half()
             }
-        }
+            Some(first_group) => self.unit_boundary_nearest_half().min(first_group),
+            None => self.unit_boundary_nearest_half(),
+        };
         let tail = self.units.split_off(split_at);
         (Chunk { units: self.units }, Chunk { units: tail })
     }
+
+    fn carries_groups_only(&self) -> bool {
+        self.first_group_unit() == Some(0)
+    }
+
+    fn first_group_unit(&self) -> Option<usize> {
+        self.units
+            .iter()
+            .position(|unit| unit.kind == UnitKind::Group)
+    }
+
+    fn unit_boundary_nearest_half(&self) -> usize {
+        let total = self.size();
+        let mut running = 0usize;
+        for (index, unit) in self.units.iter().enumerate() {
+            running += unit.len();
+            if running * 2 >= total {
+                return (index + 1).clamp(1, self.units.len() - 1);
+            }
+        }
+        1
+    }
+}
+
+#[derive(Deserialize)]
+struct GroupNesting {
+    id: String,
+    #[serde(default)]
+    group_ids: Vec<String>,
+}
+
+fn children_first(group_units: Vec<Unit>) -> Vec<Unit> {
+    let nestings: Vec<Option<GroupNesting>> = group_units
+        .iter()
+        .map(|unit| serde_json::from_str(&unit.text).ok())
+        .collect();
+    let position_of: HashMap<&str, usize> = nestings
+        .iter()
+        .enumerate()
+        .filter_map(|(position, nesting)| Some((nesting.as_ref()?.id.as_str(), position)))
+        .collect();
+    let children_of: Vec<Vec<usize>> = nestings
+        .iter()
+        .map(|nesting| {
+            let mut children: Vec<usize> = nesting
+                .iter()
+                .flat_map(|nesting| &nesting.group_ids)
+                .filter_map(|id| position_of.get(id.as_str()).copied())
+                .collect();
+            children.sort_unstable();
+            children
+        })
+        .collect();
+    let mut reached = vec![false; group_units.len()];
+    let mut order: Vec<usize> = Vec::with_capacity(group_units.len());
+    for start in 0..group_units.len() {
+        if reached[start] {
+            continue;
+        }
+        reached[start] = true;
+        let mut descent = vec![(start, 0usize)];
+        while let Some((position, next_child)) = descent.last_mut() {
+            match children_of[*position].get(*next_child) {
+                Some(&child) => {
+                    *next_child += 1;
+                    if !reached[child] {
+                        reached[child] = true;
+                        descent.push((child, 0));
+                    }
+                }
+                None => {
+                    order.push(*position);
+                    descent.pop();
+                }
+            }
+        }
+    }
+    let mut slots: Vec<Option<Unit>> = group_units.into_iter().map(Some).collect();
+    order
+        .into_iter()
+        .filter_map(|position| slots[position].take())
+        .collect()
 }
 
 /// The create blocks of the requests a dry run has previewed so far.
@@ -281,22 +371,38 @@ fn batch_header(unit: &Unit) -> Option<(serde_json::Map<String, Value>, &str)> {
 /// Greedily packs units, in order, into whole-unit chunks under
 /// `budget` bytes — a chunk always carries at least one unit even if
 /// that unit alone exceeds `budget` (the caller refuses that case
-/// before this ever runs; see [`run_remote`]'s pre-send check). Pulled
-/// out of [`run_remote`] so the packing rule has a unit test
-/// independent of any network call.
-pub(super) fn pack_chunks(units: Vec<Unit>, budget: usize) -> VecDeque<Chunk> {
+/// before this ever runs; see [`run_remote`]'s pre-send check). The
+/// `group` units, which close the list, are packed as if they were one
+/// unit: all into the last chunk when they fit beside what it holds,
+/// otherwise all into a chunk of their own, which [`run_remote`]
+/// halves when it is over [`REMOTE_IMPORT_BUDGET_BYTES`], as large as
+/// a request the server answered 413 to, or answered 413 itself
+/// (#1330). Pulled out of
+/// [`run_remote`] so the packing rule has a unit test independent of
+/// any network call.
+pub(super) fn pack_chunks(mut units: Vec<Unit>, budget: usize) -> VecDeque<Chunk> {
+    let first_group = units
+        .iter()
+        .position(|unit| unit.kind == UnitKind::Group)
+        .unwrap_or(units.len());
+    let group_units = units.split_off(first_group);
     let mut queue: VecDeque<Chunk> = VecDeque::new();
     let mut pending: Vec<Unit> = Vec::new();
     let mut pending_size = 0usize;
-    for unit in units {
-        if !pending.is_empty() && pending_size + unit.len() > budget {
+    let riding_together = units
+        .into_iter()
+        .map(|unit| vec![unit])
+        .chain(std::iter::once(group_units));
+    for mut together in riding_together {
+        let size: usize = together.iter().map(Unit::len).sum();
+        if !pending.is_empty() && pending_size + size > budget {
             queue.push_back(Chunk {
                 units: std::mem::take(&mut pending),
             });
             pending_size = 0;
         }
-        pending_size += unit.len();
-        pending.push(unit);
+        pending_size += size;
+        pending.append(&mut together);
     }
     if !pending.is_empty() {
         queue.push_back(Chunk { units: pending });
@@ -697,6 +803,7 @@ pub(super) fn run_remote(
     let mut total = queue.len();
     let mut landed_chunks = 0usize;
     let mut budget = REMOTE_IMPORT_BUDGET_BYTES;
+    let mut smallest_refused_size = usize::MAX;
     let mut batches_landed = 0usize;
     let mut schema_records_landed = 0usize;
     let mut group_records_landed = 0usize;
@@ -710,7 +817,12 @@ pub(super) fn run_remote(
     let mut previewed_creates = PreviewedCreates::default();
 
     while let Some(chunk) = queue.pop_front() {
-        if chunk.size() > budget && chunk.units.len() > 1 {
+        let cut_above = if chunk.carries_groups_only() {
+            REMOTE_IMPORT_BUDGET_BYTES.min(smallest_refused_size - 1)
+        } else {
+            budget
+        };
+        if chunk.size() > cut_above && chunk.units.len() > 1 {
             let (first, second) = chunk.halve();
             queue.push_front(second);
             queue.push_front(first);
@@ -839,6 +951,7 @@ pub(super) fn run_remote(
                 // a single batch (server_refused_single_unit_error) or
                 // lands.
                 budget = (chunk.size() / 2).max(1);
+                smallest_refused_size = smallest_refused_size.min(chunk.size());
                 let (first, second) = chunk.halve();
                 queue.push_front(second);
                 queue.push_front(first);
