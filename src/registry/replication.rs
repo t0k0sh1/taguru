@@ -111,6 +111,22 @@ impl AppState {
             let sidecar = read_meta_file(&self.0.data_dir, stem);
             self.install_sidecar(&entry, inner, sidecar);
         }
+        let Some(mut inner) = entry.lock_unless_deleted() else {
+            return;
+        };
+        if inner.meta.pinned {
+            let name = inner.name.clone();
+            if let Err(error) = ensure_hot(
+                &self.0.data_dir,
+                &entry.id,
+                &mut inner,
+                &self.0.metrics,
+                self.0.hydrator.as_deref(),
+            ) {
+                tracing::warn!(context = %name, %error, "pinned context not reloaded after tailing");
+            }
+            self.recount_entry(&mut inner);
+        }
     }
 
     pub(crate) fn reread_moved_sidecar(&self, stem: &str) -> io::Result<()> {
@@ -203,8 +219,8 @@ impl AppState {
         inner.load_failure = None;
         // Re-stat both WAL gauges: on a replica the bytes arrive as
         // tailed file copies, never through the writer's live
-        // increments, and `ensure_hot`'s own re-stat runs only for
-        // pinned entries below (or on the next local read) — without
+        // increments, and `ensure_hot`'s own re-stat runs only on the
+        // next load (at once for a replica's pinned entry) — without
         // this, a cold unpinned context the tailer keeps growing
         // understates `taguru_wal_bytes` indefinitely.
         inner.wal_bytes = wal::restat_len(&wal_path(&self.0.data_dir, stem), inner.wal_bytes);
@@ -232,19 +248,6 @@ impl AppState {
         *entry.passages_load_failure.lock() = None;
         *entry.passage_vectors_load_failure.lock() = None;
         *entry.vectors_load_failure.lock() = None;
-        if inner.meta.pinned {
-            let name = inner.name.clone();
-            if let Err(error) = ensure_hot(
-                &self.0.data_dir,
-                &entry.id,
-                &mut inner,
-                &self.0.metrics,
-                self.0.hydrator.as_deref(),
-            ) {
-                tracing::warn!(context = %name, %error, "pinned context not reloaded after tailing");
-            }
-            self.recount_entry(&mut inner);
-        }
         drop(inner);
         if let Some(renamed_from) = renamed_from {
             let renamed_to = entry.inner.read().name.clone();

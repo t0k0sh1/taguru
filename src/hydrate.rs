@@ -1986,12 +1986,15 @@ impl Hydrator {
 
     fn follow_family(&self, stem: &str, refreshed: &Manifest) -> io::Result<()> {
         let (_, former) = self.slice_of(stem);
-        for log in former.lanes.keys() {
-            let snapshot =
-                ship::parent_snapshot_of(log).expect("lane names always carry a wal suffix");
-            let has_no_successor = !lists(refreshed, log) && !lists(refreshed, &snapshot);
-            if has_no_successor && self.data_dir.join(log).try_exists()? {
-                self.clear_log_for_replacement(log)?;
+        for log in crate::registry::context_files(stem) {
+            let Some(snapshot) = ship::parent_snapshot_of(&log) else {
+                continue;
+            };
+            let had_a_place =
+                former.lanes.contains_key(&log) || former.files.contains_key(&snapshot);
+            let has_one = lists(refreshed, &log) || lists(refreshed, &snapshot);
+            if had_a_place && !has_one && self.data_dir.join(&log).try_exists()? {
+                self.clear_log_for_replacement(&log)?;
             }
         }
         let mut inner = self.inner.lock();
@@ -2151,6 +2154,10 @@ impl Hydrator {
         self.waits_for_the_registry(&self.inner.lock(), stem)
     }
 
+    pub(crate) fn may_still_move(&self, stem: &str) -> bool {
+        self.registry_owns_sidecars() && !self.is_settled(stem)
+    }
+
     pub(crate) fn fetch_moved_sidecar(&self, stem: &str) -> io::Result<Option<Vec<u8>>> {
         on_a_worker(|| self.shipped_sidecar(stem))
     }
@@ -2185,76 +2192,96 @@ impl Hydrator {
         )
     }
 
-    /// Runs on its own thread until every family settles: whatever
+    /// Runs on two threads until every family settles, so that taking a
+    /// moved sidecar over never waits for another family's download: whatever
     /// first touch and the preload have not reached yet, this does —
     /// so the window in which the bucket's only complete generation is
     /// the predecessor closes on its own, not only under traffic.
     /// Failures retry forever (a bucket outage ends someday); the
-    /// thread exits when nothing is left to do.
+    /// threads exit when nothing is left to do.
     pub(crate) fn spawn_background_fill(
         self: &Arc<Self>,
         reread_sidecar: impl Fn(&str) -> io::Result<()> + Send + Sync + 'static,
     ) {
-        let hydrator = Arc::clone(self);
-        std::thread::Builder::new()
-            .name("taguru-hydrate".into())
-            .spawn(move || {
+        let spawn = |name: &str, work: Box<dyn FnOnce(&Self) + Send>| {
+            let hydrator = Arc::clone(self);
+            std::thread::Builder::new()
+                .name(name.into())
+                .spawn(move || work(&hydrator))
+                .expect("spawning a hydration fill thread");
+        };
+        spawn(
+            "taguru-hydrate",
+            Box::new(|hydrator| {
                 let started = Instant::now();
-                let mut failed_at: HashMap<(String, bool), Instant> = HashMap::new();
-                loop {
-                    let pending: Vec<(String, bool)> = {
-                        let inner = hydrator.inner.lock();
-                        inner
-                            .states
-                            .iter()
-                            .filter(|(_, state)| matches!(state, StemState::Pending))
-                            .map(|(stem, _)| {
-                                let has_moved = hydrator.waits_for_the_registry(&inner, stem);
-                                (stem.clone(), has_moved)
-                            })
-                            .filter(|step| {
-                                let failed_at = failed_at.get(step);
-                                failed_at.is_none_or(|at| at.elapsed() >= FILL_RETRY)
-                            })
-                            .collect()
-                    };
-                    // In parallel, like the boot preload of pinned
-                    // contexts (`preload_pinned`): every family is an
-                    // independent fetch on its own scoped thread, and
-                    // `ensure_context` coalesces concurrent callers of
-                    // one stem — so N families cost about N/workers
-                    // fetch latencies, not N. This is the fill's whole
-                    // purpose (closing the window in which a bucket's
-                    // only complete generation is the predecessor's).
-                    let workers = std::thread::available_parallelism()
-                        .map(|n| n.get())
-                        .unwrap_or(1);
-                    let failed = crate::registry::parallel_map(pending, workers, |step| {
-                        let (stem, _) = &step;
-                        let outcome = match hydrator.ensure_context(stem) {
-                            Err(error) if is_waiting_for_the_registry(&error) => {
-                                reread_sidecar(stem)
-                            }
-                            landed => landed,
-                        };
-                        outcome.is_err().then_some(step)
-                    });
-                    let now = Instant::now();
-                    failed_at.extend(failed.into_iter().flatten().map(|step| (step, now)));
-                    if hydrator.drained() {
-                        tracing::info!(
-                            ms = started.elapsed().as_millis() as u64,
-                            "background hydration complete — every family is local",
-                        );
-                        return;
+                let is_fetchable = |has_moved| !has_moved;
+                hydrator.work_until_drained(is_fetchable, |stem| {
+                    match hydrator.ensure_context(stem) {
+                        Err(error) if is_waiting_for_the_registry(&error) => Ok(()),
+                        landed => landed,
                     }
-                    // Not drained: retries pending after a failure, or
-                    // another caller is mid-family. Errors were logged
-                    // per family by ensure_context or the sidecar re-read.
-                    std::thread::sleep(Duration::from_millis(200));
-                }
-            })
-            .expect("spawning the hydration fill thread");
+                });
+                tracing::info!(
+                    ms = started.elapsed().as_millis() as u64,
+                    "background hydration complete — every family is local",
+                );
+            }),
+        );
+        spawn(
+            "taguru-takeover",
+            Box::new(move |hydrator| {
+                hydrator.work_until_drained(|has_moved| has_moved, reread_sidecar);
+            }),
+        );
+    }
+
+    fn work_until_drained(
+        &self,
+        is_owed: impl Fn(bool) -> bool,
+        work: impl Fn(&str) -> io::Result<()> + Sync,
+    ) {
+        let mut failed_at: HashMap<String, Instant> = HashMap::new();
+        while !self.drained() {
+            let due: Vec<String> = {
+                let inner = self.inner.lock();
+                let pending = inner
+                    .states
+                    .iter()
+                    .filter(|(_, state)| matches!(state, StemState::Pending));
+                pending
+                    .map(|(stem, _)| stem)
+                    .filter(|stem| is_owed(self.waits_for_the_registry(&inner, stem)))
+                    .filter(|stem| {
+                        let failed_at = failed_at.get(*stem);
+                        failed_at.is_none_or(|at| at.elapsed() >= FILL_RETRY)
+                    })
+                    .cloned()
+                    .collect()
+            };
+            // In parallel, like the boot preload of pinned
+            // contexts (`preload_pinned`): every family is an
+            // independent fetch on its own scoped thread, and
+            // `ensure_context` coalesces concurrent callers of
+            // one stem — so N families cost about N/workers
+            // fetch latencies, not N. This is the fill's whole
+            // purpose (closing the window in which a bucket's
+            // only complete generation is the predecessor's).
+            let workers = std::thread::available_parallelism()
+                .map(|n| n.get())
+                .unwrap_or(1);
+            let failed = crate::registry::parallel_map(due, workers, |stem| {
+                work(&stem).is_err().then_some(stem)
+            });
+            let now = Instant::now();
+            failed_at.extend(failed.into_iter().flatten().map(|stem| (stem, now)));
+            if self.drained() {
+                return;
+            }
+            // Not drained: retries pending after a failure, or
+            // another caller is mid-family. Errors were logged
+            // per family by ensure_context or the sidecar re-read.
+            std::thread::sleep(Duration::from_millis(200));
+        }
     }
 
     /// The eager half, run once before boot and again by the replica
@@ -9205,10 +9232,11 @@ mod tests {
             state.replica_refresh(CTX_A);
             return;
         }
+        let holders = Arc::strong_count(hydrator);
         let registry = state.clone();
         hydrator.spawn_background_fill(move |stem| registry.reread_moved_sidecar(stem));
         let deadline = Instant::now() + Duration::from_secs(20);
-        while !hydrator.drained() {
+        while !hydrator.drained() || Arc::strong_count(hydrator) > holders {
             assert!(Instant::now() < deadline, "the fill never drained");
             std::thread::sleep(Duration::from_millis(20));
         }
@@ -9824,6 +9852,36 @@ mod tests {
         land_all(&hydrator, &state);
 
         assert!(!target.join(&log).exists());
+        writer.clean_up(&target);
+    }
+
+    #[tokio::test]
+    async fn a_strict_schema_that_comes_with_the_newer_family_judges_the_next_write() {
+        let mut writer = LiveWriter::shipping_schema_a("judged-by-the-newer").await;
+        let sidecar = crate::registry::meta_path(&writer.dir, CTX_A);
+        let with_schema = std::fs::read(&sidecar).unwrap();
+        let mut without: serde_json::Value = serde_json::from_slice(&with_schema).unwrap();
+        without["schema_digest"].take();
+        std::fs::write(&sidecar, without.to_string()).unwrap();
+        let schema = writer.dir.join(format!("{CTX_A}.schema.json"));
+        let installed = std::fs::read(&schema).unwrap();
+        std::fs::remove_file(&schema).unwrap();
+        writer.ship().await;
+        let target = scratch("judged-by-the-newer-target");
+        let policy = LanePolicy::KeepAckedTail;
+        let hydrator = reader_of(&writer, writer.manifest().await, &target, policy);
+        land_shared(&hydrator).await;
+        let state = boot_hydrating(&target, Arc::clone(&hydrator)).unwrap();
+        std::fs::write(&sidecar, with_schema).unwrap();
+        std::fs::write(&schema, installed).unwrap();
+        writer.record("白鷹");
+        writer.state.flush_dirty();
+        writer.ship().await;
+
+        assert!(matches!(state.schema_of(CTX_A), Some(Ok(None))));
+        assert!(matches!(state.schema_to_judge_by(CTX_A), Some(Err(_))));
+        state.reread_moved_sidecar(CTX_A).unwrap();
+        assert!(matches!(state.schema_to_judge_by(CTX_A), Some(Ok(Some(_)))));
         writer.clean_up(&target);
     }
 

@@ -665,6 +665,24 @@ impl AppState {
                 return Some(Ok(inner.schema.clone()));
             }
         }
+        self.load_schema_of(&entry)
+    }
+
+    pub fn schema_to_judge_by(
+        &self,
+        id: &str,
+    ) -> Option<Result<Option<Arc<schema::InstalledSchema>>, String>> {
+        let hydrator = self.0.hydrator.as_ref();
+        if !hydrator.is_some_and(|hydrator| hydrator.may_still_move(id)) {
+            return self.schema_of(id);
+        }
+        self.load_schema_of(&*self.lookup_id(id)?)
+    }
+
+    fn load_schema_of(
+        &self,
+        entry: &Entry,
+    ) -> Option<Result<Option<Arc<schema::InstalledSchema>>, String>> {
         let outcome = {
             let mut guard = entry.lock_unless_deleted()?;
             let inner = &mut *guard;
@@ -707,7 +725,7 @@ impl AppState {
     /// deadlocks. Resolve the hidden label first, then pass the
     /// `Option<&str>` into the closure.
     pub fn hidden_label(&self, id: &str) -> Option<&'static str> {
-        match self.schema_of(id)? {
+        match self.schema_to_judge_by(id)? {
             Ok(Some(_)) => Some(schema::SCHEMA_TYPE_LABEL),
             Ok(None) => None,
             Err(_) => Some(schema::SCHEMA_TYPE_LABEL),
