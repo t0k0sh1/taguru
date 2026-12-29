@@ -126,7 +126,7 @@ exclude_re = [
     # which pins the seed reselection actually firing). Line-anchored:
     # the `while built < target` above it takes the same mutation, which
     # builds one centroid too many and is caught.
-    "embedding\\.rs:1697:22: replace < with <= in PassageAnnIndex::build",
+    "embedding\\.rs:1718:22: replace < with <= in PassageAnnIndex::build",
     # `PassageVectorStore::load_checked`'s legacy-vs-corrupt branch
     # (issue #708): both arms of `if bytes.get(..8) ==
     # LEGACY_PASSAGE_VECTOR_MAGIC { .. } else { .. }` return the exact
