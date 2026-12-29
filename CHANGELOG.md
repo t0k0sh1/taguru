@@ -118,7 +118,7 @@ Entries that change an on-disk format or a response shape say so.
   travel in one request, judged as one set as the offline import judges
   them: the last request when they fit beside what it carries, otherwise
   one of their own, which makes one request more. Only group records of
-  more than 4 MiB, or ones the server answers 413 to on their own, are
+  more than 4 MiB, or of a size the server's body cap refuses (413), are
   split, each group behind the child groups it names and otherwise in
   file order; the groups are then reported in the order they were sent.
   Requests without group records are unchanged (#1330).

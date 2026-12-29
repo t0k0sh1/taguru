@@ -136,8 +136,9 @@ fn batch_index_prefix(path: &str) -> Option<(usize, &str)> {
 /// since `groups` restore after every batch of the run. The server
 /// judges the `group` records of one request as one set, so a run's
 /// `group` units share a chunk unless they are over
-/// [`REMOTE_IMPORT_BUDGET_BYTES`] or the server answers 413 to them
-/// alone, and are then split children first ([`Chunk::halve`]).
+/// [`REMOTE_IMPORT_BUDGET_BYTES`] or over what the server's 413
+/// answers show it takes, and are then split children first
+/// ([`Chunk::halve`]).
 pub(super) struct Chunk {
     pub(super) units: Vec<Unit>,
 }
@@ -374,8 +375,9 @@ fn batch_header(unit: &Unit) -> Option<(serde_json::Map<String, Value>, &str)> {
 /// `group` units, which close the list, are packed as if they were one
 /// unit: all into the last chunk when they fit beside what it holds,
 /// otherwise all into a chunk of their own, which [`run_remote`]
-/// halves when it is over [`REMOTE_IMPORT_BUDGET_BYTES`] or the server
-/// answers 413 to it (#1330). Pulled out of
+/// halves when it is over [`REMOTE_IMPORT_BUDGET_BYTES`], as large as
+/// a request the server answered 413 to, or answered 413 itself
+/// (#1330). Pulled out of
 /// [`run_remote`] so the packing rule has a unit test independent of
 /// any network call.
 pub(super) fn pack_chunks(mut units: Vec<Unit>, budget: usize) -> VecDeque<Chunk> {
@@ -801,6 +803,7 @@ pub(super) fn run_remote(
     let mut total = queue.len();
     let mut landed_chunks = 0usize;
     let mut budget = REMOTE_IMPORT_BUDGET_BYTES;
+    let mut smallest_refused_size = usize::MAX;
     let mut batches_landed = 0usize;
     let mut schema_records_landed = 0usize;
     let mut group_records_landed = 0usize;
@@ -815,7 +818,7 @@ pub(super) fn run_remote(
 
     while let Some(chunk) = queue.pop_front() {
         let cut_above = if chunk.carries_groups_only() {
-            REMOTE_IMPORT_BUDGET_BYTES
+            REMOTE_IMPORT_BUDGET_BYTES.min(smallest_refused_size - 1)
         } else {
             budget
         };
@@ -948,6 +951,7 @@ pub(super) fn run_remote(
                 // a single batch (server_refused_single_unit_error) or
                 // lands.
                 budget = (chunk.size() / 2).max(1);
+                smallest_refused_size = smallest_refused_size.min(chunk.size());
                 let (first, second) = chunk.halve();
                 queue.push_front(second);
                 queue.push_front(first);

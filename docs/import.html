@@ -619,7 +619,8 @@ taguru import --url "$TAGURU_URL" --dry-run backups/   <span class="c"># preview
         beside what it carries, otherwise one of their own — so the server judges
         them as one set, as the offline import does, and a <code>group</code> may come before the child
         <code>group</code> it names. They are split only when they are more than the 4&nbsp;MiB budget
-        or the server answers <code>413</code> to a request that carries nothing else, and then each
+        or the server's cap refuses their size (a <code>413</code> for them alone, or an earlier
+        <code>413</code> for a request no larger), and then each
         <code>group</code> is sent behind the child
         <code>groups</code> it names, otherwise in file order; the report lists them in the order sent.
         Each of those requests is judged as a set of its own: a refusal leaves the

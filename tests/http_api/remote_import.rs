@@ -2055,7 +2055,7 @@ fn group_records_over_the_servers_body_cap_are_split_with_every_child_ahead_of_i
 #[test]
 fn group_records_are_sent_whole_after_a_413_for_a_request_that_carried_sources_too() {
     let tag = "remote-import-nested-whole-after-413";
-    let server = Server::start_with_env(tag, &[("TAGURU_MAX_BODY_BYTES", "3000")]);
+    let server = Server::start_with_env(tag, &[("TAGURU_MAX_BODY_BYTES", "600")]);
     let standing = stream_file(
         &format!("{tag}-standing"),
         &[
@@ -2072,7 +2072,7 @@ fn group_records_are_sent_whole_after_a_413_for_a_request_that_carried_sources_t
         "{}\n{}\n",
         json!({"type": "source", "context_id": SAKE, "id": "a.md",
             "create": {"name": "sake", "description": "d"}}),
-        json!({"passage": "z".repeat(2_500)}),
+        json!({"passage": "z".repeat(200)}),
     );
     let moving_a_off_b = [
         source,
