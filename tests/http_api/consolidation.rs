@@ -921,15 +921,24 @@ fn seed_stale(server: &Server, name: &str, count: usize) -> String {
 }
 
 #[test]
-fn every_candidate_of_a_section_is_judged_whatever_the_count() {
-    let server = Server::start_with_env("consolidation-counts", &[("TAGURU_WAL", "0")]);
+fn every_candidate_of_a_section_is_judged_up_to_and_just_past_the_default_page() {
+    judges_every_candidate("consolidation-counts", &[0, 1, 100, 101]);
+}
+
+#[test]
+fn every_candidate_of_a_section_is_judged_over_several_default_pages() {
+    judges_every_candidate("consolidation-counts-250", &[250]);
+}
+
+fn judges_every_candidate(tag: &str, counts: &[usize]) {
+    let server = Server::start_with_env(tag, &[("TAGURU_WAL", "0")]);
     let calls = Arc::new(Mutex::new(0usize));
     let chat_url = stub_judge(Arc::clone(&calls));
     let extract_env = [
         ("TAGURU_EXTRACT_URL", chat_url.as_str()),
         ("TAGURU_EXTRACT_MODEL", "stub-model"),
     ];
-    for count in [0usize, 1, 100, 101, 250] {
+    for &count in counts {
         let id = seed_stale(&server, &format!("stale-{count}"), count);
         let args = ["--context", id.as_str(), "--checks", "staleness"];
         let before = *calls.lock().unwrap();
@@ -1236,7 +1245,7 @@ fn each_check_walks_under_its_own_cursor() {
 }
 
 #[test]
-fn a_check_past_one_audit_page_is_judged_whole() {
+fn a_check_past_one_audit_page_is_listed_whole() {
     let server = Server::start_with_env("consolidation-walked-run", &[("TAGURU_WAL", "0")]);
     let calls = Arc::new(Mutex::new(0usize));
     let chat_url = stub_judge(Arc::clone(&calls));
@@ -1296,36 +1305,6 @@ fn a_check_past_one_audit_page_is_judged_whole() {
     assert_eq!(stdout.matches("would judge staleness").count(), 1001);
     assert_eq!(stdout.matches("would judge contradiction").count(), 2);
     assert_eq!(*calls.lock().unwrap(), 0, "a dry run judges nothing");
-
-    let (code, stdout, stderr) = run_consolidation(&["--context", &id, &server.base], &extract_env);
-    assert_eq!(code, 0, "{stderr}");
-    assert!(
-        stdout.contains(&format!(
-            "judged {count} ({count} apply, 0 dismiss), 0 reused"
-        )),
-        "{}",
-        stdout.lines().last().unwrap_or("")
-    );
-    assert_eq!(*calls.lock().unwrap(), count);
-
-    let (code, stdout, stderr) = run_consolidation(&["--context", &id, &server.base], &extract_env);
-    assert_eq!(code, 0, "{stderr}");
-    assert_eq!(
-        stdout.trim_end(),
-        format!("judgments up to date ({count} reused, no LLM calls)")
-    );
-    let (code, stdout, stderr) =
-        run_consolidation(&["--context", &id, "--dry-run", &server.base], &extract_env);
-    assert_eq!(code, 0, "{stderr}");
-    assert_eq!(
-        stdout.trim_end(),
-        format!("dry run: 0 to judge, {count} reused, nothing written")
-    );
-    assert_eq!(
-        *calls.lock().unwrap(),
-        count,
-        "a complete run leaves nothing to judge"
-    );
 }
 
 fn stub_judge_failing_at(calls: Arc<Mutex<usize>>, failing: usize) -> String {
@@ -1558,6 +1537,10 @@ fn a_listing_that_does_not_add_up_to_its_total_fails_the_run() {
             "the staleness candidates changed while they were listed (4 listed, 3 reported)",
         ),
         (
+            vec![staleness_page(2, &[FP1, FP2]), staleness_page(2, &[FP3])],
+            "the staleness candidates changed while they were listed (3 listed, 2 reported)",
+        ),
+        (
             vec![staleness_page(3, &[FP2, FP1])],
             "did not page its staleness candidates past '': 0 of 3 were listed",
         ),
@@ -1610,4 +1593,75 @@ fn a_listing_that_does_not_add_up_to_its_total_fails_the_run() {
         Some("dry run: 2 to judge, 0 reused, nothing written")
     );
     assert_eq!(requests.lock().unwrap().len(), 6);
+}
+
+#[test]
+fn stored_judgments_are_looked_up_past_the_lookup_ceiling() {
+    let fingerprints: Vec<String> = (0..1001).map(|n| format!("{n:016x}")).collect();
+    let listed: Vec<&str> = fingerprints.iter().map(String::as_str).collect();
+    let manifest = json!({"type": "consolidation_manifest", "version": "2026-11-13",
+                          "detector": "consolidation/1", "context_id": "sake-id"})
+    .to_string();
+    let stored = |fingerprints: &[&str], manifest: Option<&str>| {
+        let mut passages = serde_json::Map::new();
+        if let Some(manifest) = manifest {
+            passages.insert("consolidation:manifest".into(), json!(manifest));
+        }
+        for fingerprint in fingerprints {
+            passages.insert(format!("judgment:{fingerprint}"), json!("{}"));
+        }
+        json!({"result": {"passages": passages, "missing": []}}).to_string()
+    };
+    let mut responses = preamble();
+    responses.extend([
+        staleness_page(1001, &listed[..1]),
+        staleness_page(1001, &listed[..1000]),
+        staleness_page(1001, &listed[1000..]),
+        staleness_page(1001, &[]),
+        stored(&listed[..999], Some(&manifest)),
+        stored(&listed[999..], None),
+    ]);
+    let (base, requests) = scripted_server(responses);
+    let (code, stdout, stderr) = run_consolidation(
+        &[
+            "--context",
+            "sake-id",
+            "--checks",
+            "staleness",
+            "--url",
+            &base,
+        ],
+        &[],
+    );
+    assert_eq!(code, 0, "{stderr}");
+    assert_eq!(
+        stdout.trim_end(),
+        "judgments up to date (1001 reused, no LLM calls)"
+    );
+    let requests = requests.lock().unwrap();
+    assert_eq!(
+        requests.len(),
+        8,
+        "{:?}",
+        requests.iter().map(|(line, _)| line).collect::<Vec<_>>()
+    );
+    let asked: Vec<Vec<String>> = requests[6..]
+        .iter()
+        .map(|(line, body)| {
+            assert!(line.starts_with("POST /contexts/"), "{line}");
+            assert!(line.contains("/sources/lookup"), "{line}");
+            let body: Value = serde_json::from_str(body).unwrap();
+            serde_json::from_value(body["source_ids"].clone()).unwrap()
+        })
+        .collect();
+    assert_eq!(asked[0].len(), 1000);
+    assert_eq!(asked[0][0], "consolidation:manifest");
+    assert_eq!(asked[1].len(), 2);
+    let mut judgments: Vec<String> = asked.concat()[1..].to_vec();
+    judgments.sort();
+    let expected: Vec<String> = fingerprints
+        .iter()
+        .map(|fingerprint| format!("judgment:{fingerprint}"))
+        .collect();
+    assert_eq!(judgments, expected);
 }

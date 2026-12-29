@@ -41,8 +41,9 @@ its display name defaults to 'NAME::consolidation'. Incremental by that fingerpr
 judged — accepted OR dismissed — is reused without an LLM call, until
 its evidence changes and its fingerprint moves with it. Every
 candidate a check reports is judged, however many: a check with more
-than one page of them is listed page by page, and a listing that
-changes on the way fails the run (exit 1) before anything is judged.
+than one page of them is listed page by page, and a listing whose
+count does not come out at the check's total fails the run (exit 1)
+before anything is judged.
 
 Judgments are proposals, never applications: an accepted judgment
 names its suggested action (alias / retract / negative weight /
@@ -435,7 +436,7 @@ fn walk_section(api: &Api, context: &str, kind: &'static str) -> Result<Vec<Cand
         };
         after = last.fingerprint.clone();
         walked.extend(section.candidates);
-        if walked.len() >= section.total {
+        if walked.len() > section.total {
             return listed_whole(kind, walked, section.total);
         }
     }

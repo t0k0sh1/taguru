@@ -1824,8 +1824,8 @@ export class Context {
    * Each section is its ranked first `limit` candidates beside its exact
    * `total`. `after` walks EVERY candidate of a check instead: give the
    * check `""` to start, then the `fingerprint` of the last candidate
-   * received, until `total` candidates are held. A walked check answers
-   * in ascending fingerprint order, not ranked.
+   * received, until a page comes back empty. A walked check answers in
+   * ascending fingerprint order, not ranked.
    */
   async auditConsolidation(
     checks: string[],

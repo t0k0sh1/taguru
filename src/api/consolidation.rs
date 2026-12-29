@@ -121,9 +121,10 @@ pub struct ConsolidationAuditRequest {
 /// last candidate the caller received, or `""` to start the walk. A
 /// check given one answers the candidates whose fingerprint sorts
 /// after it, in ascending fingerprint order instead of ranked, cut at
-/// `limit` — so a candidate whose evidence holds still is served
-/// exactly once however the ranking moves between pages. `total`
-/// stays the check's whole candidate count on every page.
+/// `limit` — so a walk carried on until a page comes back empty
+/// serves a candidate whose evidence holds still exactly once,
+/// however the ranking moves between pages. `total` stays the check's
+/// whole candidate count on every page.
 #[derive(Debug, Default, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ConsolidationCursors {

@@ -10,7 +10,7 @@
           "properties": {
             "after": {
               "additionalProperties": false,
-              "description": "walk EVERY candidate of a check instead of taking its ranked first `limit`: per check, the `fingerprint` of the last candidate you received, or \"\" to start. A check given one answers in ascending fingerprint order; repeat with each page's last fingerprint until you hold `total` candidates",
+              "description": "walk EVERY candidate of a check instead of taking its ranked first `limit`: per check, the `fingerprint` of the last candidate you received, or \"\" to start. A check given one answers in ascending fingerprint order; repeat with each page's last fingerprint until a page comes back empty",
               "properties": {
                 "contradiction": {
                   "type": "string"

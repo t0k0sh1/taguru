@@ -1756,8 +1756,8 @@ class AsyncContext:
         Each section is its ranked first ``limit`` candidates beside its
         exact ``total``. ``after`` walks EVERY candidate of a check
         instead: map the check's name to ``""`` to start, then to the
-        ``fingerprint`` of the last candidate received, until ``total``
-        candidates are held. A walked check answers in ascending
+        ``fingerprint`` of the last candidate received, until a page
+        comes back empty. A walked check answers in ascending
         fingerprint order, not ranked.
         """
         body = drop_none(
