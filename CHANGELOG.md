@@ -330,6 +330,21 @@ Entries that change an on-disk format or a response shape say so.
   search index takes in a store or a retraction. No response shape or
   status code changes, and the `revision` counters in `GET /contexts`
   count as before (#1293).
+- `GET /contexts/{id}/changes` reports `source_retracted` only once the
+  source's passage is gone. The event appeared as soon as the source's
+  associations were withdrawn, before its passage was removed, so a
+  client that read the source again on the event (`POST
+  /contexts/{id}/sources/lookup`, a passage search) could still get the
+  retracted text, and no later event told it to read again: a mirror
+  built that way kept the text. A follower now sees the event a moment
+  later, after the passage has left the store and the search index, and
+  still exactly one event per retraction. Two cases keep the old order.
+  When the passage cannot be removed after the associations were
+  withdrawn, the event is still reported, the passage stays readable,
+  and the retraction that removes it later reports `source_retracted`
+  again. An import that replaces a source reports `source_retracted`
+  while the old passage is still stored and `source_stored` once the new
+  one has replaced it. No response shape or status code changes (#1318).
 - Paging no longer repeats or skips matches that share a weight. The
   server read some numbers one unit in the last place away from their
   text, about one in ten of those with seventeen significant digits, such

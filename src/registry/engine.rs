@@ -22,6 +22,12 @@ fn hit_flush_staged_checkpoint() {
 #[mutants::skip] // dead under cfg(test) — mirrors lifecycle.rs's hit_rename_halves_checkpoint
 fn hit_flush_staged_checkpoint() {}
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Announcer {
+    Write,
+    Caller,
+}
+
 impl AppState {
     /// Persists a dirty resident index. Derived data: a failed save
     /// re-marks and warns — the next tick retries, and the worst case
@@ -494,6 +500,18 @@ impl AppState {
         operate: impl FnOnce(&mut Context) -> T,
         applied: impl FnOnce(&T) -> usize,
     ) -> Result<T, AccessError> {
+        self.logged_write_announced_by(id, ops, gate, Announcer::Write, operate, applied)
+    }
+
+    pub(crate) fn logged_write_announced_by<T>(
+        &self,
+        id: &str,
+        ops: &[WalOp],
+        gate: QuotaGate,
+        announcer: Announcer,
+        operate: impl FnOnce(&mut Context) -> T,
+        applied: impl FnOnce(&T) -> usize,
+    ) -> Result<T, AccessError> {
         let entry = self.resolved_id(id)?;
         if gate == QuotaGate::Check && ops.iter().any(WalOp::grows) {
             self.count_hydrated_family(&entry);
@@ -659,11 +677,14 @@ impl AppState {
             // The change feed records the same applied prefix the
             // revision just counted — never the refused tail (#422).
             // Inside `inner` so a concurrent reader can never observe
-            // the revision moved but the feed silent.
-            entry
-                .changes
-                .lock()
-                .extend(crate::registry::changes::events_of_ops(&ops[..landed]));
+            // the revision moved but the feed silent, unless the caller
+            // announces the write itself (see [`Announcer`]).
+            if announcer == Announcer::Write {
+                entry
+                    .changes
+                    .lock()
+                    .extend(crate::registry::changes::events_of_ops(&ops[..landed]));
+            }
 
             if let Some((path, len_before)) = staged
                 && landed < ops.len()
