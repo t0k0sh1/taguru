@@ -105,6 +105,16 @@ Entries that change an on-disk format or a response shape say so.
 
 ### Fixed
 
+- A context whose write-ahead log is at or over `TAGURU_WAL_MAX_BYTES`
+  when the server starts takes writes again. After a period of failing
+  flushes, or when the cap was lowered, every write to it, retractions
+  included, was refused with "the image has been failing to flush", also
+  on a healthy disk: only a write made the flusher save a context, and the
+  refusal came before that, so the log never shrank, and neither
+  `POST /flush` nor another restart helped. The first write now saves the
+  image and empties the log before the cap is judged, and is refused only
+  when that fails; the periodic flush then retries, and `/health` reports
+  a failed save (#1295).
 - `taguru import --url` no longer fails with `Broken pipe` where it
   should halve a request the server's body cap refuses. The server
   invited the body of every import (`100 Continue`), read it up to
