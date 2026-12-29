@@ -3793,6 +3793,7 @@ fn ensure_hot(
         schema = schema::load_schema(data_dir, stem, landed.schema_digest.as_deref(), true);
         if schema.is_ok() {
             inner.schema_digest = landed.schema_digest;
+            inner.invalidate_cache_identity();
         }
     }
     match schema {

@@ -1526,6 +1526,15 @@ impl FamilySig {
         sig
     }
 
+    fn names_from_shortest_to_longest(&self, stem: &str) -> Vec<String> {
+        let mut names = crate::registry::context_files(stem).to_vec();
+        names.sort_by_key(|name| {
+            let file = self.files.get(name).map(|file| file.len);
+            file.or_else(|| self.lanes.get(name).map(|lane| lane.len))
+        });
+        names
+    }
+
     fn identifies_content(&self) -> bool {
         self.files.values().all(ManifestFile::identifies_content)
     }
@@ -2592,7 +2601,7 @@ impl Hydrator {
     ) -> io::Result<(usize, usize)> {
         let mut fetched = 0usize;
         let mut reused = 0usize;
-        for name in crate::registry::context_files(stem) {
+        for name in sig.names_from_shortest_to_longest(stem) {
             if landed_by_hydrate_shared(&name) {
                 continue;
             }
@@ -9723,6 +9732,44 @@ mod tests {
         let logged = logs.text();
         assert!(logged.contains(CTX_A), "{logged}");
         assert!(logged.contains(&error.to_string()), "{logged}");
+        writer.clean_up(&target);
+    }
+
+    #[tokio::test]
+    async fn a_family_lands_although_the_writer_ships_on_during_its_longest_download() {
+        let mut writer = LiveWriter::shipping_schema_a("long-download").await;
+        let image = format!("{CTX_A}.ctx");
+        let long = vec![7; 256 * 1024];
+        std::fs::write(writer.dir.join(&image), &long).unwrap();
+        writer.ship().await;
+        let bucket = writer.bucket.clone();
+        let ships_on = move || {
+            for object in walk_files(&bucket) {
+                let path = object.to_string_lossy();
+                if path.contains(CTX_A) && !path.contains(".ctx") {
+                    std::fs::remove_file(&object).unwrap();
+                }
+            }
+            Ok(())
+        };
+        let store = InterruptedStore {
+            inner: local_store(&writer.bucket),
+            at: published_key(&writer.bucket, 1, &image),
+            interruption: Arc::new(Mutex::new(Some(Box::new(ships_on)))),
+        };
+        let target = scratch("long-download-target");
+        let hydrator = Hydrator::new(
+            Arc::new(store),
+            1,
+            ship::gen_root(&StorePath::default(), 1),
+            target.clone(),
+            writer.manifest().await,
+            LanePolicy::ShippedExact,
+        );
+
+        hydrator.ensure_context(CTX_A).unwrap();
+
+        assert_eq!(std::fs::read(target.join(&image)).unwrap(), long);
         writer.clean_up(&target);
     }
 }
