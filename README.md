@@ -442,7 +442,10 @@ and [Internal architecture](https://t0k0sh1.github.io/taguru/architecture.html).
   each `context` is consistent at its applied watermark — staleness ≤
   shipping lag + poll interval, cross-`context` skew possible, all of it
   on `/metrics` (`taguru_replica_applied_seq` vs `_shipped_seq`,
-  `_behind_seconds`). A replica doubles as the warm standby: losing
+  `_behind_seconds`). During a bucket outage a replica keeps serving,
+  and starts on its own cache; a directory last used by a writer starts
+  as a replica only once the bucket shows a newer writer. A replica
+  doubles as the warm standby: losing
   the writer costs the **manual promotion** (drain the lag metric,
   start a writer against the bucket with `--take-over` if the old one
   crashed, flip the name — replicas re-aim at the new generation by
