@@ -544,6 +544,7 @@ async fn prepare_judged_by(
     // after can still drop its directory entry wholesale.
     std::fs::create_dir_all(data_dir)?;
     crate::storage::fsync_parent_dir(data_dir)?;
+    manifest.warn_of_held_back_contexts();
     let hydrated_manifest = Some(manifest.digest());
     let hydrator = Arc::new(Hydrator::new(
         Arc::clone(store),
@@ -7212,6 +7213,7 @@ mod tests {
                     seq: 0,
                 },
             )]),
+            held_back: BTreeMap::new(),
         };
         std::fs::write(
             root.join("complete"),

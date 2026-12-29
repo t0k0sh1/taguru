@@ -546,6 +546,25 @@ impl Metrics {
         };
     }
 
+    /// A `context` the writer cannot ship at the moment: whatever the
+    /// bucket holds of it is applied, and it is behind since the writer
+    /// says so. A `context` the bucket holds nothing of gets a graph row.
+    pub fn note_replica_held_back(&self, stem: &str, label: &str, since_epoch: u64) {
+        let mut lag = self.replica_lag.lock();
+        let mut has_a_row = false;
+        for lane in ["graph", "passages"] {
+            if let Some(entry) = lag.get_mut(&(stem.to_string(), lane)) {
+                entry.behind_since_epoch = since_epoch;
+                has_a_row = true;
+            }
+        }
+        if !has_a_row {
+            let entry = lag.entry((stem.to_string(), "graph")).or_default();
+            entry.label = label.to_string();
+            entry.behind_since_epoch = since_epoch;
+        }
+    }
+
     /// Drops a vanished `context`'s replica lag rows (both lanes) —
     /// by stem, for the same reason `forget_replication_lane` is.
     pub fn forget_replica_context(&self, stem: &str) {

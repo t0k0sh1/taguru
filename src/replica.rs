@@ -265,6 +265,7 @@ pub(crate) fn spawn(
                     manifest_stamp: None,
                     fence_seen: None,
                     pending_refresh: Default::default(),
+                    held_back: Default::default(),
                 };
                 loop {
                     match runtime.block_on(tailer.poll_once()) {
@@ -354,6 +355,7 @@ struct Tailer {
     /// stem stale again, yet the entry's in-memory meta (pinned,
     /// description, revision/cache bookkeeping) was never re-read.
     pending_refresh: std::collections::BTreeSet<String>,
+    held_back: std::collections::BTreeMap<String, u64>,
 }
 
 impl Tailer {
@@ -531,6 +533,25 @@ impl Tailer {
                     .metrics()
                     .note_replica_lane(stem, &context, lane_label, lane.seq, lane.seq);
             }
+        }
+        for stem in self.held_back.keys() {
+            let is_shipped = manifest
+                .lanes
+                .keys()
+                .any(|name| ship::lane_stem(name) == stem);
+            if !is_shipped {
+                self.state.metrics().forget_replica_context(stem);
+            }
+        }
+        for (stem, since) in &manifest.held_back {
+            let context = self.state.name_of_stem(stem);
+            self.state
+                .metrics()
+                .note_replica_held_back(stem, &context, *since);
+        }
+        if self.held_back != manifest.held_back {
+            manifest.warn_of_held_back_contexts();
+            self.held_back.clone_from(&manifest.held_back);
         }
         if !failed.is_empty() {
             return Err(std::io::Error::other(format!(
@@ -907,6 +928,7 @@ mod tests {
             manifest_stamp: None,
             fence_seen: None,
             pending_refresh: Default::default(),
+            held_back: Default::default(),
         }
     }
 
@@ -949,6 +971,7 @@ mod tests {
             manifest_stamp: None,
             fence_seen: None,
             pending_refresh: Default::default(),
+            held_back: Default::default(),
         };
         let error = tailer.poll_once().await.expect_err(
             "a non-NotFound head failure must fail the poll, not be silently treated as \
@@ -1046,6 +1069,57 @@ mod tests {
             .poll_once()
             .await
             .expect("a fence with no complete generation yet must be a quiet Ok, not an error");
+
+        for dir in [bucket, writer, target] {
+            let _ = std::fs::remove_dir_all(dir);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_context_the_writer_cannot_ship_is_reported_behind() {
+        let (bucket, writer) = two_segment_bucket("held-back").await;
+        let url = url_of("held-back");
+        let store = local_store(&bucket);
+        let target = scratch("held-back-target");
+        let root = StorePath::default();
+        let hydrator = crate::hydrate::prepare_replica(&store, &root, &url, &target)
+            .await
+            .expect("hydrates");
+        let state = AppState::boot(target.clone(), 64 * 1024 * 1024, None).unwrap();
+        state.metrics().set_replica_mode();
+        let mut tailer = tailer_for(&bucket, url, target.clone(), state.clone(), hydrator);
+        let row = |id: &str| {
+            let text = scrape(&state);
+            let prefix = "taguru_replica_behind_seconds{";
+            let id = format!("context_id=\"{id}\",lane=\"graph\"}} ");
+            text.lines()
+                .find(|line| line.starts_with(prefix) && line.contains(&id))
+                .map(|line| line.rsplit(' ').next().unwrap().parse::<u64>().unwrap())
+        };
+        let publish = |held_back: &[(&str, u64)]| {
+            let complete = bucket.join(ship::complete_key(&ship::gen_root(&root, 1)).as_ref());
+            let mut manifest: ship::Manifest =
+                serde_json::from_slice(&std::fs::read(&complete).unwrap()).unwrap();
+            manifest.held_back = held_back
+                .iter()
+                .map(|(stem, since)| (stem.to_string(), *since))
+                .collect();
+            std::fs::write(&complete, serde_json::to_vec(&manifest).unwrap()).unwrap();
+        };
+
+        tailer.poll_once().await.unwrap();
+        assert_eq!(row(CTX_A), Some(0));
+        publish(&[(CTX_A, 1_000), (CTX_B, 1_000)]);
+        tailer.poll_once().await.unwrap();
+        assert!(row(CTX_A).unwrap() > 1_000_000);
+        assert!(row(CTX_B).unwrap() > 1_000_000);
+        publish(&[(CTX_A, u64::MAX)]);
+        tailer.poll_once().await.unwrap();
+        assert_eq!(row(CTX_A), Some(1), "a writer's clock ahead of ours");
+        assert_eq!(row(CTX_B), None);
+        publish(&[]);
+        tailer.poll_once().await.unwrap();
+        assert_eq!(row(CTX_A), Some(0));
 
         for dir in [bucket, writer, target] {
             let _ = std::fs::remove_dir_all(dir);

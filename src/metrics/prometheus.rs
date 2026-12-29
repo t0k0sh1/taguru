@@ -797,13 +797,13 @@ impl Metrics {
                 &mut out,
                 "taguru_replica_behind_seconds",
                 "gauge",
-                "How long the lane has been behind the shipped stream (0 = caught up).",
+                "How long the lane has been behind the shipped stream, or the writer unable to ship its context (0 = caught up).",
             );
             let now = Self::unix_now();
             for ((stem, lane), entry) in lag.iter() {
                 let behind = match entry.behind_since_epoch {
                     0 => 0,
-                    since => now.saturating_sub(since),
+                    since => now.saturating_sub(since).max(1),
                 };
                 out.push_str(&format!(
                     "taguru_replica_behind_seconds{{context=\"{}\",context_id=\"{}\",lane=\"{lane}\"}} {behind}\n",

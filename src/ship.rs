@@ -120,7 +120,13 @@
 //! each batch of uploads — so its existence still means "this generation
 //! restores whole", and its body lets a reader verify every
 //! downloaded byte and reuse local files without downloading at all
-//! (the boot-from-bucket path, `crate::hydrate`). `heartbeat` and
+//! (the boot-from-bucket path, `crate::hydrate`). A `context` that
+//! cannot ship (a corrupt line in its log, an unreadable file) stays in
+//! the manifest as it last shipped whole. In a new generation the
+//! shipper waits a minute for it and then copies that state over from
+//! the newest older generation that has it; one no generation has is
+//! left out. The manifest's `held_back` names both, so that replicas,
+//! `taguru restore` and the next writer can tell. `heartbeat` and
 //! `retired` feed that path's takeover guard: liveness and clean
 //! shutdown as objects, read by the NEXT claimant's boot — pure
 //! ergonomics on top of the fence, never a substitute for it.
@@ -178,6 +184,7 @@ pub(crate) use naming::{
 };
 pub(crate) use progress::{FileSig, ShipProgress};
 use progress::{LaneState, ShippedFile};
+use restore::claimed_generations_below;
 pub(crate) use restore::{
     fetch, fetch_lane, newest_complete_generation, newest_complete_generation_below, read_manifest,
     run, verify_file_bytes, write_restored_file,
