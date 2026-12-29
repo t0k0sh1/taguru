@@ -425,6 +425,16 @@ impl Api {
         }
     }
 
+    pub(crate) fn group_exists(&self, id: &str) -> Result<bool, String> {
+        match self.get_envelope(&["groups", id]) {
+            Ok(_) => Ok(true),
+            Err(ApiFailure::NotFound { code, .. }) if code.as_deref() == Some("no_group") => {
+                Ok(false)
+            }
+            Err(failure) => Err(failure.into_message()),
+        }
+    }
+
     /// Message-only view of [`Api::post_envelope`], for callers that
     /// don't tell 404 apart from any other failure.
     pub(crate) fn post(&self, segments: &[&str], body: &Value) -> Result<Value, String> {
@@ -1764,6 +1774,20 @@ mod tests {
             )
             .is_err()
         );
+    }
+
+    #[test]
+    fn only_a_missing_group_does_not_exist() {
+        let ask = |status_line: &str, body: serde_json::Value| {
+            Api::new(respond_once(status_line, body)).group_exists("some-id")
+        };
+        assert_eq!(
+            ask("HTTP/1.1 404 Not Found", json!({"code": "no_group"})),
+            Ok(false)
+        );
+        assert_eq!(ask("HTTP/1.1 200 OK", json!({"result": {}})), Ok(true));
+        assert!(ask("HTTP/1.1 404 Not Found", json!({"error": "no such page"})).is_err());
+        assert!(ask("HTTP/1.1 403 Forbidden", json!({"code": "forbidden"})).is_err());
     }
 
     #[test]
