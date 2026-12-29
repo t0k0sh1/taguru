@@ -806,7 +806,9 @@ impl AppState {
         let Some(embedder) = self.0.embedder.as_ref().filter(|_| self.0.embed_passages) else {
             return PassageVectorGate::Disabled;
         };
-        let vectors = self.entry_passage_vectors(entry, stem);
+        let Ok(vectors) = self.entry_passage_vectors(entry, stem) else {
+            return PassageVectorGate::Unreadable;
+        };
         if vectors.is_empty() {
             return PassageVectorGate::Empty;
         }
@@ -880,6 +882,7 @@ fn classify_vector_lane<'a>(
         }
         (Ok(Some(cue)), Some(PassageVectorGate::Ready(vectors))) => Ok((cue, vectors)),
         (Ok(Some(_)), Some(PassageVectorGate::Empty)) => Err(VectorLaneIdle::NoVectors),
+        (Ok(Some(_)), Some(PassageVectorGate::Unreadable)) => Err(VectorLaneIdle::Unreadable),
         (Ok(Some(_)), Some(PassageVectorGate::ModelChanged { stored, current })) => {
             Err(VectorLaneIdle::ModelChanged {
                 stored: stored.clone(),
@@ -3144,7 +3147,9 @@ mod tests {
             .unwrap()
             .unwrap();
 
-        let vectors = state.entry_passage_vectors(&state.lookup_named("big").unwrap(), "big");
+        let vectors = state
+            .entry_passage_vectors(&state.lookup_named("big").unwrap(), "big")
+            .unwrap();
         assert!(
             !vectors.ann_built(),
             "lazy: nothing has searched this store yet"

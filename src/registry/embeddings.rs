@@ -13,7 +13,7 @@ use crate::hash::fnv1a;
 use super::{
     AccessError, AppState, EmbeddingsStatus, Entry, GlossLaneReport, GlossSidecarStatus,
     PassageRefreshOutcome, PassageSidecarStatus, SEMANTIC_RESOLVE_LIMIT,
-    dispatch_chunks_concurrently, pvectors_path, still_quarantined, vectors_path,
+    dispatch_chunks_concurrently, pvectors_path, quarantined, vectors_path, vectors_unreadable,
 };
 
 /// Rows per provider call, shared by both the gloss (`embed_stale`) and
@@ -42,8 +42,9 @@ impl AppState {
         let (store, passages) = {
             let _fence = entry.read_unless_deleted()?;
             (
-                self.entry_vectors(&entry, &stem),
-                self.entry_passage_vectors(&entry, &stem),
+                self.entry_vectors(&entry, &stem).unwrap_or_default(),
+                self.entry_passage_vectors(&entry, &stem)
+                    .unwrap_or_default(),
             )
         };
         // width() is Some exactly when anything is stored, so it doubles
@@ -114,7 +115,7 @@ impl AppState {
         // a delete never waits on it.
         let store = {
             let _fence = entry.read_unless_deleted()?;
-            self.entry_vectors(&entry, &entry.id)
+            self.entry_vectors(&entry, &entry.id).unwrap_or_default()
         };
         if store.concepts.is_empty() && store.labels.is_empty() {
             return Some((
@@ -314,7 +315,13 @@ impl AppState {
         // where those survive even though the sidecar does not. Empty
         // and disk agree whenever nothing failed, so this changes
         // nothing on the common path.
-        let existing = self.entry_vectors(&entry, &entry.id);
+        let existing = match self.entry_vectors(&entry, &entry.id) {
+            Ok(existing) => existing,
+            Err(error) => {
+                entry.glosses_embed_owed.store(true, Ordering::Relaxed);
+                return Some(Err(error));
+            }
+        };
         // Claim the save-pending flag up front: it only ever reflects a
         // prior pass's save failure (this pass owns the whole write
         // side via `_serial`, so nothing else can set it mid-flight),
@@ -473,6 +480,15 @@ impl AppState {
         // the length of this save — the same trade `flush_bm25` makes
         // for its sidecar.
         let _fence = entry.read_unless_deleted()?;
+        let nothing_to_embed = concepts.is_empty() && labels.is_empty();
+        if fresh_model && newly_embedded == 0 && !nothing_to_embed {
+            entry
+                .vectors_save_pending
+                .store(was_pending, Ordering::Relaxed);
+            return Some(Err(failure.unwrap_or_else(|| {
+                "the embedding provider keeps changing its vector width".to_string()
+            })));
+        }
         // Same basis `existing` was diffed against above, not a fresh
         // disk read: `_serial` has excluded every other refresh of
         // this context since before `existing` was taken, so nothing
@@ -551,7 +567,10 @@ impl AppState {
         // skipped stay stale for the next refresh to retry.
         match failure {
             Some(error) => Some(Err(error)),
-            None => Some(Ok((newly_embedded, total))),
+            None => {
+                entry.glosses_embed_owed.store(false, Ordering::Relaxed);
+                Some(Ok((newly_embedded, total)))
+            }
         }
     }
 
@@ -658,17 +677,41 @@ impl AppState {
         self.0.embed_provider_slots.waiting() as u64
     }
 
+    pub(crate) fn gloss_refresh_candidates(
+        &self,
+        flushed: Vec<(String, String)>,
+    ) -> Vec<(String, String)> {
+        let owed = self.contexts_where(|entry| {
+            entry.glosses_embed_owed.load(Ordering::Relaxed)
+                && !quarantined(&entry.vectors_load_failure)
+        });
+        let mut candidates = flushed;
+        for context in owed {
+            if !candidates.contains(&context) {
+                candidates.push(context);
+            }
+        }
+        candidates
+    }
+
+    fn contexts_where(&self, holds: impl Fn(&Entry) -> bool) -> Vec<(String, String)> {
+        self.snapshot()
+            .into_iter()
+            .filter(|entry| holds(entry))
+            .map(|entry| (entry.id.clone(), entry.inner.read().name.clone()))
+            .collect()
+    }
+
     /// Contexts whose passages changed since their last embedding
     /// refresh — the auto-refresh ticker's work list, as `(id, display
     /// name)`: the refresh looks the `context` up by id, the log names
     /// it. Claiming is the caller's job via
     /// [`AppState::refresh_passage_embeddings`].
     pub fn passage_embed_dirty_contexts(&self) -> Vec<(String, String)> {
-        self.snapshot()
-            .into_iter()
-            .filter(|entry| entry.passages_embed_dirty.load(Ordering::Relaxed))
-            .map(|entry| (entry.id.clone(), entry.inner.read().name.clone()))
-            .collect()
+        self.contexts_where(|entry| {
+            entry.passages_embed_dirty.load(Ordering::Relaxed)
+                && !quarantined(&entry.passage_vectors_load_failure)
+        })
     }
 
     /// Embeds every stored paragraph (`EmbedPurpose::Index`) into the
@@ -758,7 +801,13 @@ impl AppState {
         // where those survive even though the sidecar does not. Empty
         // and disk agree whenever nothing failed, so this changes
         // nothing on the common path.
-        let existing = self.entry_passage_vectors(&entry, &entry.id);
+        let existing = match self.entry_passage_vectors(&entry, &entry.id) {
+            Ok(existing) => existing,
+            Err(error) => {
+                entry.passages_embed_dirty.store(true, Ordering::Relaxed);
+                return Some(Err(error));
+            }
+        };
         let mut fresh_model = existing.model != embedder.model();
         // A provider can change output width behind a stable model name
         // (a backend swap behind the same proxy). Old-width rows carried
@@ -980,6 +1029,13 @@ impl AppState {
         let published_change =
             embedded > 0 || fresh.len() != existing.len() || (fresh_model && !fresh.is_empty());
         let _fence = entry.read_unless_deleted()?;
+        if fresh_model
+            && fresh.is_empty()
+            && let Some(error) = failure
+        {
+            entry.passages_embed_dirty.store(true, Ordering::Relaxed);
+            return Some(Err(error));
+        }
         let total_rows = fresh.len();
         let save_error = if changed {
             fresh.save(&path).err()
@@ -1046,7 +1102,7 @@ impl AppState {
             let fence = entry.read_unless_deleted()?;
             (
                 fence.meta.semantic_floor,
-                self.entry_vectors(&entry, &entry.id),
+                self.entry_vectors(&entry, &entry.id).unwrap_or_default(),
             )
         };
         // One-call override beats the context setting beats the server
@@ -1118,7 +1174,7 @@ impl AppState {
             let fence = entry.read_unless_deleted()?;
             (
                 fence.meta.semantic_floor,
-                self.entry_vectors(&entry, &entry.id),
+                self.entry_vectors(&entry, &entry.id).unwrap_or_default(),
             )
         };
         let floor = floor_override
@@ -1195,36 +1251,39 @@ impl AppState {
     ///
     /// A genuine read failure (not simply "nothing embedded yet") is
     /// quarantined exactly like `entry_passages`' load failure (issue
-    /// #677 item 3): the failed attempt is NOT cached into `vectors` —
-    /// only an empty, uncached default is handed back, and the next
-    /// call retries the disk once `LOAD_FAILURE_RETRY` has passed.
+    /// #677 item 3): the failed attempt is NOT cached into `vectors`,
+    /// it is answered as an error, and the next call retries the disk
+    /// once `LOAD_FAILURE_RETRY` has passed.
     /// Before this, a transient disk hiccup at load time cached an
     /// empty store forever (until an explicit refresh or eviction), so
     /// semantic search silently found nothing for the rest of that
     /// residency even after the disk recovered.
-    fn entry_vectors(&self, entry: &Entry, stem: &str) -> Arc<VectorStore> {
+    fn entry_vectors(&self, entry: &Entry, stem: &str) -> Result<Arc<VectorStore>, String> {
+        if let Some(store) = &*entry.vectors.lock() {
+            return Ok(Arc::clone(store));
+        }
+        let refusal = || vectors_unreadable("gloss", &vectors_path(&self.0.data_dir, stem));
+        if quarantined(&entry.vectors_load_failure) {
+            return Err(refusal());
+        }
+        if self.hydrated(stem).is_err() {
+            *entry.vectors_load_failure.lock() = Some(std::time::Instant::now());
+            return Err(refusal());
+        }
         let mut cached = entry.vectors.lock();
         if let Some(store) = &*cached {
-            return Arc::clone(store);
-        }
-        {
-            let failure = entry.vectors_load_failure.lock();
-            if let Some(failed_at) = &*failure
-                && still_quarantined(failed_at)
-            {
-                return Arc::new(VectorStore::default());
-            }
+            return Ok(Arc::clone(store));
         }
         match VectorStore::load_checked(&vectors_path(&self.0.data_dir, stem)) {
             Ok(store) => {
                 *entry.vectors_load_failure.lock() = None;
                 let store = Arc::new(store);
                 *cached = Some(Arc::clone(&store));
-                store
+                Ok(store)
             }
             Err(()) => {
                 *entry.vectors_load_failure.lock() = Some(std::time::Instant::now());
-                Arc::new(VectorStore::default())
+                Err(refusal())
             }
         }
     }

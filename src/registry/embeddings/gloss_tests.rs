@@ -9,11 +9,13 @@ mod tests {
 
     use crate::embedding::{EmbedPurpose, EmbeddingProvider, VectorStore};
     use crate::registry::test_support::{
-        MockEmbeddings, SlowEmbeddings, assoc_op, rendered, scratch_dir, stem_on_disk,
+        MockEmbeddings, SlowEmbeddings, SwitchableEmbeddings, assoc_op, rendered, scratch_dir,
+        stem_on_disk,
     };
     use crate::registry::{
         AppState, BootOptions, ContextMeta, GlossLaneReport, SEMANTIC_RESOLVE_LIMIT, vectors_path,
     };
+    use crate::storage::{clear_persistence_fault, fail_persistence_ops_after};
 
     /// An embedding refresh that published something bumps the config
     /// counter; the idempotent second pass must not churn caches
@@ -2840,11 +2842,11 @@ mod tests {
         let state = AppState::boot(dir.clone(), usize::MAX, None).unwrap();
         let entry = state.lookup_named("fruit").unwrap();
 
-        // Unreadable: an empty store, degraded rather than a panic or
-        // a propagated error — but NOT cached, unlike a genuinely
-        // empty context.
-        let degraded = state.entry_vectors(&entry, &state.stem_of("fruit").unwrap());
-        assert!(degraded.concepts.is_empty() && degraded.labels.is_empty());
+        assert!(
+            state
+                .entry_vectors(&entry, &state.stem_of("fruit").unwrap())
+                .is_err()
+        );
         assert!(
             entry.vectors.lock().is_none(),
             "a load failure must not be cached as if the context were genuinely empty"
@@ -2856,11 +2858,16 @@ mod tests {
         // Still within the quarantine window: the disk is not re-read
         // yet even though it has already recovered — same posture as
         // `entry_passages`.
-        let still_degraded = state.entry_vectors(&entry, &state.stem_of("fruit").unwrap());
-        assert!(still_degraded.concepts.is_empty() && still_degraded.labels.is_empty());
+        assert!(
+            state
+                .entry_vectors(&entry, &state.stem_of("fruit").unwrap())
+                .is_err()
+        );
 
         state.age_load_failures("fruit", crate::registry::LOAD_FAILURE_RETRY);
-        let recovered = state.entry_vectors(&entry, &state.stem_of("fruit").unwrap());
+        let recovered = state
+            .entry_vectors(&entry, &state.stem_of("fruit").unwrap())
+            .unwrap();
         assert!(
             !recovered.concepts.is_empty() || !recovered.labels.is_empty(),
             "the quarantine window passing must trigger a real retry, not stay stuck empty forever"
@@ -2871,5 +2878,174 @@ mod tests {
         );
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    fn boot_fruit(dir: &std::path::Path, provider: &Arc<SwitchableEmbeddings>) -> AppState {
+        let provider = Arc::clone(provider) as Arc<dyn EmbeddingProvider>;
+        AppState::boot(dir.to_path_buf(), usize::MAX, Some(provider)).unwrap()
+    }
+
+    fn create_fruit(state: &AppState) {
+        state.create("fruit", ContextMeta::default()).unwrap();
+        state
+            .add_associations(
+                &state.id_of("fruit"),
+                vec![assoc_op("りんご", "分類", "果物", 1.0, None)],
+                Deadline::unbounded(),
+            )
+            .unwrap()
+            .unwrap();
+        state.flush_dirty();
+    }
+
+    fn refresh_fruit(state: &AppState) -> Result<(usize, usize), String> {
+        state
+            .refresh_embeddings(&state.id_of("fruit"), Deadline::unbounded())
+            .unwrap()
+    }
+
+    fn stored_gloss_width(state: &AppState) -> Option<usize> {
+        state
+            .embeddings_status(&state.id_of("fruit"))
+            .unwrap()
+            .glosses
+            .map(|glosses| glosses.width)
+    }
+
+    #[test]
+    fn a_gloss_refresh_that_buys_nothing_under_a_new_model_keeps_the_stored_vectors() {
+        let dir = scratch_dir("gvec-model-outage");
+        {
+            let state = boot_fruit(&dir, &SwitchableEmbeddings::healthy("good"));
+            create_fruit(&state);
+            assert_eq!(refresh_fruit(&state).unwrap(), (3, 3));
+        }
+        let path = vectors_path(&dir, &stem_on_disk(&dir, "fruit"));
+        let paid_for = fs::read(&path).unwrap();
+
+        {
+            let state = boot_fruit(&dir, &SwitchableEmbeddings::down("wrong"));
+            assert!(refresh_fruit(&state).unwrap_err().contains("provider down"));
+            let kept = state.embeddings_status(&state.id_of("fruit")).unwrap();
+            assert_eq!(
+                kept.glosses.expect("vectors are still stored").model,
+                "good"
+            );
+        }
+        assert_eq!(fs::read(&path).unwrap(), paid_for);
+
+        let state = boot_fruit(&dir, &SwitchableEmbeddings::healthy("good"));
+        assert_eq!(refresh_fruit(&state).unwrap(), (0, 3));
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_failed_gloss_width_redo_keeps_unsaved_vectors_and_their_owed_save() {
+        let dir = scratch_dir("gvec-width-outage");
+        let provider = SwitchableEmbeddings::healthy("good");
+        let state = boot_fruit(&dir, &provider);
+        create_fruit(&state);
+        let path = vectors_path(&dir, &state.stem_of("fruit").unwrap());
+        fail_persistence_ops_after(0);
+        let error = refresh_fruit(&state).unwrap_err();
+        assert!(!clear_persistence_fault());
+        assert!(error.contains("not persisted"), "{error}");
+
+        provider.width.store(4, Ordering::Relaxed);
+        provider.fail_after(1);
+        assert!(refresh_fruit(&state).unwrap_err().contains("provider down"));
+        assert_eq!(stored_gloss_width(&state), Some(2));
+        assert!(!path.exists());
+
+        provider.width.store(2, Ordering::Relaxed);
+        provider.fail_after(usize::MAX);
+        assert_eq!(refresh_fruit(&state).unwrap(), (0, 3));
+        assert_eq!(VectorStore::load(&path).width(), Some(2));
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_gloss_refresh_buys_nothing_while_the_stored_vectors_are_unreadable() {
+        let dir = scratch_dir("gvec-unreadable-refresh");
+        {
+            let state = boot_fruit(&dir, &SwitchableEmbeddings::healthy("good"));
+            create_fruit(&state);
+            refresh_fruit(&state).unwrap();
+        }
+        let path = vectors_path(&dir, &stem_on_disk(&dir, "fruit"));
+        let set_aside = path.with_extension("aside");
+        fs::rename(&path, &set_aside).unwrap();
+        fs::create_dir(&path).unwrap();
+
+        let provider = SwitchableEmbeddings::healthy("good");
+        let state = boot_fruit(&dir, &provider);
+        assert_eq!(stored_gloss_width(&state), None);
+        fs::remove_dir(&path).unwrap();
+        fs::rename(&set_aside, &path).unwrap();
+        let error = refresh_fruit(&state).unwrap_err();
+        assert!(error.contains("could not be loaded"), "{error}");
+        assert!(error.contains(".vectors.bin"), "{error}");
+        assert_eq!(provider.take_inputs_sold(), 0);
+        assert!(state.gloss_refresh_candidates(Vec::new()).is_empty());
+
+        state.age_load_failures("fruit", crate::registry::LOAD_FAILURE_RETRY);
+        let fruit = vec![(state.id_of("fruit"), "fruit".to_string())];
+        assert_eq!(state.gloss_refresh_candidates(Vec::new()), fruit);
+        assert_eq!(state.gloss_refresh_candidates(fruit.clone()), fruit);
+        provider.fail_after(0);
+        assert!(refresh_fruit(&state).unwrap_err().contains("provider down"));
+        assert_eq!(state.gloss_refresh_candidates(Vec::new()), fruit);
+        provider.fail_after(usize::MAX);
+        assert_eq!(refresh_fruit(&state).unwrap(), (0, 3));
+        assert!(state.gloss_refresh_candidates(Vec::new()).is_empty());
+        assert_eq!(state.gloss_refresh_candidates(fruit.clone()), fruit);
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_gloss_redo_whose_every_answer_has_another_width_keeps_the_stored_vectors() {
+        struct ProbeAtFourRestAtTwo {
+            calls: AtomicUsize,
+        }
+        impl EmbeddingProvider for ProbeAtFourRestAtTwo {
+            fn model(&self) -> &str {
+                "good"
+            }
+            fn embed(
+                &self,
+                texts: &[&str],
+                _purpose: EmbedPurpose,
+                _deadline: Deadline,
+            ) -> Result<Vec<Vec<f32>>, String> {
+                let first = self.calls.fetch_add(1, Ordering::Relaxed) == 0;
+                let width = if first { 4 } else { 2 };
+                Ok(texts.iter().map(|_| vec![1.0; width]).collect())
+            }
+        }
+
+        let dir = scratch_dir("gvec-flapping-width");
+        {
+            let state = boot_fruit(&dir, &SwitchableEmbeddings::healthy("good"));
+            create_fruit(&state);
+            refresh_fruit(&state).unwrap();
+        }
+        let provider = Arc::new(ProbeAtFourRestAtTwo {
+            calls: AtomicUsize::new(0),
+        }) as Arc<dyn EmbeddingProvider>;
+        let state = AppState::boot(dir.clone(), usize::MAX, Some(provider)).unwrap();
+        let error = refresh_fruit(&state).unwrap_err();
+        assert!(error.contains("width"), "{error}");
+        assert_eq!(stored_gloss_width(&state), Some(2));
+        assert_eq!(refresh_fruit(&state).unwrap(), (0, 3));
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_model_change_over_an_empty_graph_is_not_a_failure() {
+        let dir = scratch_dir("gvec-empty-graph");
+        let state = boot_fruit(&dir, &SwitchableEmbeddings::healthy("good"));
+        state.create("fruit", ContextMeta::default()).unwrap();
+        assert_eq!(refresh_fruit(&state).unwrap(), (0, 0));
+        let _ = fs::remove_dir_all(dir);
     }
 }

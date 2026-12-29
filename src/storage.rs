@@ -567,7 +567,7 @@ pub(crate) fn read_sidecar_checked(path: &Path, what: &str) -> Result<Option<Vec
                 tracing::warn!(
                     path = %path.display(),
                     read_error = %error,
-                    "{what} sidecar unreadable; costing a full rebuild every residency until fixed",
+                    "{what} sidecar unreadable; it goes unused until a read succeeds",
                 );
                 Err(())
             } else {

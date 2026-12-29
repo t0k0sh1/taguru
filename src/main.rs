@@ -1394,7 +1394,12 @@ fn run_flush_tick(
     let flushed = tokio::task::block_in_place(|| state.flush_dirty_contexts());
     // Opt-in: a flushed context just changed on disk, so its
     // glosses may have changed too — re-embed the difference.
-    if auto_embed && !flushed.is_empty() {
+    let gloss_stale = if auto_embed {
+        state.gloss_refresh_candidates(flushed)
+    } else {
+        Vec::new()
+    };
+    if !gloss_stale.is_empty() {
         // Each context refreshes under its own `entry.vectors_refresh`
         // lock, so the provider round trips for different contexts
         // never contend with each other — `parallel_map` pays for them
@@ -1408,7 +1413,7 @@ fn run_flush_tick(
         // tick exactly.
         let workers = state.embed_parallel();
         tokio::task::block_in_place(|| {
-            parallel_map(flushed, workers, |(id, name)| {
+            parallel_map(gloss_stale, workers, |(id, name)| {
                 // By id: the refresh looks the `context` up by id, and a
                 // display name is neither one nor unique.
                 match state.auto_refresh_embeddings(&id, Deadline::unbounded()) {

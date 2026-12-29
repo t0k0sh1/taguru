@@ -329,6 +329,34 @@ fn refresh_reports_timeout_on_the_passage_half_after_glosses_land() {
     assert_eq!(status_body["glosses"]["labels"], json!(1), "{status_body}");
 }
 
+#[test]
+fn refresh_embeds_passages_while_the_stored_gloss_vectors_are_unreadable() {
+    let server = Server::start_with_env(
+        "coverage-gloss-unreadable",
+        &[
+            ("TAGURU_EMBED_URL", spawn_ok_embeddings().as_str()),
+            ("TAGURU_EMBED_MODEL", "ok-mock"),
+            ("TAGURU_EMBED_PASSAGES", "1"),
+        ],
+    );
+    seed_one_concept(&server, "sake");
+    let id = server.cx("sake");
+    server.ok(
+        "POST",
+        &format!("/contexts/{id}/sources"),
+        Some(json!({"passages": {"docs/a.md": "one paragraph"}})),
+    );
+    std::fs::create_dir(server.data_dir.join(format!("{id}.vectors.bin"))).unwrap();
+
+    let (status, body) = server.call("POST", &format!("/contexts/{id}/embeddings/refresh"), None);
+    assert_eq!(status, 502, "{body}");
+    let message = body["error"].as_str().unwrap();
+    assert!(message.contains(&format!("{id}.vectors.bin")), "{body}");
+    assert!(!message.contains("passage"), "{body}");
+    let stored = server.ok("GET", &format!("/contexts/{id}/embeddings"), None);
+    assert_eq!(stored["passages"]["rows"], json!(1), "{stored}");
+}
+
 /// `RefreshBreakdown.skipped_over_limit` (`coverage.rs:37`, set at the
 /// passage half's own row-budget check) — never asserted anywhere.
 /// `TAGURU_PASSAGE_VECTOR_LIMIT=1` caps the corpus to its first row;

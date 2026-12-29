@@ -122,6 +122,28 @@ Entries that change an on-disk format or a response shape say so.
   it served no `context` and no OAuth grants, and shipped that as the
   newest generation, which a later failover or `taguru restore` then got.
   A `--replica` refused to start on such a directory (#1406).
+- Stored vectors are no longer overwritten or bought again because a
+  refresh failed or their file could not be read for a moment. A refresh
+  under a new model name or vector width that bought nothing, for
+  example because the name was wrong or the provider unreachable,
+  replaced the stored vectors with an empty set; with
+  `TAGURU_EMBED_AUTO=1` this happened in the file, and putting the name
+  back paid for every paragraph again. The stored vectors now stay until
+  the refresh has bought at least one new one. A refresh that cannot
+  read the stored vectors now fails and buys nothing, where it used to
+  buy every row again; the read is tried again after 30 seconds, and the
+  automatic refresh then catches up. The error names the file: when it
+  stays unreadable, restore it, or delete it to embed everything again.
+  `GET /contexts/{id}/embeddings` on a context that a start from the
+  bucket had not fetched yet reported no vectors, kept search lexical
+  after the files had arrived and made the next refresh buy everything;
+  it now fetches the context first, as other reads do. A passage search
+  that ran while the vectors could not be read says so in `plan` instead
+  of claiming that none exist, its span outcome is `unreadable`, and its
+  answer is no longer cached; the same goes for a search whose query and
+  stored vectors differ in width. `POST
+  /contexts/{id}/embeddings/refresh` now embeds the passages also when
+  the glosses fail, and still answers with the error (#1296).
 - `taguru import --url` no longer fails with `Broken pipe` where it
   should halve a request the server's body cap refuses. The server
   invited the body of every import (`100 Continue`), read it up to
