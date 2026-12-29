@@ -190,6 +190,13 @@ impl ImportFailure {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ContextPresence {
+    Exists,
+    Gone,
+    HiddenByGrant,
+}
+
 /// One `GET /groups` row, the fields a CLI verb reads off it — the
 /// membership lists stay behind (`export --url` fetches each `group`'s
 /// whole record through its own export endpoint).
@@ -400,21 +407,19 @@ impl Api {
             .map_err(ApiFailure::into_message)
     }
 
-    pub(crate) fn confirms_context_is_gone(&self, id: &str) -> Result<bool, String> {
+    pub(crate) fn context_presence(&self, id: &str) -> Result<ContextPresence, String> {
         let url = self.url(&["contexts", id])?;
         let response = self.bearer(self.agent.get(&url)).call();
         let hidden_by_grant = response
             .as_ref()
             .is_ok_and(|response| response.status() == 403);
         if hidden_by_grant {
-            return Ok(false);
+            return Ok(ContextPresence::HiddenByGrant);
         }
         match finish(response, &url) {
-            Ok(_) => Err(format!(
-                "{url}: the context exists, but the listing left it out"
-            )),
+            Ok(_) => Ok(ContextPresence::Exists),
             Err(ApiFailure::NotFound { code, .. }) if code.as_deref() == Some("no_context") => {
-                Ok(true)
+                Ok(ContextPresence::Gone)
             }
             Err(failure) => Err(failure.into_message()),
         }
@@ -1088,7 +1093,7 @@ mod tests {
     use ureq::unversioned::transport::{Buffers, LazyBuffers, NextTimeout, Transport};
 
     use super::{
-        AnswerAfterFailedSend, Api, GroupRow, IMPORT_CHUNK_BYTES, ImportFailure,
+        AnswerAfterFailedSend, Api, ContextPresence, GroupRow, IMPORT_CHUNK_BYTES, ImportFailure,
         REMOTE_RESPONSE_CAP_BYTES, RecordFormats, base_url_for, loopback_of, pack_import_chunks,
         reject_unusable_base, reject_userinfo, skew_warning, token_from_ring,
     };
@@ -1735,19 +1740,22 @@ mod tests {
     }
 
     #[test]
-    fn only_a_missing_context_is_confirmed_gone() {
+    fn only_a_missing_context_is_gone() {
         let ask = |status_line: &str, body: serde_json::Value| {
-            Api::new(respond_once(status_line, body)).confirms_context_is_gone("some-id")
+            Api::new(respond_once(status_line, body)).context_presence("some-id")
         };
         assert_eq!(
             ask("HTTP/1.1 404 Not Found", json!({"code": "no_context"})),
-            Ok(true)
+            Ok(ContextPresence::Gone)
         );
         assert_eq!(
             ask("HTTP/1.1 403 Forbidden", json!({"code": "forbidden"})),
-            Ok(false)
+            Ok(ContextPresence::HiddenByGrant)
         );
-        assert!(ask("HTTP/1.1 200 OK", json!({"result": {}})).is_err());
+        assert_eq!(
+            ask("HTTP/1.1 200 OK", json!({"result": {}})),
+            Ok(ContextPresence::Exists)
+        );
         assert!(ask("HTTP/1.1 404 Not Found", json!({"error": "no such page"})).is_err());
         assert!(
             ask(
@@ -1999,7 +2007,7 @@ mod tests {
                 _ => panic!("a redirected import must be refused with {status}"),
             }
             let gone = api
-                .confirms_context_is_gone("sake")
+                .context_presence("sake")
                 .expect_err("a redirect confirms nothing");
             assert!(gone.contains(&answered), "{gone}");
             match api.record_formats() {

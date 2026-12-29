@@ -541,6 +541,222 @@ fn a_full_export_with_a_scoped_key_keeps_the_backups_the_key_cannot_see() {
     let _ = std::fs::remove_dir_all(&seed);
 }
 
+fn exported_ids(dir: &Path) -> std::collections::BTreeMap<String, String> {
+    dir_contents(dir)
+        .into_iter()
+        .map(|(file, bytes)| {
+            let first_line = bytes.split(|byte| *byte == b'\n').next().unwrap();
+            let header: serde_json::Value = serde_json::from_slice(first_line).unwrap();
+            let id = header["context_id"].as_str().or(header["id"].as_str());
+            (file, id.unwrap().to_string())
+        })
+        .collect()
+}
+
+fn source_line(id: &str, name: &str) -> String {
+    format!(
+        "{{\"type\": \"source\", \"context_id\": \"{id}\", \"id\": \"a.md\", \
+         \"create\": {{\"name\": \"{name}\", \"description\": \"d\"}}}}\n"
+    )
+}
+
+#[test]
+fn a_scoped_key_never_replaces_a_backup_with_what_it_can_see_of_it() {
+    let (hidden, twin, beer, group) = (
+        fixed_id("sake"),
+        fixed_id("sake-twin"),
+        fixed_id("beer"),
+        "00000000-0000-4000-9000-647269000000",
+    );
+    let grants = format!(r#"{{"bot": {{"role": "admin", "contexts": ["{twin}", "{beer}"]}}}}"#);
+    let server = Server::start_with_env(
+        "remote-export-partial",
+        &[
+            ("TAGURU_API_TOKENS", "adm:atok,bot:btok"),
+            ("TAGURU_KEY_GRANTS", grants.as_str()),
+        ],
+    );
+    let seed = batch_dir("remote-export-partial-seed");
+    let import = |path: &Path| {
+        let (code, stdout, stderr) = run_cli(
+            &["import", "--url", &server.base, path.to_str().unwrap()],
+            &[("TAGURU_API_TOKEN", "atok")],
+        );
+        assert_eq!(code, 0, "stdout: {stdout}\nstderr: {stderr}");
+    };
+    let out = crate::support::common::scratch_dir("remote-export-partial");
+    let export = |token: &str| {
+        let (code, stdout, stderr) = run_cli(
+            &[
+                "export",
+                "--url",
+                &server.base,
+                "--out",
+                out.to_str().unwrap(),
+            ],
+            &[("TAGURU_API_TOKEN", token)],
+        );
+        assert_eq!(code, 0, "stdout: {stdout}\nstderr: {stderr}");
+        stdout
+    };
+    let group_line = |name: &str, members: &[&str]| {
+        json!({"type": "group", "id": group, "name": name, "description": "d",
+               "context_ids": members, "group_ids": []})
+        .to_string()
+            + "\n"
+    };
+    let first = seed.join("first.jsonl");
+    std::fs::write(
+        &first,
+        source_line(&hidden, "sake")
+            + &source_line(&beer, "beer")
+            + &group_line("drinks", &[hidden.as_str(), beer.as_str()]),
+    )
+    .unwrap();
+    import(&first);
+    export("atok");
+    let group_file = format!("{group}.group.jsonl");
+    let complete = dir_contents(&out);
+
+    let second = seed.join("second.jsonl");
+    std::fs::write(&second, source_line(&twin, "sake")).unwrap();
+    import(&second);
+    let stdout = export("btok");
+
+    let twin_file = format!("sake.{twin}.jsonl");
+    assert_eq!(
+        exported_ids(&out),
+        [
+            (group_file.as_str(), group),
+            ("beer.jsonl", &beer),
+            ("sake.jsonl", &hidden),
+            (&twin_file, &twin),
+        ]
+        .map(|(file, id)| (file.to_string(), id.to_string()))
+        .into()
+    );
+    let after = dir_contents(&out);
+    assert_eq!(after["sake.jsonl"], complete["sake.jsonl"]);
+    assert_eq!(after[&group_file], complete[&group_file]);
+    assert!(stdout.contains(&format!("{group_file}: kept")), "{stdout}");
+    assert_eq!(stdout.matches("sake.jsonl: kept").count(), 1, "{stdout}");
+    assert!(stdout.contains("0 of 1 group(s)"), "{stdout}");
+    assert!(stdout.contains("1 older group file(s) kept"), "{stdout}");
+
+    import(&out);
+    let (status, body) =
+        server.call_with_token("GET", &format!("/groups/{group}"), None, Some("atok"));
+    assert_eq!(status, 200, "{body}");
+    for member in [&hidden, &beer] {
+        assert!(body.to_string().contains(member.as_str()), "{body}");
+    }
+
+    let third = seed.join("third.jsonl");
+    std::fs::write(&third, group_line("beers", &[beer.as_str()])).unwrap();
+    import(&third);
+    assert!(export("btok").contains(&format!("{group_file}: kept")));
+    let stdout = export("atok");
+    assert!(!stdout.contains("kept"), "{stdout}");
+    let hidden_file = format!("sake.{hidden}.jsonl");
+    assert_eq!(dir_contents(&out).into_keys().collect::<Vec<_>>(), {
+        let mut files = [group_file.as_str(), "beer.jsonl", &hidden_file, &twin_file];
+        files.sort();
+        files
+    });
+
+    let fourth = seed.join("fourth.jsonl");
+    std::fs::write(&fourth, group_line("ales", &[beer.as_str()])).unwrap();
+    import(&fourth);
+    assert!(!export("btok").contains(&format!("{group_file}: kept")));
+    assert!(
+        String::from_utf8_lossy(&dir_contents(&out)[&group_file]).contains("ales"),
+        "a record that hides nothing older is replaced"
+    );
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let path = out.join(&group_file);
+        let before = std::fs::read(&path).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o000)).unwrap();
+        if std::fs::read(&path).is_err() {
+            let (code, _, stderr) = run_cli(
+                &[
+                    "export",
+                    "--url",
+                    &server.base,
+                    "--out",
+                    out.to_str().unwrap(),
+                ],
+                &[("TAGURU_API_TOKEN", "btok")],
+            );
+            assert_eq!(code, 1, "{stderr}");
+            assert!(stderr.contains("so it stays"), "{stderr}");
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+            assert_eq!(std::fs::read(&path).unwrap(), before);
+        }
+    }
+
+    let _ = std::fs::remove_dir_all(&out);
+    let _ = std::fs::remove_dir_all(&seed);
+}
+
+#[test]
+fn a_subset_export_never_replaces_the_backup_of_a_context_with_the_same_name() {
+    let server = Server::start("remote-export-subset-twin");
+    let (first, second) = (fixed_id("sake"), fixed_id("sake-twin"));
+    let seed = batch_dir("remote-export-subset-twin-seed");
+    let file = seed.join("seed.jsonl");
+    std::fs::write(
+        &file,
+        source_line(&first, "sake") + &source_line(&second, "sake"),
+    )
+    .unwrap();
+    let (code, stdout, stderr) = run_cli(
+        &["import", "--url", &server.base, file.to_str().unwrap()],
+        &[],
+    );
+    assert_eq!(code, 0, "stdout: {stdout}\nstderr: {stderr}");
+    let out = crate::support::common::scratch_dir("remote-export-subset-twin");
+    let export = |id: &str| {
+        let (code, stdout, stderr) = run_cli(
+            &[
+                "export",
+                "--url",
+                &server.base,
+                "--out",
+                out.to_str().unwrap(),
+                id,
+            ],
+            &[],
+        );
+        assert_eq!(code, 0, "stdout: {stdout}\nstderr: {stderr}");
+        stdout
+    };
+
+    export(&first);
+    let stdout = export(&second);
+    assert!(stdout.contains("sake.jsonl: kept"), "{stdout}");
+    assert_eq!(
+        exported_ids(&out),
+        [
+            ("sake.jsonl".to_string(), first.clone()),
+            (format!("sake.{second}.jsonl"), second.clone()),
+        ]
+        .into()
+    );
+
+    server.ok("DELETE", &format!("/contexts/{first}"), None);
+    export(&second);
+    assert_eq!(
+        exported_ids(&out),
+        [("sake.jsonl".to_string(), second)].into()
+    );
+
+    let _ = std::fs::remove_dir_all(&out);
+    let _ = std::fs::remove_dir_all(&seed);
+}
+
 /// Issue #751: a well-formed response naming a DIFFERENT context or
 /// group than the one requested is refused, and nothing lands on
 /// disk. Import applies each batch/record to its EMBEDDED name,

@@ -694,7 +694,17 @@ taguru import --url "$TAGURU_URL" --dry-run backups/   <span class="c"># preview
       files a local export would. A full export removes a leftover <code>*.jsonl</code> file from
       <code>DIR</code> only when the server confirms that its <code>context</code> or
       <code>group</code> is gone: with a key whose grant lists <code>contexts</code>, a file that
-      may belong to a <code>context</code> outside the grant is kept and reported. Auth rides <code>TAGURU_API_TOKEN</code> (or
+      may belong to a <code>context</code> outside the grant is kept and reported. So is an older
+      <code>{id}.group.jsonl</code> that lists a <code>context</code> outside the grant: changes to
+      that <code>group</code> reach the backup with the next export by an unrestricted key.
+      Until then, a record that lists a since deleted <code>context</code> or child
+      <code>group</code> makes an import into an empty server refuse all <code>group</code> records
+      of <code>DIR</code>.
+      Without an older file, the export writes the record that key gets, which lists only the
+      member <code>contexts</code> its grant covers and does not say that others exist.
+      <b>Importing such a record with an unrestricted key removes the other members</b> from the
+      <code>group</code>, so make a backup you want to restore from with an unrestricted key. Auth
+      rides <code>TAGURU_API_TOKEN</code> (or
       the first <code>name:token</code> entry of <code>TAGURU_API_TOKENS</code>), the same variables
       the server reads; a URL carrying <code>user:password@</code> is refused. This is <b>not</b> a
       point-in-time snapshot across <code>contexts</code> — each <code>context</code>'s own stream is internally consistent,
@@ -702,6 +712,15 @@ taguru import --url "$TAGURU_URL" --dry-run backups/   <span class="c"># preview
       reflect the same instant. An operator who needs a true point-in-time snapshot across the whole
       server already has one: the replication bucket (<code>TAGURU_REPLICATE_URL</code>) plus
       <code>taguru restore</code>.
+    </p>
+    <p>
+      Offline and with <code>--url</code>, a <code>context</code>'s stream is written to
+      <code>{name}.jsonl</code>, or to <code>{name}.{id}.jsonl</code> when several exported
+      <code>contexts</code> share the name. It also gets the second name when
+      <code>{name}.jsonl</code> already holds the backup of another <code>context</code>, which is
+      replaced only once that <code>context</code> is confirmed to be deleted or has a newer backup
+      from the same run. The file name therefore depends on what <code>DIR</code> holds: read the
+      <code>context_id</code> on a stream's first line to tell whose backup it is.
     </p>
     <ul>
       <li><b>Fidelity</b>: a fact the same source asserted n times reproduces as n association lines (corroboration <code>count</code> survives the round trip). Paragraph locators ride the first assertion line (reproducing first-write-wins).</li>

@@ -712,6 +712,18 @@ Entries that change an on-disk format or a response shape say so.
   then. On-disk and bucket format: the optional fields `pending_claim` in
   `.taguru.replication` and `claim_id` in the `fence/` objects; older
   versions ignore both (#1377).
+- `taguru export` no longer replaces a backup that it cannot stand in for;
+  it used to do so and exit 0. With a key whose grant lists `contexts`, a
+  full export replaced the complete `{id}.group.jsonl` by a record without
+  the members the key cannot see, and importing it shrank the `group`. An
+  older file that lists such a member is now kept and reported as `kept`.
+  And when `sake.jsonl` held the backup of another `context` named `sake`,
+  an export of a second one replaced it: with such a key, and with any key
+  or offline when the `context` was named by id. The second one is now
+  written to `sake.{id}.jsonl`, and `sake.jsonl` is replaced only once its
+  `context` is confirmed to be deleted or has a newer backup from the same
+  run. A script that reads `{name}.jsonl` after such an export gets the
+  other `context` (#1396).
 - A full `taguru export --url` with a key whose grant lists `contexts` no
   longer deletes the backups of `contexts` outside that grant. It took
   every `context` missing from its listing for deleted, removed the file
