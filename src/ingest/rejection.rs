@@ -621,11 +621,7 @@ fn predicted_schema_rejection(
     // does not exist yet (no schema to read) is the same "nothing to
     // check" a fresh create has.
     let context_id = batch.context_id.as_str();
-    let recorded = match purpose {
-        CheckPurpose::Apply => state.schema_to_judge_by(context_id),
-        CheckPurpose::Preview => state.schema_of(context_id),
-    };
-    let schema = match recorded {
+    let schema = match state.schema_of(context_id) {
         None | Some(Ok(None)) => return Ok(SchemaWarnings::none()),
         Some(Ok(Some(schema))) => schema,
         Some(Err(message)) => {
