@@ -117,22 +117,17 @@ class _DocumentRejected(ValueError):
     pass
 
 
-_APPLIED_OUTCOME_ATTRIBUTE = "_taguru_applied_outcome"
-
-
-def _remember_applied(error: BaseException, outcome: IngestOutcome) -> None:
-    try:
-        setattr(error, _APPLIED_OUTCOME_ATTRIBUTE, outcome)
-    except AttributeError:
-        pass
-
-
-def _take_applied_outcome(error: BaseException, source: str) -> IngestOutcome | None:
-    outcome: IngestOutcome | None = getattr(error, _APPLIED_OUTCOME_ATTRIBUTE, None)
-    if outcome is None:
+def _take_applied_outcome(
+    ingester: object, error: BaseException, source: str
+) -> IngestOutcome | None:
+    applied: tuple[BaseException, IngestOutcome] | None = getattr(
+        ingester, "_applied_before_failure", None
+    )
+    if applied is None:
         return None
-    delattr(error, _APPLIED_OUTCOME_ATTRIBUTE)
-    return outcome if outcome.source == source else None
+    ingester._applied_before_failure = None  # type: ignore[attr-defined]
+    raised, outcome = applied
+    return outcome if raised is error and outcome.source == source else None
 
 
 @dataclass
@@ -656,6 +651,7 @@ class TaguruIngester:
         self.vocabulary_cap = vocabulary_cap
         self.refresh_embeddings = refresh_embeddings
         self.raise_on_error = raise_on_error
+        self._applied_before_failure: tuple[BaseException, IngestOutcome] | None = None
         self.lossy = lossy
         self.on_event = on_event
         self.checkpoint_store = checkpoint_store
@@ -1003,6 +999,7 @@ class TaguruIngester:
             raise ValueError("this ingester was built with only an async client")
         stop = _normalize_stop(should_stop)
         outcome = IngestOutcome(source=source, ok=False)
+        self._applied_before_failure = None
         if self.include_passage and len(text.encode("utf-8")) > MAX_PASSAGE_BYTES:
             raise _DocumentRejected(f"document exceeds the {MAX_PASSAGE_BYTES}-byte passage cap")
         self._emit(DocumentStarted(source=source, text_bytes=len(text.encode("utf-8"))))
@@ -1184,11 +1181,11 @@ class TaguruIngester:
         self._emit(ImportStarted(source=source))
         import_started_at = time.monotonic()
         applied = self.client.import_batches(ndjson)
+        self._record(outcome, applied.batches[0])
         try:
             self._emit(
                 ImportCompleted(source=source, elapsed_seconds=time.monotonic() - import_started_at)
             )
-            self._record(outcome, applied.batches[0])
             outcome.ok = True
             self._delete_checkpoints(source, checkpoints)
 
@@ -1220,7 +1217,7 @@ class TaguruIngester:
                             )
                         )
         except Exception as error:
-            _remember_applied(error, outcome)
+            self._applied_before_failure = (error, outcome)
             raise
         return outcome
 
@@ -1494,6 +1491,7 @@ class TaguruIngester:
             raise ValueError("this ingester was built with only a sync client")
         stop = _normalize_stop(should_stop)
         outcome = IngestOutcome(source=source, ok=False)
+        self._applied_before_failure = None
         if self.include_passage and len(text.encode("utf-8")) > MAX_PASSAGE_BYTES:
             raise _DocumentRejected(f"document exceeds the {MAX_PASSAGE_BYTES}-byte passage cap")
         self._emit(DocumentStarted(source=source, text_bytes=len(text.encode("utf-8"))))
@@ -1675,11 +1673,11 @@ class TaguruIngester:
         self._emit(ImportStarted(source=source))
         import_started_at = time.monotonic()
         applied = await self.async_client.import_batches(ndjson)
+        self._record(outcome, applied.batches[0])
         try:
             self._emit(
                 ImportCompleted(source=source, elapsed_seconds=time.monotonic() - import_started_at)
             )
-            self._record(outcome, applied.batches[0])
             outcome.ok = True
             await self._adelete_checkpoints(source, checkpoints)
 
@@ -1712,7 +1710,7 @@ class TaguruIngester:
                             )
                         )
         except Exception as error:
-            _remember_applied(error, outcome)
+            self._applied_before_failure = (error, outcome)
             raise
         return outcome
 

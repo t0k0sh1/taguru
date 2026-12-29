@@ -670,7 +670,7 @@ export async function syncReferences(
           ingestConnectorDocument(options.ingester, document, { shouldStop: options.shouldStop }),
         );
       } catch (error) {
-        const applied = takeAppliedOutcome(error, source);
+        const applied = takeAppliedOutcome(options.ingester, error, source);
         if (applied === null) {
           if (!failures.costsOnlyTheDocument(error)) {
             throw error;

@@ -554,6 +554,7 @@ def _handle_deletions(
     seen_sources: frozenset[str],
     listing_failed: bool,
     unlisted: tuple[str, ...],
+    holds_documents: bool,
     deletion_policy: DeletionPolicy,
     dry_run: bool,
 ) -> tuple[int, int]:
@@ -592,7 +593,7 @@ def _handle_deletions(
         # A listing failure other than "no such context" propagates out of
         # context_id(), so the sweep reports the real cause (403, 503, …).
         context_id = ingester.context_id()
-        if context_id is None and deleted:
+        if context_id is None and (deleted or holds_documents):
             raise ValueError(
                 f"context {ingester.context!r} does not resolve to a context — nothing to "
                 "retract from"
@@ -699,8 +700,9 @@ def sync_object_storage(
 
     Under ``"mirror"``, a context that does not exist yet holds nothing to
     reconcile against: nothing is retracted and the run returns its
-    report. A deletion detected while the context does not resolve still
-    raises.
+    report. A context that does not resolve still raises when the run
+    detected a deletion, or found a document unchanged or imported one,
+    since the server should then hold documents.
 
     ``dry_run`` tallies every listed object as would-be-``parsed`` or
     ``unchanged`` — never ``discovered``, since the report's counts
@@ -787,6 +789,7 @@ def sync_object_storage(
         # Pass 2: fetch/parse/import (or, under dry_run, just the cheap
         # fingerprint comparison the listing already carries).
         interrupted = False
+        holds_documents = False
         for source, meta in work:
             if stop():
                 interrupted = True
@@ -795,6 +798,7 @@ def sync_object_storage(
             fingerprint = object_fingerprint(meta)
             if fingerprint is not None and object_checkpoint.load(source) == fingerprint:
                 recorder.record(source, "unchanged")
+                holds_documents = True
                 continue
 
             if dry_run:
@@ -845,6 +849,7 @@ def sync_object_storage(
                 if fingerprint is not None:
                     object_checkpoint.save(source, fingerprint)
                 recorder.record(source, "unchanged")
+                holds_documents = True
                 continue
 
             raised_after_import: Exception | None = None
@@ -852,7 +857,7 @@ def sync_object_storage(
                 with recorder.attached(ingester):
                     outcome = ingest_connector_document(ingester, document, should_stop=should_stop)
             except Exception as error:
-                applied = _take_applied_outcome(error, source)
+                applied = _take_applied_outcome(ingester, error, source)
                 if applied is None:
                     if not failures.costs_only_the_document(error):
                         raise
@@ -887,6 +892,7 @@ def sync_object_storage(
                 continue
 
             failures.imported()
+            holds_documents = True
             connector_checkpoint.save(document)
             if fingerprint is not None:
                 object_checkpoint.save(source, fingerprint)
@@ -909,6 +915,7 @@ def sync_object_storage(
             seen_sources=frozenset(seen_sources),
             listing_failed=listing_failed,
             unlisted=unlisted,
+            holds_documents=holds_documents,
             deletion_policy=deletion_policy,
             dry_run=dry_run,
         )

@@ -546,7 +546,7 @@ def sync_references(
                 with recorder.attached(ingester):
                     outcome = ingest_connector_document(ingester, document, should_stop=should_stop)
             except Exception as error:
-                applied = _take_applied_outcome(error, source)
+                applied = _take_applied_outcome(ingester, error, source)
                 if applied is None:
                     if not failures.costs_only_the_document(error):
                         raise

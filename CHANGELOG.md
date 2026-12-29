@@ -131,8 +131,9 @@ Entries that change an on-disk format or a response shape say so.
   event carries a diagnostic naming the failure, as it now does when the
   embedding provider fails the refresh. Under `deletion_policy="mirror"`, a
   run against a context that does not exist yet returns its report instead
-  of raising; a deletion detected while the context does not resolve still
-  raises. In Python, `S3ObjectStore` now
+  of raising; a context that does not resolve still raises when the run
+  detected a deletion, found a document unchanged or imported one. In
+  Python, `S3ObjectStore` now
   raises `TransientStoreError` for a body cut off while it is read and for
   every connection failure, in `object_tags` too, and `GCSObjectStore` for
   a `RetryError`; these escaped as the library's own exceptions (#1302).

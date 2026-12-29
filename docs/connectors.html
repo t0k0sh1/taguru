@@ -513,7 +513,10 @@ cached = checkpoint.load(source, fresh_fingerprint)  <span class="c"># None on a
       source list, so it self-heals even on a first run with no prior listing to diff against.
       A run whose object-store listing fails counts one <code>failed</code> event, and detects and
       retracts no deletions. Each unreadable subdirectory of a <code>file://</code> store also counts
-      one <code>failed</code> event, and only the sources below it are left alone.
+      one <code>failed</code> event, and only the sources below it are left alone. Under
+      <code>"mirror"</code>, a <code>context</code> that does not exist yet holds nothing to
+      reconcile against: nothing is retracted and the run returns its report; it still raises
+      when the run detected a deletion, found a document unchanged or imported one.
     </p>
     <p>
       One document that cannot be ingested costs only itself: it counts one <code>failed</code>
@@ -531,7 +534,9 @@ cached = checkpoint.load(source, fresh_fingerprint)  <span class="c"># None on a
       provider that is down ends the run rather than failing every document left. A document
       whose import was applied before a later step raised (the embedding refresh, for example)
       is <code>imported</code>, not <code>failed</code>: it is recorded as done and its
-      <code>imported</code> event carries a diagnostic naming the failure.
+      <code>imported</code> event carries a diagnostic naming the failure, with the code
+      <code>unreadable</code> the drivers use for every failure that is not a connector's own
+      — the event's phase, not the code, says whether the document was imported.
       <code>sync_references</code> follows the same rule.
     </p>
   </section>

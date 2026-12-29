@@ -226,15 +226,24 @@ async function schemaDigest(schema: SchemaDocument | null): Promise<string> {
 
 export class DocumentRejected extends Error {}
 
-const appliedBeforeFailure = new WeakMap<object, IngestOutcome>();
+interface AppliedBeforeFailure {
+  raised: unknown;
+  outcome: IngestOutcome;
+}
 
-export function takeAppliedOutcome(error: unknown, source: string): IngestOutcome | null {
-  if (typeof error !== "object" || error === null) {
+const appliedBeforeFailure = new WeakMap<object, AppliedBeforeFailure>();
+
+export function takeAppliedOutcome(
+  ingester: TaguruIngester,
+  error: unknown,
+  source: string,
+): IngestOutcome | null {
+  const applied = appliedBeforeFailure.get(ingester);
+  if (applied === undefined) {
     return null;
   }
-  const outcome = appliedBeforeFailure.get(error);
-  appliedBeforeFailure.delete(error);
-  return outcome !== undefined && outcome.source === source ? outcome : null;
+  appliedBeforeFailure.delete(ingester);
+  return applied.raised === error && applied.outcome.source === source ? applied.outcome : null;
 }
 
 function normalizeStop(shouldStop: ShouldStop | undefined): () => boolean {
@@ -919,6 +928,7 @@ export class TaguruIngester {
   ): Promise<IngestOutcome> {
     const stop = normalizeStop(options.should_stop);
     const outcome = emptyOutcome(options.source);
+    appliedBeforeFailure.delete(this);
     if (this.include_passage && Buffer.byteLength(text, "utf-8") > MAX_PASSAGE_BYTES) {
       throw new DocumentRejected(`document exceeds the ${MAX_PASSAGE_BYTES}-byte passage cap`);
     }
@@ -1146,8 +1156,8 @@ export class TaguruIngester {
     this.emit({ kind: "import_started", source: options.source });
     const importStartedAt = performance.now();
     const applied = await this.client.importBatches(ndjson);
+    record(outcome, applied.batches[0]!);
     try {
-      record(outcome, applied.batches[0]!);
       outcome.ok = true;
       this.emit({
         kind: "import_completed",
@@ -1200,9 +1210,7 @@ export class TaguruIngester {
         }
       }
     } catch (error) {
-      if (typeof error === "object" && error !== null) {
-        appliedBeforeFailure.set(error, outcome);
-      }
+      appliedBeforeFailure.set(this, { raised: error, outcome });
       throw error;
     }
     return outcome;

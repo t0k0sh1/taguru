@@ -1144,6 +1144,25 @@ describe("syncObjectStorage", () => {
     expect(server.retracted).toEqual([]);
   });
 
+  test("mirror still raises when an unchanged document has no context to be in", async () => {
+    const server = new FakeServer();
+    const store = new FakeObjectStore("reports");
+    store.put("a.md", enc("alpha"), { etag: "a1" });
+    const checkpoints = new RecordingCheckpointStore();
+    await syncObjectStorage(store, "", { ingester: ingester(server), checkpoints });
+    server.sources = ["s3://reports/a.md", "s3://reports/stale.md"];
+
+    await expect(
+      syncObjectStorage(store, "", {
+        ingester: ingester(server, { context: "not-created-yet" }),
+        checkpoints,
+        deletionPolicy: "mirror",
+      }),
+    ).rejects.toThrow("does not resolve to a context");
+
+    expect(server.retracted).toEqual([]);
+  });
+
   test.each(["retract", "mirror"] as const)(
     "a deletion still raises under %s when the context it was imported into is gone",
     async (deletionPolicy) => {

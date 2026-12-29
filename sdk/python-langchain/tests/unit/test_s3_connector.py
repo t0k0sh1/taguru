@@ -1053,6 +1053,33 @@ def test_mirror_returns_the_report_when_the_context_does_not_exist_yet(
     assert fake_server.retracted == []
 
 
+def test_mirror_still_raises_when_an_unchanged_document_has_no_context_to_be_in(
+    sync_client: Taguru, async_client: AsyncTaguru, fake_server: FakeServer
+) -> None:
+    store = FakeObjectStore("reports")
+    store.put("a.md", b"alpha", etag="a1")
+    checkpoints = RecordingCheckpointStore()
+    sync_object_storage(
+        store, "", ingester=_ingester(sync_client, async_client), checkpoints=checkpoints
+    )
+    fake_server.sources = ["s3://reports/a.md", "s3://reports/stale.md"]
+
+    with pytest.raises(ValueError, match="does not resolve to a context"):
+        sync_object_storage(
+            store,
+            "",
+            ingester=TaguruIngester(
+                context="not-created-yet",
+                llm=FakeListChatModel(responses=[EMPTY_ANSWER]),
+                client=sync_client,
+            ),
+            checkpoints=checkpoints,
+            deletion_policy="mirror",
+        )
+
+    assert fake_server.retracted == []
+
+
 @pytest.mark.parametrize("deletion_policy", ["retract", "mirror"])
 def test_a_deletion_still_raises_when_the_context_it_was_imported_into_is_gone(
     sync_client: Taguru,

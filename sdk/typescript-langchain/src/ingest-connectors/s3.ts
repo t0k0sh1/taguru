@@ -729,6 +729,7 @@ async function handleDeletions(options: {
   seenSources: ReadonlySet<string>;
   listingFailed: boolean;
   unlisted: readonly string[];
+  holdsDocuments: boolean;
   deletionPolicy: DeletionPolicy;
   dryRun: boolean;
 }): Promise<[number, number]> {
@@ -742,6 +743,7 @@ async function handleDeletions(options: {
     seenSources,
     listingFailed,
     unlisted,
+    holdsDocuments,
     deletionPolicy,
     dryRun,
   } = options;
@@ -769,7 +771,7 @@ async function handleDeletions(options: {
   if (deletionPolicy === "mirror" || (deletionPolicy === "retract" && deleted.size > 0)) {
     const client = clientOf(ingester);
     const contextId = await ingester.contextId();
-    if (contextId === null && deleted.size > 0) {
+    if (contextId === null && (deleted.size > 0 || holdsDocuments)) {
       throw new Error(
         `context ${JSON.stringify(ingester.context)} does not resolve to a context — ` +
           "nothing to retract from",
@@ -871,7 +873,9 @@ async function handleDeletions(options: {
  *
  * Under `"mirror"`, a context that does not exist yet holds nothing to
  * reconcile against: nothing is retracted and the run returns its report. A
- * deletion detected while the context does not resolve still throws.
+ * context that does not resolve still throws when the run detected a
+ * deletion, or found a document unchanged or imported one, since the server
+ * should then hold documents.
  *
  * `dryRun` tallies every listed object as would-be-`parsed` or
  * `unchanged` — never `discovered`, since the report's counts reflect
@@ -962,6 +966,7 @@ export async function syncObjectStorage(
     // Pass 2: fetch/parse/import (or, under dryRun, just the cheap
     // fingerprint comparison the listing already carries).
     let interrupted = false;
+    let holdsDocuments = false;
     for (const [source, meta] of work) {
       if (stop()) {
         interrupted = true;
@@ -971,6 +976,7 @@ export async function syncObjectStorage(
       const fingerprint = objectFingerprint(meta);
       if (fingerprint !== null && fingerprintEquals(await objectCheckpoint.load(source), fingerprint)) {
         recorder.record(source, "unchanged");
+        holdsDocuments = true;
         continue;
       }
 
@@ -1017,6 +1023,7 @@ export async function syncObjectStorage(
           await objectCheckpoint.save(source, fingerprint);
         }
         recorder.record(source, "unchanged");
+        holdsDocuments = true;
         continue;
       }
 
@@ -1027,7 +1034,7 @@ export async function syncObjectStorage(
           ingestConnectorDocument(options.ingester, document, { shouldStop: options.shouldStop }),
         );
       } catch (error) {
-        const applied = takeAppliedOutcome(error, source);
+        const applied = takeAppliedOutcome(options.ingester, error, source);
         if (applied === null) {
           if (!failures.costsOnlyTheDocument(error)) {
             throw error;
@@ -1063,6 +1070,7 @@ export async function syncObjectStorage(
       }
 
       failures.imported();
+      holdsDocuments = true;
       await connectorCheckpoint.save(document);
       if (fingerprint !== null) {
         await objectCheckpoint.save(source, fingerprint);
@@ -1086,6 +1094,7 @@ export async function syncObjectStorage(
       seenSources: new Set(seenSources),
       listingFailed,
       unlisted,
+      holdsDocuments,
       deletionPolicy,
       dryRun: options.dryRun ?? false,
     });
