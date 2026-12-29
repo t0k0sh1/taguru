@@ -24,7 +24,9 @@ from taguru import (
     IncompatibleServerError,
     NotFoundError,
     PermissionDeniedError,
+    ServerError,
     Taguru,
+    TransportError,
 )
 
 from taguru_langchain import TaguruIngester
@@ -618,14 +620,14 @@ def test_ingest_failure_is_reported_failed_and_the_run_continues(tmp_path: Path)
 
 
 class _RaisingIngester:
-    def __init__(self, error: Exception) -> None:
+    def __init__(self, *errors: Exception) -> None:
         self.on_event: Callable[[object], None] | None = None
-        self._error = error
+        self._errors = errors
         self.calls = 0
 
     def ingest_text(self, text: str, **kwargs: object) -> IngestOutcome:
         self.calls += 1
-        raise self._error
+        raise self._errors[(self.calls - 1) % len(self._errors)]
 
 
 _ERRORS_NO_DOCUMENT_CAN_GET_PAST = [
@@ -666,6 +668,24 @@ def test_an_ingester_that_keeps_raising_stops_the_run_at_the_fifth_document_in_a
     raising = _RaisingIngester(RuntimeError("the model provider is down"))
 
     with pytest.raises(RuntimeError, match="the model provider is down"):
+        sync_references(
+            references,
+            ingester=raising,  # type: ignore[arg-type]
+            checkpoints=RecordingCheckpointStore(),
+        )
+
+    assert raising.calls == 5
+
+
+def test_errors_of_different_types_in_a_row_stop_the_run_at_the_fifth_document(
+    tmp_path: Path,
+) -> None:
+    references = [_write(tmp_path, f"{index}.md", f"paragraph {index}.") for index in range(7)]
+    raising = _RaisingIngester(
+        TransportError("connection refused"), ServerError("bad gateway", status=500)
+    )
+
+    with pytest.raises(TransportError, match="connection refused"):
         sync_references(
             references,
             ingester=raising,  # type: ignore[arg-type]

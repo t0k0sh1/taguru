@@ -670,21 +670,24 @@ def sync_object_storage(
     else is synced as usual.
 
     One document that cannot be ingested costs only itself: it is reported
-    as one ``failed`` event carrying the error's message, no checkpoint
-    records it (so the next run tries it again), it is never taken for a
-    deleted object, and the run goes on. That covers an object whose read
-    fails, a document the model would not extract (its attempts ran out, a
-    refusal, the passage cap) and an import the server rejects for its
-    content (400, 413, 415, 422). An error no document can get past still
-    raises at the first document: ``AuthenticationError``,
-    ``PermissionDeniedError``, ``NotFoundError`` (the context is missing)
-    and ``IncompatibleServerError``. Any other error from the ingest (a
-    rate limit, a 5xx, a transport failure or a timeout once the client's
-    own retries are spent, an exception from the model provider) fails its
-    document too, but the fifth error of the same type in a row, with no
-    document imported in between, is raised instead: a server or provider
-    that is down ends the run rather than failing every document left. A
-    run that raises detects and retracts no deletions.
+    as one ``failed`` event carrying the error's message, it is not
+    recorded as done (so the next run tries it again), it is never taken
+    for a deleted object, and the run goes on. That covers an object whose
+    read fails (a read failure never stops a run), a document the model
+    would not extract (its attempts ran out, a refusal, the passage cap)
+    and an import the server rejects or times out on (400, 408, 409, 413,
+    415, 422). An error no document can get past still raises at the first
+    document: ``AuthenticationError``, ``PermissionDeniedError``,
+    ``NotFoundError`` (the context is missing), ``IncompatibleServerError``,
+    ``StorageFullError`` and ``UnexpectedStatusError``. Any other error
+    from the ingest (a rate limit, a 5xx, a transport failure once the
+    client's own retries are spent, an exception from the model provider)
+    fails its document too, but the fifth in a row is raised instead: a
+    server or provider that is down ends the run rather than failing every
+    document left. The row counts only documents that reached the ingest
+    and ends at a document that is imported; unchanged documents and the
+    failures named above neither extend nor end it. A run that raises
+    detects and retracts no deletions.
 
     ``dry_run`` tallies every listed object as would-be-``parsed`` or
     ``unchanged`` — never ``discovered``, since the report's counts

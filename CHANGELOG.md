@@ -112,16 +112,19 @@ Entries that change an on-disk format or a response shape say so.
   the sync: the objects after it, the report, the deletion sweep and the
   inventory were skipped, a rerun stopped at the same document, and a watch
   ended. Such a document now counts one `failed` event carrying the error's
-  message, no checkpoint records it, so the next run tries it again, it is
-  never taken for a deleted object, and the run or the watch goes on. The
-  same holds for an object whose read fails in a way the store did not
-  classify, and for object tags that cannot be read, which leave the object
-  untagged. `AuthenticationError`, `PermissionDeniedError`, `NotFoundError`
-  (the context is missing) and `IncompatibleServerError` still raise at
-  the first document. Any other error from the ingest (a rate limit, a 5xx,
-  a transport failure, an exception from the model provider) fails its
-  document too, and the fifth of the same type in a row, with no document
-  imported in between, is raised instead of the first, so a server or
+  message, it is not recorded as done, so the next run tries it again, it
+  is never taken for a deleted object, and the run or the watch goes on.
+  This covers an import the server rejects or times out on (400, 408, 409,
+  413, 415, 422). The same holds for an object whose read fails in a way
+  the store did not classify, and for object tags that cannot be read,
+  which leave the object untagged. `AuthenticationError`,
+  `PermissionDeniedError`, `NotFoundError` (the context is missing),
+  `IncompatibleServerError`, `StorageFullError` and `UnexpectedStatusError`
+  still raise at the first document. Any other error from the ingest (a
+  rate limit, a 5xx, a transport failure, an exception from the model
+  provider) fails its document too, and the fifth in a row, counting only
+  documents that reached the ingest and with none imported in between, is
+  raised instead of the first, so a server or
   provider that is down still ends the run. In Python, `S3ObjectStore` now
   raises `TransientStoreError` for a body cut off while it is read and for
   every connection failure, in `object_tags` too, and `GCSObjectStore` for

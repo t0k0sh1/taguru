@@ -1,9 +1,13 @@
 import {
   AuthenticationError,
+  ConflictError,
   IncompatibleServerError,
   NotFoundError,
   PayloadTooLargeError,
   PermissionDeniedError,
+  RequestTimeoutError,
+  StorageFullError,
+  UnexpectedStatusError,
   ValidationError,
 } from "taguru";
 
@@ -16,19 +20,21 @@ const STOPS_THE_RUN = [
   PermissionDeniedError,
   NotFoundError,
   IncompatibleServerError,
+  StorageFullError,
+  UnexpectedStatusError,
 ] as const;
-const COSTS_ONLY_THE_DOCUMENT = [DocumentRejected, ValidationError, PayloadTooLargeError] as const;
-
-function kindOf(error: unknown): string {
-  return error instanceof Error ? error.constructor.name : typeof error;
-}
+const COSTS_ONLY_THE_DOCUMENT = [
+  DocumentRejected,
+  ValidationError,
+  PayloadTooLargeError,
+  ConflictError,
+  RequestTimeoutError,
+] as const;
 
 export class IngestFailures {
-  private kind: string | null = null;
   private streak = 0;
 
   imported(): void {
-    this.kind = null;
     this.streak = 0;
   }
 
@@ -39,16 +45,14 @@ export class IngestFailures {
     if (COSTS_ONLY_THE_DOCUMENT.some((scoped) => error instanceof scoped)) {
       return true;
     }
-    const kind = kindOf(error);
-    this.streak = kind === this.kind ? this.streak + 1 : 1;
-    this.kind = kind;
+    this.streak += 1;
     return this.streak < MAX_CONSECUTIVE_FAILURES;
   }
 }
 
 export function failureMessage(error: unknown): string {
   if (error instanceof Error) {
-    return error.message || error.constructor.name;
+    return error.message || error.name;
   }
   return String(error);
 }

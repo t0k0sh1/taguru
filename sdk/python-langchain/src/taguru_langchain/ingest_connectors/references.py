@@ -446,8 +446,8 @@ def sync_references(
     nothing else" contract.
 
     One reference that cannot be ingested costs only itself, and an error
-    no document can get past, or the fifth error of the same type in a row
-    from the ingest, still raises: the rule is
+    no document can get past, or the fifth other error in a row from the
+    ingest, still raises: the rule is
     :func:`~taguru_langchain.ingest_connectors.s3.sync_object_storage`'s.
 
     Every reference is classified and dispatched (:func:`plan_references`)

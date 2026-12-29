@@ -4,10 +4,14 @@ from typing import Final
 
 from taguru import (
     AuthenticationError,
+    ConflictError,
     IncompatibleServerError,
     NotFoundError,
     PayloadTooLargeError,
     PermissionDeniedError,
+    RequestTimeoutError,
+    StorageFullError,
+    UnexpectedStatusError,
     ValidationError,
 )
 
@@ -20,17 +24,23 @@ _STOPS_THE_RUN: Final = (
     PermissionDeniedError,
     NotFoundError,
     IncompatibleServerError,
+    StorageFullError,
+    UnexpectedStatusError,
 )
-_COSTS_ONLY_THE_DOCUMENT: Final = (_DocumentRejected, ValidationError, PayloadTooLargeError)
+_COSTS_ONLY_THE_DOCUMENT: Final = (
+    _DocumentRejected,
+    ValidationError,
+    PayloadTooLargeError,
+    ConflictError,
+    RequestTimeoutError,
+)
 
 
 class IngestFailures:
     def __init__(self) -> None:
-        self._kind: str | None = None
         self._streak = 0
 
     def imported(self) -> None:
-        self._kind = None
         self._streak = 0
 
     def costs_only_the_document(self, error: Exception) -> bool:
@@ -38,9 +48,7 @@ class IngestFailures:
             return False
         if isinstance(error, _COSTS_ONLY_THE_DOCUMENT):
             return True
-        kind = type(error).__name__
-        self._streak = self._streak + 1 if kind == self._kind else 1
-        self._kind = kind
+        self._streak += 1
         return self._streak < MAX_CONSECUTIVE_FAILURES
 
 

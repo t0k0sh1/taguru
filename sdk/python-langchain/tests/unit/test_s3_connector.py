@@ -20,12 +20,13 @@ from langchain_core.language_models.fake_chat_models import FakeListChatModel
 from taguru import (
     AsyncTaguru,
     AuthenticationError,
-    ConflictError,
     NotFoundError,
     PermissionDeniedError,
     ServerError,
+    StorageFullError,
     Taguru,
     TaguruError,
+    UnexpectedStatusError,
 )
 
 from taguru_langchain import TaguruIngester
@@ -736,7 +737,7 @@ def test_a_document_the_model_cannot_extract_fails_only_that_document(
     assert store.get_calls == {"a.md": 2, "b.md": 1}
 
 
-@pytest.mark.parametrize("status", [400, 413, 422])
+@pytest.mark.parametrize("status", [400, 408, 409, 413, 422])
 def test_an_import_the_server_rejects_fails_only_that_document(
     sync_client: Taguru, async_client: AsyncTaguru, fake_server: FakeServer, status: int
 ) -> None:
@@ -805,7 +806,13 @@ def test_documents_the_model_cannot_extract_never_stop_the_run_however_many_foll
 
 @pytest.mark.parametrize(
     ("status", "error_type"),
-    [(401, AuthenticationError), (403, PermissionDeniedError), (404, NotFoundError)],
+    [
+        (401, AuthenticationError),
+        (403, PermissionDeniedError),
+        (404, NotFoundError),
+        (405, UnexpectedStatusError),
+        (507, StorageFullError),
+    ],
 )
 def test_an_error_no_document_can_get_past_stops_the_run_at_the_first_document(
     sync_client: Taguru,
@@ -874,45 +881,29 @@ def test_an_imported_document_ends_a_run_of_failures(
     assert report.imported == 1
 
 
-def test_failures_of_different_kinds_do_not_add_up_to_a_stop(
+def test_documents_the_server_keeps_rejecting_do_not_stop_a_later_run_of_unchanged_neighbours(
     sync_client: Taguru, async_client: AsyncTaguru, fake_server: FakeServer
 ) -> None:
     store = FakeObjectStore("reports")
-    for index in range(8):
-        store.put(f"{index}.md", b"content %d" % index)
+    for index in range(12):
+        store.put(f"{index:02}.md", b"content %d" % index, etag=f"e{index}")
+    checkpoints = RecordingCheckpointStore()
     fake_server.import_status_by_source = {
-        f"s3://reports/{index}.md": 500 if index < 4 else 409 for index in range(8)
+        f"s3://reports/{index:02}.md": 409 for index in (1, 3, 5, 7, 9)
     }
+    first = sync_object_storage(
+        store, "", ingester=_ingester(sync_client, async_client), checkpoints=checkpoints
+    )
+    assert (first.failed, first.imported) == (5, 7)
+    store.put("99-new.md", b"new content", etag="new")
 
-    report = sync_object_storage(
-        store,
-        "",
-        ingester=_ingester(sync_client, async_client),
-        checkpoints=RecordingCheckpointStore(),
+    second = sync_object_storage(
+        store, "", ingester=_ingester(sync_client, async_client), checkpoints=checkpoints
     )
 
-    assert report.failed == 8
-
-
-def test_the_fifth_failure_of_one_kind_in_a_row_stops_the_run_after_another_kind(
-    sync_client: Taguru, async_client: AsyncTaguru, fake_server: FakeServer
-) -> None:
-    store = FakeObjectStore("reports")
-    for index in range(8):
-        store.put(f"{index}.md", b"content %d" % index)
-    fake_server.import_status_by_source = {
-        f"s3://reports/{index}.md": 500 if index < 2 else 409 for index in range(8)
-    }
-
-    with pytest.raises(ConflictError):
-        sync_object_storage(
-            store,
-            "",
-            ingester=_ingester(sync_client, async_client),
-            checkpoints=RecordingCheckpointStore(),
-        )
-
-    assert _import_attempts(fake_server) == 7
+    assert second.failed == 5
+    assert second.unchanged == 7
+    assert second.imported == 1
 
 
 @pytest.mark.parametrize("deletion_policy", ["retract", "mirror"])

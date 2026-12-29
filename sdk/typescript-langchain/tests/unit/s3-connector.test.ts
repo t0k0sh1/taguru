@@ -45,11 +45,12 @@ import { strToU8, zipSync } from "fflate";
 import { FakeListChatModel } from "@langchain/core/utils/testing";
 import {
   AuthenticationError,
-  ConflictError,
   NotFoundError,
   PermissionDeniedError,
   ServerError,
+  StorageFullError,
   Taguru,
+  UnexpectedStatusError,
 } from "taguru";
 import { describe, expect, test, vi } from "vitest";
 
@@ -879,7 +880,7 @@ describe("syncObjectStorage", () => {
     expect(store.getCalls.get("b.md")).toBe(1);
   });
 
-  test.each([400, 413, 422])(
+  test.each([400, 408, 409, 413, 422])(
     "an import the server rejects with %d fails only that document",
     async (status) => {
       const server = new FakeServer();
@@ -938,6 +939,8 @@ describe("syncObjectStorage", () => {
     [401, AuthenticationError],
     [403, PermissionDeniedError],
     [404, NotFoundError],
+    [405, UnexpectedStatusError],
+    [507, StorageFullError],
   ] as const)(
     "an error no document can get past (%d) stops the run at the first document",
     async (status, errorType) => {
@@ -991,36 +994,25 @@ describe("syncObjectStorage", () => {
     expect(report.imported).toBe(1);
   });
 
-  test("failures of different kinds do not add up to a stop", async () => {
+  test("documents the server keeps rejecting do not stop a later run of unchanged neighbours", async () => {
     const server = new FakeServer();
-    const store = eightDocuments();
-    for (let index = 0; index < 8; index += 1) {
-      server.importStatusBySource[`s3://reports/${index}.md`] = index < 4 ? 500 : 409;
+    const store = new FakeObjectStore("reports");
+    for (let index = 0; index < 12; index += 1) {
+      store.put(`${String(index).padStart(2, "0")}.md`, enc(`content ${index}`), { etag: `e${index}` });
     }
-
-    const report = await syncObjectStorage(store, "", {
-      ingester: ingester(server),
-      checkpoints: new RecordingCheckpointStore(),
-    });
-
-    expect(report.failed).toBe(8);
-  });
-
-  test("the fifth failure of one kind in a row stops the run after another kind", async () => {
-    const server = new FakeServer();
-    const store = eightDocuments();
-    for (let index = 0; index < 8; index += 1) {
-      server.importStatusBySource[`s3://reports/${index}.md`] = index < 2 ? 500 : 409;
+    const checkpoints = new RecordingCheckpointStore();
+    for (const index of [1, 3, 5, 7, 9]) {
+      server.importStatusBySource[`s3://reports/0${index}.md`] = 409;
     }
+    const first = await syncObjectStorage(store, "", { ingester: ingester(server), checkpoints });
+    expect([first.failed, first.imported]).toEqual([5, 7]);
+    store.put("99-new.md", enc("new content"), { etag: "new" });
 
-    await expect(
-      syncObjectStorage(store, "", {
-        ingester: ingester(server),
-        checkpoints: new RecordingCheckpointStore(),
-      }),
-    ).rejects.toBeInstanceOf(ConflictError);
+    const second = await syncObjectStorage(store, "", { ingester: ingester(server), checkpoints });
 
-    expect(server.importAttempts).toBe(7);
+    expect(second.failed).toBe(5);
+    expect(second.unchanged).toBe(7);
+    expect(second.imported).toBe(1);
   });
 
   test.each(["retract", "mirror"] as const)(

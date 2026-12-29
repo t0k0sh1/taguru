@@ -544,8 +544,8 @@ async function dryRunPlan(
  * contract.
  *
  * One reference that cannot be ingested costs only itself, and an error no
- * document can get past, or the fifth error of the same type in a row from
- * the ingest, still throws: the rule is `syncObjectStorage`'s (s3.ts).
+ * document can get past, or the fifth other error in a row from the ingest,
+ * still throws: the rule is `syncObjectStorage`'s (s3.ts).
  *
  * Every reference is classified and dispatched (`planReferences`) — and
  * every non-duplicate reference reported `discovered` — before any of them

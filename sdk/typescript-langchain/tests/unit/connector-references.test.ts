@@ -26,6 +26,8 @@ import {
   IncompatibleServerError,
   NotFoundError,
   PermissionDeniedError,
+  ServerError,
+  TransportError,
 } from "taguru";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
@@ -176,11 +178,15 @@ class RaisingIngester {
   raise_on_error = false;
   calls = 0;
 
-  constructor(private readonly error: Error) {}
+  private readonly errors: Error[];
+
+  constructor(...errors: Error[]) {
+    this.errors = errors;
+  }
 
   async ingestText(_text: string, _options: unknown): Promise<IngestOutcome> {
     this.calls += 1;
-    throw this.error;
+    throw this.errors[(this.calls - 1) % this.errors.length]!;
   }
 }
 
@@ -742,6 +748,23 @@ describe("syncReferences / planReferences (ADR 0007 §11, issue #353)", () => {
         checkpoints: new RecordingCheckpointStore(),
       }),
     ).rejects.toThrow("the model provider is down");
+
+    expect(raising.calls).toBe(5);
+  });
+
+  it("errors of different types in a row stop the run at the fifth document", async () => {
+    const references = [0, 1, 2, 3, 4, 5, 6].map((index) =>
+      write(dir, `${index}.md`, `paragraph ${index}.`),
+    );
+    const refused = new TransportError("connection refused");
+    const raising = new RaisingIngester(refused, new ServerError("bad gateway", { status: 500 }));
+
+    await expect(
+      syncReferences(references, {
+        ingester: asIngester(raising),
+        checkpoints: new RecordingCheckpointStore(),
+      }),
+    ).rejects.toBe(refused);
 
     expect(raising.calls).toBe(5);
   });

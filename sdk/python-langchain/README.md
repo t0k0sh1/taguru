@@ -434,18 +434,20 @@ carries every fingerprint field needed — without ever touching the network,
 `taguru`, or the checkpoint/inventory store.
 
 One document that cannot be ingested costs only itself: it counts one
-`failed` event carrying the error's message, no checkpoint records it (the
-next run tries it again), it is never taken for a deleted object, and the
-run — or a `watch_directory` watch — goes on. That covers an object whose
-read fails, a document the model would not extract and an import the
-server rejects for its content (400, 413, 415, 422). `AuthenticationError`,
-`PermissionDeniedError`, `NotFoundError` (the context is missing) and
-`IncompatibleServerError` still raise at the first document. Any other
-error from the ingest (a rate limit, a 5xx, a transport failure, an
-exception from the model provider) fails its document too, but the fifth of
-the same type in a row, with no document imported in between, is raised
-instead, so a server or provider that is down ends the run rather than
-failing every document left. `sync_references` follows the same rule.
+`failed` event carrying the error's message, it is not recorded as done
+(the next run tries it again), it is never taken for a deleted object, and
+the run — or a `watch_directory` watch — goes on. That covers an object
+whose read fails, a document the model would not extract and an import the
+server rejects or times out on (400, 408, 409, 413, 415, 422).
+`AuthenticationError`, `PermissionDeniedError`, `NotFoundError` (the
+context is missing), `IncompatibleServerError`, `StorageFullError` and
+`UnexpectedStatusError` still raise at the first document. Any other error
+from the ingest (a rate limit, a 5xx, a transport failure, an exception
+from the model provider) fails its document too, but the fifth in a row —
+counting only documents that reached the ingest, with none imported in
+between — is raised instead, so a server or provider that is down ends the
+run rather than failing every document left. `sync_references` follows the
+same rule.
 
 An S3-compatible endpoint (MinIO, Cloudflare R2, ...) works the same way —
 pass `endpoint_url`/`region_name`/`profile_name` to `open_object_store`, or
