@@ -263,12 +263,11 @@ impl<T: Transport> Transport for AnswerAfterFailedSend<T> {
                 self.unanswered_send_failure = None;
                 Ok(true)
             }
-            Ok(false) | Err(ureq::Error::Io(_)) if self.unanswered_send_failure.is_some() => {
-                Err(ureq::Error::Io(
-                    self.unanswered_send_failure
-                        .take()
-                        .expect("the guard saw a failure"),
-                ))
+            unanswered @ (Ok(false) | Err(ureq::Error::Io(_))) => {
+                match self.unanswered_send_failure.take() {
+                    Some(send_failure) => Err(ureq::Error::Io(send_failure)),
+                    None => unanswered,
+                }
             }
             read => read,
         }
