@@ -2004,6 +2004,9 @@ impl Hydrator {
         if let Some(target) = &mut inner.target {
             target.follow_family(stem, refreshed);
         }
+        if self.owns_sidecars() {
+            inner.moved_under_the_registry.insert(stem.to_string());
+        }
         Ok(())
     }
 
@@ -2026,12 +2029,10 @@ impl Hydrator {
                 sig.files.get(&sidecar).copied(),
                 refreshed.files.get(&sidecar).copied(),
             );
-            if sidecar_moved || self.owns_sidecars() {
+            if sidecar_moved && self.registry_owns_sidecars() {
                 let mut inner = self.inner.lock();
                 inner.moved_under_the_registry.insert(stem.to_string());
-                if self.waits_for_the_registry(&inner, stem) {
-                    return Err(io::Error::other(AwaitsTheRegistry));
-                }
+                return Err(io::Error::other(AwaitsTheRegistry));
             }
         }
         Err(io::Error::other(KEEPS_MOVING))
@@ -9973,6 +9974,31 @@ mod tests {
         land_all(&hydrator, &state);
 
         assert!(crate::registry::test_support::loaded_map(&state)["sake"]);
+        writer.clean_up(&target);
+    }
+
+    #[tokio::test]
+    async fn the_next_poll_refreshes_a_family_that_moved_while_its_sidecar_was_replaced() {
+        let mut writer = LiveWriter::shipping_schema_a("sidecar-ahead").await;
+        let target = scratch("sidecar-ahead-target");
+        let policy = LanePolicy::ShippedExact;
+        let hydrator = reader_of(&writer, writer.manifest().await, &target, policy);
+        land_shared(&hydrator).await;
+        let state = boot_hydrating(&target, Arc::clone(&hydrator)).unwrap();
+        land_all(&hydrator, &state);
+        std::fs::remove_file(crate::registry::meta_path(&target, CTX_A)).unwrap();
+        writer.install_schema("B");
+        writer.ship().await;
+        hydrator.hydrate_shared().await.unwrap();
+        hydrator.ensure_context(CTX_A).unwrap();
+
+        let root = ship::gen_root(&StorePath::default(), 1);
+        for stem in hydrator.retarget(1, root, writer.manifest().await).stale {
+            hydrator.ensure_context(&stem).unwrap();
+            state.replica_refresh(&stem);
+        }
+
+        assert_eq!(installed_type(&state).as_deref(), Ok("B"));
         writer.clean_up(&target);
     }
 }

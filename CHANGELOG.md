@@ -114,7 +114,9 @@ Entries that change an on-disk format or a response shape say so.
   held. When a file turns out to be replaced, the server now takes the whole
   context, its sidecar included, from the newer state; a description, name or
   other setting changed locally in the meantime is kept. On a writer, such a
-  context can refuse requests until the background hydration has taken it over.
+  context can refuse requests until the background hydration has taken it over;
+  `GET /contexts/{id}/schema` then answers 500 for a context without a schema,
+  not 404 `no_schema`.
   The local `.hydrating` marker files gain two optional fields (#1392).
 - A context whose write-ahead log is at or over `TAGURU_WAL_MAX_BYTES`
   when the server starts takes writes again. After a period of failing
