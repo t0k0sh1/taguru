@@ -132,7 +132,16 @@ fn answer_to_an_import_head_declaring(server: &Server, body_bytes: usize) -> Str
         assert_eq!(read, 1, "the answer ended inside its head");
         answer.push(byte[0]);
     }
-    String::from_utf8_lossy(&answer).into_owned()
+    let head = String::from_utf8_lossy(&answer).into_owned();
+    let body_bytes = head
+        .lines()
+        .find_map(|line| line.strip_prefix("content-length: "))
+        .map_or(0, |length| length.parse().expect("a numeric length"));
+    let mut body = vec![0u8; body_bytes];
+    stream
+        .read_exact(&mut body)
+        .expect("the server sends the body it declared");
+    head + &String::from_utf8_lossy(&body)
 }
 
 #[test]
@@ -141,6 +150,7 @@ fn an_import_declaring_a_body_over_the_cap_is_refused_before_the_body_is_invited
 
     let over = answer_to_an_import_head_declaring(&server, 1001);
     assert!(over.starts_with("HTTP/1.1 413 "), "{over}");
+    assert!(over.contains(r#""code":"payload_too_large""#), "{over}");
 
     let at = answer_to_an_import_head_declaring(&server, 1000);
     assert!(at.starts_with("HTTP/1.1 100 Continue"), "{at}");

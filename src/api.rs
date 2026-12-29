@@ -1167,11 +1167,11 @@ where
     }
 }
 
-/// Only a client that sent `Expect: 100-continue` is still holding its
-/// body back (RFC 9110 §10.1.1), so only it gains from a 413 that comes
-/// before the body is read. A client that is already writing reads the
-/// 413 more reliably when the server has taken the body up to the cap
-/// first, as it always did.
+/// A client that sent `Expect: 100-continue` holds its body back until
+/// it is invited or answered (RFC 9110 §10.1.1), so a 413 that comes
+/// before the body is read spares it the upload. A client that sent no
+/// `Expect` is already writing, and reads the 413 more reliably when
+/// the server has taken the body up to the cap first.
 fn refused_before_its_body_is_invited(
     awaits_continue: bool,
     declared: u64,
@@ -2569,11 +2569,6 @@ mod tests {
         assert_eq!(&parsed, version_facts());
     }
 
-    /// A percent-encoded path segment that decodes to invalid UTF-8 is
-    /// the one client-reachable `Path` rejection (`%ff` → the lone byte
-    /// 0xFF). `AppPath` must answer it in the shared [`ApiError`] JSON
-    /// shape — a 400 carrying `status: "error"` — not axum's bare
-    /// `text/plain` "Invalid URL", which was the last off-shape axis.
     #[test]
     fn only_a_body_still_held_back_and_over_the_cap_is_refused_before_it_is_invited() {
         assert!(refused_before_its_body_is_invited(true, 1001, Some(1000)));
@@ -2583,6 +2578,11 @@ mod tests {
         assert!(!refused_before_its_body_is_invited(true, 1001, None));
     }
 
+    /// A percent-encoded path segment that decodes to invalid UTF-8 is
+    /// the one client-reachable `Path` rejection (`%ff` → the lone byte
+    /// 0xFF). `AppPath` must answer it in the shared [`ApiError`] JSON
+    /// shape — a 400 carrying `status: "error"` — not axum's bare
+    /// `text/plain` "Invalid URL", which was the last off-shape axis.
     #[tokio::test]
     async fn apppath_reshapes_an_invalid_utf8_segment_into_the_api_error_body() {
         use axum::Router;

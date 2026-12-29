@@ -673,7 +673,7 @@ impl Api {
             .read_to_string()
         {
             Ok(text) => text,
-            Err(_) if status == 413 => String::new(),
+            Err(error) if status == 413 => format!("the answer's body was unreadable: {error}"),
             Err(error) => {
                 return Err(ImportFailure::Transport(format!(
                     "{url}: unreadable response: {error}"
@@ -2260,7 +2260,10 @@ mod tests {
         let base = answers_with_a_body_cut_short("HTTP/1.1 413 Payload Too Large");
         match Api::new(base).import_chunk("{}\n", false) {
             Err(ImportFailure::TooLarge(message)) => {
-                assert!(message.contains("413"), "{message}")
+                assert!(
+                    message.contains("answered 413: the answer's body was unreadable"),
+                    "{message}"
+                )
             }
             other => panic!("expected TooLarge, got {other:?}"),
         }
