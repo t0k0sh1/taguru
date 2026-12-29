@@ -95,8 +95,8 @@ whose context the key's grant may be hiding is kept and named, and so is
 a group file that lists such a context. Without an older group file, the
 record a key gets lists only the member contexts its grant covers.
 Naming context IDs exports just those, groups omitted and nothing
-removed, except a context's own {name}.{id}.jsonl once {name}.jsonl has
-passed to it from a deleted context.
+removed, except an exported context's older {name}.{id}.jsonl when its
+new stream goes to {name}.jsonl.
 Re-importing a stream is idempotent (per-source retract-then-apply;
 per-group replace); `taguru import --dry-run` validates an exported
 file without touching anything.
@@ -1128,15 +1128,17 @@ fn run_remote(base: &str, out: &std::path::Path, names: Vec<String>) -> i32 {
         return 1;
     }
 
-    let asked: RefCell<BTreeMap<String, Result<ContextPresence, String>>> = RefCell::default();
+    let asked: RefCell<BTreeMap<Option<String>, Result<ContextPresence, String>>> =
+        RefCell::default();
+    let ask_presence = |id: Option<&str>| match id {
+        Some(id) if crate::registry::is_context_id(id) => api.context_presence(id),
+        _ => api.context_presence(&uuid::Uuid::nil().to_string()),
+    };
     let presence = |id: Option<&str>| {
-        let id = id
-            .filter(|id| crate::registry::is_context_id(id))
-            .map_or_else(|| uuid::Uuid::nil().to_string(), str::to_owned);
         asked
             .borrow_mut()
-            .entry(id)
-            .or_insert_with_key(|id| api.context_presence(id))
+            .entry(id.map(str::to_owned))
+            .or_insert_with_key(|id| ask_presence(id.as_deref()))
             .clone()
     };
     let exported = export_contexts(&contexts, out, explicit, presence, |id, name, file_name| {
@@ -1168,16 +1170,9 @@ fn run_remote(base: &str, out: &std::path::Path, names: Vec<String>) -> i32 {
                 group_count = group_rows.len();
                 let listed_ids: BTreeSet<&str> =
                     contexts.iter().map(|(id, _)| id.as_str()).collect();
-                let member_presence = |id: &str| {
-                    if listed_ids.contains(id) {
-                        Ok(ContextPresence::Exists)
-                    } else {
-                        presence(Some(id))
-                    }
-                };
                 for row in &group_rows {
                     let (id, name) = (&row.id, &row.name);
-                    match remote_export_group(&api, id, name, out, member_presence) {
+                    match remote_export_group(&api, id, name, out, |id| ask_presence(Some(id))) {
                         Ok(GroupExport::Written(report)) => println!("{report}"),
                         Ok(GroupExport::Kept(report)) => {
                             println!("{report}");
@@ -1319,36 +1314,43 @@ fn export_contexts<'a>(
         let name_with_id = file_name_with_id(id, name);
         let path = out.join(&file_names[index]);
         let occupant = if file_names[index] == name_with_id {
-            Occupant::None
+            Ok(Occupant::None)
         } else {
             occupant_of(&path, id)
         };
         let may_replace = match &occupant {
-            Occupant::None => true,
-            Occupant::Context(other) if ids_in_run.contains(other.as_str()) => {
+            Ok(Occupant::None) => true,
+            Ok(Occupant::Context(other)) if ids_in_run.contains(other.as_str()) => {
                 let has_newer_backup = written.contains(other.as_str());
                 if !has_newer_backup {
                     awaiting_occupant.push((index, other.clone()));
                 }
                 has_newer_backup
             }
-            Occupant::Context(_) | Occupant::Unidentified => match presence(occupant.id()) {
-                Ok(ContextPresence::Gone) => true,
-                Ok(ContextPresence::Exists | ContextPresence::HiddenByGrant) => {
-                    report_kept(&path);
-                    false
-                }
-                Err(error) => {
-                    if is_subset {
-                        eprintln!(
-                            "taguru: export: cannot tell whether {} is stale, so it stays: {error}",
-                            path.display()
-                        );
-                        unsettled_files += 1;
+            occupant => {
+                let occupant_presence = match occupant {
+                    Ok(occupant) => presence(occupant.id()),
+                    Err(error) => Err(error.to_string()),
+                };
+                match occupant_presence {
+                    Ok(ContextPresence::Gone) => true,
+                    Ok(ContextPresence::Exists | ContextPresence::HiddenByGrant) => {
+                        report_kept(&path);
+                        false
                     }
-                    false
+                    Err(error) => {
+                        if is_subset {
+                            eprintln!(
+                                "taguru: export: cannot tell whether {} is stale, so it stays: \
+                                 {error}",
+                                path.display()
+                            );
+                            unsettled_files += 1;
+                        }
+                        false
+                    }
                 }
-            },
+            }
         };
         if !may_replace {
             file_names[index] = name_with_id.clone();
@@ -1357,8 +1359,7 @@ fn export_contexts<'a>(
             Ok(report) => {
                 println!("{report}");
                 written.insert(id);
-                let replaced_occupant = may_replace && !matches!(occupant, Occupant::None);
-                if is_subset && replaced_occupant {
+                if is_subset && file_names[index] != name_with_id {
                     unsettled_files += remove_superseded(&out.join(name_with_id), id, &path);
                 }
             }
@@ -1424,23 +1425,28 @@ impl Occupant {
     }
 }
 
-fn occupant_of(path: &std::path::Path, own_id: &str) -> Occupant {
-    if !path.is_file() {
-        return Occupant::None;
-    }
-    match stream_header(path)["context_id"].as_str() {
+fn occupant_of(path: &std::path::Path, own_id: &str) -> std::io::Result<Occupant> {
+    let Some(header) = stream_header(path)? else {
+        return Ok(Occupant::None);
+    };
+    Ok(match header["context_id"].as_str() {
         Some(id) if id == own_id => Occupant::None,
         Some(id) => Occupant::Context(id.to_string()),
         None => Occupant::Unidentified,
-    }
+    })
 }
 
 fn remove_superseded(older: &std::path::Path, id: &str, newer: &std::path::Path) -> usize {
-    if stream_header(older)["context_id"] != id {
-        return 0;
-    }
-    match crate::storage::remove_persisted_file(older) {
-        Ok(()) => {
+    let is_backup_of_same_context =
+        stream_header(older).map(|header| header.is_some_and(|header| header["context_id"] == id));
+    match is_backup_of_same_context.and_then(|is_superseded| {
+        if is_superseded {
+            crate::storage::remove_persisted_file(older)?;
+        }
+        Ok(is_superseded)
+    }) {
+        Ok(false) => 0,
+        Ok(true) => {
             println!(
                 "{}: removed — {} is the newer backup of the same context",
                 older.display(),
@@ -1575,7 +1581,9 @@ fn remote_export_group(
         }
     };
     let path = out.join(group_file_name(id));
-    let older = stream_header(&path);
+    let older = stream_header(&path)
+        .map_err(|error| format!("cannot read {}, so it stays: {error}", path.display()))?
+        .unwrap_or(Value::Null);
     let dropped_members = older["context_ids"]
         .as_array()
         .into_iter()
@@ -1746,7 +1754,17 @@ fn prune_stale_streams(
         // converge `out` on the source's truth, and a directory import
         // would trip over the entry too.
         let path = entry.path();
-        let header = stream_header(&path);
+        let header = match stream_header(&path) {
+            Ok(header) => header.unwrap_or(Value::Null),
+            Err(error) => {
+                eprintln!(
+                    "taguru: export: cannot tell whether {} is stale, so it stays: {error}",
+                    path.display()
+                );
+                failures += 1;
+                continue;
+            }
+        };
         let context_id = header["context_id"].as_str();
         if context_id.is_some_and(|id| failed_context_ids.contains(id)) {
             continue;
@@ -1790,13 +1808,18 @@ fn prune_stale_streams(
     failures
 }
 
-fn stream_header(path: &std::path::Path) -> Value {
-    let mut header = String::new();
-    match fs::File::open(path).and_then(|file| std::io::BufReader::new(file).read_line(&mut header))
-    {
-        Ok(_) => serde_json::from_str(&header).unwrap_or(Value::Null),
-        Err(_) => Value::Null,
+fn stream_header(path: &std::path::Path) -> std::io::Result<Option<Value>> {
+    let is_file = match fs::metadata(path) {
+        Ok(metadata) => metadata.is_file(),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => false,
+        Err(error) => return Err(error),
+    };
+    if !is_file {
+        return Ok(None);
     }
+    let mut header = Vec::new();
+    std::io::BufReader::new(fs::File::open(path)?).read_until(b'\n', &mut header)?;
+    Ok(Some(serde_json::from_slice(&header).unwrap_or(Value::Null)))
 }
 
 /// The final report line, identical whether the streams came from the
@@ -2253,6 +2276,49 @@ mod tests {
         assert_eq!(
             scene.files(),
             files(&[("sake.id-1.jsonl", "old alive"), ("sake.jsonl", "new id-1")])
+        );
+    }
+
+    #[test]
+    fn a_subset_retry_clears_the_second_backup_an_interrupted_run_left() {
+        let backups = [("sake.jsonl", "id-1"), ("sake.id-1.jsonl", "id-1")];
+        let mut scene = ExportScene::new("superseded-retry", &[("id-1", "sake")], &backups);
+        scene.is_subset = true;
+
+        assert_eq!(scene.export().unsettled_files, 0);
+
+        assert_eq!(scene.files(), files(&[("sake.jsonl", "new id-1")]));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_backup_that_cannot_be_read_is_neither_replaced_nor_pruned() {
+        use std::os::unix::fs::PermissionsExt;
+        let mut scene = ExportScene::new(
+            "occupant-unreadable",
+            &[("id-1", "sake")],
+            &[("sake.jsonl", "gone")],
+        );
+        let sake = scene.dir.join("sake.jsonl");
+        fs::set_permissions(&sake, fs::Permissions::from_mode(0o000)).unwrap();
+        if fs::read(&sake).is_ok() {
+            return;
+        }
+
+        scene.is_subset = true;
+        let exported = scene.export();
+        assert_eq!(exported.file_names, ["sake.id-1.jsonl"]);
+        assert_eq!(exported.unsettled_files, 1);
+        let expected = exported.file_names.iter().cloned().collect();
+        assert_eq!(
+            prune_stale_streams(&scene.dir, &expected, &BTreeSet::new(), |_| Ok(true)),
+            1
+        );
+
+        fs::set_permissions(&sake, fs::Permissions::from_mode(0o600)).unwrap();
+        assert_eq!(
+            scene.files(),
+            files(&[("sake.id-1.jsonl", "new id-1"), ("sake.jsonl", "old gone")])
         );
     }
 

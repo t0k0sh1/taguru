@@ -673,6 +673,30 @@ fn a_scoped_key_never_replaces_a_backup_with_what_it_can_see_of_it() {
         "a record that hides nothing older is replaced"
     );
 
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let path = out.join(&group_file);
+        let before = std::fs::read(&path).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o000)).unwrap();
+        if std::fs::read(&path).is_err() {
+            let (code, _, stderr) = run_cli(
+                &[
+                    "export",
+                    "--url",
+                    &server.base,
+                    "--out",
+                    out.to_str().unwrap(),
+                ],
+                &[("TAGURU_API_TOKEN", "btok")],
+            );
+            assert_eq!(code, 1, "{stderr}");
+            assert!(stderr.contains("so it stays"), "{stderr}");
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+            assert_eq!(std::fs::read(&path).unwrap(), before);
+        }
+    }
+
     let _ = std::fs::remove_dir_all(&out);
     let _ = std::fs::remove_dir_all(&seed);
 }
