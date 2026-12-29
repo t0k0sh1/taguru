@@ -547,3 +547,47 @@ fn a_dry_run_does_not_let_a_sibling_contexts_earlier_source_type_a_concept() {
     assert_eq!(applied_status, 200, "{applied}");
     assert_eq!(previewed_status, 200, "{previewed}");
 }
+
+fn alias_chain(kind: &str, prefix: &str, onto: &str, hops: usize) -> Vec<Value> {
+    (1..=hops)
+        .map(|hop| {
+            let canonical = if hop == 1 {
+                onto.to_string()
+            } else {
+                format!("{prefix}{}", hop - 1)
+            };
+            json!({"alias": format!("{prefix}{hop}"), "canonical": canonical, "kind": kind})
+        })
+        .collect()
+}
+
+#[test]
+fn a_dry_run_follows_a_long_chain_of_aliases_an_earlier_source_of_the_stream_declares() {
+    let server = Server::start("schema-import-stream-alias-chain");
+    seed(&server, "strict");
+    let mut declaring = vec![
+        edge("田中", "schema:type", "Person"),
+        edge("蔵", "杜氏", "高瀬"),
+    ];
+    declaring.extend(alias_chain("concept", "c", "田中", 6));
+    declaring.extend(alias_chain("label", "l", "杜氏", 6));
+    let stream = format!(
+        "{}{}",
+        source("types.md", &declaring),
+        source(
+            "facts.md",
+            &[edge("c6", "杜氏", "高瀬"), edge("田中", "l6", "高瀬")]
+        ),
+    );
+
+    let ((previewed_status, previewed), (applied_status, applied)) =
+        dry_run_then_import(&server, &stream);
+
+    assert_eq!(applied_status, 400, "{applied}");
+    assert_eq!(applied["issues_total"], json!(2), "{applied}");
+    assert_eq!(
+        refusal_of(previewed_status, &previewed),
+        refusal_of(applied_status, &applied),
+        "dry run: {previewed}\nimport: {applied}"
+    );
+}

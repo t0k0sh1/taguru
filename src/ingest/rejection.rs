@@ -396,14 +396,11 @@ impl ContextSeeds {
 }
 
 impl PreviewSeeds {
-    /// Records what `batch` would intern once applied — call after the
-    /// batch previews clean, before the next batch previews.
+    /// Records what `batch` would leave behind once applied — call
+    /// after the batch previews clean, before the next batch previews.
     pub(crate) fn absorb(&mut self, state: &AppState, batch: &Batch) {
         let seeds = self.contexts.entry(batch.context_id.clone()).or_default();
-        let stated = stated_type_assertions(state, batch, &seeds.schema_view);
-        seeds
-            .schema_view
-            .absorb(&batch.source, stated, &batch.labels, &batch.concepts);
+        absorb_schema_view(state, batch, &mut seeds.schema_view);
         seeds.concepts.extend(batch.concept_vocabulary());
         seeds.labels.extend(batch.label_vocabulary());
         if batch.passage.is_none() {
@@ -429,34 +426,29 @@ impl PreviewSeeds {
         self.contexts.contains_key(context)
     }
 
-    /// What this stream's earlier batches intern in `context` — and
+    /// What this stream's earlier batches leave in `context` — and
     /// ONLY there; a sibling `context`'s names never vouch here.
     fn interned_in(&self, context: &str) -> Option<&ContextSeeds> {
         self.contexts.get(context)
     }
 }
 
-fn stated_type_assertions(
-    state: &AppState,
-    batch: &Batch,
-    earlier: &crate::schema::EarlierWrites,
-) -> BTreeMap<String, BTreeSet<String>> {
+fn absorb_schema_view(state: &AppState, batch: &Batch, view: &mut crate::schema::EarlierWrites) {
     let Some(Ok(Some(schema))) = state.schema_of(&batch.context_id) else {
-        return BTreeMap::new();
+        return;
     };
     if schema.document().mode == crate::schema::SchemaMode::Off {
-        return BTreeMap::new();
+        return;
     }
-    state
-        .read_context(&batch.context_id, |context| {
-            crate::schema::stated_type_assertions(
-                context,
-                &batch.associations,
-                &batch.labels,
-                Some(earlier),
-            )
-        })
-        .unwrap_or_default()
+    let _ = state.read_context(&batch.context_id, |context| {
+        view.absorb(
+            context,
+            &batch.source,
+            &batch.associations,
+            &batch.labels,
+            &batch.concepts,
+        )
+    });
 }
 
 /// How many of `batch`'s annotations a real apply would add: those

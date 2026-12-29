@@ -482,7 +482,8 @@ taguru import --refuse-sensitive --redact-rules rules.tsv sources/
         in the response's <code>issues</code>. <code>?dry_run=true</code> runs the identical
         schema check, and judges each source against what the sources before it in the same
         request would leave behind — the types they assert, the aliases they declare, the
-        sources they replace — so a preview can never disagree with the real apply.</li>
+        sources they replace — so within one request the preview's schema verdict is the real
+        apply's.</li>
     </ul>
     <p>
       The operational procedure for a marker left by an interrupted bulk load — diagnosing it,

@@ -63,21 +63,27 @@ pub(crate) struct SchemaCheckInput<'a> {
 #[derive(Default)]
 pub(crate) struct EarlierWrites {
     pub(crate) replaced_sources: BTreeSet<String>,
-    /// Canonical concept → canonical type names, as
-    /// [`stated_type_assertions`] returns them.
+    /// Canonical concept → canonical type names.
     pub(crate) type_assertions: BTreeMap<String, BTreeSet<String>>,
     pub(crate) label_aliases: BTreeMap<String, String>,
     pub(crate) concept_aliases: BTreeMap<String, String>,
 }
 
 impl EarlierWrites {
+    /// Takes in a batch that previewed clean against `context` and
+    /// what `self` already holds. Aliases are stored resolved to the
+    /// name they end on, in the key order the apply adds them in.
     pub(crate) fn absorb(
         &mut self,
+        context: &Context,
         source: &str,
-        stated: BTreeMap<String, BTreeSet<String>>,
+        ops: &[AssocOp],
         label_aliases: &BTreeMap<String, String>,
         concept_aliases: &BTreeMap<String, String>,
     ) {
+        let live_labels = live_label_aliases(context);
+        let stated = Spellings::resolve(context, &live_labels, ops, label_aliases, Some(self))
+            .stated_type_assertions(ops);
         self.replaced_sources.insert(source.to_string());
         for (concept, names) in stated {
             self.type_assertions
@@ -86,16 +92,38 @@ impl EarlierWrites {
                 .extend(names);
         }
         for (alias, canonical) in label_aliases {
-            self.label_aliases
-                .entry(alias.clone())
-                .or_insert_with(|| canonical.clone());
+            if live_labels.contains_key(alias) || self.label_aliases.contains_key(alias) {
+                continue;
+            }
+            let resolved = live_labels
+                .get(canonical)
+                .or_else(|| self.label_aliases.get(canonical))
+                .unwrap_or(canonical)
+                .clone();
+            self.label_aliases.insert(alias.clone(), resolved);
         }
         for (alias, canonical) in concept_aliases {
-            self.concept_aliases
-                .entry(alias.clone())
-                .or_insert_with(|| canonical.clone());
+            if context.canonical_concept(alias).is_some()
+                || self.concept_aliases.contains_key(alias)
+            {
+                continue;
+            }
+            let resolved = canonical_concept(context, Some(self), canonical);
+            self.concept_aliases.insert(alias.clone(), resolved);
         }
     }
+}
+
+// Live label_aliases() is already flattened to true canonicals
+// (`add_alias` resolves through the id map at creation time,
+// `src/context/alias.rs:47`) — snapshotted as owned strings so
+// it can outlive the borrow of `context`.
+fn live_label_aliases(context: &Context) -> BTreeMap<String, String> {
+    context
+        .label_aliases()
+        .into_iter()
+        .map(|(alias, canonical)| (alias.to_string(), canonical.to_string()))
+        .collect()
 }
 
 struct Spellings {
@@ -106,32 +134,16 @@ struct Spellings {
 impl Spellings {
     fn resolve(
         context: &Context,
+        live_labels: &BTreeMap<String, String>,
         ops: &[AssocOp],
         declared_labels: &BTreeMap<String, String>,
         earlier: Option<&EarlierWrites>,
     ) -> Self {
-        // Live label_aliases() is already flattened to true canonicals
-        // (`add_alias` resolves through the id map at creation time,
-        // `src/context/alias.rs:47`) — snapshotted as owned strings so
-        // it can outlive the borrow of `context`.
-        let mut known_labels: BTreeMap<String, String> = context
-            .label_aliases()
-            .into_iter()
-            .map(|(alias, canonical)| (alias.to_string(), canonical.to_string()))
-            .collect();
-        for (alias, canonical) in earlier
-            .into_iter()
-            .flat_map(|earlier| &earlier.label_aliases)
-        {
-            known_labels
-                .entry(alias.clone())
-                .or_insert_with(|| canonical.clone());
-        }
-
+        let earlier_labels = earlier.map(|earlier| &earlier.label_aliases);
         let mut resolved_labels = BTreeMap::new();
         for op in ops {
             resolved_labels.entry(op.label.clone()).or_insert_with(|| {
-                resolve_label(&op.label, &known_labels, declared_labels).to_string()
+                resolve_label(&op.label, live_labels, declared_labels, earlier_labels).to_string()
             });
         }
 
@@ -191,30 +203,15 @@ impl Spellings {
 }
 
 fn canonical_concept(context: &Context, earlier: Option<&EarlierWrites>, spelling: &str) -> String {
-    const MAX_HOPS: usize = 4;
-    let mut current = spelling;
-    for _ in 0..MAX_HOPS {
-        if let Some(canonical) = context.canonical_concept(current) {
-            return canonical.to_string();
-        }
-        match earlier.and_then(|earlier| earlier.concept_aliases.get(current)) {
-            Some(next) => current = next,
-            None => break,
-        }
-    }
-    current.to_string()
-}
-
-/// The type assertions `ops` themselves state, canonical concept →
-/// canonical type names — what a previewed batch hands on to the
-/// batches after it once it previews clean.
-pub(crate) fn stated_type_assertions(
-    context: &Context,
-    ops: &[AssocOp],
-    declared_labels: &BTreeMap<String, String>,
-    earlier: Option<&EarlierWrites>,
-) -> BTreeMap<String, BTreeSet<String>> {
-    Spellings::resolve(context, ops, declared_labels, earlier).stated_type_assertions(ops)
+    context
+        .canonical_concept(spelling)
+        .or_else(|| {
+            earlier
+                .and_then(|earlier| earlier.concept_aliases.get(spelling))
+                .map(String::as_str)
+        })
+        .unwrap_or(spelling)
+        .to_string()
 }
 
 /// One concept's type population for this check: what was actually
@@ -297,7 +294,13 @@ impl SchemaEnv {
             };
         }
 
-        let spellings = Spellings::resolve(context, ops, &declared_labels, earlier);
+        let spellings = Spellings::resolve(
+            context,
+            &live_label_aliases(context),
+            ops,
+            &declared_labels,
+            earlier,
+        );
         let mut asserted = spellings.stated_type_assertions(ops);
 
         // Live half: only concepts fact_ops actually mention — the
@@ -444,11 +447,13 @@ pub(crate) fn expanded_type_sets(
 
 /// §7.2 step 3's label resolution: live `label_aliases` ∪ this write's
 /// own `declared` (`batch.labels`). `declared` is consulted first — it
-/// is what this write is about to make true — falling back to `live`.
-/// A live alias is always already flattened to its true canonical (see
-/// [`SchemaEnv::build`]'s doc), so in the overwhelming case at most one
-/// hop through `declared` followed by at most one hop through `live`
-/// resolves a spelling; the small bounded loop below exists only to be
+/// is what this write is about to make true — falling back to `live`,
+/// then to `earlier` (what earlier batches of a previewed stream
+/// declare). A live alias is always already flattened to its true
+/// canonical (see [`SchemaEnv::build`]'s doc) and so is an `earlier`
+/// one ([`EarlierWrites::absorb`]), so in the overwhelming case at most
+/// one hop through `declared` followed by at most one hop through
+/// `live` or `earlier` resolves a spelling; the small bounded loop below exists only to be
 /// defensive against a same-write chain across multiple `declared`
 /// entries, not because deeper chains are expected or specially
 /// supported.
@@ -456,6 +461,7 @@ fn resolve_label<'a>(
     spelling: &'a str,
     live: &'a BTreeMap<String, String>,
     declared: &'a BTreeMap<String, String>,
+    earlier: Option<&'a BTreeMap<String, String>>,
 ) -> &'a str {
     const MAX_HOPS: usize = 4;
     let mut current = spelling;
@@ -463,6 +469,7 @@ fn resolve_label<'a>(
         let next = declared
             .get(current)
             .or_else(|| live.get(current))
+            .or_else(|| earlier.and_then(|earlier| earlier.get(current)))
             .map(String::as_str);
         match next {
             Some(next) if next != current => current = next,
@@ -1123,37 +1130,69 @@ mod tests {
         let ops = [assoc_op("青嶺酒造", "杜氏", "山田太郎", 1.0, None)];
         let mut earlier = EarlierWrites::default();
 
-        earlier.absorb("a.md", BTreeMap::new(), &BTreeMap::new(), &BTreeMap::new());
+        earlier.absorb(&context, "a.md", &[], &BTreeMap::new(), &BTreeMap::new());
         assert_eq!(violations_after(&context, &earlier, &ops), 1);
 
-        earlier.absorb("b.md", BTreeMap::new(), &BTreeMap::new(), &BTreeMap::new());
+        earlier.absorb(&context, "b.md", &[], &BTreeMap::new(), &BTreeMap::new());
         assert_eq!(violations_after(&context, &earlier, &ops), 0);
     }
 
     #[test]
-    fn an_earlier_type_assertion_reaches_a_fact_through_a_chain_of_earlier_concept_aliases() {
+    fn an_earlier_type_assertion_reaches_a_fact_through_a_long_chain_of_earlier_concept_aliases() {
         let mut context = Context::default();
         context
             .associate_from("青嶺酒造", "所在地", "新潟", 1.0, "a.md", None)
             .unwrap();
-        let stated = stated_type_assertions(
-            &context,
-            &[assoc_op("青嶺酒造", SCHEMA_TYPE_LABEL, "Person", 1.0, None)],
-            &BTreeMap::new(),
-            None,
-        );
+        context.add_concept_alias("青嶺", "青嶺酒造").unwrap();
+        let chain: BTreeMap<String, String> = (1..=6)
+            .map(|hop| {
+                let canonical = if hop == 1 {
+                    "青嶺".to_string()
+                } else {
+                    format!("c{}", hop - 1)
+                };
+                (format!("c{hop}"), canonical)
+            })
+            .collect();
         let mut earlier = EarlierWrites::default();
         earlier.absorb(
+            &context,
             "types.md",
-            stated,
+            &[assoc_op("青嶺酒造", SCHEMA_TYPE_LABEL, "Person", 1.0, None)],
             &BTreeMap::new(),
-            &BTreeMap::from([
-                ("青嶺".to_string(), "青嶺酒造".to_string()),
-                ("あおみね".to_string(), "青嶺".to_string()),
-            ]),
+            &chain,
         );
 
-        let ops = [assoc_op("あおみね", "杜氏", "山田太郎", 1.0, None)];
+        let ops = [assoc_op("c6", "杜氏", "山田太郎", 1.0, None)];
+        assert_eq!(violations_after(&context, &earlier, &ops), 1);
+        assert_eq!(
+            violations_after(&context, &EarlierWrites::default(), &ops),
+            0
+        );
+    }
+
+    #[test]
+    fn an_earlier_label_alias_resolves_through_a_long_chain_of_earlier_and_live_aliases() {
+        let mut context = Context::default();
+        typed_by(&mut context, "田中", "Person", &["a.md"]);
+        context
+            .associate_from("蔵", "杜氏", "高瀬", 1.0, "a.md", None)
+            .unwrap();
+        context.add_label_alias("とうじ", "杜氏").unwrap();
+        let chain: BTreeMap<String, String> = (1..=6)
+            .map(|hop| {
+                let canonical = if hop == 1 {
+                    "とうじ".to_string()
+                } else {
+                    format!("l{}", hop - 1)
+                };
+                (format!("l{hop}"), canonical)
+            })
+            .collect();
+        let mut earlier = EarlierWrites::default();
+        earlier.absorb(&context, "types.md", &[], &chain, &BTreeMap::new());
+
+        let ops = [assoc_op("田中", "l6", "高瀬", 1.0, None)];
         assert_eq!(violations_after(&context, &earlier, &ops), 1);
         assert_eq!(
             violations_after(&context, &EarlierWrites::default(), &ops),
@@ -1174,8 +1213,9 @@ mod tests {
         context.add_label_alias("とうじ", "所在地").unwrap();
         let mut earlier = EarlierWrites::default();
         earlier.absorb(
+            &context,
             "types.md",
-            BTreeMap::new(),
+            &[],
             &BTreeMap::from([
                 ("とうじ".to_string(), "杜氏".to_string()),
                 ("かしら".to_string(), "杜氏".to_string()),

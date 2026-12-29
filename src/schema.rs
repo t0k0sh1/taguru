@@ -42,7 +42,6 @@ use crate::storage::write_atomic;
 mod check;
 pub(crate) use check::{
     EarlierWrites, IssuePath, SchemaCheckInput, SchemaEnv, expanded_type_sets, schema_issues,
-    stated_type_assertions,
 };
 
 /// The one value a schema document's `type` column accepts (ADR 0043):
