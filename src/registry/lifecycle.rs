@@ -656,7 +656,6 @@ impl AppState {
         id: &str,
     ) -> Option<Result<Option<Arc<schema::InstalledSchema>>, String>> {
         let entry = self.lookup_id(id)?;
-        self.land_before_judging_its_schema(&entry);
         {
             let inner = entry.read_unless_deleted()?;
             let hydrator = self.0.hydrator.as_ref();
@@ -666,6 +665,23 @@ impl AppState {
                 return Some(Ok(inner.schema.clone()));
             }
         }
+        let mut outcome = self.load_schema_of(&entry)?;
+        let Some(hydrator) = &self.0.hydrator else {
+            return Some(outcome);
+        };
+        if outcome.is_err()
+            && hydrator.awaits_the_registry(&entry.id)
+            && self.reread_moved_sidecar(&entry.id).is_ok()
+        {
+            outcome = self.load_schema_of(&entry)?;
+        }
+        Some(outcome)
+    }
+
+    fn load_schema_of(
+        &self,
+        entry: &Entry,
+    ) -> Option<Result<Option<Arc<schema::InstalledSchema>>, String>> {
         let outcome = {
             let mut guard = entry.lock_unless_deleted()?;
             let inner = &mut *guard;
@@ -683,26 +699,6 @@ impl AppState {
         };
         self.enforce_budget(&entry.id);
         Some(outcome)
-    }
-
-    fn land_before_judging_its_schema(&self, entry: &Entry) {
-        let Some(hydrator) = &self.0.hydrator else {
-            return;
-        };
-        if hydrator.owns_sidecars() || hydrator.is_settled(&entry.id) {
-            return;
-        }
-        let is_quarantined = entry.read_unless_deleted().is_none_or(|inner| {
-            matches!(&inner.load_failure, Some((failed_at, _)) if still_quarantined(failed_at))
-        });
-        if is_quarantined {
-            return;
-        }
-        let landed =
-            self.retried_after_a_reread(hydrator, &entry.id, hydrator.ensure_context(&entry.id));
-        if let Err(error) = landed {
-            tracing::debug!(stem = %entry.id, %error, "the schema is judged by the load instead");
-        }
     }
 
     /// ADR 0009 §6.3's one gate for the reserved `schema:type` label:

@@ -1526,11 +1526,14 @@ impl FamilySig {
         sig
     }
 
-    fn names_from_shortest_to_longest(&self, stem: &str) -> Vec<String> {
+    fn names_with_the_longest_download_last(&self, stem: &str) -> Vec<String> {
         let mut names = crate::registry::context_files(stem).to_vec();
         names.sort_by_key(|name| {
-            let file = self.files.get(name).map(|file| file.len);
-            file.or_else(|| self.lanes.get(name).map(|lane| lane.len))
+            let snapshot = ship::parent_snapshot_of(name);
+            let follows_a_snapshot = snapshot.is_some();
+            let ranked_as = snapshot.as_ref().unwrap_or(name);
+            let len = self.files.get(ranked_as).map(|file| file.len);
+            (len, ranked_as.clone(), follows_a_snapshot)
         });
         names
     }
@@ -2601,7 +2604,8 @@ impl Hydrator {
     ) -> io::Result<(usize, usize)> {
         let mut fetched = 0usize;
         let mut reused = 0usize;
-        for name in sig.names_from_shortest_to_longest(stem) {
+        self.remove_files_beside(stem, sig)?;
+        for name in sig.names_with_the_longest_download_last(stem) {
             if landed_by_hydrate_shared(&name) {
                 continue;
             }
@@ -2617,7 +2621,6 @@ impl Hydrator {
                 false => reused += 1,
             }
         }
-        self.remove_files_beside(stem, sig)?;
         Ok((fetched, reused))
     }
 
@@ -9583,22 +9586,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn no_schema_is_claimed_for_a_family_that_cannot_be_fetched() {
-        let (bucket, _writer) = shipped_bucket("schema-out-of-reach", true).await;
-        let target = scratch("schema-out-of-reach-target");
-        let hydrator = prepared(&bucket, &target, "schema-out-of-reach")
-            .await
-            .unwrap();
-        let state = boot_hydrating(&target, hydrator).unwrap();
-        std::fs::remove_dir_all(&bucket).unwrap();
-
-        for _ in 0..2 {
-            assert!(matches!(state.schema_of(CTX_A), Some(Err(_))));
-        }
-        let _ = std::fs::remove_dir_all(target);
-    }
-
-    #[tokio::test]
     async fn a_sidecar_fetched_before_the_family_moved_again_is_not_installed() {
         let mut writer = LiveWriter::shipping_schema_a("outdated-fetch").await;
         let target = scratch("outdated-fetch-target");
@@ -9746,7 +9733,7 @@ mod tests {
         let ships_on = move || {
             for object in walk_files(&bucket) {
                 let path = object.to_string_lossy();
-                if path.contains(CTX_A) && !path.contains(".ctx") {
+                if path.contains("/files/") && !path.contains(".ctx") {
                     std::fs::remove_file(&object).unwrap();
                 }
             }
@@ -9771,5 +9758,62 @@ mod tests {
 
         assert_eq!(std::fs::read(target.join(&image)).unwrap(), long);
         writer.clean_up(&target);
+    }
+
+    #[test]
+    fn a_log_lands_right_after_its_snapshot_and_the_longest_pair_last() {
+        let extent = |len| ManifestFile {
+            len,
+            ..ManifestFile::default()
+        };
+        let names = |sig: FamilySig| {
+            sig.names_with_the_longest_download_last("s")
+                .into_iter()
+                .filter(|name| sig.files.contains_key(name) || name.ends_with(".wal.jsonl"))
+                .collect::<Vec<_>>()
+        };
+        let sized = |image, passages| FamilySig {
+            files: BTreeMap::from([
+                ("s.ctx".to_string(), extent(image)),
+                ("s.passages.bin".to_string(), extent(passages)),
+                ("s.schema.json".to_string(), extent(5)),
+            ]),
+            lanes: BTreeMap::new(),
+        };
+        let (graph, passages) = (
+            ["s.ctx", "s.wal.jsonl"],
+            ["s.passages.bin", "s.passages.wal.jsonl"],
+        );
+
+        assert_eq!(
+            names(sized(90, 50)),
+            [&["s.schema.json"][..], &passages, &graph].concat()
+        );
+        assert_eq!(
+            names(sized(50, 90)),
+            [&["s.schema.json"][..], &graph, &passages].concat()
+        );
+        assert_eq!(
+            names(sized(50, 50)),
+            [&["s.schema.json"][..], &graph, &passages].concat()
+        );
+    }
+
+    #[tokio::test]
+    async fn an_outage_costs_a_pending_context_one_failed_fetch() {
+        let tag = "one-failed-fetch";
+        let (bucket, _writer) = shipped_bucket(tag, true).await;
+        let target = scratch(&format!("{tag}-target"));
+        let hydrator = prepared(&bucket, &target, tag).await.unwrap();
+        let state = boot_hydrating(&target, hydrator).unwrap();
+        std::fs::remove_dir_all(&bucket).unwrap();
+
+        let refusal = |answer: Option<Result<_, String>>| answer.unwrap().unwrap_err();
+        let first = refusal(state.schema_of(CTX_A).map(|answer| answer.map(|_| ())));
+        let second = refusal(state.schema_of(CTX_A).map(|answer| answer.map(|_| ())));
+
+        assert!(!first.contains("quarantined"), "{first}");
+        assert!(second.contains("quarantined"), "{second}");
+        let _ = std::fs::remove_dir_all(target);
     }
 }
