@@ -1074,9 +1074,10 @@ fn clear_hydrating_durably(data_dir: &FsPath, stem: &str) -> io::Result<()> {
 ///   would discard its un-shipped tail — data with no other home. A
 ///   FORMER writer (its claim deposed by a newer one) demotes freely;
 ///   its divergent tail is already lost to the lineage, and truncating
-///   it merely says so. A bucket that is unreachable, or that holds no
-///   claim at all, cannot show that a newer writer exists, so any
-///   recorded claim is refused there.
+///   it merely says so. A bucket that is unreachable, holds no claim,
+///   or holds only claims older than the recorded one (emptied, or
+///   rolled back) cannot show that a newer writer exists, so the
+///   directory is refused there.
 /// - An unreachable bucket degrades a replica's own cache to serving
 ///   its last watermark (the tailer keeps trying) and refuses an empty
 ///   directory (nothing to serve). A virgin bucket serves empty until
@@ -1196,12 +1197,15 @@ pub(crate) async fn prepare_replica(
         )));
     }
     refuse_unshipped_writes()?;
-    if let (None, Some(claimed)) = (fence, recorded_claim) {
+    if let Some(claimed) = recorded_claim
+        && fence.is_none_or(|fence| fence.generation < claimed)
+    {
         return Err(io::Error::other(format!(
             "this directory claimed the bucket as a writer (generation {claimed}), and the \
-             bucket no longer holds any claim: no other writer has replaced this one, so a \
-             replica could delete data that exists nowhere else. Start it with `serve` (as \
-             the writer), or point the replica at an empty directory"
+             bucket holds neither that claim nor a newer one (it was emptied, recreated or \
+             rolled back): a replica could delete data that exists nowhere else. Point the \
+             replica at an empty directory, and save what the bucket lacks with \
+             `taguru export` before you start this one again"
         )));
     }
 
@@ -6424,10 +6428,15 @@ mod tests {
             let record = std::fs::read(&record_file).unwrap();
             let (unreachable, gone) = unreachable_store(&format!("{tag}-gone"));
             let emptied = scratch(&format!("{tag}-emptied"));
+            let (rolled_back, other_writer) = shipped_bucket(&format!("{tag}-older"), true).await;
 
             for (store, reason) in [
                 (unreachable, "cannot reach the replication bucket"),
-                (local_store(&emptied), "no longer holds any claim"),
+                (local_store(&emptied), "neither that claim nor a newer one"),
+                (
+                    local_store(&rolled_back),
+                    "neither that claim nor a newer one",
+                ),
                 (local_store(&bucket), "newest writer"),
             ] {
                 let error = prepare_replica(&store, &StorePath::default(), &url_of(&tag), &target)
@@ -6446,7 +6455,7 @@ mod tests {
             assert_eq!(recorded(&target).claimed_generation, None);
 
             let _ = std::fs::remove_file(gone);
-            for dir in [bucket, writer, target, emptied] {
+            for dir in [bucket, writer, target, emptied, rolled_back, other_writer] {
                 let _ = std::fs::remove_dir_all(dir);
             }
         }
