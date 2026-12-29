@@ -1194,7 +1194,7 @@ pub(crate) async fn prepare_replica(
             );
             std::fs::create_dir_all(data_dir)?;
             crate::storage::fsync_parent_dir(data_dir)?;
-            remove_leftover_staging_files(data_dir)?;
+            remove_leftover_staging_files_unless_in_use(data_dir)?;
             ship::write_replication_record(
                 data_dir,
                 &ship::ReplicationRecord {
@@ -1238,7 +1238,7 @@ pub(crate) async fn prepare_replica(
     // tail cannot leak through a half-converted directory.
     std::fs::create_dir_all(data_dir)?;
     crate::storage::fsync_parent_dir(data_dir)?;
-    remove_leftover_staging_files(data_dir)?;
+    remove_leftover_staging_files_unless_in_use(data_dir)?;
     ship::write_replication_record(
         data_dir,
         &ship::ReplicationRecord {
@@ -1404,6 +1404,13 @@ fn remove_leftover_staging_files(data_dir: &FsPath) -> io::Result<()> {
         }
     }
     Ok(())
+}
+
+fn remove_leftover_staging_files_unless_in_use(data_dir: &FsPath) -> io::Result<()> {
+    match crate::storage::lock_data_dir(data_dir) {
+        Ok(_held) => remove_leftover_staging_files(data_dir),
+        Err(_) => Ok(()),
+    }
 }
 
 fn is_staging_file(entry: &std::fs::DirEntry) -> io::Result<bool> {
@@ -3896,6 +3903,32 @@ mod tests {
             }
         }
         for dir in [shipped, virgin] {
+            let _ = std::fs::remove_dir_all(dir);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_replica_start_leaves_the_staging_files_of_a_running_server() {
+        let tag = "staged-by-a-running-server";
+        let virgin = scratch(&format!("{tag}-bucket"));
+        let target = scratch(&format!("{tag}-target"));
+        let staged = target.join(".taguru.tmp1-1");
+        std::fs::write(&staged, b"").unwrap();
+        let store = local_store(&virgin);
+        let start = async || {
+            prepare_replica(&store, &StorePath::default(), &url_of(tag), &target)
+                .await
+                .unwrap()
+        };
+
+        let running = crate::storage::lock_data_dir(&target).unwrap();
+        start().await;
+        assert!(staged.exists());
+
+        drop(running);
+        start().await;
+        assert!(!staged.exists());
+        for dir in [virgin, target] {
             let _ = std::fs::remove_dir_all(dir);
         }
     }
