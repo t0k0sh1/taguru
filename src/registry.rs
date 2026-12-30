@@ -2826,14 +2826,15 @@ struct StateInner {
     /// reset, so the shipper reads that log's tail before it
     /// disappears. Deliberately NOT consulted by the passage lane's
     /// post-compaction reset: compaction is self-triggered from
-    /// inside the write path by a ratio of `log_bytes`, so deferring
-    /// its reset would leave `log_bytes` high and re-fire a full
+    /// inside the write path by a ratio of `log_bytes`, or by a
+    /// storage-quota gate, so deferring its reset would leave `log_bytes` high and re-fire a full
     /// snapshot rewrite on every subsequent store — putting a slow
     /// bucket back on the write path through the side door. The
     /// shipper's series-restart path (snapshot first, then a fresh
     /// series) keeps the passage lane restore-correct without any
     /// hook; the cost is only a briefly wider RPO window for records
-    /// compacted away un-shipped, at compaction's low cadence. See
+    /// compacted away un-shipped, at compaction's cadence: low, except
+    /// for a `context` near its storage quota. See
     /// [`crate::ship::ShipProgress`].
     ship_progress: Option<Arc<crate::ship::ShipProgress>>,
     /// Present when this boot hydrates lazily from the bucket (issue
