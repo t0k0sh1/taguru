@@ -1434,17 +1434,23 @@ mod tests {
         state.replica_note_replaced_vectors(&stem);
         state.replica_refresh(&stem);
 
-        provider.fail_after(0);
-        assert!(matches!(
-            search_sake(&state).lanes,
-            PassageSearchLanes::Ran {
-                vector: VectorLaneStatus::WidthChanged {
-                    stored: 4,
-                    current: 2
+        let keeps_the_cached_vector = || {
+            matches!(
+                search_sake(&state).lanes,
+                PassageSearchLanes::Ran {
+                    vector: VectorLaneStatus::WidthChanged {
+                        stored: 4,
+                        current: 2
+                    }
                 }
-            }
-        ));
+            )
+        };
+        provider.fail_after(0);
+        assert!(keeps_the_cached_vector());
         provider.fail_after(usize::MAX);
+        provider.width.store(0, Ordering::Relaxed);
+        assert!(keeps_the_cached_vector());
+        provider.width.store(4, Ordering::Relaxed);
         assert!(vector_lane_ran(&state));
         let _ = fs::remove_dir_all(dir);
         let _ = fs::remove_dir_all(other_dir);

@@ -3320,8 +3320,9 @@ impl AppState {
             return Ok(Arc::clone(vector));
         }
         let started = std::time::Instant::now();
-        match self.timed_embed(embedder, &[cue], EmbedPurpose::Query, deadline) {
-            Ok(mut vectors) => {
+        let embedded = self
+            .timed_embed(embedder, &[cue], EmbedPurpose::Query, deadline)
+            .and_then(|mut vectors| {
                 let vector = vectors.pop().unwrap_or_default();
                 // `Ok` but zero-length (a malformed provider response,
                 // or an `unwrap_or_default` masking a shorter-than-
@@ -3333,13 +3334,16 @@ impl AppState {
                 // (issue #563 item 1). Treat it as the resolve failure
                 // it actually is instead.
                 if vector.is_empty() {
-                    self.0.metrics.record_embed_resolve(false);
                     return Err(format!(
                         "embedding provider returned an empty vector for the query cue \
                          (model {:?})",
                         embedder.model()
                     ));
                 }
+                Ok(vector)
+            });
+        match embedded {
+            Ok(vector) => {
                 self.0.metrics.record_embed_resolve(true);
                 let vector = Arc::new(vector);
                 let mut cache = self.0.cue_cache.lock();
