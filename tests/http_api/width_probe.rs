@@ -447,7 +447,7 @@ fn a_replica_reaches_the_vectors_its_writer_embedded_at_a_new_width() {
                 &format!("/contexts/{id}/sources/search"),
                 Some(json!({"query": "こはくいろ"})),
             );
-            if status == 200 && page["hits"][0]["source_id"] == json!("docs/ore.md") {
+            if status == 200 && page["result"]["hits"][0]["source_id"] == json!("docs/ore.md") {
                 return true;
             }
             std::thread::sleep(std::time::Duration::from_millis(50));
