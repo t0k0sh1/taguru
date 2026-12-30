@@ -1159,13 +1159,14 @@ pub enum CreateError {
     Io(io::Error),
 }
 
-/// Why [`AppState::delete`] could not fully complete: the entry is
-/// gone from the registry either way, and `Io` reports files the
+/// Why [`AppState::delete`] could not fully complete. `Io`: the entry is
+/// gone from the registry, but there are files the
 /// unlink loop could not remove (the durable marker keeps the next
-/// boot on the job).
+/// boot on the job). `Unrecorded` reports that nothing was deleted.
 #[derive(Debug)]
 pub enum DeleteError {
     Io(io::Error),
+    Unrecorded(io::Error),
 }
 
 #[derive(Debug)]
@@ -2891,6 +2892,7 @@ struct StateInner {
     /// write-refusal names: the writer's URL and the bucket's fence
     /// holder.
     replica: Option<Arc<crate::replica::ReplicaInfo>>,
+    unshipped_writes: Arc<crate::ship::UnshippedWrites>,
     /// Ids an [`AppState::create_if_absent`] is currently writing a
     /// family under — the import header's own id, or a derived one.
     /// Checked and inserted under the registry read guard so two
@@ -3157,7 +3159,7 @@ impl AppState {
         entry
             .passage_revision
             .fetch_max(store.watermark(), Ordering::Relaxed);
-        let store = Arc::new(store);
+        let store = Arc::new(store.recording_in(&self.0.unshipped_writes));
         *slot = Some(Arc::clone(&store));
         Ok(store)
     }

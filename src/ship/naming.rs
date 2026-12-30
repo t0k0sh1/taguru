@@ -138,7 +138,7 @@ impl ReplicationRecord {
         self.hydrated_from.is_some() && (self.hydration_landed || self.claimed_generation.is_some())
     }
 
-    /// This record for a server that accepts writes while no claim of its
+    /// This record for a directory that takes writes while no claim of its
     /// own covers them.
     pub(crate) fn serving_unclaimed(&self, url: &str) -> Self {
         let bid = self.pending_claim.clone().filter(|bid| bid.url == url);
@@ -158,6 +158,11 @@ impl ReplicationRecord {
             }),
             ..self.clone()
         }
+    }
+
+    fn written_without_a_bucket(&self) -> Self {
+        let bid = self.pending_claim.as_ref();
+        self.serving_unclaimed(bid.map_or(&self.url, |bid| &bid.url))
     }
 
     pub(crate) fn may_hold_unshipped_writes(&self, url: &str) -> bool {
@@ -231,18 +236,43 @@ pub(crate) fn write_replication_record(
     )
 }
 
-/// A server is about to serve this directory, with or without a bucket:
-/// what it accepts is no longer covered by "the bid was made before
-/// serving".
-pub(crate) fn forget_bid_before_serving(data_dir: &FsPath) -> io::Result<()> {
+#[derive(Debug)]
+pub(crate) struct UnshippedWrites {
+    data_dir: PathBuf,
+    is_recorded: Mutex<bool>,
+}
+
+impl UnshippedWrites {
+    pub(crate) fn of_a_server_without_a_bucket(data_dir: &FsPath) -> Self {
+        Self {
+            data_dir: data_dir.to_path_buf(),
+            is_recorded: Mutex::new(false),
+        }
+    }
+
+    pub(crate) fn none_to_record(data_dir: &FsPath) -> Self {
+        Self {
+            data_dir: data_dir.to_path_buf(),
+            is_recorded: Mutex::new(true),
+        }
+    }
+
+    pub(crate) fn record(&self) -> io::Result<()> {
+        let mut is_recorded = self.is_recorded.lock();
+        if !*is_recorded {
+            record_unshipped_write(&self.data_dir).map_err(|error| {
+                let message = format!("could not update {REPLICATION_RECORD}: {error}");
+                io::Error::new(error.kind(), message)
+            })?;
+            *is_recorded = true;
+        }
+        Ok(())
+    }
+}
+
+pub(crate) fn record_unshipped_write(data_dir: &FsPath) -> io::Result<()> {
     match read_replication_record(data_dir) {
-        Ok(Some(mut record)) => match &mut record.pending_claim {
-            Some(bid) if bid.before_serving => {
-                bid.before_serving = false;
-                write_replication_record(data_dir, &record)
-            }
-            _ => Ok(()),
-        },
+        Ok(Some(record)) => write_replication_record(data_dir, &record.written_without_a_bucket()),
         Ok(None) => Ok(()),
         // The replication boot refuses such a record; without a bucket
         // nothing reads it.

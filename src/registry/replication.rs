@@ -7,6 +7,10 @@ impl AppState {
         self.0.replica.as_ref()
     }
 
+    pub(super) fn record_unshipped_write(&self) -> io::Result<()> {
+        self.0.unshipped_writes.record()
+    }
+
     pub fn is_replica(&self) -> bool {
         self.0.replica.is_some()
     }
@@ -397,7 +401,11 @@ fn tailed_rename(tailed_name: Option<String>, current: &str) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::registry::test_support::{registry_free_while_entry_locked, scratch_dir, test_id};
+    use crate::registry::test_support::{
+        MockEmbeddings, assoc_op, boot_for_passage_embedding, plain,
+        registry_free_while_entry_locked, scratch_dir, test_id,
+    };
+    use crate::ship::REPLICATION_RECORD;
 
     /// A tailed sidecar as a writer of this build lands it: the stem's
     /// own id, plus a display name and description.
@@ -936,5 +944,259 @@ mod tests {
         );
         assert_eq!(tailed_rename(Some("sake".to_string()), "sake"), None);
         assert_eq!(tailed_rename(None, "sake"), None);
+    }
+
+    const RECORD_OF_AN_OLDER_VERSION: &str =
+        r#"{"url":"file://bucket","claimed_generation":null,"hydrated_from":1}"#;
+
+    fn cache_with_one_context(tag: &str) -> PathBuf {
+        let dir = scratch_dir(tag);
+        let state = AppState::boot(dir.clone(), usize::MAX, None).unwrap();
+        state.create("sake", ContextMeta::default()).unwrap();
+        let sake = state.id_of("sake");
+        let edges = ["杜氏", "蔵人"].map(|who| assoc_op("蔵", who, "高瀬", 1.0, Some("doc")));
+        let added = state.add_associations(&sake, edges.into(), Deadline::unbounded());
+        added.unwrap().unwrap();
+        let aliases = BTreeMap::from([("kura".to_string(), "蔵".to_string())]);
+        let added = state.add_aliases(&sake, &aliases, &BTreeMap::new());
+        added.unwrap().unwrap();
+        let passages = plain(BTreeMap::from([("doc".into(), "杜氏は高瀬。".into())]));
+        state.store_passages(&sake, passages).unwrap().unwrap();
+        annotate(&state, "note").unwrap();
+        create_group(&state, Some(GROUP), "drinks").unwrap();
+        state.flush_dirty();
+        drop(state);
+        fs::write(dir.join(REPLICATION_RECORD), RECORD_OF_AN_OLDER_VERSION).unwrap();
+        dir
+    }
+
+    const GROUP: &str = "00000000-0000-4000-8000-0000000000aa";
+
+    fn annotate(
+        state: &AppState,
+        body: &str,
+    ) -> Result<crate::passages::Annotation, AnnotationWriteError> {
+        let sake = state.id_of("sake");
+        let written = state.annotate(&sake, "doc", None, body.to_string(), None);
+        written.unwrap()
+    }
+
+    fn create_group(
+        state: &AppState,
+        id: Option<&str>,
+        name: &str,
+    ) -> Result<GroupView, CreateGroupError> {
+        state.create_group(id, name, String::new(), BTreeSet::new(), BTreeSet::new())
+    }
+
+    fn annotation_on_doc(state: &AppState) -> crate::passages::Annotation {
+        let held = state.annotations(&state.id_of("sake"), "doc");
+        held.unwrap().unwrap().remove(0).annotation
+    }
+
+    fn describe(state: &AppState, description: &str) -> io::Result<ContextMeta> {
+        let description = Some(description.to_string());
+        let updated = state.update_meta(&state.id_of("sake"), description, None, None, None);
+        updated.unwrap()
+    }
+
+    fn restored_group(name: &str) -> groups::StoredGroup {
+        groups::StoredGroup::empty(GROUP, name)
+    }
+
+    fn holds_unshipped_writes(dir: &Path) -> bool {
+        let record = crate::ship::read_replication_record(dir).unwrap().unwrap();
+        record.has_served_unclaimed("file://bucket")
+    }
+
+    type Write = fn(&AppState, &str) -> bool;
+
+    const WRITES: [(&str, Write); 18] = [
+        ("add an association", |state, sake| {
+            let edge = vec![assoc_op("蔵", "創業", "1688", 1.0, None)];
+            let added = state.add_associations(sake, edge, Deadline::unbounded());
+            added.is_ok()
+        }),
+        ("retract an association", |state, sake| {
+            let retracted = state.retract_association(sake, "蔵", "杜氏", "高瀬");
+            retracted.is_ok()
+        }),
+        ("retract a source", |state, sake| {
+            state.retract_source(sake, "doc").is_ok()
+        }),
+        ("add an alias", |state, sake| {
+            let alias = BTreeMap::from([("brewery".to_string(), "蔵".to_string())]);
+            state.add_aliases(sake, &alias, &BTreeMap::new()).is_ok()
+        }),
+        ("remove an alias", |state, sake| {
+            state.remove_aliases(sake, &["kura".into()], &[]).is_ok()
+        }),
+        ("store a passage", |state, sake| {
+            let passage = plain(BTreeMap::from([("new".into(), "text".into())]));
+            state.store_passages(sake, passage).unwrap().is_ok()
+        }),
+        ("annotate", |state, _| annotate(state, "another").is_ok()),
+        ("restore annotations", |state, sake| {
+            let mut restored = annotation_on_doc(state);
+            restored.id = "restored".to_string();
+            state.restore_annotations(sake, "doc", &[restored]).is_ok()
+        }),
+        ("delete an annotation", |state, sake| {
+            let id = annotation_on_doc(state).id;
+            state.delete_annotation(sake, &id).unwrap().is_ok()
+        }),
+        ("create a context", |state, _| {
+            state.create("beer", ContextMeta::default()).is_ok()
+        }),
+        ("rename a context", |state, sake| {
+            state.rename_context(sake, "nihonshu").is_ok()
+        }),
+        ("describe a context", |state, _| {
+            describe(state, "new").is_ok()
+        }),
+        ("install a schema", |state, sake| {
+            let document = crate::schema::SchemaDocument {
+                record_type: crate::schema::SchemaType::Schema,
+                version: Some(crate::format::FORMAT_VERSION.to_string()),
+                mode: crate::schema::SchemaMode::Warn,
+                closed_labels: false,
+                types: BTreeMap::new(),
+                relations: BTreeMap::new(),
+            };
+            let schema = crate::schema::install(document).unwrap();
+            state.put_schema(sake, schema).unwrap().is_ok()
+        }),
+        ("delete a context", |state, sake| {
+            state.delete(sake).unwrap().is_ok()
+        }),
+        ("create a group", |state, _| {
+            create_group(state, None, "food").is_ok()
+        }),
+        ("rename a group", |state, _| {
+            state.rename_group(GROUP, "food").is_ok()
+        }),
+        ("restore a group", |state, _| {
+            let records = [restored_group("restored")];
+            state
+                .restore_groups(&records, Deadline::unbounded())
+                .is_ok()
+        }),
+        ("delete a group", |state, _| {
+            state.delete_group(GROUP).unwrap().1.is_ok()
+        }),
+    ];
+
+    #[test]
+    fn the_first_write_without_the_bucket_is_recorded_before_it_is_acknowledged() {
+        for wal_enabled in [true, false] {
+            for (what, write) in WRITES {
+                let dir = cache_with_one_context("unshipped-write");
+                let options = BootOptions {
+                    wal_enabled,
+                    ..BootOptions::default()
+                };
+                let state = AppState::boot_with(dir.clone(), usize::MAX, None, options).unwrap();
+                assert!(!holds_unshipped_writes(&dir), "{what}: too early");
+                assert!(write(&state, &state.id_of("sake")), "{what}");
+                assert!(holds_unshipped_writes(&dir), "{what}");
+                let _ = fs::remove_dir_all(dir);
+            }
+        }
+    }
+
+    #[test]
+    fn a_write_that_cannot_be_recorded_is_refused() {
+        for (what, write) in WRITES {
+            let dir = cache_with_one_context("unrecordable-write");
+            let state = AppState::boot(dir.clone(), usize::MAX, None).unwrap();
+            let record = dir.join(REPLICATION_RECORD);
+            fs::remove_file(&record).unwrap();
+            fs::create_dir(&record).unwrap();
+
+            let sake = state.id_of("sake");
+            assert!(!write(&state, &sake), "{what}");
+            assert!(state.context_id_exists(&sake), "{what}");
+            let members = state.group(GROUP).map(|group| group.name);
+            assert_eq!(members.as_deref(), Some("drinks"), "{what}");
+            assert!(dir.join(format!("{sake}.ctx")).exists(), "{what}");
+
+            let _ = fs::remove_dir_all(dir);
+        }
+    }
+
+    #[test]
+    fn what_the_server_writes_on_its_own_is_no_unshipped_write() {
+        let dir = cache_with_one_context("only-read-from");
+        let calls = Arc::default();
+        let embedder = Arc::new(MockEmbeddings::fruity(&calls));
+        let state = boot_for_passage_embedding(&dir, embedder, usize::MAX);
+        let sake = state.id_of("sake");
+        let deadline = Deadline::unbounded();
+
+        let read = state.read_context(&sake, |context| context.count_source_edges("doc"));
+        assert_eq!(read.unwrap(), 2);
+        let passages = state.lookup_passages(&sake, &["doc".to_string()]);
+        assert_eq!(passages.unwrap().unwrap().0.len(), 1);
+        state.note_read(&sake, false);
+        state.persist_usage();
+        state.flush_dirty();
+        state.refresh_embeddings(&sake, deadline).unwrap().unwrap();
+        let embedded = state.refresh_passage_embeddings(&sake, deadline);
+        embedded.unwrap().unwrap();
+        assert!(calls.load(Ordering::Relaxed) > 0);
+        state.compact_context(&sake, deadline).unwrap();
+        state.rename_context(&sake, "sake").unwrap();
+        describe(&state, "").unwrap();
+        state.restore_annotations(&sake, "doc", &[]).unwrap();
+        let unknown = state.delete_annotation(&sake, "unknown").unwrap();
+        assert_eq!(unknown.unwrap(), None);
+        let body = "note".to_string();
+        let refused = state.annotate(&sake, "unknown", None, body, None);
+        refused.unwrap().unwrap_err();
+        let nothing = state.add_associations(&sake, Vec::new(), deadline);
+        nothing.unwrap().unwrap();
+        let unchanged = state.restore_groups(&[restored_group("drinks")], deadline);
+        unchanged.unwrap();
+        let entry = state.lookup_named("sake").unwrap();
+        assert!(state.evict_entry("sake", &entry));
+        drop((entry, state));
+
+        let record = fs::read_to_string(dir.join(REPLICATION_RECORD)).unwrap();
+        assert_eq!(record, RECORD_OF_AN_OLDER_VERSION);
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_directory_without_a_usable_record_takes_writes_and_gains_none() {
+        for record in [None, Some("not a record")] {
+            let dir = cache_with_one_context("never-a-cache");
+            let path = dir.join(REPLICATION_RECORD);
+            fs::remove_file(&path).unwrap();
+            if let Some(record) = record {
+                fs::write(&path, record).unwrap();
+            }
+            let state = AppState::boot(dir.clone(), usize::MAX, None).unwrap();
+
+            state.create("beer", ContextMeta::default()).unwrap();
+
+            assert_eq!(fs::read_to_string(&path).ok().as_deref(), record);
+            let _ = fs::remove_dir_all(dir);
+        }
+    }
+
+    #[test]
+    fn a_writer_that_ships_does_not_record_its_writes_as_unshipped() {
+        let dir = cache_with_one_context("shipping-writer");
+        let progress = crate::ship::ShipProgress::new(DEFAULT_WAL_MAX_BYTES);
+        let options = BootOptions {
+            ship_progress: Some(Arc::new(progress)),
+            ..BootOptions::default()
+        };
+        let state = AppState::boot_with(dir.clone(), usize::MAX, None, options).unwrap();
+
+        state.create("beer", ContextMeta::default()).unwrap();
+
+        assert!(!holds_unshipped_writes(&dir));
+        let _ = fs::remove_dir_all(dir);
     }
 }

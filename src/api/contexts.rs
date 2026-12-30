@@ -501,6 +501,14 @@ pub async fn delete_context(
             audit(true);
             ok(true, started_at)
         }
+        Some(Err(DeleteError::Unrecorded(io_error))) => {
+            state.metrics().record_error(ErrorKind::Io);
+            error(
+                ErrorCode::Internal,
+                format!("context '{id}' not deleted: {io_error}"),
+                started_at,
+            )
+        }
         Some(Err(DeleteError::Io(io_error))) => {
             audit(false);
             state.metrics().record_error(ErrorKind::Io);

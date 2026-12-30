@@ -173,8 +173,11 @@ pub(crate) async fn prepare_and_claim(
                 .await
                 .unwrap_or(!starts_from_nothing));
     if leaves_the_claim_to_the_shipper {
+        let names_another_bucket = !record.url.is_empty() && record.url != url;
         if never_served {
             record_serving_unclaimed(data_dir, url)?;
+        } else if names_another_bucket {
+            ship::record_unshipped_write(data_dir)?;
         }
         return Ok(prepared);
     }
@@ -519,6 +522,12 @@ async fn prepare_judged_by(
         None => Ok(()),
     };
 
+    let could_drop_unclaimed_writes = cache_mode
+        && !may_drop_local_writes
+        && on_disk
+            .as_ref()
+            .is_some_and(|on_disk| on_disk.has_served_unclaimed(url));
+
     if !take_over
         && !made_newest_claim
         && let Some(live) = liveness(store, root, fence).await?
@@ -531,6 +540,10 @@ async fn prepare_judged_by(
             live.as_secs(),
         );
         refuse_to_drop_local_writes(&format!("{would_depose}; "))?;
+        if could_drop_unclaimed_writes {
+            let local_writes = served_beside_another_writer(fence.generation);
+            return Err(io::Error::other(format!("{would_depose}; {local_writes}")));
+        }
         return Err(io::Error::other(format!(
             "{would_depose} (starting a writer against a bucket IS the takeover). If that is \
              intended, pass --take-over or set TAGURU_TAKEOVER=1; a cleanly stopped writer \
@@ -592,11 +605,7 @@ async fn prepare_judged_by(
     }
 
     refuse_to_drop_local_writes("")?;
-    if !may_drop_local_writes
-        && on_disk
-            .as_ref()
-            .is_some_and(|on_disk| on_disk.has_served_unclaimed(url))
-    {
+    if could_drop_unclaimed_writes {
         return Err(served_beside_another_writer(fence.generation));
     }
 
@@ -712,9 +721,10 @@ fn holds_acknowledged_writes(data_dir: &FsPath) -> io::Result<bool> {
 
 fn served_beside_another_writer(generation: u64) -> io::Error {
     io::Error::other(format!(
-        "this directory may hold changes the bucket never received, and another writer has \
-         used the bucket since (generation {generation}). Its data was left as it is: save what the \
-         bucket lacks with `taguru export`, then pass --take-over or set TAGURU_TAKEOVER=1"
+        "this directory may hold changes the bucket never received, and starting this server \
+         could replace them with another writer's data from the bucket (generation {generation}). \
+         Its data was left as it is: save what the bucket lacks with `taguru export`, then pass \
+         --take-over or set TAGURU_TAKEOVER=1"
     ))
 }
 
@@ -1269,7 +1279,7 @@ pub(crate) async fn prepare_replica(
             .is_some_and(|record| record.has_served_unclaimed(url));
     let refuse_unshipped_writes = || match served_unclaimed {
         true => Err(io::Error::other(
-            "this directory accepted changes as a writer that no claim on the bucket covers: \
+            "this directory accepted changes that no claim on the bucket covers: \
              a replica would delete what the bucket lacks. Start it with `serve` (as the \
              writer), or save its data with `taguru export` and point the replica at a \
              different directory",
@@ -6915,18 +6925,242 @@ mod tests {
         std::fs::write(writer.join(format!("{CTX_B}.ctx")), b"late").unwrap();
         ship_generation_2(&bucket, &writer, tag).await;
         cut_off_bid(3, &bucket, &target, tag, true);
-        drop(AppState::boot(target.clone(), usize::MAX, None).unwrap());
-        let created = target.join("created-since.ctx");
-        std::fs::write(&created, b"local only").unwrap();
+        let created = created_without_the_bucket(&target);
 
         let error = claimed_at_boot(&local_store(&bucket), &target, tag, false)
             .await
             .unwrap_err();
 
         assert!(error.to_string().contains("--take-over"), "{error}");
-        assert_eq!(std::fs::read(&created).unwrap(), b"local only");
+        assert!(created.exists());
         for dir in [bucket, writer, target] {
             let _ = std::fs::remove_dir_all(dir);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_directory_only_read_from_after_a_cut_off_boot_starts_without_a_take_over() {
+        let tag = "offline-read-after-cut-off";
+        let (bucket, writer) = shipped_bucket(tag, true).await;
+        let target = scratch(&format!("{tag}-target"));
+        let hydrator = prepared(&bucket, &target, tag).await.unwrap();
+        hydrator.ensure_context(CTX_A).unwrap();
+        std::fs::write(writer.join(format!("{CTX_B}.ctx")), b"late").unwrap();
+        ship_generation_2(&bucket, &writer, tag).await;
+        cut_off_bid(3, &bucket, &target, tag, true);
+        read_without_the_bucket(&target);
+
+        let (hydrator, claimed) = claimed_at_boot(&local_store(&bucket), &target, tag, false)
+            .await
+            .unwrap();
+
+        assert!(hydrator.is_some());
+        assert_eq!(claimed, Some(4));
+        for dir in [bucket, writer, target] {
+            let _ = std::fs::remove_dir_all(dir);
+        }
+    }
+
+    fn created_without_the_bucket(target: &FsPath) -> PathBuf {
+        let state = AppState::boot(target.to_path_buf(), usize::MAX, None).unwrap();
+        let id = state.create("local", Default::default()).unwrap();
+        target.join(format!("{id}.ctx"))
+    }
+
+    fn read_without_the_bucket(target: &FsPath) {
+        let state = AppState::boot(target.to_path_buf(), usize::MAX, None).unwrap();
+        assert!(!state.directory().is_empty());
+        state.flush_dirty();
+        state.persist_usage();
+    }
+
+    #[derive(Debug, Clone, Copy, PartialEq)]
+    enum FormerRole {
+        ReplicaOfAnEmptyBucket,
+        Replica,
+        Writer,
+    }
+
+    async fn directory_of_a_former(
+        role: FormerRole,
+        tag: &str,
+        retired: bool,
+    ) -> (PathBuf, PathBuf, PathBuf) {
+        let target = scratch(&format!("{tag}-target"));
+        let root = StorePath::default();
+        if role == FormerRole::ReplicaOfAnEmptyBucket {
+            let empty = scratch(&format!("{tag}-empty"));
+            prepare_replica(&local_store(&empty), &root, &url_of(tag), &target)
+                .await
+                .unwrap();
+            std::fs::remove_dir_all(empty).unwrap();
+        }
+        let (bucket, writer) = shipped_bucket(tag, retired).await;
+        match role {
+            FormerRole::ReplicaOfAnEmptyBucket => {}
+            FormerRole::Replica => {
+                let store = local_store(&bucket);
+                let hydrator = prepare_replica(&store, &root, &url_of(tag), &target)
+                    .await
+                    .unwrap();
+                hydrator.ensure_context(CTX_A).unwrap();
+            }
+            FormerRole::Writer => {
+                let hydrator = prepared(&bucket, &target, tag).await.unwrap();
+                hydrator.ensure_context(CTX_A).unwrap();
+                claim_as_recorded(2, &bucket, &target, tag);
+                std::fs::write(writer.join(format!("{CTX_B}.ctx")), b"late").unwrap();
+                ship_generation_2(&bucket, &writer, tag).await;
+            }
+        }
+        (bucket, writer, target)
+    }
+
+    const FORMER_ROLES: [FormerRole; 3] = [
+        FormerRole::ReplicaOfAnEmptyBucket,
+        FormerRole::Replica,
+        FormerRole::Writer,
+    ];
+
+    #[tokio::test]
+    async fn writes_a_former_cache_took_without_the_bucket_are_kept_until_a_take_over() {
+        for role in FORMER_ROLES {
+            let tag = format!("offline-writes-{role:?}");
+            let (bucket, writer, target) = directory_of_a_former(role, &tag, true).await;
+            let created = created_without_the_bucket(&target);
+            let store = local_store(&bucket);
+
+            let refused = prepare_replica(&store, &StorePath::default(), &url_of(&tag), &target)
+                .await
+                .expect_err("a replica would delete the writes");
+            assert!(refused.to_string().contains("taguru export"), "{refused}");
+            let refused = claimed_at_boot(&store, &target, &tag, false)
+                .await
+                .expect_err("the bucket would replace the writes");
+            for advice in ["taguru export", "--take-over"] {
+                assert!(refused.to_string().contains(advice), "{refused}");
+            }
+            assert!(created.exists(), "{role:?}");
+
+            claimed_at_boot(&store, &target, &tag, true)
+                .await
+                .expect("the operator gave up the local data");
+            assert!(!created.exists(), "{role:?}");
+            assert!(!recorded(&target).has_served_unclaimed(&url_of(&tag)));
+            claimed_at_boot(&store, &target, &tag, false)
+                .await
+                .expect("nothing is left to ask about");
+            for dir in [bucket, writer, target] {
+                let _ = std::fs::remove_dir_all(dir);
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn a_former_cache_only_read_from_without_the_bucket_starts_unasked() {
+        for role in FORMER_ROLES {
+            let tag = format!("offline-reads-{role:?}");
+            let (bucket, writer, target) = directory_of_a_former(role, &tag, true).await;
+            if role == FormerRole::ReplicaOfAnEmptyBucket {
+                drop(AppState::boot(target.clone(), usize::MAX, None).unwrap());
+            } else {
+                read_without_the_bucket(&target);
+            }
+            let store = local_store(&bucket);
+
+            prepare_replica(&store, &StorePath::default(), &url_of(&tag), &target)
+                .await
+                .expect("a replica deletes no write");
+            claimed_at_boot(&store, &target, &tag, false)
+                .await
+                .expect("the bucket replaces no write");
+            for dir in [bucket, writer, target] {
+                let _ = std::fs::remove_dir_all(dir);
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn a_live_writer_does_not_hide_that_a_take_over_drops_local_writes() {
+        let tag = "offline-writes-live-writer";
+        let role = FormerRole::Replica;
+        let (bucket, writer, target) = directory_of_a_former(role, tag, false).await;
+        let store = local_store(&bucket);
+        let refused = claimed_at_boot(&store, &target, tag, false).await;
+        let refused = refused.unwrap_err().to_string();
+        assert!(refused.contains("would depose") && !refused.contains("taguru export"));
+        let created = created_without_the_bucket(&target);
+
+        let refused = claimed_at_boot(&store, &target, tag, false).await;
+
+        let refused = refused.unwrap_err().to_string();
+        for part in ["would depose", "taguru export", "--take-over"] {
+            assert!(refused.contains(part), "{refused}");
+        }
+        assert!(created.exists());
+        for dir in [bucket, writer, target] {
+            let _ = std::fs::remove_dir_all(dir);
+        }
+    }
+
+    #[tokio::test]
+    async fn writes_taken_while_another_bucket_did_not_answer_are_kept_until_a_take_over() {
+        for bid_was_cut_off in [false, true] {
+            let tag = format!("other-bucket-{bid_was_cut_off}");
+            let (bucket, writer) = shipped_bucket(&tag, true).await;
+            let target = scratch(&format!("{tag}-target"));
+            let hydrator = prepared(&bucket, &target, &tag).await.unwrap();
+            hydrator.ensure_context(CTX_A).unwrap();
+            std::fs::write(writer.join(format!("{CTX_B}.ctx")), b"late").unwrap();
+            ship_generation_2(&bucket, &writer, &tag).await;
+            if bid_was_cut_off {
+                cut_off_bid(3, &bucket, &target, &tag, true);
+            }
+            let (silent, blocker) = unreachable_store(&format!("{tag}-silent"));
+            claimed_at_boot(&silent, &target, "another-bucket", false)
+                .await
+                .expect("a directory of another bucket is its own truth");
+            let created = target.join("created-since.ctx");
+            std::fs::write(&created, b"local only").unwrap();
+
+            let refused = claimed_at_boot(&local_store(&bucket), &target, &tag, false)
+                .await
+                .expect_err("the bucket would replace the writes");
+
+            assert!(refused.to_string().contains("--take-over"), "{refused}");
+            assert!(created.exists());
+            std::fs::remove_file(blocker).unwrap();
+            for dir in [bucket, writer, target] {
+                let _ = std::fs::remove_dir_all(dir);
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn writes_taken_without_the_bucket_ship_when_nobody_else_used_it() {
+        for claimed_before in [false, true] {
+            let tag = format!("offline-writes-unmoved-{claimed_before}");
+            let (bucket, writer) = shipped_bucket(&tag, true).await;
+            let target = scratch(&format!("{tag}-target"));
+            let hydrator = prepared(&bucket, &target, &tag).await.unwrap();
+            hydrator.ensure_context(CTX_A).unwrap();
+            if claimed_before {
+                claim_as_recorded(2, &bucket, &target, &tag);
+            }
+            let created = created_without_the_bucket(&target);
+            let store = local_store(&bucket);
+
+            claimed_at_boot(&store, &target, &tag, false)
+                .await
+                .expect("the bucket holds nothing this directory has not seen");
+            let shipper = claimed_while_serving(&store, &target, &tag).await;
+
+            shipper.map(drop).unwrap();
+            assert!(created.exists());
+            assert_eq!(recorded(&target).pending_claim, None);
+            for dir in [bucket, writer, target] {
+                let _ = std::fs::remove_dir_all(dir);
+            }
         }
     }
 

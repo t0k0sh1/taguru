@@ -40,14 +40,6 @@ impl AppState {
             Some(held) => held,
             None => lock_data_dir(&data_dir)?,
         };
-        // A replica accepts no writes, and an empty directory holds none
-        // that a repeated hydration could replace.
-        if options.replica.is_none()
-            && crate::hydrate::holds_data_files(&data_dir)?
-            && let Err(error) = crate::ship::forget_bid_before_serving(&data_dir)
-        {
-            tracing::warn!(%error, "could not update {}", crate::ship::REPLICATION_RECORD);
-        }
         let mut registry = scan_data_dir(&data_dir, options.hydrator.as_deref())?;
         // A lazy bucket boot: the manifest's contexts are real even
         // though their images are not local yet — register them cold
@@ -154,6 +146,10 @@ impl AppState {
                 "TAGURU_RETRIEVAL_CACHE_BYTES is set but too small to admit a realistic response; the exact-match cache will stay empty and, if TAGURU_SEMANTIC_CACHE_THRESHOLD is also set, the semantic tier will pay a provider call per request for claims that can only resolve stale"
             );
         }
+        let unshipped_writes = match (&options.ship_progress, &options.replica) {
+            (None, None) => crate::ship::UnshippedWrites::of_a_server_without_a_bucket(&data_dir),
+            _ => crate::ship::UnshippedWrites::none_to_record(&data_dir),
+        };
         let state = Self(Arc::new(StateInner {
             data_dir,
             _dir_lock: dir_lock,
@@ -192,6 +188,7 @@ impl AppState {
             ship_progress: options.ship_progress,
             hydrator: options.hydrator,
             replica: options.replica,
+            unshipped_writes: Arc::new(unshipped_writes),
             pending_creates: Mutex::new(HashSet::new()),
             creates_settled: parking_lot::Condvar::new(),
             pending_deletes: Mutex::new(HashSet::new()),

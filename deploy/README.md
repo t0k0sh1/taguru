@@ -98,7 +98,10 @@ directory that claimed the bucket before and never hydrated from it
 also needs it once another writer has claimed, even if that writer
 stopped cleanly. So does one that did hydrate and whose own claim the
 bucket no longer holds, because it was recreated or rolled back;
-save its data with `taguru export` first. A replica never needs
+save its data with `taguru export` first. The same goes for a
+directory that used the bucket before and then took changes without
+`TAGURU_REPLICATE_URL`, once the bucket holds another writer's data;
+`serve --replica` refuses it. A replica never needs
 `--take-over`, because it deposes nobody, but `serve --replica` refuses
 a directory a writer used until the bucket shows that another writer
 took over from it.

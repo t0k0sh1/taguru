@@ -11,7 +11,7 @@ use crate::auth::KeyGrant;
 use crate::groups::{self, BeyondGrant, GroupRecord, GroupTable, GroupWriteRefusal, StoredGroup};
 
 use super::{
-    AppState, CreateGroupError, GroupRestoreOutcome, GroupView, RenameGroupError,
+    AppState, CreateGroupError, DeleteError, GroupRestoreOutcome, GroupView, RenameGroupError,
     RestoreGroupsError, UpdateGroupError,
 };
 
@@ -105,7 +105,7 @@ impl AppState {
     }
 
     #[cfg(test)]
-    pub fn delete_group(&self, id: &str) -> Option<(String, io::Result<()>)> {
+    pub fn delete_group(&self, id: &str) -> Option<(String, Result<(), DeleteError>)> {
         self.group_write().delete(id)
     }
 
@@ -220,7 +220,7 @@ impl GroupWrite<'_> {
         // half-done.
         groups.insert(requested);
         commit_group_mutation(
-            &self.state.0.data_dir,
+            self.state,
             groups,
             &id,
             |groups| {
@@ -321,7 +321,7 @@ impl GroupWrite<'_> {
             record.description = description;
         }
         commit_group_mutation(
-            &self.state.0.data_dir,
+            self.state,
             groups,
             &id,
             |groups| {
@@ -524,7 +524,7 @@ impl GroupWrite<'_> {
                     }
                 }
             };
-            if let Err(error) = groups::write_group(&self.state.0.data_dir, record) {
+            if let Err(error) = write_group(self.state, record) {
                 // A rename that landed before its directory fsync
                 // failed has published the record: its `.group` file
                 // re-registers at the next boot whatever this call
@@ -559,9 +559,14 @@ impl GroupWrite<'_> {
     /// the next boot, and the error message says so.
     ///
     /// `None` when no `group` has `id`; otherwise the removed `group`'s
-    /// name (for the audit line) and whether its file went with it.
-    pub fn delete(mut self, id: &str) -> Option<(String, io::Result<()>)> {
+    /// name (for the audit line) and whether its file went with it, or
+    /// that nothing was removed ([`DeleteError::Unrecorded`]).
+    pub fn delete(mut self, id: &str) -> Option<(String, Result<(), DeleteError>)> {
         let groups = &mut *self.groups;
+        let standing = groups.get(id)?;
+        if let Err(error) = self.state.record_unshipped_write() {
+            return Some((standing.name.clone(), Err(DeleteError::Unrecorded(error))));
+        }
         let removed = groups.remove(id)?;
         // Nesting must not outlive the child — the same sweep a
         // deleted context gets, on the child field, under the write
@@ -572,7 +577,7 @@ impl GroupWrite<'_> {
         });
         Some((
             removed.name,
-            groups::remove_group_file(&self.state.0.data_dir, id),
+            groups::remove_group_file(&self.state.0.data_dir, id).map_err(DeleteError::Io),
         ))
     }
 
@@ -603,7 +608,7 @@ impl GroupWrite<'_> {
         }
         let mut record = standing.clone();
         record.name = to.to_string();
-        if let Err(error) = groups::write_group(&self.state.0.data_dir, &record) {
+        if let Err(error) = write_group(self.state, &record) {
             // Published but undurable: the file holds the new name, and
             // so must memory.
             if crate::storage::is_published_unsynced(&error) {
@@ -796,7 +801,7 @@ fn check_member_caps(
 /// create under the same id converges on the standing record instead
 /// of racing a resurrected one.
 fn commit_group_mutation<E>(
-    data_dir: &Path,
+    state: &AppState,
     groups: &mut GroupTable,
     id: &str,
     rollback: impl FnOnce(&mut GroupTable),
@@ -811,13 +816,18 @@ fn commit_group_mutation<E>(
     let record = groups
         .get(id)
         .expect("the caller just inserted or edited it");
-    if let Err(error) = groups::write_group(data_dir, record) {
+    if let Err(error) = write_group(state, record) {
         if !crate::storage::is_published_unsynced(&error) {
             rollback(groups);
         }
         return Err(on_io(error));
     }
     Ok(())
+}
+
+fn write_group(state: &AppState, record: &StoredGroup) -> io::Result<()> {
+    state.record_unshipped_write()?;
+    groups::write_group(&state.0.data_dir, record)
 }
 
 /// Shared body of the two membership sweeps — a deleted `context` out of

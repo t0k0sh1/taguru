@@ -1161,6 +1161,28 @@ Entries that change an on-disk format or a response shape say so.
   write or compaction, so the log of an idle `context` kept up to 64 MiB
   on disk and in its storage quota. A log that could not be truncated
   because of a disk error is also tried again (#1484).
+- Changes made without `TAGURU_REPLICATE_URL` in a data directory that
+  used a bucket before, as a replica or as a writer, are no longer
+  deleted by the next start with it. When another writer's data was in
+  the bucket by then, `serve` and `serve --replica` took such a
+  directory for a cache and removed what the bucket lacked, without a
+  question. The first change now marks the directory before it is
+  acknowledged, also one made by an offline command such as `taguru
+  import`. `serve` then refuses to replace the data and asks to save
+  it with `taguru export` before `--take-over`, also when the other
+  writer is still running, and `serve --replica` refuses the
+  directory. A directory that was served for another bucket is marked
+  at the start, until that bucket is claimed. Without
+  `TAGURU_REPLICATE_URL`, a change fails and changes nothing when the
+  mark cannot be written. Nothing is asked for a directory that was
+  only read from, or when the bucket still holds exactly what the
+  writer hydrated or shipped: its changes then ship as before. A
+  directory whose last `context` and `group` were deleted still counts
+  as empty and is filled from the bucket (#1400). Embeddings,
+  compaction, usage counters and OAuth logins do not count as changes.
+  On-disk format: the mark is the `pending_claim` in
+  `.taguru.replication` that a server without a claim already writes;
+  0.13.1 and older ignore it and still delete the changes (#1491).
 
 ### Changed
 

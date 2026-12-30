@@ -308,6 +308,7 @@ impl AppState {
         // means a delete-recreate of the same name RESTARTS the
         // counters; a cache keyed on them must treat that as a new
         // lineage (see ContextRevision's doc).
+        self.record_unshipped_write().map_err(CreateError::Io)?;
         save_files(
             &self.0.data_dir,
             id,
@@ -368,6 +369,10 @@ impl AppState {
     /// which refuses while the reservation stands — so no new family
     /// can appear under the tail of this one's removals.
     pub fn delete(&self, id: &str) -> Option<Result<(), DeleteError>> {
+        self.lookup_id(id)?;
+        if let Err(error) = self.record_unshipped_write() {
+            return Some(Err(DeleteError::Unrecorded(error)));
+        }
         let (entry, name, _reservation) = {
             let mut registry = self.0.registry.write();
             // The name hint is the index's own reverse scan: `inner`
@@ -517,6 +522,8 @@ impl AppState {
         if inner.name == to {
             return Ok(None);
         }
+        self.record_unshipped_write()
+            .map_err(RenameContextError::Io)?;
         let previous = std::mem::replace(&mut inner.name, to.to_string());
         // The revision counters deliberately do NOT move: a rename is
         // the same content under a new name, exactly as before ids —
@@ -607,17 +614,24 @@ impl AppState {
             if changed {
                 inner.config_revision += 1;
             }
-            let result = write_meta(
-                &self.0.data_dir,
-                &entry.id,
-                &inner.name,
-                &inner.meta,
-                &inner.stats,
-                &entry.usage.snapshot(),
-                entry.sidecar_revision(inner, self.0.wal_enabled),
-                inner.schema_digest.as_deref(),
-            )
-            .map(|()| inner.meta.clone());
+            let recorded = match changed {
+                true => self.record_unshipped_write(),
+                false => Ok(()),
+            };
+            let result = recorded
+                .and_then(|()| {
+                    write_meta(
+                        &self.0.data_dir,
+                        &entry.id,
+                        &inner.name,
+                        &inner.meta,
+                        &inner.stats,
+                        &entry.usage.snapshot(),
+                        entry.sidecar_revision(inner, self.0.wal_enabled),
+                        inner.schema_digest.as_deref(),
+                    )
+                })
+                .map(|()| inner.meta.clone());
             if result.is_err() {
                 if changed {
                     inner.config_revision -= 1;
@@ -851,6 +865,8 @@ impl AppState {
             // document never churns the retrieval cache.
             if inner.schema.is_some() && inner.schema_digest.as_deref() == Some(digest.as_str()) {
                 Ok(installed.document().clone())
+            } else if let Err(error) = self.record_unshipped_write() {
+                Err(PutSchemaError::Io(error))
             } else {
                 let stem = entry.id.clone();
                 let previous_digest = inner.schema_digest.clone();
