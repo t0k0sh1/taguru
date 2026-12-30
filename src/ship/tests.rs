@@ -3082,6 +3082,64 @@ async fn a_running_writer_whose_claim_is_gone_ships_nothing_more() {
 }
 
 #[tokio::test]
+async fn a_claim_lost_during_a_cycle_spares_the_other_writers_manifest_and_files() {
+    let generation_root = gen_root(&StorePath::default(), 1);
+    let complete = complete_key(&generation_root);
+    let uploads_of_the_group = generation_root.join("files").join("0.group");
+    let first_upload = uploads_of_the_group.clone().join("0000000000");
+    let second_upload = uploads_of_the_group.join("0000000001");
+    for (pause_on, spared, first_cycle_pauses) in [
+        (&second_upload, &complete, false),
+        (&complete, &first_upload, true),
+    ] {
+        let dirs = ["lost-midway", "lost-midway-other"].map(scratch_dir);
+        let [dir, other_dir] = &dirs;
+        let (state, other_state) = (state_for(dir), state_for(other_dir));
+        let progress = Arc::new(ShipProgress::new(crate::registry::DEFAULT_WAL_MAX_BYTES));
+        let bucket = Arc::new(InMemory::new());
+        let started = Arc::new(tokio::sync::Notify::new());
+        let release = Arc::new(tokio::sync::Notify::new());
+        let store = Arc::new(PausingStore {
+            inner: Arc::clone(&bucket) as Arc<dyn ObjectStore>,
+            pause_on: pause_on.clone(),
+            started: Arc::clone(&started),
+            release: Arc::clone(&release),
+        });
+        let mut shipper = claimed_dyn(store, dir, &state, &progress).await;
+        std::fs::write(dir.join("0.group"), b"{\"v\":1}").unwrap();
+        if first_cycle_pauses {
+            release.notify_one();
+        }
+        shipper.cycle().await.unwrap();
+        if first_cycle_pauses {
+            started.notified().await;
+        }
+        std::fs::write(dir.join("0.group"), b"{\"v\":2}").unwrap();
+        let cycle = tokio::spawn(async move { shipper.cycle().await });
+        tokio::time::timeout(Duration::from_secs(5), started.notified())
+            .await
+            .expect("the paused upload starts");
+
+        empty(&bucket).await;
+        let mut other = claimed(&bucket, other_dir, &other_state, &progress).await;
+        std::fs::write(other_dir.join("0.group"), b"{\"other\":1}").unwrap();
+        other.cycle().await.unwrap();
+        let left_there = read_object(&bucket, spared.as_ref()).await;
+        release.notify_one();
+
+        let cycle = cycle.await.unwrap();
+        assert!(
+            matches!(cycle, Err(ShipError::ClaimLost { generation: 1 })),
+            "{pause_on}: {cycle:?}"
+        );
+        assert_eq!(read_object(&bucket, spared.as_ref()).await, left_there);
+        for dir in dirs {
+            let _ = std::fs::remove_dir_all(dir);
+        }
+    }
+}
+
+#[tokio::test]
 async fn a_writer_still_hydrating_ships_nothing_more_once_its_claim_is_gone() {
     let (store, dir, mut shipper) = shipper_with_undrained_hydration("undrained-lost").await;
     let log = dir.join("ctx_a.wal.jsonl");

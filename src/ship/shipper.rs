@@ -135,12 +135,17 @@ pub(crate) struct WonClaim {
 }
 
 impl WonClaim {
-    async fn is_held(
+    async fn refuse_if_lost(
         &self,
         store: &Arc<dyn ObjectStore>,
         root: &StorePath,
-    ) -> Result<bool, ShipError> {
-        holds_claim(store, root, self.generation, &self.id).await
+    ) -> Result<(), ShipError> {
+        match holds_claim(store, root, self.generation, &self.id).await? {
+            true => Ok(()),
+            false => Err(ShipError::ClaimLost {
+                generation: self.generation,
+            }),
+        }
     }
 
     async fn put_marker(
@@ -149,11 +154,7 @@ impl WonClaim {
         root: &StorePath,
         marker: &str,
     ) -> Result<(), ShipError> {
-        if !self.is_held(store, root).await? {
-            return Err(ShipError::ClaimLost {
-                generation: self.generation,
-            });
-        }
+        self.refuse_if_lost(store, root).await?;
         let key = gen_root(root, self.generation).join(marker);
         let put = store.put(&key, PutPayload::default()).await;
         put.map_err(|error| store_error("writing a liveness marker", error))?;
@@ -420,18 +421,27 @@ impl Shipper {
         if let Some(newer_generation) = newer {
             return Err(ShipError::Fenced { newer_generation });
         }
-        let held = self.claim.is_held(&self.store, &self.root).await;
-        let held = held.inspect_err(|_| self.state.metrics().record_replication_error())?;
-        if !held {
-            return Err(ShipError::ClaimLost {
-                generation: self.claim.generation,
-            });
-        }
+        self.refuse_if_claim_lost().await?;
         let outcome = self.upload(&scan, dirty, heartbeat_due).await;
         if self.deletes_due() {
+            if let Err(error) = self.refuse_if_claim_lost().await {
+                return Err(match outcome {
+                    Ok(_) => error,
+                    Err(earlier) => earlier.join(error),
+                });
+            }
             self.delete_unreferenced().await;
         }
         outcome
+    }
+
+    async fn refuse_if_claim_lost(&self) -> Result<(), ShipError> {
+        let held = self.claim.refuse_if_lost(&self.store, &self.root).await;
+        held.inspect_err(|error| {
+            if !matches!(error, ShipError::ClaimLost { .. }) {
+                self.state.metrics().record_replication_error();
+            }
+        })
     }
 
     async fn upload(
@@ -943,6 +953,7 @@ impl Shipper {
         self.manifest = Some(manifest);
         self.manifest_landed = false;
         self.manifest_dirty = true;
+        self.refuse_if_claim_lost().await?;
         self.put(&generation_root.join(COMPLETE_MARKER), bytes)
             .await?;
         self.manifest_landed = true;

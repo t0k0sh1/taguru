@@ -28,9 +28,9 @@ fn report_claim_lost(state: &AppState, generation: u64) {
         generation,
         "replication FENCED: the bucket no longer holds this server's claim (it was emptied, \
          recreated or rolled back, or the claim's object under fence/ was deleted) — shipping \
-         stopped for good; this server keeps serving its local data. Restart it to ship again. \
-         If the start asks for --take-over, save what the bucket lacks with `taguru export` \
-         first: taking over can drop it",
+         stopped for good; this server keeps serving its local data. Save what the bucket lacks \
+         with `taguru export` before you restart this server to ship again: the start can refuse \
+         this directory, and with --take-over it can drop local data unasked",
     );
 }
 

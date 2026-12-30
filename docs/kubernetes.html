@@ -321,7 +321,9 @@ kubectl -n taguru apply -f kubernetes.yaml</code></pre>
       fail-stops loudly (<code>taguru_replication_fenced</code>, plus a <code>taguru::audit</code>
       line) while the server itself keeps serving its local data. The same happens when the
       bucket is emptied, recreated or rolled back under a running server, so that its claim is
-      gone: restart the server to ship again.
+      gone. Save what the bucket lacks with <code>taguru export</code>, then restart the
+      server to ship again: a pod without a persistent volume loses its data with the
+      restart, and <code>TAGURU_TAKEOVER=1</code> can drop it without asking.
     </p>
     <p class="section-sub">The snapshot procedure, unchanged, for point-in-time copies and format-rollback insurance:</p>
     <ol>

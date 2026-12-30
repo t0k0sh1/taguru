@@ -88,7 +88,8 @@
 //! serve path keeps running on its local truth. It does the same when
 //! `fence/{N+1}` is gone or carries another `claim_id`: the bucket was
 //! emptied, recreated or rolled back, and `gen-{N+1}/` may be another
-//! writer's now. No TTL, no renewal, no
+//! writer's now. It asks that again right before it replaces `complete`
+//! and before it deletes, because the uploads in between can take long. No TTL, no renewal, no
 //! clock: failure semantics stay fail-stop and human-legible. The
 //! fence object's body carries `{generation, holder, claimed_at}`, and
 //! the `claim_id` the claimant recorded locally before it bid, so a
