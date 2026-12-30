@@ -141,8 +141,11 @@ pub(crate) fn run(args: &[String]) -> i32 {
     // this AFTER the lock, not before, is what makes it safe: nothing
     // else can be concurrently writing into `out` while this decides
     // whether it is empty.
-    let occupied = match is_occupied(&out) {
-        Ok(occupied) => occupied,
+    let is_lock = |entry: &std::fs::DirEntry| Ok(entry.file_name() == ".taguru.lock");
+    let judged =
+        std::fs::read_dir(&out).and_then(|entries| crate::storage::holds_only(entries, is_lock));
+    let occupied = match judged {
+        Ok(holds_only_the_lock) => !holds_only_the_lock,
         Err(error) => {
             eprintln!("taguru: restore: cannot read {}: {error}", out.display());
             return 1;
@@ -232,17 +235,6 @@ pub(crate) fn run(args: &[String]) -> i32 {
             1
         }
     }
-}
-
-fn is_occupied(out: &FsPath) -> io::Result<bool> {
-    for entry in std::fs::read_dir(out)? {
-        let entry = entry?;
-        if entry.file_name() != ".taguru.lock" && !crate::storage::is_unused_lost_and_found(&entry)?
-        {
-            return Ok(true);
-        }
-    }
-    Ok(false)
 }
 
 /// Removes everything a just-failed restore left under `out`, so the

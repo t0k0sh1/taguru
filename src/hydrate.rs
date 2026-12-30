@@ -1549,21 +1549,13 @@ pub(crate) async fn head_stamp(
 /// directory is empty; anything else — one real file — is not.
 fn essentially_empty(data_dir: &FsPath) -> io::Result<bool> {
     match std::fs::read_dir(data_dir) {
-        Ok(entries) => {
-            for entry in entries {
-                let entry = entry?;
-                let name = entry.file_name();
-                if name != ".taguru.lock"
-                    && name != ship::REPLICATION_RECORD
-                    && name != SET_ASIDE_LOGS
-                    && !is_staging_file(&entry)?
-                    && !crate::storage::is_unused_lost_and_found(&entry)?
-                {
-                    return Ok(false);
-                }
-            }
-            Ok(true)
-        }
+        Ok(entries) => crate::storage::holds_only(entries, |entry| {
+            let name = entry.file_name();
+            Ok(name == ".taguru.lock"
+                || name == ship::REPLICATION_RECORD
+                || name == SET_ASIDE_LOGS
+                || is_staging_file(entry)?)
+        }),
         Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(true),
         Err(error) => Err(error),
     }
