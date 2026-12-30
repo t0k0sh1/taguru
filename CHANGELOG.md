@@ -7,6 +7,42 @@ Entries that change an on-disk format or a response shape say so.
 
 ## [Unreleased]
 
+## [0.14.0] - 2026-12-31
+
+A minor release of fixes, most of them against lost or stuck data. With
+replication, a takeover, a restart, a recreated bucket or a writer that
+dies while it ships no longer loses acknowledged writes in the cases
+listed under **Fixed**. A write-ahead or passage log at its cap no longer
+refuses writes for ever (#1295, #1462), `taguru export` no longer
+replaces or deletes backups that a restricted key cannot see (#1281,
+#1396), and embedding vectors already paid for survive a failed refresh
+or save (#1296, #1467). The LangChain connectors read text in DOCX, PPTX
+and HTML files that they used to drop or run together. The HTTP contract
+version is unchanged.
+
+Before you upgrade:
+
+- **Replication: upgrade read replicas, and any host that runs `taguru
+  restore`, before the writer.** The bucket format changes (#1277):
+  0.13.1 and older cannot restore, or boot from, a generation this
+  release ships. This release reads the older ones. The writer's
+  credentials now need delete permission after every flush.
+- **Some starts are now refused** instead of dropping data or serving
+  without authentication: on a directory with writes the bucket lacks
+  beside another writer's data (#1476, #1480, #1491), with `--replica` on
+  a writer's directory during an outage (#1399), on an empty directory
+  that cannot claim the bucket (#1388), and with credentials that are not
+  valid UTF-8 (#1286). Where local data is at stake, save it with `taguru
+  export` before you pass `--take-over`.
+- **The next `taguru extract` extracts every segment again**, which costs
+  model calls: `PROMPT_VERSION` moves from 11 to 12 (#1300), and for
+  `--redact` runs the rule set moves from `redact4` to `redact5` (#1299).
+  The parser versions of several LangChain connectors move too, so
+  checkpointed documents of those types are read again.
+- **Requests that used to pass are refused**: the SDKs, the commands and
+  `taguru-mcp` no longer follow an HTTP redirect (#1309), and an evidence
+  origin over 1024 bytes answers 400 (#1313).
+
 ### Security
 
 - The SDKs, the `taguru` commands that talk to a running server
@@ -1220,6 +1256,7 @@ Entries that change an on-disk format or a response shape say so.
   U+061D, U+2E43 and Mongolian and Kawi marks), so a text holding one
   embeds slightly differently. Only contexts that use one of these two
   models and hold such text need their embeddings rebuilt.
+- Dependencies: `tokio` 1.55.0 (#1270).
 
 ## [0.13.1] - 2026-12-19
 
@@ -7328,7 +7365,8 @@ OTLP tracing, OAuth for remote MCP), the MCP stdio bridge, and the
 offline tooling (`import`, `extract`, `inspect`, `estimate`).
 Published to crates.io and GHCR.
 
-[Unreleased]: https://github.com/t0k0sh1/taguru/compare/v0.13.1...HEAD
+[Unreleased]: https://github.com/t0k0sh1/taguru/compare/v0.14.0...HEAD
+[0.14.0]: https://github.com/t0k0sh1/taguru/compare/v0.13.1...v0.14.0
 [0.13.1]: https://github.com/t0k0sh1/taguru/compare/v0.13.0...v0.13.1
 [0.13.0]: https://github.com/t0k0sh1/taguru/compare/v0.12.1...v0.13.0
 [0.12.1]: https://github.com/t0k0sh1/taguru/compare/v0.12.0...v0.12.1
