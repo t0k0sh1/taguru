@@ -134,8 +134,8 @@ Entries that change an on-disk format or a response shape say so.
   passage store and annotation was refused with "compaction failing", also
   on a healthy disk and after a restart: only an accepted write compacted
   the log, and the refusal came before that. Such a write now compacts the
-  log before the cap is judged, and is refused only when that fails; the
-  next write tries again (#1462).
+  log before the cap is judged, and is refused only when that fails; later
+  writes try again, at most every 30 seconds (#1462).
 - A server killed while it writes its first `.taguru.replication` on an
   empty directory now takes its state from the bucket when it starts
   again. The temporary file the kill left behind (`.taguru.tmp…`) counted
