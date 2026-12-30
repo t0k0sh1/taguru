@@ -398,6 +398,63 @@ fn a_restore_that_fails_partway_cleans_up_so_a_retry_succeeds() {
     }
 }
 
+#[test]
+fn a_restore_into_a_fresh_ext4_volume_ignores_only_its_empty_lost_and_found() {
+    let bucket = scratch("fresh-volume-bucket");
+    let server = Server::start_with_env(
+        "repl-fresh-volume",
+        &[
+            ("TAGURU_REPLICATE_URL", &bucket_url(&bucket)),
+            ("TAGURU_REPLICATE_INTERVAL_MS", "100"),
+        ],
+    );
+    server.ok("POST", "/contexts", Some(json!({"name": "sake"})));
+    wait_for("the baseline to complete", || {
+        bucket
+            .join("gen-00000000000000000001")
+            .join("complete")
+            .exists()
+    });
+    let stem = server.context_stem("sake");
+    let data_dir = server.stop_gracefully();
+
+    let volume = scratch("fresh-volume-out");
+    let lost_and_found = volume.join("lost+found");
+    std::fs::create_dir(&lost_and_found).unwrap();
+    let restore = || {
+        let out = volume.display().to_string();
+        run_cli(&["restore", "--out", &out, &bucket_url(&bucket)], &[])
+    };
+
+    let recovered = lost_and_found.join("#12");
+    std::fs::write(&recovered, b"recovered").unwrap();
+    let refused = restore();
+    let stderr = String::from_utf8_lossy(&refused.stderr);
+    assert!(stderr.contains("is not empty"), "{stderr}");
+    assert_eq!(std::fs::read(&recovered).unwrap(), b"recovered");
+    std::fs::remove_file(&recovered).unwrap();
+
+    let meta = published_object(&bucket, 1, &format!("{stem}.meta.json"));
+    let shipped = std::fs::read(&meta).unwrap();
+    std::fs::write(&meta, b"not the bytes the manifest promised").unwrap();
+    let failed = restore();
+    let stderr = String::from_utf8_lossy(&failed.stderr);
+    assert!(!failed.status.success());
+    assert!(!stderr.contains("is not empty"), "{stderr}");
+    assert!(lost_and_found.is_dir());
+    assert!(!volume.join(format!("{stem}.ctx")).exists());
+
+    std::fs::write(&meta, &shipped).unwrap();
+    let restored = restore();
+    let stderr = String::from_utf8_lossy(&restored.stderr);
+    assert!(restored.status.success(), "{stderr}");
+    assert!(volume.join(format!("{stem}.ctx")).exists());
+
+    for dir in [bucket, data_dir, volume] {
+        let _ = std::fs::remove_dir_all(dir);
+    }
+}
+
 /// The concurrency counterpart (a CodeRabbit review finding on #616's
 /// PR): a restore racing an ACTIVE writer for the same `--out` must be
 /// refused immediately by the directory lock, before it ever looks at

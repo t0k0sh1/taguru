@@ -1544,8 +1544,9 @@ pub(crate) async fn head_stamp(
 
 /// Whether the directory holds nothing but the bookkeeping files a
 /// boot may leave behind (`.taguru.lock`, the replication record, a
-/// staging file no rename published). A missing directory is empty;
-/// anything else — one real file — is not.
+/// staging file no rename published) and the `lost+found` an ext4 volume
+/// is formatted with, as long as nothing was seen in it. A missing
+/// directory is empty; anything else — one real file — is not.
 fn essentially_empty(data_dir: &FsPath) -> io::Result<bool> {
     match std::fs::read_dir(data_dir) {
         Ok(entries) => {
@@ -1556,6 +1557,7 @@ fn essentially_empty(data_dir: &FsPath) -> io::Result<bool> {
                     && name != ship::REPLICATION_RECORD
                     && name != SET_ASIDE_LOGS
                     && !is_staging_file(&entry)?
+                    && !crate::storage::is_unused_lost_and_found(&entry)?
                 {
                     return Ok(false);
                 }
@@ -4439,6 +4441,89 @@ mod tests {
         std::fs::create_dir(dir.join("backup.tmp1-1")).unwrap();
         assert!(!essentially_empty(&dir).unwrap());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_volume_with_anything_beside_an_empty_lost_and_found_is_not_empty() {
+        let dir = scratch("essentially-empty-lost-and-found");
+        let lost_and_found = dir.join("lost+found");
+        std::fs::create_dir(&lost_and_found).unwrap();
+        assert!(essentially_empty(&dir).unwrap());
+
+        for data in ["ctx_a.ctx", "lost+found/#12", "lost+found/#13/ctx_a.ctx"] {
+            let file = dir.join(data);
+            std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+            std::fs::write(&file, b"real data").unwrap();
+            assert!(!essentially_empty(&dir).unwrap(), "{data}");
+            std::fs::remove_file(&file).unwrap();
+        }
+        std::fs::remove_dir_all(&lost_and_found).unwrap();
+
+        std::fs::write(&lost_and_found, b"a file, not the directory").unwrap();
+        assert!(!essentially_empty(&dir).unwrap());
+        std::fs::remove_file(&lost_and_found).unwrap();
+
+        std::fs::create_dir(dir.join("archive")).unwrap();
+        assert!(!essentially_empty(&dir).unwrap());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_fresh_ext4_volume_hydrates_for_a_writer_and_a_replica() {
+        use std::os::unix::fs::PermissionsExt;
+        let tag = "fresh-ext4-volume";
+        let (bucket, _writer) = shipped_bucket(tag, true).await;
+        for (replica, mode) in [(false, 0o700), (false, 0o000), (true, 0o700), (true, 0o000)] {
+            let target = scratch(&format!("{tag}-{replica}-{mode}"));
+            let lost_and_found = target.join("lost+found");
+            std::fs::create_dir(&lost_and_found).unwrap();
+            let set_mode = |mode| {
+                let permissions = std::fs::Permissions::from_mode(mode);
+                std::fs::set_permissions(&lost_and_found, permissions).unwrap();
+            };
+            set_mode(mode);
+
+            let hydrator = if replica {
+                let store = local_store(&bucket);
+                prepare_replica(&store, &StorePath::default(), &url_of(tag), &target)
+                    .await
+                    .unwrap()
+            } else {
+                prepared(&bucket, &target, tag)
+                    .await
+                    .expect("the volume holds nothing of its own")
+            };
+
+            assert_eq!(
+                hydrator.context_stems(),
+                [CTX_A],
+                "replica: {replica}, mode: {mode:o}"
+            );
+            set_mode(0o700);
+            let _ = std::fs::remove_dir_all(target);
+        }
+        let _ = std::fs::remove_dir_all(bucket);
+    }
+
+    #[tokio::test]
+    async fn files_a_repair_put_into_lost_and_found_are_data_for_a_writer_and_a_replica() {
+        let tag = "repaired-ext4-volume";
+        let (bucket, _writer) = shipped_bucket(tag, true).await;
+        let target = scratch(&format!("{tag}-target"));
+        let recovered = target.join("lost+found/#12");
+        std::fs::create_dir(target.join("lost+found")).unwrap();
+        std::fs::write(&recovered, b"recovered").unwrap();
+
+        let store = local_store(&bucket);
+        let refused = prepare_replica(&store, &StorePath::default(), &url_of(tag), &target).await;
+        let error = refused.expect_err("the replica must be refused");
+        assert!(error.to_string().contains("holds data"), "{error}");
+        assert!(prepared(&bucket, &target, tag).await.is_none());
+        assert_eq!(std::fs::read(&recovered).unwrap(), b"recovered");
+        for dir in [bucket, target] {
+            let _ = std::fs::remove_dir_all(dir);
+        }
     }
 
     #[tokio::test]
