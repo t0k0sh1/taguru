@@ -4242,6 +4242,45 @@ async fn records_that_came_from_the_bucket_are_no_lag() {
 }
 
 #[tokio::test]
+async fn a_context_that_cannot_ship_while_hydration_is_undrained_shows_as_lag() {
+    let (_store, dir, mut shipper) = shipper_with_undrained_hydration("undrained-held").await;
+    let log = dir.join("ctx_n.wal.jsonl");
+    wal::append_batch(&log, 1, &[associate("first")]).unwrap();
+    let sources = dir.join("ctx_n.sources.json");
+    std::fs::write(&sources, b"{}").unwrap();
+    let scan = shipper.scan().unwrap();
+    replace_with_directory(&sources);
+    shipper.ship_scan(scan).await.unwrap_err();
+    let lag_is = |shipper: &Shipper, records: u64| {
+        let gauges = shipper.state.gauge_snapshot();
+        let metrics = shipper.state.metrics().render_prometheus(&gauges);
+        metrics.contains(&format!("{} {records}\n", graph_lag("ctx_n")))
+    };
+    assert!(lag_is(&shipper, 1));
+
+    std::fs::remove_dir(&sources).unwrap();
+    shipper.cycle().await.unwrap();
+    assert!(lag_is(&shipper, 0));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn a_log_replaced_from_the_bucket_during_hydration_is_no_lag() {
+    let (_store, dir, shipper) = shipper_with_undrained_hydration("replaced-lag").await;
+    let id = shipper.state.create("sake", Default::default()).unwrap();
+    associate_someone(&shipper.state, &id);
+    shipper.refresh_lag().await;
+    assert_eq!(lag_of_sake(&shipper.state, &id, "graph")[0], 1);
+
+    let log = dir.join(format!("{id}{GRAPH_LOG}"));
+    std::fs::remove_file(&log).unwrap();
+    std::fs::write(&log, b"").unwrap();
+    shipper.refresh_lag().await;
+    assert_eq!(lag_of_sake(&shipper.state, &id, "graph")[0], 0);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
 async fn a_record_seen_half_written_counts_once_it_is_complete() {
     let mut writer = RationedWriter::with_two_shipped_contexts("torn-lag").await;
     let log = writer.dir.join("ctx_a.wal.jsonl");

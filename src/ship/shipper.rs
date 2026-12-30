@@ -3,7 +3,7 @@
 //! primitives ([`newest_fence`], [`fence_holder`]) it claims and
 //! watches its generation against.
 
-use super::lag::{LAG_REFRESH, LagMeter, off_the_runtime};
+use super::lag::{LagMeter, LagReporter};
 use super::*;
 use std::io::Read;
 
@@ -195,7 +195,7 @@ pub(crate) struct Shipper {
     manifest: Option<Manifest>,
     manifest_landed: bool,
     refused: VecDeque<String>,
-    lag: Arc<Mutex<LagMeter>>,
+    lag: LagReporter,
     held_back: Vec<SchemaPair>,
     manifest_withheld_since: Option<Instant>,
     /// Stems known not to ship, unlike those that only wait for their
@@ -332,7 +332,7 @@ impl Shipper {
         hydration: Option<Arc<crate::hydrate::Hydrator>>,
     ) -> Self {
         let lag = LagMeter::new(data_dir.clone(), state.clone(), hydration.clone());
-        let lag = Arc::new(Mutex::new(lag));
+        let lag = LagReporter::new(lag);
         Self {
             store,
             root,
@@ -390,27 +390,18 @@ impl Shipper {
     }
 
     pub(super) async fn refresh_lag(&self) {
-        off_the_runtime(&self.lag, LagMeter::refresh).await;
+        self.lag.refresh().await;
     }
 
     pub(super) async fn ship_scan(&mut self, scan: Scan) -> Result<bool, ShipError> {
-        let lag = Arc::clone(&self.lag);
-        off_the_runtime(&lag, LagMeter::start_cycle).await;
-        let outcome = {
-            let shipping = self.ship(scan);
-            tokio::pin!(shipping);
-            loop {
-                tokio::select! {
-                    biased;
-                    outcome = &mut shipping => break outcome,
-                    _ = tokio::time::sleep(LAG_REFRESH) => {
-                        off_the_runtime(&lag, LagMeter::refresh).await;
-                    }
-                }
-            }
+        let lag = self.lag.clone();
+        lag.start_cycle().await;
+        let outcome = tokio::select! {
+            biased;
+            outcome = self.ship(scan) => outcome,
+            () = lag.keep_refreshing() => unreachable!("the refresh never ends"),
         };
-        let has_succeeded = outcome.is_ok();
-        off_the_runtime(&lag, move |lag| lag.finish_cycle(has_succeeded)).await;
+        lag.finish_cycle(outcome.is_ok()).await;
         outcome
     }
 
@@ -626,10 +617,9 @@ impl Shipper {
 
     fn settle_lag(&self, cycle: &Cycle) {
         let kept = cycle.stems_kept_as_published();
-        let mut lag = self.lag.lock();
         for (name, lane) in &self.lanes {
             if cycle.lanes_read.contains(name) && !kept.contains(family_stem(name)) {
-                lag.settle(name, lane.shipped_seq);
+                self.lag.note_published(name, lane.shipped_seq);
             }
         }
     }
@@ -947,7 +937,7 @@ impl Shipper {
             .await?;
         self.manifest_landed = true;
         if let Some(manifest) = self.manifest.clone() {
-            self.lag.lock().note_landed(manifest);
+            self.lag.note_landed(manifest);
         }
         self.maybe_named = named;
         Ok(())
@@ -1337,7 +1327,9 @@ impl Shipper {
             shipped
         };
 
-        self.lag.lock().note_uploaded(name, lane.shipped_seq);
+        if !cycle.held_stems.contains(family_stem(name)) {
+            self.lag.note_uploaded(name, lane.shipped_seq);
+        }
         self.lanes.insert(name.to_string(), lane);
         cycle.lanes_read.insert(name.to_string());
         Ok(shipped)

@@ -8,7 +8,7 @@ const FIRST_LOOK_BACK: u64 = 64 * 1024;
 
 const LOCK_PATIENCE: Duration = Duration::from_millis(200);
 
-pub(super) const LAG_REFRESH: Duration = Duration::from_secs(1);
+const LAG_REFRESH: Duration = Duration::from_secs(1);
 
 pub(super) struct LagMeter {
     data_dir: PathBuf,
@@ -42,14 +42,73 @@ impl LaneLag {
     }
 }
 
-pub(super) async fn off_the_runtime(
-    meter: &Arc<Mutex<LagMeter>>,
-    work: impl FnOnce(&mut LagMeter) + Send + 'static,
-) {
-    let meter = Arc::clone(meter);
-    let done = tokio::task::spawn_blocking(move || work(&mut meter.lock())).await;
-    if let Err(error) = done {
-        tracing::warn!(%error, "the replication lag could not be measured");
+enum Progress {
+    Uploaded { name: String, seq: u64 },
+    Landed(Manifest),
+    Published { name: String, seq: u64 },
+}
+
+/// The shipper's side of the [`LagMeter`]: hands over what was shipped
+/// without waiting for a measurement that is under way.
+#[derive(Clone)]
+pub(super) struct LagReporter {
+    meter: Arc<Mutex<LagMeter>>,
+    progress: Arc<Mutex<Vec<Progress>>>,
+}
+
+impl LagReporter {
+    pub(super) fn new(meter: LagMeter) -> Self {
+        Self {
+            meter: Arc::new(Mutex::new(meter)),
+            progress: Arc::default(),
+        }
+    }
+
+    pub(super) fn note_uploaded(&self, name: &str, seq: u64) {
+        let name = name.to_string();
+        self.progress.lock().push(Progress::Uploaded { name, seq });
+    }
+
+    pub(super) fn note_landed(&self, manifest: Manifest) {
+        self.progress.lock().push(Progress::Landed(manifest));
+    }
+
+    pub(super) fn note_published(&self, name: &str, seq: u64) {
+        let name = name.to_string();
+        self.progress.lock().push(Progress::Published { name, seq });
+    }
+
+    pub(super) async fn start_cycle(&self) {
+        self.off_the_runtime(LagMeter::start_cycle).await;
+    }
+
+    pub(super) async fn finish_cycle(&self, has_succeeded: bool) {
+        self.off_the_runtime(move |meter| meter.finish_cycle(has_succeeded))
+            .await;
+    }
+
+    pub(super) async fn refresh(&self) {
+        self.off_the_runtime(LagMeter::refresh).await;
+    }
+
+    pub(super) async fn keep_refreshing(&self) {
+        loop {
+            tokio::time::sleep(LAG_REFRESH).await;
+            self.refresh().await;
+        }
+    }
+
+    async fn off_the_runtime(&self, measure: impl FnOnce(&mut LagMeter) + Send + 'static) {
+        let Self { meter, progress } = self.clone();
+        let measured = tokio::task::spawn_blocking(move || {
+            let mut meter = meter.lock();
+            let progress = std::mem::take(&mut *progress.lock());
+            meter.follow(progress);
+            measure(&mut meter);
+        });
+        if let Err(error) = measured.await {
+            tracing::warn!(%error, "the replication lag could not be measured");
+        }
     }
 }
 
@@ -71,7 +130,20 @@ impl LagMeter {
         }
     }
 
-    pub(super) fn note_landed(&mut self, manifest: Manifest) {
+    fn follow(&mut self, progress: Vec<Progress>) {
+        for step in progress {
+            match step {
+                Progress::Uploaded { name, seq } if self.landed.is_none() => {
+                    self.settle(&name, seq);
+                }
+                Progress::Uploaded { .. } => {}
+                Progress::Landed(manifest) => self.note_landed(manifest),
+                Progress::Published { name, seq } => self.settle(&name, seq),
+            }
+        }
+    }
+
+    fn note_landed(&mut self, manifest: Manifest) {
         let is_first = self.landed.replace(manifest).is_none();
         if is_first {
             for lane in self.lanes.values_mut() {
@@ -80,7 +152,7 @@ impl LagMeter {
         }
     }
 
-    pub(super) fn refresh(&mut self) {
+    fn refresh(&mut self) {
         let mut names: BTreeSet<String> = self.lanes.keys().cloned().collect();
         names.extend(self.logs_on_disk().unwrap_or_default());
         let deadline = Instant::now() + LOCK_PATIENCE;
@@ -104,7 +176,7 @@ impl LagMeter {
         }
     }
 
-    pub(super) fn start_cycle(&mut self) {
+    fn start_cycle(&mut self) {
         self.refresh();
         self.before_cycle = Some(BeforeCycle {
             at: Instant::now(),
@@ -112,7 +184,7 @@ impl LagMeter {
         });
     }
 
-    pub(super) fn finish_cycle(&mut self, has_succeeded: bool) {
+    fn finish_cycle(&mut self, has_succeeded: bool) {
         self.before_cycle = None;
         if has_succeeded || self.landed.is_some() {
             self.uploads_before_a_baseline = None;
@@ -120,17 +192,11 @@ impl LagMeter {
         self.refresh();
     }
 
-    pub(super) fn note_uploaded(&mut self, name: &str, uploaded_seq: u64) {
-        if self.landed.is_none() {
-            self.settle(name, uploaded_seq);
-        }
-    }
-
     /// Everything acknowledged before a cycle read the first file is in
     /// the bucket once the cycle has shipped the log and a manifest names
     /// it: in the segments of the log, or in the snapshot that emptied
     /// the log.
-    pub(super) fn settle(&mut self, name: &str, uploaded_seq: u64) {
+    fn settle(&mut self, name: &str, uploaded_seq: u64) {
         let (Some(before), Some(lane)) = (&self.before_cycle, self.lanes.get_mut(name)) else {
             return;
         };
@@ -185,10 +251,17 @@ impl LagMeter {
         let known = self.lanes.get(name);
         let earlier = known.filter(|it| it.is_of_same_file(created, sig));
         let unchanged = earlier.filter(|it| it.sig == sig);
-        let mut log = File::open(&path)?;
-        let last_record = match unchanged {
-            Some(unchanged) => unchanged.last_record,
-            None => last_record_of(&mut log)?,
+        let former = earlier.and_then(|it| it.last_record);
+        let (last_record, has_only_grown) = match unchanged {
+            Some(_) => (former, true),
+            None => {
+                let mut log = File::open(&path)?;
+                let has_only_grown = match former {
+                    Some(former) => former.is_still_in(&mut log)?,
+                    None => false,
+                };
+                (last_record_of(&mut log)?, has_only_grown)
+            }
         };
         let newest_in_log = last_record.map(|it| it.seq);
         let newest_before = earlier.and_then(|it| it.newest_seq);
@@ -202,13 +275,8 @@ impl LagMeter {
             Ok(newest) => newest.or(newest_before),
             Err(Busy) => newest_before.or(newest_in_log),
         };
-        let has_only_grown = unchanged.is_some()
-            || match earlier.and_then(|it| it.last_record) {
-                Some(former) => former.is_still_in(&mut log)?,
-                None => false,
-            };
         let replaced_by_an_empty_log =
-            known.is_some() && earlier.is_none() && last_record.is_none();
+            self.landed.is_some() && known.is_some() && earlier.is_none() && last_record.is_none();
         let known_shipped = earlier.and_then(|it| it.shipped_seq);
         let shipped_seq = match known_shipped.or(replaced_by_an_empty_log.then_some(0)) {
             Some(shipped_seq) if has_only_grown => Some(shipped_seq),
