@@ -142,7 +142,8 @@ Entries that change an on-disk format or a response shape say so.
   grows the context (associations, aliases, passages, annotations, imports)
   was refused with 507 `storage_full` until a retraction or a compaction;
   `POST /flush` and another restart did not help. The first such write now
-  saves the image and empties the log before the quota is judged. When
+  saves the image and empties the log before the quota is judged; with
+  replication on, it does so once the log has reached the bucket. When
   that fails, the write is refused, the periodic flush retries, and
   `/health` reports a failed save (#1463).
 - A server killed while it writes its first `.taguru.replication` on an

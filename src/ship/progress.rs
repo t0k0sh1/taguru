@@ -73,7 +73,7 @@ impl ShipProgress {
     /// bucket. Called by the shipper only, and not while the log's
     /// `context` is held back from the manifest: a restore would lack
     /// those records, so the local log must keep them.
-    pub(super) fn note_shipped(&self, log: &FsPath, seq: u64) {
+    pub(crate) fn note_shipped(&self, log: &FsPath, seq: u64) {
         self.lanes.lock().insert(log.to_path_buf(), seq);
     }
 

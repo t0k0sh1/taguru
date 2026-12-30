@@ -322,9 +322,7 @@ impl AppState {
     /// that size cannot be read, the log stays for a later truncation.
     pub(super) fn truncate_wal(&self, name: &str, entry: &Entry, inner: &mut EntryInner) {
         let path = wal_path(&self.0.data_dir, &entry.id);
-        if let Some(progress) = &self.0.ship_progress
-            && !progress.allows_reset(&path, inner.wal_seq.saturating_sub(1), inner.wal_bytes)
-        {
+        if self.shipping_defers_the_log_reset(entry, inner) {
             return;
         }
         if !self.refresh_entry_disk_usage(name, entry) {
@@ -339,6 +337,16 @@ impl AppState {
                 tracing::warn!("WAL for '{name}' not truncated (harmless): {error}");
             }
         }
+    }
+
+    fn shipping_defers_the_log_reset(&self, entry: &Entry, inner: &EntryInner) -> bool {
+        self.0.ship_progress.as_ref().is_some_and(|progress| {
+            !progress.allows_reset(
+                &wal_path(&self.0.data_dir, &entry.id),
+                inner.wal_seq.saturating_sub(1),
+                inner.wal_bytes,
+            )
+        })
     }
 }
 
@@ -492,7 +500,9 @@ impl AppState {
             return;
         }
         self.recount_entry(&mut inner);
-        self.empty_log_of_clean_entry(entry, &mut inner);
+        if !self.shipping_defers_the_log_reset(entry, &inner) {
+            self.empty_log_of_clean_entry(entry, &mut inner);
+        }
         drop(inner);
         self.enforce_budget(&entry.id);
     }
@@ -4777,6 +4787,47 @@ mod tests {
             dirty_write(&state, &id, "佐藤");
             let _ = fs::remove_dir_all(dir);
         }
+    }
+
+    #[test]
+    fn a_log_over_the_storage_quota_is_emptied_once_it_has_been_shipped() {
+        let dir = scratch_dir("quota-restart-shipping");
+        let ceiling = leave_an_unflushed_log_larger_than_its_graph(&dir);
+        let ship_progress = Arc::new(crate::ship::ShipProgress::new(0));
+        let state = AppState::boot_with(
+            dir.clone(),
+            usize::MAX,
+            None,
+            BootOptions {
+                ship_progress: Some(Arc::clone(&ship_progress)),
+                context_quotas: HashMap::from([(
+                    test_id("sake"),
+                    ContextQuota {
+                        storage_bytes: Some(ceiling),
+                        cache_bytes: None,
+                    },
+                )]),
+                ..BootOptions::default()
+            },
+        )
+        .unwrap();
+        let id = state.id_of("sake");
+        let image = || fs::read(image_path(&dir, &id)).unwrap();
+        let image_before = image();
+
+        assert!(state.storage_quota_refusal(&id).is_some());
+        assert_eq!(state.flush_dirty(), Vec::<String>::new());
+        assert_eq!(file_len(wal_path(&dir, &id)), ceiling);
+        assert!(
+            image() == image_before,
+            "a deferred reset must save nothing"
+        );
+
+        ship_progress.note_shipped(&wal_path(&dir, &id), u64::MAX);
+        dirty_write(&state, &id, "佐藤");
+        assert!(image() != image_before);
+        assert!(file_len(wal_path(&dir, &id)) < ceiling);
+        let _ = fs::remove_dir_all(dir);
     }
 
     #[test]
