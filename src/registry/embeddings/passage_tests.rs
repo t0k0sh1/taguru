@@ -1613,4 +1613,36 @@ mod tests {
         }
         let _ = fs::remove_dir_all(dir);
     }
+
+    #[test]
+    fn a_query_cached_during_an_undone_width_change_reaches_the_vectors_a_replica_picked_up() {
+        let dir = scratch_dir("pvec-width-undone-replica");
+        let provider = SwitchableEmbeddings::healthy("good");
+        let state = boot_sake(&dir, &provider);
+        state.create("sake", ContextMeta::default()).unwrap();
+        store_sake(&state, "doc-a", "一番目の段落。");
+        refresh_sake(&state).unwrap();
+        state.flush_dirty();
+        assert!(vector_lane_ran(&state));
+        provider.width.store(4, Ordering::Relaxed);
+        state
+            .search_passages(
+                &state.id_of("sake"),
+                "段落",
+                3,
+                None,
+                None,
+                Deadline::unbounded(),
+            )
+            .unwrap()
+            .unwrap();
+        assert!(awaits_a_refresh(&state));
+
+        provider.width.store(2, Ordering::Relaxed);
+        let stem = state.stem_of("sake").unwrap();
+        state.replica_note_replaced_vectors(&stem);
+        state.replica_refresh(&stem);
+        assert!(vector_lane_ran(&state));
+        let _ = fs::remove_dir_all(dir);
+    }
 }

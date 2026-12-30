@@ -563,8 +563,6 @@ pub struct Entry {
     /// `vectors_load_failure`'s mirror for `passage_vectors` — see that
     /// field's doc.
     passage_vectors_load_failure: Mutex<Option<std::time::Instant>>,
-    gloss_width_seen: SeenWidth,
-    passage_width_seen: SeenWidth,
     vectors_replaced_at: Mutex<Option<std::time::Instant>>,
     /// Set when a passage store/retract lands, cleared when a passage
     /// embedding refresh claims it — the auto-refresh ticker's signal
@@ -704,14 +702,11 @@ impl EntryInner {
 }
 
 impl Entry {
-    fn stored_gloss_width(&self, width: usize) -> StoredWidth {
-        self.gloss_width_seen
-            .stored(width, *self.vectors_replaced_at.lock())
-    }
-
-    fn stored_passage_width(&self, width: usize) -> StoredWidth {
-        self.passage_width_seen
-            .stored(width, *self.vectors_replaced_at.lock())
+    fn stored_width(&self, width: usize) -> StoredWidth {
+        StoredWidth {
+            width,
+            replaced_at: *self.vectors_replaced_at.lock(),
+        }
     }
 
     fn note_replaced_vectors(&self) {
@@ -770,8 +765,6 @@ impl Entry {
             bm25_dirty: AtomicBool::new(false),
             passage_vectors: Mutex::new(None),
             passage_vectors_load_failure: Mutex::new(None),
-            gloss_width_seen: SeenWidth::default(),
-            passage_width_seen: SeenWidth::default(),
             vectors_replaced_at: Mutex::new(None),
             passages_embed_dirty: AtomicBool::new(false),
             passage_refresh: Mutex::new(()),
@@ -2968,23 +2961,9 @@ enum CueAge {
     Outdated,
 }
 
-#[derive(Default)]
-struct SeenWidth(Mutex<Option<StoredWidth>>);
-
-#[derive(Clone, Copy)]
 struct StoredWidth {
     width: usize,
     replaced_at: Option<std::time::Instant>,
-}
-
-impl SeenWidth {
-    fn stored(&self, width: usize, replaced_at: Option<std::time::Instant>) -> StoredWidth {
-        let mut seen = self.0.lock();
-        match *seen {
-            Some(stored) if stored.width == width => stored,
-            _ => *seen.insert(StoredWidth { width, replaced_at }),
-        }
-    }
 }
 
 impl CueCache {

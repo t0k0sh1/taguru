@@ -799,7 +799,7 @@ impl AppState {
         let embedder = self.0.embedder.clone().expect("enabled implies a provider");
         let stored_width = self
             .servable_passage_width(entry)
-            .map(|width| entry.stored_passage_width(width));
+            .map(|width| entry.stored_width(width));
         self.cue_vector(&*embedder, query, stored_width, deadline)
             .map(Some)
     }

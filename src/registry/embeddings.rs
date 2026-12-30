@@ -1122,7 +1122,7 @@ impl AppState {
         if table.is_empty() {
             return Some(Ok(Vec::new()));
         }
-        let stored_width = store.width().map(|width| entry.stored_gloss_width(width));
+        let stored_width = store.width().map(|width| entry.stored_width(width));
         let cue_vector = match self.cue_vector(&*embedder, cue, stored_width, deadline) {
             Ok(vector) => vector,
             Err(error) => return Some(Err(error)),
@@ -1201,7 +1201,7 @@ impl AppState {
         if table.is_empty() {
             return Some(GlossLaneReport::EmptyTable);
         }
-        let stored_width = store.width().map(|width| entry.stored_gloss_width(width));
+        let stored_width = store.width().map(|width| entry.stored_width(width));
         let cue_vector = match self.cue_vector(&*embedder, cue, stored_width, deadline) {
             Ok(vector) => vector,
             Err(error) => return Some(GlossLaneReport::QueryEmbeddingFailed(error)),
