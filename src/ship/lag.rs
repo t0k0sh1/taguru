@@ -316,7 +316,6 @@ impl LagMeter {
             Some(shipped_seq) if has_only_grown => Some(shipped_seq),
             known => self
                 .shipped_seq_of_records(name, &std::fs::read(&path)?, known, newest_seq)
-                .or_else(|| self.lacks_the_snapshot_of(name).then_some(0))
                 .or(newest_seq),
         };
         let still_pending = earlier.filter(|it| it.newest_seq > shipped_seq);
@@ -354,16 +353,18 @@ impl LagMeter {
                 let without_records = if is_of_a_deleted_log { 0 } else { lane.seq };
                 Some(before_the_log.map_or(without_records, |seq| seq.min(lane.seq)))
             }
+            None if self.lacks_the_snapshot_of(name) => Some(0),
             None => before_the_log,
         };
         shipped_seq.into_iter().chain(known).min()
     }
 
     fn baseline_lane(&self, name: &str) -> Option<ManifestLane> {
-        let hydration = self.hydration.as_ref().filter(|_| !self.has_landed);
-        let hydrated = hydration.and_then(|it| it.shipped_lane(name));
-        let read = || self.baseline.as_ref()?.lanes.get(name).copied();
-        hydrated.or_else(read).filter(|lane| lane.seq > 0)
+        let lane = match &self.baseline {
+            Some(baseline) => baseline.lanes.get(name).copied(),
+            None => self.hydration.as_ref()?.shipped_lane(name),
+        };
+        lane.filter(|lane| lane.seq > 0)
     }
 
     fn lacks_the_snapshot_of(&self, name: &str) -> bool {

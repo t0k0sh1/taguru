@@ -795,7 +795,7 @@ async fn a_log_that_cannot_ship_shows_as_an_error_and_as_lag() {
         errors_before + 2
     );
     assert_eq!(writer.metric(&graph_lag("ctx_b")), 8);
-    assert_eq!(writer.metric(&graph_lag("ctx_c")), 1);
+    assert_eq!(writer.metric(&graph_lag("ctx_c")), 9);
 
     std::fs::remove_file(writer.dir.join("ctx_c.wal.jsonl")).unwrap();
     writer.cycle_with(usize::MAX).await.unwrap_err();
@@ -1203,6 +1203,22 @@ async fn until_its_first_manifest_a_writer_counts_what_the_newest_complete_gener
     writer.append_to_a(3);
     writer.shipper.cycle().await.unwrap_err();
     assert_eq!(lags(&writer), [1, 0]);
+}
+
+#[tokio::test]
+async fn a_context_the_bucket_lacks_counts_the_records_in_its_snapshot_too() {
+    let mut writer = RationedWriter::with_two_shipped_contexts("never-shipped").await;
+    std::fs::write(writer.dir.join("ctx_c.ctx"), b"image-v1").unwrap();
+    let log = writer.dir.join("ctx_c.wal.jsonl");
+    wal::append_batch(&log, 8, &[associate("eighth")]).unwrap();
+    restarted(&mut writer).await;
+    let store = Arc::clone(&writer.shipper_store);
+    let root = StorePath::default();
+    let lag = writer.shipper.lag.clone();
+    assert!(lag.read_baseline(store.as_ref(), &root).await);
+    assert_eq!(writer.metric(&graph_lag("ctx_c")), 8);
+    writer.shipper.cycle().await.unwrap();
+    assert_eq!(writer.metric(&graph_lag("ctx_c")), 0);
 }
 
 #[tokio::test]
@@ -4393,8 +4409,6 @@ async fn records_that_came_from_the_bucket_are_no_lag() {
     let (store, dir, mut shipper) = shipper_with_undrained_hydration("hydrated-lag").await;
     empty(&store).await;
     append_hydrated_records(&dir);
-    let root = StorePath::default();
-    assert!(shipper.lag.read_baseline(store.as_ref(), &root).await);
     let cycle = shipper.cycle().await;
     assert!(
         matches!(cycle, Err(ShipError::ClaimLost { .. })),
@@ -4411,6 +4425,10 @@ async fn records_that_came_from_the_bucket_are_no_lag() {
     wal::append_batch(&log, 3, &[associate("local")]).unwrap();
     shipper.refresh_lag().await;
     assert!(lag_is(&shipper, 1));
+
+    let root = StorePath::default();
+    assert!(shipper.lag.read_baseline(store.as_ref(), &root).await);
+    assert!(lag_is(&shipper, 3));
     let _ = std::fs::remove_dir_all(&dir);
 }
 
