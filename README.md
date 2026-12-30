@@ -349,7 +349,7 @@ load-bearing ones:
 | `TAGURU_KEY_GRANTS` | — | Per-key grants as one JSON object: roles `read` ⊂ `write` ⊂ `admin`, optionally restricted to `contexts` listed by context **id** (the `id` column of `GET /contexts`; a display name refuses boot — a rename never moves a grant). A full grant object takes only `role` and `contexts`: any other key (`groups`, a typo like `context`) refuses boot and reload rather than silently granting every context, and a still-set `TAGURU_KEY_SCOPES` (the pre-0.10.0 name) refuses boot and refuses a reload (the previous table stays armed). These three are the auth table, and it hot-reloads — SIGHUP, or just editing the `--config` file — so rotation never costs a restart (see production notes) |
 | `TAGURU_WAL` | on | fsync every acknowledged write before applying it — a crash loses nothing |
 | `TAGURU_REPLICATE_URL` | — | Continuous replication to object storage (`s3://` / `gs://` / `az://` / `file://`), epoch-fenced; restore with `taguru restore`, or boot an empty directory straight from the bucket. Unset = off |
-| `TAGURU_TAKEOVER` | off | `1` (or `serve --take-over`) acknowledges deposing the bucket's newest writer while it still looks alive, or contesting its claim from a never-hydrated directory with an older claim — starting a writer against a bucket IS the promotion act |
+| `TAGURU_TAKEOVER` | off | `1` (or `serve --take-over`) acknowledges deposing the bucket's newest writer while it still looks alive, or contesting its claim from a never-hydrated directory with an older claim, or giving up the data of a hydrated directory whose claim is newer than all the bucket holds (recreated or rolled back) — starting a writer against a bucket IS the promotion act |
 | `TAGURU_REPLICA` | off | `1` (or `serve --replica`) serves the bucket lineage read-only, tailing it continuously: reads scale across replicas, writes answer 403 `read_only_replica` naming the writer, per-`context` lag on `/metrics` |
 | `TAGURU_WRITER_URL` | — | Where a replica's write-refusal points clients (the writer's base URL / LB name); unset = the refusal names only the bucket's fence holder |
 | `TAGURU_ROUTE_MAP` | — | `taguru router` only: the `context`→shard map file (`context-id = shard-url` for where a context lives, `name = shard-url` for where a new one lands, optional `* = shard-url` fallback); edits hot-reload via the file watch, or immediately on SIGHUP (unix) — no restart |
@@ -543,7 +543,10 @@ and [Internal architecture](https://t0k0sh1.github.io/taguru/architecture.html).
   looks alive, the boot demands `--take-over` / `TAGURU_TAKEOVER=1`
   first. A directory that claimed the bucket before and never hydrated
   from it needs the same once another writer has claimed, even if that
-  writer stopped cleanly. Point-in-time alternatives, unchanged: `POST /flush` then
+  writer stopped cleanly. So does a hydrated one that finds only claims
+  older than its own, because the bucket was recreated or rolled back:
+  the bucket's data would replace it, so save it with `taguru export`
+  first. Point-in-time alternatives, unchanged: `POST /flush` then
   snapshot the data directory (every writer is fsync+rename, so
   filesystem snapshots are safe at any instant; back up each `context`'s
   file family as a set) — or take the portable JSONL stream with

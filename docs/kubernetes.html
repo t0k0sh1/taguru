@@ -202,7 +202,10 @@ kubectl -n taguru apply -f kubernetes.yaml</code></pre>
       same once another writer has claimed, even if that writer stopped cleanly. A volume
       that did hydrate is re-verified against the bucket instead, and local files the
       bucket does not carry are removed; if it served without being able to claim the bucket,
-      it needs the same statement first. The log of a <code>context</code> the bucket does
+      it needs the same statement first. It also needs it when the bucket holds only claims
+      older than the volume's own, because the bucket was recreated or rolled back: the
+      volume may then hold data that exists nowhere else, so save it with
+      <code>taguru export</code> before you start with <code>--take-over</code>. The log of a <code>context</code> the bucket does
       carry is replayed when it provably continues what the bucket holds, and otherwise
       moved to <code>set-aside-logs/</code>. If the bucket still holds exactly what the volume
       hydrated from, the volume's own writes are kept.

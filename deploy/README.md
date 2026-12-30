@@ -96,7 +96,9 @@ heartbeat within the last 300s), the boot demands `--take-over` /
 `TAGURU_TAKEOVER=1` before it deposes them. A data
 directory that claimed the bucket before and never hydrated from it
 also needs it once another writer has claimed, even if that writer
-stopped cleanly. A replica never trips
+stopped cleanly. So does one that did hydrate and finds only claims
+older than its own, because the bucket was recreated or rolled back;
+save its data with `taguru export` first. A replica never trips
 that guard — it deposes nobody.
 
 For a worked AWS mapping of this model — EC2/EKS compute, EBS-only
