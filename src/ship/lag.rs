@@ -1,4 +1,5 @@
 use super::naming::{is_passage_log, lane_kind};
+use super::shipper::is_not_whole;
 use super::*;
 use crate::registry::Busy;
 use std::fs::File;
@@ -10,14 +11,17 @@ const LOCK_PATIENCE: Duration = Duration::from_millis(200);
 
 const LAG_REFRESH: Duration = Duration::from_secs(1);
 
+const FIRST_ANSWER_PATIENCE: Duration = Duration::from_secs(5);
+
 pub(super) struct LagMeter {
     data_dir: PathBuf,
     state: AppState,
     hydration: Option<Arc<crate::hydrate::Hydrator>>,
-    landed: Option<Manifest>,
+    baseline: Option<Manifest>,
+    has_landed: bool,
+    first_answer_due: Option<Instant>,
     lanes: BTreeMap<String, LaneLag>,
     before_cycle: Option<BeforeCycle>,
-    uploads_before_a_baseline: Option<BTreeSet<String>>,
 }
 
 #[derive(Clone)]
@@ -43,7 +47,8 @@ impl LaneLag {
 }
 
 enum Progress {
-    Uploaded { name: String, seq: u64 },
+    ReadFromBucket(Manifest),
+    BucketUnreadable,
     Landed(Manifest),
     Published { name: String, seq: u64 },
 }
@@ -64,9 +69,20 @@ impl LagReporter {
         }
     }
 
-    pub(super) fn note_uploaded(&self, name: &str, seq: u64) {
-        let name = name.to_string();
-        self.progress.lock().push(Progress::Uploaded { name, seq });
+    /// Takes what a restore would yield now as shipped, until a manifest
+    /// of this writer lands. Returns whether the bucket could be read.
+    pub(super) async fn read_baseline(&self, store: &dyn ObjectStore, root: &StorePath) -> bool {
+        let baseline = newest_complete_manifest(store, root).await;
+        let is_read = baseline.is_ok();
+        self.progress.lock().push(match baseline {
+            Ok(manifest) => Progress::ReadFromBucket(manifest),
+            Err(error) => {
+                tracing::debug!(%error, "the replication lag has no manifest to compare with");
+                Progress::BucketUnreadable
+            }
+        });
+        self.refresh().await;
+        is_read
     }
 
     pub(super) fn note_landed(&self, manifest: Manifest) {
@@ -82,9 +98,8 @@ impl LagReporter {
         self.off_the_runtime(LagMeter::start_cycle).await;
     }
 
-    pub(super) async fn finish_cycle(&self, has_succeeded: bool) {
-        self.off_the_runtime(move |meter| meter.finish_cycle(has_succeeded))
-            .await;
+    pub(super) async fn finish_cycle(&self) {
+        self.off_the_runtime(LagMeter::finish_cycle).await;
     }
 
     pub(super) async fn refresh(&self) {
@@ -112,50 +127,77 @@ impl LagReporter {
     }
 }
 
+async fn newest_complete_manifest(
+    store: &dyn ObjectStore,
+    root: &StorePath,
+) -> io::Result<Manifest> {
+    let read = async {
+        let generation = newest_complete_generation(store, root).await?;
+        read_manifest(store, &gen_root(root, generation)).await
+    };
+    match read.await {
+        Ok(manifest) => Ok(manifest.unwrap_or_default()),
+        Err(error) if is_not_whole(&error) => Ok(Manifest::default()),
+        Err(error) => Err(error),
+    }
+}
+
 impl LagMeter {
     pub(super) fn new(
         data_dir: PathBuf,
         state: AppState,
         hydration: Option<Arc<crate::hydrate::Hydrator>>,
     ) -> Self {
-        let uploads_before_a_baseline = hydration.is_none().then(BTreeSet::new);
+        let awaits_an_answer = hydration.is_none();
         Self {
             data_dir,
             state,
             hydration,
-            landed: None,
+            baseline: None,
+            has_landed: false,
+            first_answer_due: awaits_an_answer.then(|| Instant::now() + FIRST_ANSWER_PATIENCE),
             lanes: BTreeMap::new(),
             before_cycle: None,
-            uploads_before_a_baseline,
         }
     }
 
     fn follow(&mut self, progress: Vec<Progress>) {
         for step in progress {
             match step {
-                Progress::Uploaded { name, seq } if self.landed.is_none() => {
-                    self.settle(&name, seq);
+                Progress::ReadFromBucket(manifest) if !self.has_landed => {
+                    self.start_over_from(manifest);
                 }
-                Progress::Uploaded { .. } => {}
-                Progress::Landed(manifest) => self.note_landed(manifest),
+                Progress::ReadFromBucket(_) => {}
+                Progress::BucketUnreadable => self.first_answer_due = None,
+                Progress::Landed(manifest) if self.has_landed => self.baseline = Some(manifest),
+                Progress::Landed(manifest) => {
+                    self.has_landed = true;
+                    self.start_over_from(manifest);
+                }
                 Progress::Published { name, seq } => self.settle(&name, seq),
             }
         }
     }
 
-    fn note_landed(&mut self, manifest: Manifest) {
-        let is_first = self.landed.replace(manifest).is_none();
-        if is_first {
-            for lane in self.lanes.values_mut() {
+    fn start_over_from(&mut self, baseline: Manifest) {
+        self.baseline = Some(baseline);
+        self.first_answer_due = None;
+        let mut lanes = std::mem::take(&mut self.lanes);
+        for (name, lane) in &mut lanes {
+            if self.baseline_lane(name).is_some() || self.lacks_the_snapshot_of(name) {
                 lane.shipped_seq = None;
             }
         }
+        self.lanes = lanes;
     }
 
     fn refresh(&mut self) {
         let mut names: BTreeSet<String> = self.lanes.keys().cloned().collect();
         names.extend(self.logs_on_disk().unwrap_or_default());
         let deadline = Instant::now() + LOCK_PATIENCE;
+        let is_shown = self
+            .first_answer_due
+            .is_none_or(|due| Instant::now() >= due);
         for name in names {
             match self.measure(&name, deadline) {
                 Ok(lane) => {
@@ -168,9 +210,7 @@ impl LagMeter {
                 }
                 Err(_) => {}
             }
-            let uploads = self.uploads_before_a_baseline.as_ref();
-            let may_be_known = uploads.is_none_or(|uploads| uploads.contains(&name));
-            if let Some(lane) = self.lanes.get(&name).filter(|_| may_be_known) {
+            if let Some(lane) = self.lanes.get(&name).filter(|_| is_shown) {
                 self.report(&name, lane);
             }
         }
@@ -184,11 +224,8 @@ impl LagMeter {
         });
     }
 
-    fn finish_cycle(&mut self, has_succeeded: bool) {
+    fn finish_cycle(&mut self) {
         self.before_cycle = None;
-        if has_succeeded || self.landed.is_some() {
-            self.uploads_before_a_baseline = None;
-        }
         self.refresh();
     }
 
@@ -212,9 +249,6 @@ impl LagMeter {
             let uploaded_seq = uploaded_seq.and_then(|_| acknowledged.ok().flatten());
             lane.shipped_seq = earlier.newest_seq.max(uploaded_seq);
             lane.pending_since = lane.pending_since.map(|since| since.max(before.at));
-        }
-        if let Some(uploads) = &mut self.uploads_before_a_baseline {
-            uploads.insert(name.to_string());
         }
     }
 
@@ -276,13 +310,12 @@ impl LagMeter {
             Err(Busy) => newest_before.or(newest_in_log),
         };
         let replaced_by_an_empty_log =
-            self.landed.is_some() && known.is_some() && earlier.is_none() && last_record.is_none();
+            self.has_landed && known.is_some() && earlier.is_none() && last_record.is_none();
         let known_shipped = earlier.and_then(|it| it.shipped_seq);
         let shipped_seq = match known_shipped.or(replaced_by_an_empty_log.then_some(0)) {
             Some(shipped_seq) if has_only_grown => Some(shipped_seq),
             known => self
                 .shipped_seq_of_records(name, &std::fs::read(&path)?, known, newest_seq)
-                .or_else(|| self.lacks_the_snapshot_of(name).then_some(0))
                 .or(newest_seq),
         };
         let still_pending = earlier.filter(|it| it.newest_seq > shipped_seq);
@@ -312,26 +345,32 @@ impl LagMeter {
         if known.is_some_and(|known| before_the_log.is_none_or(|before| before >= known)) {
             return known;
         }
-        let lane = match &self.landed {
-            Some(landed) => landed.lanes.get(name).copied(),
-            None => self.hydration.as_ref().and_then(|it| it.shipped_lane(name)),
-        };
-        let shipped_seq = match lane.filter(|lane| lane.seq > 0) {
+        let shipped_seq = match self.baseline_lane(name) {
             Some(lane) if lane.is_prefix_of(log) => Some(lane.seq),
             Some(lane) => {
-                let is_of_a_deleted_log = newest_seq.is_some_and(|newest| newest < lane.seq);
+                let is_of_a_deleted_log =
+                    self.has_landed && newest_seq.is_some_and(|newest| newest < lane.seq);
                 let without_records = if is_of_a_deleted_log { 0 } else { lane.seq };
                 Some(before_the_log.map_or(without_records, |seq| seq.min(lane.seq)))
             }
+            None if self.lacks_the_snapshot_of(name) => Some(0),
             None => before_the_log,
         };
         shipped_seq.into_iter().chain(known).min()
     }
 
+    fn baseline_lane(&self, name: &str) -> Option<ManifestLane> {
+        let lane = match &self.baseline {
+            Some(baseline) => baseline.lanes.get(name).copied(),
+            None => self.hydration.as_ref()?.shipped_lane(name),
+        };
+        lane.filter(|lane| lane.seq > 0)
+    }
+
     fn lacks_the_snapshot_of(&self, name: &str) -> bool {
         let snapshot = parent_snapshot_of(name).expect("lane names always carry a wal suffix");
-        let landed = self.landed.as_ref();
-        landed.is_some_and(|it| !it.files.contains_key(&snapshot))
+        let baseline = self.baseline.as_ref();
+        baseline.is_some_and(|it| !it.files.contains_key(&snapshot))
     }
 }
 
