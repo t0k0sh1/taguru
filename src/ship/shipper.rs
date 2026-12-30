@@ -127,10 +127,44 @@ impl NamedObjects {
     }
 }
 
+/// A generation this process won, and the `claim_id` it won it with.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct WonClaim {
+    pub(crate) generation: u64,
+    pub(crate) id: String,
+}
+
+impl WonClaim {
+    async fn is_held(
+        &self,
+        store: &Arc<dyn ObjectStore>,
+        root: &StorePath,
+    ) -> Result<bool, ShipError> {
+        holds_claim(store, root, self.generation, &self.id).await
+    }
+
+    async fn put_marker(
+        &self,
+        store: &Arc<dyn ObjectStore>,
+        root: &StorePath,
+        marker: &str,
+    ) -> Result<(), ShipError> {
+        if !self.is_held(store, root).await? {
+            return Err(ShipError::ClaimLost {
+                generation: self.generation,
+            });
+        }
+        let key = gen_root(root, self.generation).join(marker);
+        let put = store.put(&key, PutPayload::default()).await;
+        put.map_err(|error| store_error("writing a liveness marker", error))?;
+        Ok(())
+    }
+}
+
 pub(crate) struct Shipper {
     store: Arc<dyn ObjectStore>,
     root: StorePath,
-    pub(super) generation: u64,
+    pub(super) claim: WonClaim,
     data_dir: PathBuf,
     files: BTreeMap<String, ShippedFile>,
     lanes: BTreeMap<String, LaneState>,
@@ -266,6 +300,10 @@ impl Shipper {
             refuse_if_superseded,
         )
         .await?;
+        let won = WonClaim {
+            generation,
+            id: bid.id.clone(),
+        };
         if let Some(record) = &record {
             let verified = refuse_if_unseen(record, generation).await;
             if let Err(ShipError::Fenced { newer_generation }) = &verified {
@@ -283,12 +321,12 @@ impl Shipper {
             write_replication_record(&data_dir, &claimed)?;
         }
         Ok(Self::of_claimed_generation(
-            generation, store, root, data_dir, progress, state, hydration,
+            won, store, root, data_dir, progress, state, hydration,
         ))
     }
 
     pub(super) fn of_claimed_generation(
-        generation: u64,
+        claim: WonClaim,
         store: Arc<dyn ObjectStore>,
         root: StorePath,
         data_dir: PathBuf,
@@ -299,7 +337,7 @@ impl Shipper {
         Self {
             store,
             root,
-            generation,
+            claim,
             data_dir,
             files: BTreeMap::new(),
             lanes: BTreeMap::new(),
@@ -324,21 +362,23 @@ impl Shipper {
         }
     }
 
-    /// Whether a newer claimant has taken the bucket. One GET per
+    /// Whether a newer claimant has taken the bucket. One listing per
     /// dirty cycle: a successor claims exactly `our generation + 1`
     /// upward, and every claim is caused by a real claimant, so the
     /// first successor's fence is the one to watch for.
     async fn fenced_by(&self) -> Result<Option<u64>, ShipError> {
         match newest_fence(&self.store, &self.root).await? {
-            Some(newest) if newest.generation > self.generation => Ok(Some(newest.generation)),
+            Some(newest) if newest.generation > self.claim.generation => {
+                Ok(Some(newest.generation))
+            }
             _ => Ok(None),
         }
     }
 
     /// One poll cycle: scan, and if anything changed (or a heartbeat
     /// is due), re-check the fence and ship the difference. Returns
-    /// whether anything shipped. `Fenced` is terminal — the caller
-    /// stops the loop.
+    /// whether anything shipped. `Fenced` and `ClaimLost` are terminal —
+    /// the caller stops the loop.
     pub(crate) async fn cycle(&mut self) -> Result<bool, ShipError> {
         let scan = self.scan().map_err(|error| {
             self.state.metrics().record_replication_error();
@@ -380,6 +420,13 @@ impl Shipper {
         if let Some(newer_generation) = newer {
             return Err(ShipError::Fenced { newer_generation });
         }
+        let held = self.claim.is_held(&self.store, &self.root).await;
+        let held = held.inspect_err(|_| self.state.metrics().record_replication_error())?;
+        if !held {
+            return Err(ShipError::ClaimLost {
+                generation: self.claim.generation,
+            });
+        }
         let outcome = self.upload(&scan, dirty, heartbeat_due).await;
         if self.deletes_due() {
             self.delete_unreferenced().await;
@@ -409,7 +456,7 @@ impl Shipper {
             } else {
                 error.join(ShipError::Local(io::Error::other(format!(
                     "generation {} is not restorable yet",
-                    self.generation
+                    self.claim.generation
                 ))))
             });
         }
@@ -591,7 +638,7 @@ impl Shipper {
     }
 
     async fn beat(&mut self) -> Result<(), ShipError> {
-        let key = gen_root(&self.root, self.generation).join(HEARTBEAT_MARKER);
+        let key = gen_root(&self.root, self.claim.generation).join(HEARTBEAT_MARKER);
         self.put(&key, Vec::new()).await?;
         self.last_heartbeat = Some(Instant::now());
         Ok(())
@@ -677,7 +724,7 @@ impl Shipper {
             self.baseline_complete = true;
             tracing::info!(
                 target: "taguru::audit",
-                generation = self.generation,
+                generation = self.claim.generation,
                 "replication baseline complete — the bucket can restore this directory",
             );
         }
@@ -733,7 +780,7 @@ impl Shipper {
     fn manifest_keeping(&self, kept_stems: &BTreeSet<&str>, published: &Manifest) -> Manifest {
         let is_kept = |stem: &str| kept_stems.contains(stem);
         let mut manifest = published.only(is_kept);
-        manifest.generation = self.generation;
+        manifest.generation = self.claim.generation;
         let shipped_files = self.files.iter();
         manifest.files.extend(
             shipped_files
@@ -766,7 +813,8 @@ impl Shipper {
         let store = Arc::clone(&self.store);
         let mut carried = Manifest::default();
         let mut missing = stems.clone();
-        let older = claimed_generations_below(store.as_ref(), &self.root, self.generation).await?;
+        let older =
+            claimed_generations_below(store.as_ref(), &self.root, self.claim.generation).await?;
         for generation in older {
             if missing.is_empty() {
                 break;
@@ -815,7 +863,7 @@ impl Shipper {
     fn warn_of_left_out(&self, stem: &str) {
         tracing::warn!(
             stem,
-            generation = self.generation,
+            generation = self.claim.generation,
             "these files cannot ship and no older generation holds them; a restore lacks them \
              until they are repaired"
         );
@@ -873,7 +921,7 @@ impl Shipper {
         }
         let segments = u64::from(!bytes.is_empty());
         if segments > 0 {
-            let key = lane_prefix(&gen_root(&self.root, self.generation), name)
+            let key = lane_prefix(&gen_root(&self.root, self.claim.generation), name)
                 .join(segment_name(series, 0));
             self.put(&key, bytes).await?;
         }
@@ -888,7 +936,7 @@ impl Shipper {
     /// restore of this generation yields, and (on its first write) the
     /// marker that makes the generation restorable at all.
     async fn put_manifest(&mut self, manifest: Manifest) -> Result<(), ShipError> {
-        let generation_root = gen_root(&self.root, self.generation);
+        let generation_root = gen_root(&self.root, self.claim.generation);
         let named = NamedObjects::of(&manifest, &generation_root);
         self.maybe_named.extend(named.clone());
         let bytes = serde_json::to_vec(&manifest).expect("no unserializable field");
@@ -1082,7 +1130,7 @@ impl Shipper {
     }
 
     fn published_key(&self, name: &str, content: ManifestFile) -> StorePath {
-        content.key(&gen_root(&self.root, self.generation), name)
+        content.key(&gen_root(&self.root, self.claim.generation), name)
     }
 
     fn owe_file_delete(&mut self, name: &str, file: ShippedFile) {
@@ -1177,7 +1225,7 @@ impl Shipper {
         match owed {
             OwedDelete::File(key) => delete_if_present(self.store.as_ref(), key).await,
             OwedDelete::Lane { name, .. } => {
-                let segments = lane_prefix(&gen_root(&self.root, self.generation), name);
+                let segments = lane_prefix(&gen_root(&self.root, self.claim.generation), name);
                 let live = self.live_series(name);
                 delete_series_before(self.store.as_ref(), &segments, live).await
             }
@@ -1266,7 +1314,7 @@ impl Shipper {
                     if records.is_empty() {
                         false
                     } else {
-                        let key = lane_prefix(&gen_root(&self.root, self.generation), name)
+                        let key = lane_prefix(&gen_root(&self.root, self.claim.generation), name)
                             .join(segment_name(lane.series, lane.next_seg));
                         let last_seq = records.last().expect("checked non-empty").seq;
                         if let Err(error) = self.put(&key, complete.to_vec()).await {
@@ -1349,19 +1397,18 @@ impl Shipper {
     /// next claimant waits out [`super::naming::TAKEOVER_GRACE`] or
     /// passes `--take-over`, exactly the posture a crash should leave.
     pub(crate) async fn retire_generation(&self) {
-        retire_generation(&self.store, &self.root, self.generation).await;
+        retire_generation(&self.store, &self.root, &self.claim).await;
     }
 }
 
 pub(crate) fn beat_until_aborted(
     store: Arc<dyn ObjectStore>,
-    root: &StorePath,
-    generation: u64,
+    root: StorePath,
+    claim: WonClaim,
 ) -> tokio::task::JoinHandle<()> {
-    let key = gen_root(root, generation).join(HEARTBEAT_MARKER);
     tokio::spawn(async move {
         loop {
-            if let Err(error) = store.put(&key, PutPayload::default()).await {
+            if let Err(error) = claim.put_marker(&store, &root, HEARTBEAT_MARKER).await {
                 tracing::warn!(%error, "could not refresh the replication heartbeat");
             }
             tokio::time::sleep(HEARTBEAT_INTERVAL).await;
@@ -1372,10 +1419,9 @@ pub(crate) fn beat_until_aborted(
 pub(crate) async fn retire_generation(
     store: &Arc<dyn ObjectStore>,
     root: &StorePath,
-    generation: u64,
+    claim: &WonClaim,
 ) {
-    let key = gen_root(root, generation).join(RETIRED_MARKER);
-    if let Err(error) = store.put(&key, PutPayload::default()).await {
+    if let Err(error) = claim.put_marker(store, root, RETIRED_MARKER).await {
         tracing::warn!(%error, "could not mark the replication generation retired");
     }
 }
@@ -1730,20 +1776,32 @@ pub(crate) async fn recorded_claim_is_lost(
     let (Some(claimed), Some(id)) = (record.claimed_generation, &record.claim_id) else {
         return Ok(false);
     };
-    Ok(fence_claim_id(store, root, claimed).await?.as_ref() != Some(id))
+    Ok(!holds_claim(store, root, claimed, id).await?)
+}
+
+async fn holds_claim(
+    store: &Arc<dyn ObjectStore>,
+    root: &StorePath,
+    generation: u64,
+    id: &str,
+) -> Result<bool, ShipError> {
+    let held = fence_claim_id(store, root, generation).await?;
+    Ok(held.as_deref() == Some(id))
 }
 
 async fn fence_claim_id(
     store: &Arc<dyn ObjectStore>,
     root: &StorePath,
     generation: u64,
-) -> io::Result<Option<String>> {
-    match fetch(store.as_ref(), &fence_key(root, generation)).await {
+) -> Result<Option<String>, ShipError> {
+    let key = fence_key(root, generation);
+    let body = async { store.get(&key).await?.bytes().await };
+    match body.await {
         Ok(bytes) => Ok(serde_json::from_slice::<FenceBody>(&bytes)
             .ok()
             .and_then(|body| body.claim_id)),
-        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
-        Err(error) => Err(error),
+        Err(object_store::Error::NotFound { .. }) => Ok(None),
+        Err(error) => Err(store_error("reading the replication fence", error)),
     }
 }
 

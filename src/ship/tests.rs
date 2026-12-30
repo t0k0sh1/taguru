@@ -107,6 +107,7 @@ struct FlakyStore {
     puts_sent_twice: Arc<Mutex<usize>>,
     undeletable: Option<&'static str>,
     refused: Refusals,
+    next_get_fails: Arc<Mutex<Option<object_store::Error>>>,
 }
 
 #[derive(Debug, Default, Clone)]
@@ -143,6 +144,7 @@ impl FlakyStore {
             puts_sent_twice: Arc::default(),
             undeletable: None,
             refused: Refusals::default(),
+            next_get_fails: Arc::default(),
         }
     }
 }
@@ -220,6 +222,9 @@ impl ObjectStore for FlakyStore {
         location: &StorePath,
         options: object_store::GetOptions,
     ) -> object_store::Result<object_store::GetResult> {
+        if let Some(error) = self.next_get_fails.lock().take() {
+            return Err(error);
+        }
         self.inner.get_opts(location, options).await
     }
 
@@ -304,6 +309,7 @@ struct RationedWriter {
     bucket: Arc<InMemory>,
     writes_left: Arc<Mutex<usize>>,
     refused: Refusals,
+    next_get_fails: Arc<Mutex<Option<object_store::Error>>>,
     state: AppState,
     progress: Arc<ShipProgress>,
     shipper_store: Arc<dyn ObjectStore>,
@@ -322,9 +328,11 @@ impl RationedWriter {
         let bucket = Arc::new(InMemory::new());
         let writes_left = Arc::new(Mutex::new(usize::MAX));
         let refused = Refusals::default();
+        let next_get_fails = Arc::default();
         let store: Arc<dyn ObjectStore> = Arc::new(FlakyStore {
             writes_left: Arc::clone(&writes_left),
             refused: refused.clone(),
+            next_get_fails: Arc::clone(&next_get_fails),
             ..FlakyStore::over(&bucket)
         });
         let progress = Arc::new(ShipProgress::new(crate::registry::DEFAULT_WAL_MAX_BYTES));
@@ -335,6 +343,7 @@ impl RationedWriter {
             bucket,
             writes_left,
             refused,
+            next_get_fails,
             state,
             progress,
             shipper_store: store,
@@ -1552,9 +1561,9 @@ async fn claims_are_monotonic_and_a_race_converges_on_distinct_generations() {
 
     let first = claimed(&store, &dir, &state, &progress).await;
     let second = claimed(&store, &dir, &state, &progress).await;
-    assert_eq!(first.generation, 1);
+    assert_eq!(first.claim.generation, 1);
     assert_eq!(
-        second.generation, 2,
+        second.claim.generation, 2,
         "a second claimant must outbid the first"
     );
 
@@ -1565,8 +1574,8 @@ async fn claims_are_monotonic_and_a_race_converges_on_distinct_generations() {
         claimed(&store, &dir, &state, &progress),
         claimed(&store, &dir, &state, &progress),
     );
-    assert_ne!(a.generation, b.generation);
-    assert!(a.generation > 2 && b.generation > 2);
+    assert_ne!(a.claim.generation, b.claim.generation);
+    assert!(a.claim.generation > 2 && b.claim.generation > 2);
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -1899,7 +1908,7 @@ async fn a_newer_claim_fences_the_shipper_on_its_next_dirty_cycle() {
 
     // A second writer claims the bucket out from under us.
     let usurper = claimed(&store, &dir, &state, &progress).await;
-    assert_eq!(usurper.generation, 2);
+    assert_eq!(usurper.claim.generation, 2);
 
     // An idle cycle stays quiet — deposition matters only when
     // there is something to ship.
@@ -2282,7 +2291,7 @@ async fn newest_complete_generation_fails_loudly_rather_than_falling_back_past_a
     std::fs::write(dir.join("ctx_a.ctx"), b"gen1-image").unwrap();
     let mut first = claimed(&inner, &dir, &state, &progress).await;
     first.cycle().await.unwrap();
-    assert_eq!(first.generation, 1);
+    assert_eq!(first.claim.generation, 1);
 
     // Generation 2: claimed but never shipped — ordinarily its
     // missing complete marker would make `newest_complete_generation`
@@ -2290,7 +2299,7 @@ async fn newest_complete_generation_fails_loudly_rather_than_falling_back_past_a
     // exactly that). Here the store is wrapped so reading THAT marker
     // answers a real error instead of the natural `NotFound`.
     let second = claimed(&inner, &dir, &state, &progress).await;
-    assert_eq!(second.generation, 2);
+    assert_eq!(second.claim.generation, 2);
     let marker = StorePath::parse("gen-00000000000000000002/complete").unwrap();
     let wrapped: Arc<dyn ObjectStore> = Arc::new(GetFailsOnStore {
         inner: Arc::clone(&inner) as Arc<dyn ObjectStore>,
@@ -2760,7 +2769,7 @@ async fn a_claim_retries_past_a_generation_taken_between_its_check_and_its_write
         .expect("a claim retrying past a taken generation must not loop forever")
         .unwrap();
     assert_eq!(
-        shipper.generation, 2,
+        shipper.claim.generation, 2,
         "a generation taken between the check and this claim's own write must be \
          retried past, not looped on forever"
     );
@@ -2930,7 +2939,7 @@ async fn a_writer_overtaken_while_claiming_is_fenced_unless_told_to_take_over() 
             .unwrap()
             .unwrap();
         match outcome {
-            Ok(shipper) => assert!(take_over && shipper.generation == 3),
+            Ok(shipper) => assert!(take_over && shipper.claim.generation == 3),
             Err(ShipError::Fenced { newer_generation }) => {
                 assert!(!take_over && newer_generation == 2);
             }
@@ -3007,9 +3016,224 @@ async fn a_writer_does_not_supersede_one_that_reached_its_number_in_a_recreated_
         })
     ));
     let other = bid(recreated, &other_dir, &state).await.unwrap();
-    assert_eq!(other.generation, 2);
+    assert_eq!(other.claim.generation, 2);
     for dir in [dir, other_dir] {
         let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+async fn empty(bucket: &Arc<InMemory>) {
+    for name in object_names(bucket).await {
+        bucket.delete(&StorePath::from(name)).await.unwrap();
+    }
+}
+
+async fn objects(bucket: &Arc<InMemory>) -> DirContents {
+    let mut objects = DirContents::new();
+    for name in object_names(bucket).await {
+        let bytes = read_object(bucket, &name).await;
+        objects.insert(name, bytes);
+    }
+    objects
+}
+
+async fn claimed_and_shipped_by_another_writer(bucket: &Arc<InMemory>, tag: &str) {
+    let dir = scratch_dir(&format!("{tag}-other"));
+    let mut other = shipper_of(&dir, FlakyStore::over(bucket)).await;
+    std::fs::write(dir.join("ctx_other.ctx"), b"other").unwrap();
+    assert!(other.cycle().await.unwrap());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn a_running_writer_whose_claim_is_gone_ships_nothing_more() {
+    for (tag, restarts, another_claims) in [
+        ("claim-gone-same-number", 0, true),
+        ("claim-gone-lower-number", 1, true),
+        ("claim-gone-emptied", 0, false),
+    ] {
+        for changed in [true, false] {
+            let mut writer = RationedWriter::with_two_shipped_contexts(tag).await;
+            for _ in 0..restarts {
+                restarted(&mut writer).await;
+                writer.shipper.cycle().await.unwrap();
+            }
+            empty(&writer.bucket).await;
+            if another_claims {
+                claimed_and_shipped_by_another_writer(&writer.bucket, tag).await;
+            }
+            let left_there = objects(&writer.bucket).await;
+
+            if changed {
+                writer.flush_a_and_delete_b();
+            } else {
+                writer.shipper.last_heartbeat = None;
+            }
+            let cycle = writer.shipper.cycle().await;
+
+            assert_eq!(objects(&writer.bucket).await, left_there, "{tag} {changed}");
+            assert!(
+                matches!(cycle, Err(ShipError::ClaimLost { generation })
+                    if generation == restarts + 1),
+                "{tag} {changed}: {cycle:?}"
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_writer_still_hydrating_ships_nothing_more_once_its_claim_is_gone() {
+    let (store, dir, mut shipper) = shipper_with_undrained_hydration("undrained-lost").await;
+    let log = dir.join("ctx_a.wal.jsonl");
+    wal::append_batch(&log, 1, &[associate("a")]).unwrap();
+    assert!(shipper.cycle().await.unwrap());
+
+    empty(&store).await;
+    wal::append_batch(&log, 2, &[associate("b")]).unwrap();
+
+    let cycle = shipper.cycle().await;
+    assert!(
+        matches!(cycle, Err(ShipError::ClaimLost { generation: 2 })),
+        "{cycle:?}"
+    );
+    assert_eq!(object_names(&store).await, [""; 0]);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn a_claim_that_cannot_be_read_is_not_taken_for_a_lost_one() {
+    let revoked = object_store::Error::PermissionDenied {
+        path: "fence".to_string(),
+        source: "injected revoked credential".into(),
+    };
+    for (error, is_permanent) in [(injected("get"), false), (revoked, true)] {
+        let mut writer = RationedWriter::with_two_shipped_contexts("claim-unreadable").await;
+        let errors = writer.metric("taguru_replication_errors_total");
+        writer.flush_a_and_delete_b();
+        *writer.next_get_fails.lock() = Some(error);
+
+        let failed = writer.shipper.cycle().await;
+        assert!(
+            match failed {
+                Err(ShipError::Permanent(_)) => is_permanent,
+                Err(ShipError::Io(_)) => !is_permanent,
+                _ => false,
+            },
+            "{failed:?}"
+        );
+        assert_eq!(writer.metric("taguru_replication_errors_total"), errors + 1);
+
+        assert!(writer.shipper.cycle().await.unwrap());
+        let shipped = manifest_of(&writer.bucket, 1).await;
+        assert!(!shipped.files.contains_key("ctx_b.ctx"));
+    }
+}
+
+#[tokio::test]
+async fn a_writer_whose_last_claim_was_recorded_without_its_id_ships() {
+    let mut writer = RationedWriter::with_two_shipped_contexts("claim-without-id").await;
+    let record = read_replication_record(&writer.dir).unwrap().unwrap();
+    let of_an_older_version = ReplicationRecord {
+        claim_id: None,
+        ..record
+    };
+    write_replication_record(&writer.dir, &of_an_older_version).unwrap();
+    let fence = fence_key(&StorePath::default(), 1);
+    let body = br#"{"generation":1,"holder":"old","claimed_at_epoch_secs":1}"#;
+    writer
+        .bucket
+        .put(&fence, PutPayload::from_static(body))
+        .await
+        .unwrap();
+
+    restarted(&mut writer).await;
+
+    for _ in 0..2 {
+        writer.flush_a();
+        assert!(writer.shipper.cycle().await.unwrap());
+    }
+}
+
+#[tokio::test]
+async fn a_generation_is_marked_only_while_the_claim_on_it_is_held() {
+    for marker in [RETIRED_MARKER, HEARTBEAT_MARKER] {
+        let writer = RationedWriter::with_two_shipped_contexts("marked").await;
+        let store = Arc::clone(&writer.shipper_store);
+        let claim = writer.shipper.claim.clone();
+        let key = gen_root(&StorePath::default(), 1).join(marker);
+        let mark = async || {
+            let _ = writer.bucket.delete(&key).await;
+            if marker == RETIRED_MARKER {
+                writer.shipper.retire_generation().await;
+            } else {
+                let root = StorePath::default();
+                let beat = beat_until_aborted(Arc::clone(&store), root, claim.clone());
+                for _ in 0..100 {
+                    tokio::task::yield_now().await;
+                }
+                beat.abort();
+            }
+            count_objects(&writer.bucket, key.as_ref()).await
+        };
+
+        assert_eq!(mark().await, 1, "{marker}");
+        *writer.next_get_fails.lock() = Some(injected("get"));
+        assert_eq!(mark().await, 0, "{marker}: the claim could not be read");
+        empty(&writer.bucket).await;
+        claimed_and_shipped_by_another_writer(&writer.bucket, "marked").await;
+        assert_eq!(mark().await, 0, "{marker}: another writer's generation");
+    }
+}
+
+#[tokio::test]
+async fn a_shutdown_marks_and_ships_nothing_once_the_claim_is_gone() {
+    for (is_lost, changed) in [(false, true), (true, true), (true, false)] {
+        let tag = "shutdown-claim-gone";
+        let writer = RationedWriter::with_two_shipped_contexts(tag).await;
+        if !changed {
+            for stem in ["ctx_a", "ctx_b"] {
+                std::fs::remove_file(writer.dir.join(format!("{stem}.wal.jsonl"))).unwrap();
+            }
+        }
+        let complete = complete_key(&gen_root(&StorePath::default(), 1));
+        writer.bucket.delete(&complete).await.unwrap();
+        let shipping = spawn(
+            Arc::clone(&writer.shipper_store),
+            StorePath::default(),
+            ReplicateConfig {
+                url: "mem://test".to_string(),
+                interval: Duration::from_secs(3600),
+            },
+            writer.dir.clone(),
+            Arc::clone(&writer.progress),
+            writer.state.clone(),
+            None,
+            false,
+            Some(writer.shipper.claim.clone()),
+        );
+        while count_objects(&writer.bucket, COMPLETE_MARKER).await == 0 {
+            tokio::task::yield_now().await;
+        }
+        if is_lost {
+            empty(&writer.bucket).await;
+            claimed_and_shipped_by_another_writer(&writer.bucket, tag).await;
+        }
+        let before = objects(&writer.bucket).await;
+
+        if changed {
+            writer.flush_a();
+        }
+        shipping.shutdown().await;
+
+        assert_eq!(objects(&writer.bucket).await == before, is_lost);
+        assert_eq!(
+            count_objects(&writer.bucket, RETIRED_MARKER).await,
+            usize::from(!is_lost)
+        );
+        assert_eq!(
+            writer.metric("taguru_replication_fenced"),
+            u64::from(is_lost && changed)
+        );
     }
 }
 
@@ -3045,7 +3269,7 @@ async fn a_claim_whose_answer_was_lost_does_not_fence_its_own_writer() {
         match bid(Arc::clone(&store), &dir, &state).await {
             Ok(shipper) => {
                 assert!(!overtaken);
-                assert_eq!(shipper.generation, 3);
+                assert_eq!(shipper.claim.generation, 3);
                 let record = read_replication_record(&dir).unwrap().unwrap();
                 assert_eq!(record.claimed_generation, Some(3));
                 assert_eq!(record.claims_since, Some(1));
@@ -3071,7 +3295,7 @@ async fn a_claim_the_store_client_sent_twice_is_won_once() {
         ..FlakyStore::over(&bucket)
     });
 
-    assert_eq!(bid(store, &dir, &state).await.unwrap().generation, 1);
+    assert_eq!(bid(store, &dir, &state).await.unwrap().claim.generation, 1);
     let newest = newest_fence(&(bucket as Arc<dyn ObjectStore>), &StorePath::default()).await;
     assert_eq!(newest.unwrap().unwrap().generation, 1);
     let _ = std::fs::remove_dir_all(&dir);
@@ -3115,7 +3339,7 @@ async fn a_directory_that_cannot_record_a_claim_makes_none() {
     assert!(matches!(refused, Err(ShipError::Io(_))));
     assert!(object_names(&bucket).await.is_empty());
 
-    assert_eq!(bid(store, &dir, &state).await.unwrap().generation, 1);
+    assert_eq!(bid(store, &dir, &state).await.unwrap().claim.generation, 1);
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -3170,7 +3394,7 @@ async fn a_claim_leaves_a_record_it_cannot_read_untouched() {
     let progress = Arc::new(ShipProgress::new(crate::registry::DEFAULT_WAL_MAX_BYTES));
 
     let shipper = claimed(&Arc::new(InMemory::new()), &dir, &state, &progress).await;
-    assert_eq!(shipper.generation, 1);
+    assert_eq!(shipper.claim.generation, 1);
     assert_eq!(std::fs::read(&record).unwrap(), b"{ rotted");
     let _ = std::fs::remove_dir_all(&dir);
 }
@@ -3266,7 +3490,7 @@ async fn an_empty_directory_still_completes_its_generation() {
     let store = Arc::new(InMemory::new());
     let mut shipper = claimed(&store, &dir, &state_for(&dir), &progress).await;
     shipper.cycle().await.unwrap();
-    let generation_root = gen_root(&StorePath::default(), shipper.generation);
+    let generation_root = gen_root(&StorePath::default(), shipper.claim.generation);
     read_manifest(store.as_ref(), &generation_root)
         .await
         .unwrap()
@@ -3307,7 +3531,7 @@ async fn a_family_landing_after_the_scan_waits_for_the_next_cycle_to_complete_th
     )
     .await
     .unwrap();
-    let generation_root = gen_root(&StorePath::default(), shipper.generation);
+    let generation_root = gen_root(&StorePath::default(), shipper.claim.generation);
 
     let scan = shipper.scan().unwrap();
     hydrator.ensure_context("ctx_a").unwrap();
@@ -3342,7 +3566,7 @@ async fn fence_holder_reads_back_the_claiming_holder() {
     let holder = fence_holder(
         store.as_ref() as &dyn ObjectStore,
         &StorePath::default(),
-        shipper.generation,
+        shipper.claim.generation,
     )
     .await
     .expect("the just-claimed generation's fence body reads back");

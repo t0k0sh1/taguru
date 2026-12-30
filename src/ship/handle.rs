@@ -21,6 +21,19 @@ impl ShipperHandle {
     }
 }
 
+fn report_claim_lost(state: &AppState, generation: u64) {
+    state.metrics().record_replication_fenced();
+    tracing::error!(
+        target: "taguru::audit",
+        generation,
+        "replication FENCED: the bucket no longer holds this server's claim (it was emptied, \
+         recreated or rolled back, or the claim's object under fence/ was deleted) — shipping \
+         stopped for good; this server keeps serving its local data. Restart it to ship again. \
+         If the start asks for --take-over, save what the bucket lacks with `taguru export` \
+         first: taking over can drop it",
+    );
+}
+
 fn report_fenced(state: &AppState, generation: Option<u64>, newer_generation: u64) {
     state.metrics().record_replication_fenced();
     tracing::error!(
@@ -37,7 +50,7 @@ fn report_fenced(state: &AppState, generation: Option<u64>, newer_generation: u6
 /// Boots the shipper as one background task: claim a generation (unless
 /// the boot already `claimed` one), then poll until told to stop (one
 /// final cycle after the signal drains the shutdown flush) — or until
-/// fenced, which stops it for good.
+/// fenced or without its claim, which stops it for good.
 ///
 /// Claiming inside the task keeps a slow or unreachable bucket off
 /// the serve path: the server binds and answers while the claim
@@ -55,14 +68,14 @@ pub(crate) fn spawn(
     state: AppState,
     hydration: Option<Arc<crate::hydrate::Hydrator>>,
     take_over: bool,
-    claimed: Option<u64>,
+    claimed: Option<WonClaim>,
 ) -> ShipperHandle {
     let ReplicateConfig { url, interval } = replicate;
     let (stop, mut stopped) = tokio::sync::watch::channel(false);
     let task = tokio::spawn(async move {
-        let already_claimed = claimed.map(|generation| {
+        let already_claimed = claimed.map(|claim| {
             Shipper::of_claimed_generation(
-                generation,
+                claim,
                 Arc::clone(&store),
                 root.clone(),
                 data_dir.clone(),
@@ -115,7 +128,11 @@ pub(crate) fn spawn(
                     // answering from its local truth — but nothing
                     // more leaves this process, and both the metric
                     // and the audit line say so.
-                    report_fenced(&state, Some(shipper.generation), newer_generation);
+                    report_fenced(&state, Some(shipper.claim.generation), newer_generation);
+                    return;
+                }
+                Err(ShipError::ClaimLost { generation }) => {
+                    report_claim_lost(&state, generation);
                     return;
                 }
                 Err(ShipError::Io(error) | ShipError::Local(error)) => {

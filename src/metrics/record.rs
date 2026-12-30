@@ -412,7 +412,8 @@ impl Metrics {
 
     /// Latches the fenced flag — the metric half of the shipper's
     /// fail-stop (the audit line is the other half). Never cleared:
-    /// only a restart, with `--take-over`, re-contests the bucket.
+    /// only a restart ships again, after a newer writer's claim with
+    /// `--take-over`.
     pub fn record_replication_fenced(&self) {
         self.replication_fenced.store(true, Ordering::Relaxed);
     }

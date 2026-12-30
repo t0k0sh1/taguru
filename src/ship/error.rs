@@ -1,6 +1,6 @@
 //! Why a shipping cycle shipped less than it found: retryable I/O vs. a
 //! local file that cannot ship vs. a likely-permanent store error vs.
-//! terminal fencing.
+//! terminal fencing or a lost claim.
 
 use super::*;
 
@@ -10,12 +10,18 @@ use super::*;
 /// can be relaxed) but is loud where `Io` is quiet, because it will
 /// not self-heal on its own the way a network blip does; `Local` is a
 /// file on this machine that cannot be read or must not be copied, and
-/// says nothing about the store; `Fenced` is terminal by design.
+/// says nothing about the store; `Fenced` and `ClaimLost` are terminal by
+/// design.
 #[derive(Debug)]
 pub(crate) enum ShipError {
     /// A newer generation claimed the bucket: fail-stop.
     Fenced {
         newer_generation: u64,
+    },
+    /// The bucket holds no claim, or another writer's, under the number of
+    /// this one: fail-stop.
+    ClaimLost {
+        generation: u64,
     },
     Io(io::Error),
     Local(io::Error),
@@ -33,6 +39,10 @@ impl std::fmt::Display for ShipError {
                 f,
                 "fenced: generation {newer_generation} claimed the bucket after ours"
             ),
+            Self::ClaimLost { generation } => write!(
+                f,
+                "claim lost: the bucket no longer holds our claim of generation {generation}"
+            ),
             Self::Io(error) | Self::Local(error) | Self::Permanent(error) => error.fmt(f),
         }
     }
@@ -49,7 +59,7 @@ impl ShipError {
             Self::Io(error) => Self::Io(named(error)),
             Self::Local(error) => Self::Local(named(error)),
             Self::Permanent(error) => Self::Permanent(named(error)),
-            Self::Fenced { .. } => self,
+            Self::Fenced { .. } | Self::ClaimLost { .. } => self,
         }
     }
 
@@ -57,6 +67,7 @@ impl ShipError {
         let message = io::Error::other(format!("{self}; {other}"));
         match (self, other) {
             (fenced @ Self::Fenced { .. }, _) | (_, fenced @ Self::Fenced { .. }) => fenced,
+            (lost @ Self::ClaimLost { .. }, _) | (_, lost @ Self::ClaimLost { .. }) => lost,
             (Self::Permanent(_), _) | (_, Self::Permanent(_)) => Self::Permanent(message),
             (Self::Io(_), _) | (_, Self::Io(_)) => Self::Io(message),
             (Self::Local(_), Self::Local(_)) => Self::Local(message),
@@ -70,14 +81,16 @@ impl From<io::Error> for ShipError {
     }
 }
 
-/// The replica tailer speaks `io::Error`; `Fenced` cannot reach it (a
-/// replica never ships, so nothing ever answers it with a fence), but
-/// the conversion stays total rather than panicking on the impossible.
+/// The replica tailer speaks `io::Error`; `Fenced` and `ClaimLost` cannot
+/// reach it (a replica never ships, so nothing ever answers it with a
+/// fence), but the conversion stays total rather than panicking on the impossible.
 impl From<ShipError> for io::Error {
     fn from(error: ShipError) -> Self {
         match error {
             ShipError::Io(error) | ShipError::Local(error) | ShipError::Permanent(error) => error,
-            ShipError::Fenced { .. } => io::Error::other(error.to_string()),
+            ShipError::Fenced { .. } | ShipError::ClaimLost { .. } => {
+                io::Error::other(error.to_string())
+            }
         }
     }
 }
