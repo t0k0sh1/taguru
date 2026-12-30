@@ -4,7 +4,7 @@
 //! watches its generation against.
 
 use super::*;
-use std::io::Read;
+use std::io::{Read, Seek};
 
 const PAIR_PATIENCE: Duration = Duration::from_secs(60);
 
@@ -95,6 +95,7 @@ struct UnshippedLane {
     shipped_seq: u64,
     newest_seq: u64,
     last_seen_sig: FileSig,
+    complete_len: u64,
     landed: Option<ManifestLane>,
 }
 
@@ -679,25 +680,35 @@ impl Shipper {
         sig: FileSig,
         is_held: bool,
     ) -> io::Result<UnshippedLane> {
-        let landed_lanes = self.landed_lanes.as_ref();
-        let landed = landed_lanes.and_then(|it| it.get(name)).copied();
+        let landed = self.landed_lanes.as_ref().and_then(|it| it.get(name));
+        let landed = landed.copied();
         let earlier = self.unshipped_lanes.get(name).copied();
         let earlier = earlier.filter(|it| it.last_seen_sig.is_same_file(sig));
         let unchanged = earlier.filter(|it| it.last_seen_sig == sig && it.landed == landed);
         if let Some(unchanged) = unchanged.filter(|_| !is_held) {
             return Ok(unchanged);
         }
-        let log = std::fs::read(self.data_dir.join(name))?;
+        let same_landing = earlier.filter(|it| it.landed == landed);
+        let resumed = same_landing
+            .filter(|it| !is_held && it.complete_len > 0 && sig.has_at_least(it.complete_len));
+        let start = resumed.map_or(0, |it| it.complete_len);
+        let log = read_from(&self.data_dir.join(name), start)?;
         let uploaded = self.lanes.get(name);
-        let in_the_bucket = if is_held || landed_lanes.is_some() {
-            landed
-        } else {
-            uploaded.map(LaneState::extent)
+        let earlier_shipped = same_landing.map(|it| it.shipped_seq);
+        let shipped_seq = match resumed {
+            Some(resumed) => resumed.shipped_seq,
+            None => {
+                let in_the_bucket = if self.landed_lanes.is_some() {
+                    landed
+                } else {
+                    let uploaded = uploaded.filter(|_| !is_held).map(LaneState::extent);
+                    uploaded.or_else(|| self.hydration.as_ref()?.shipped_lane(name))
+                };
+                let shipped = shipped_seq(in_the_bucket, &log);
+                let known = shipped.into_iter().chain(earlier_shipped);
+                known.min().unwrap_or(0)
+            }
         };
-        let shipped_seq = shipped_seq(in_the_bucket, &log);
-        let shipped_seq = earlier
-            .filter(|it| it.landed == landed)
-            .map_or(shipped_seq, |it| it.shipped_seq.min(shipped_seq));
         let newest_before_a_reset = || {
             let uploaded = uploaded
                 .filter(|it| it.last_seen_sig.is_some_and(|seen| seen.is_same_file(sig)))
@@ -712,6 +723,7 @@ impl Shipper {
             shipped_seq,
             newest_seq,
             last_seen_sig: sig,
+            complete_len: start + complete_lines_len(&log),
             landed,
         })
     }
@@ -1328,7 +1340,7 @@ impl Shipper {
         // everything this file currently has — no bytes to append, no
         // divergence — so re-reading now and re-hashing the whole
         // shipped prefix could only reproduce that same answer. Only
-        // the lag metric below still needs a beat every cycle
+        // the lag metric still needs a beat every cycle
         // (`age_secs` is elapsed time, not file content), and the
         // cached `local_seq` answers that without touching the file.
         //
@@ -1519,14 +1531,27 @@ pub(crate) fn newest_seq(bytes: &[u8]) -> Option<u64> {
     seqs_of_complete_lines(bytes).next_back()
 }
 
-fn shipped_seq(in_the_bucket: Option<ManifestLane>, log: &[u8]) -> u64 {
+fn read_from(path: &FsPath, start: u64) -> io::Result<Vec<u8>> {
+    let mut file = std::fs::File::open(path)?;
+    file.seek(io::SeekFrom::Start(start))?;
+    let mut bytes = Vec::new();
+    file.read_to_end(&mut bytes)?;
+    Ok(bytes)
+}
+
+fn complete_lines_len(bytes: &[u8]) -> u64 {
+    let end = bytes.iter().rposition(|&b| b == b'\n');
+    end.map_or(0, |at| at as u64 + 1)
+}
+
+fn shipped_seq(in_the_bucket: Option<ManifestLane>, log: &[u8]) -> Option<u64> {
     let before_the_log = seqs_of_complete_lines(log)
         .next()
         .map(|oldest| oldest.saturating_sub(1));
     match in_the_bucket.filter(|lane| lane.seq > 0) {
-        Some(lane) if lane.is_prefix_of(log) => lane.seq,
-        Some(lane) => before_the_log.map_or(lane.seq, |seq| seq.min(lane.seq)),
-        None => before_the_log.unwrap_or(0),
+        Some(lane) if lane.is_prefix_of(log) => Some(lane.seq),
+        Some(lane) => Some(before_the_log.map_or(lane.seq, |seq| seq.min(lane.seq))),
+        None => before_the_log,
     }
 }
 

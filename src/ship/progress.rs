@@ -134,6 +134,10 @@ impl FileSig {
     pub(super) fn is_same_file(self, other: Self) -> bool {
         self.ino == other.ino
     }
+
+    pub(super) fn has_at_least(self, len: u64) -> bool {
+        self.len >= len
+    }
 }
 
 /// One published file as last shipped: the change signature the scan

@@ -1950,6 +1950,11 @@ impl Hydrator {
             .collect()
     }
 
+    pub(crate) fn shipped_lane(&self, name: &str) -> Option<ManifestLane> {
+        let inner = self.inner.lock();
+        inner.target.as_ref()?.manifest.lanes.get(name).copied()
+    }
+
     /// Whether every family is settled (hydrated or vetoed): the
     /// shipper's gate for writing its own generation's manifest — a
     /// `complete` written earlier would crown a generation that lacks

@@ -780,6 +780,8 @@ async fn the_lag_counts_every_unshipped_record_until_the_fence_check_is_answered
     let mut writer = RationedWriter::with_two_shipped_contexts("fence-check-lag").await;
     let log = writer.dir.join("ctx_a.wal.jsonl");
     let new_log = writer.dir.join("ctx_c.wal.jsonl");
+    wal::reset(&log).unwrap();
+    writer.shipper.cycle().await.unwrap();
     *writer.listings_fail.lock() = true;
     writer.shipper.cycle().await.unwrap_err();
     assert_eq!(writer.metric(&graph_lag("ctx_a")), 0);
@@ -3695,6 +3697,11 @@ async fn a_claim_leaves_a_record_it_cannot_read_untouched() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+fn append_hydrated_records(dir: &FsPath) {
+    let records = [associate("first"), associate("second")];
+    wal::append_batch(&dir.join("ctx_h.wal.jsonl"), 1, &records).unwrap();
+}
+
 /// #618: under a lazy (not-yet-drained) hydration, a cycle whose ONLY
 /// activity is a lane shipping something for the first time must still
 /// report `true` — the manifest-publish step that (when hydration IS
@@ -3703,7 +3710,7 @@ async fn a_claim_leaves_a_record_it_cannot_read_untouched() {
 /// is what the caller actually sees.
 async fn shipper_with_undrained_hydration(tag: &str) -> (Arc<InMemory>, PathBuf, Shipper) {
     // A separate, already-shipped bucket to hydrate FROM: a real
-    // claimed generation with one context family, so `prepare`
+    // claimed generation with two context families, so `prepare`
     // returns a hydrator whose stems start `Pending` (undrained) and
     // stay that way — nothing here ever calls `ensure_context`.
     let source_dir = scratch_dir(&format!("{tag}-source"));
@@ -3711,6 +3718,8 @@ async fn shipper_with_undrained_hydration(tag: &str) -> (Arc<InMemory>, PathBuf,
     let progress = Arc::new(ShipProgress::new(crate::registry::DEFAULT_WAL_MAX_BYTES));
     let store = Arc::new(InMemory::new());
     std::fs::write(source_dir.join("ctx_a.ctx"), b"image-v1").unwrap();
+    std::fs::write(source_dir.join("ctx_h.ctx"), b"image-v1").unwrap();
+    append_hydrated_records(&source_dir);
     let mut source_shipper = claimed(&store, &source_dir, &source_state, &progress).await;
     source_shipper.cycle().await.unwrap();
 
@@ -3746,6 +3755,47 @@ async fn shipper_with_undrained_hydration(tag: &str) -> (Arc<InMemory>, PathBuf,
 
     let _ = std::fs::remove_dir_all(&source_dir);
     (store, target_dir, shipper)
+}
+
+#[tokio::test]
+async fn records_that_came_from_the_bucket_are_no_lag() {
+    let (store, dir, mut shipper) = shipper_with_undrained_hydration("hydrated-lag").await;
+    empty(&store).await;
+    append_hydrated_records(&dir);
+    let cycle = shipper.cycle().await;
+    assert!(
+        matches!(cycle, Err(ShipError::ClaimLost { .. })),
+        "{cycle:?}"
+    );
+    let lag_is = |shipper: &Shipper, records: u64| {
+        let gauges = shipper.state.gauge_snapshot();
+        let metrics = shipper.state.metrics().render_prometheus(&gauges);
+        metrics.contains(&format!("{} {records}\n", graph_lag("ctx_h")))
+    };
+    assert!(lag_is(&shipper, 0));
+
+    let log = dir.join("ctx_h.wal.jsonl");
+    wal::append_batch(&log, 3, &[associate("local")]).unwrap();
+    shipper.note_lag_while_stopped();
+    assert!(lag_is(&shipper, 1));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn a_record_seen_half_written_counts_once_it_is_complete() {
+    let mut writer = RationedWriter::with_two_shipped_contexts("torn-lag").await;
+    let log = writer.dir.join("ctx_a.wal.jsonl");
+    wal::append_batch(&log, 2, &[associate("second")]).unwrap();
+    *writer.listings_fail.lock() = true;
+    writer.shipper.cycle().await.unwrap_err();
+    let torn_at = std::fs::metadata(&log).unwrap().len() as usize + 5;
+    wal::append_batch(&log, 3, &[associate("third")]).unwrap();
+    let complete = std::fs::read(&log).unwrap();
+    for (bytes, behind) in [(&complete[..torn_at], 1), (&complete[..], 2)] {
+        std::fs::write(&log, bytes).unwrap();
+        writer.shipper.cycle().await.unwrap_err();
+        assert_eq!(writer.metric(&graph_lag("ctx_a")), behind);
+    }
 }
 
 #[tokio::test]
