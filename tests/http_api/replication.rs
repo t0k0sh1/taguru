@@ -399,6 +399,42 @@ fn a_restore_that_fails_partway_cleans_up_so_a_retry_succeeds() {
 }
 
 #[test]
+fn a_failed_restore_removes_a_shipped_file_named_like_lost_and_found() {
+    let bucket = scratch("shipped-lost-and-found-bucket");
+    let source = scratch("shipped-lost-and-found-source");
+    std::fs::write(source.join("lost+found"), b"a file").unwrap();
+    std::fs::write(source.join("notes"), b"restored after it").unwrap();
+    let server = Server::start_on_with_env(
+        "repl-shipped-lost-and-found",
+        source,
+        &[
+            ("TAGURU_REPLICATE_URL", &bucket_url(&bucket)),
+            ("TAGURU_REPLICATE_INTERVAL_MS", "100"),
+        ],
+    );
+    wait_for("the baseline to complete", || {
+        bucket
+            .join("gen-00000000000000000001")
+            .join("complete")
+            .exists()
+    });
+    let source = server.stop_gracefully();
+    let notes = published_object(&bucket, 1, "notes");
+    std::fs::write(&notes, b"not the bytes the manifest promised").unwrap();
+
+    let out = scratch("shipped-lost-and-found-out");
+    let target = out.display().to_string();
+    let failed = run_cli(&["restore", "--out", &target, &bucket_url(&bucket)], &[]);
+    let stderr = String::from_utf8_lossy(&failed.stderr);
+    assert!(stderr.contains("notes"), "{stderr}");
+    assert!(!out.join("lost+found").exists());
+
+    for dir in [bucket, source, out] {
+        let _ = std::fs::remove_dir_all(dir);
+    }
+}
+
+#[test]
 fn a_restore_into_a_fresh_ext4_volume_ignores_only_its_empty_lost_and_found() {
     let bucket = scratch("fresh-volume-bucket");
     let server = Server::start_with_env(

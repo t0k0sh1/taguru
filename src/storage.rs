@@ -271,20 +271,18 @@ pub(crate) fn is_staging_extension(extension: &str) -> bool {
         })
 }
 
-pub(crate) const LOST_AND_FOUND: &str = "lost+found";
-
-pub(crate) fn is_unused_lost_and_found(entry: &fs::DirEntry) -> io::Result<bool> {
-    if entry.file_name() != LOST_AND_FOUND || !entry.file_type()?.is_dir() {
-        return Ok(false);
-    }
-    is_unreadable_or_empty(&entry.path())
+pub(crate) fn is_lost_and_found(entry: &fs::DirEntry) -> io::Result<bool> {
+    Ok(entry.file_name() == "lost+found" && entry.file_type()?.is_dir())
 }
 
-fn is_unreadable_or_empty(dir: &Path) -> io::Result<bool> {
+pub(crate) fn is_unused_lost_and_found(entry: &fs::DirEntry) -> io::Result<bool> {
+    Ok(is_lost_and_found(entry)? && is_empty_or_forbidden(&entry.path()))
+}
+
+fn is_empty_or_forbidden(dir: &Path) -> bool {
     match fs::read_dir(dir) {
-        Ok(mut entries) => Ok(entries.next().transpose()?.is_none()),
-        Err(error) if error.kind() == io::ErrorKind::PermissionDenied => Ok(true),
-        Err(error) => Err(error),
+        Ok(mut entries) => entries.next().is_none(),
+        Err(error) => error.kind() == io::ErrorKind::PermissionDenied,
     }
 }
 
@@ -632,13 +630,12 @@ mod tests {
     }
 
     #[test]
-    fn a_directory_that_fails_to_list_for_another_reason_than_permission_is_an_error() {
+    fn a_directory_that_fails_to_list_for_another_reason_than_permission_is_not_empty() {
         let missing = std::env::temp_dir().join(format!(
             "taguru-storage-unlisted-directory-{}",
             std::process::id()
         ));
-        let error = is_unreadable_or_empty(&missing).unwrap_err();
-        assert_eq!(error.kind(), io::ErrorKind::NotFound);
+        assert!(!is_empty_or_forbidden(&missing));
     }
 
     /// A genuine (non-empty) parent that does not exist must surface

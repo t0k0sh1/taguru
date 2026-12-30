@@ -256,9 +256,7 @@ fn is_occupied(out: &FsPath) -> io::Result<bool> {
 fn clean_partial_restore(out: &FsPath) -> io::Result<()> {
     for entry in std::fs::read_dir(out)? {
         let entry = entry?;
-        if entry.file_name() == ".taguru.lock"
-            || entry.file_name() == crate::storage::LOST_AND_FOUND
-        {
+        if entry.file_name() == ".taguru.lock" || crate::storage::is_lost_and_found(&entry)? {
             continue;
         }
         let path = entry.path();
