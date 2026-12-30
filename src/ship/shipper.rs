@@ -195,7 +195,7 @@ pub(crate) struct Shipper {
     manifest: Option<Manifest>,
     manifest_landed: bool,
     refused: VecDeque<String>,
-    lag: LagReporter,
+    pub(super) lag: LagReporter,
     held_back: Vec<SchemaPair>,
     manifest_withheld_since: Option<Instant>,
     /// Stems known not to ship, unlike those that only wait for their
@@ -331,7 +331,7 @@ impl Shipper {
         state: AppState,
         hydration: Option<Arc<crate::hydrate::Hydrator>>,
     ) -> Self {
-        let lag = LagMeter::new(data_dir.clone(), state.clone(), hydration.clone());
+        let lag = LagMeter::new(data_dir.clone(), state.clone(), hydration.as_deref());
         let lag = LagReporter::new(lag);
         Self {
             store,
@@ -401,7 +401,7 @@ impl Shipper {
             outcome = self.ship(scan) => outcome,
             () = lag.keep_refreshing() => unreachable!("the refresh never ends"),
         };
-        lag.finish_cycle(outcome.is_ok()).await;
+        lag.finish_cycle().await;
         outcome
     }
 
@@ -1327,9 +1327,6 @@ impl Shipper {
             shipped
         };
 
-        if !cycle.held_stems.contains(family_stem(name)) {
-            self.lag.note_uploaded(name, lane.shipped_seq);
-        }
         self.lanes.insert(name.to_string(), lane);
         cycle.lanes_read.insert(name.to_string());
         Ok(shipped)
@@ -1413,7 +1410,7 @@ pub(crate) async fn retire_generation(
     }
 }
 
-fn is_not_whole(error: &io::Error) -> bool {
+pub(super) fn is_not_whole(error: &io::Error) -> bool {
     matches!(
         error.kind(),
         io::ErrorKind::NotFound | io::ErrorKind::InvalidData

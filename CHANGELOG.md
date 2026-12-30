@@ -1192,13 +1192,21 @@ Entries that change an on-disk format or a response shape say so.
   `taguru_replication_lag_records` and `taguru_replication_lag_seconds`
   kept the values of an earlier cycle, normally 0, for the `context`s it
   had not reached. They also stood still for good once a newer writer had
-  claimed the bucket or the writer's claim was gone. Once a cycle has
-  succeeded since the start of the writer, both are now updated for every
-  `context` during and after every cycle and after shipping has stopped,
-  and a record counts as shipped only when the bucket's manifest names it.
-  Before that, only a `context` whose log was uploaded has the two metrics,
-  as before. An alert on them can therefore fire during an outage and after
+  claimed the bucket or the writer's claim was gone. Both are now updated
+  for every `context` during and after every cycle and after shipping has
+  stopped, and a record counts as shipped only when the bucket's manifest
+  names it. An alert on them can therefore fire during an outage and after
   `taguru_replication_fenced` turned 1, where it was silent before (#1492).
+- The replication lag metrics are right from the start of a writer on.
+  They were missing while it could not claim the bucket, and for good when
+  another writer won that claim. Until the first manifest of the writer,
+  records that the bucket already held could count as lag, and uploaded
+  ones that a restore would lack did not. Now every `context` with a log on
+  disk has the two metrics, and until that manifest a record counts as
+  shipped when the newest complete generation in the bucket holds it.
+  While the bucket cannot be read, every record in the local log counts,
+  so the value can be too high until the bucket answers. It is shown as
+  soon as a read has failed, or after 5 seconds without an answer (#1502).
 
 ### Changed
 

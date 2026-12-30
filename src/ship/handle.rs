@@ -2,6 +2,7 @@
 //! boots it, [`ShipperHandle::shutdown`] stops it and waits for its
 //! final cycle.
 
+use super::lag::{LagMeter, LagReporter};
 use super::*;
 
 /// The serve-side handle: signals the shipper to stop and waits for
@@ -73,127 +74,171 @@ pub(crate) fn spawn(
     let ReplicateConfig { url, interval } = replicate;
     let (stop, mut stopped) = tokio::sync::watch::channel(false);
     let task = tokio::spawn(async move {
-        let already_claimed = claimed.map(|claim| {
-            Shipper::of_claimed_generation(
+        let lag = LagReporter::new(LagMeter::new(
+            data_dir.clone(),
+            state.clone(),
+            hydration.as_deref(),
+        ));
+        let retry_interval = interval.max(Duration::from_secs(1));
+        let claimed = match claimed {
+            Some(claim) => Some(Shipper::of_claimed_generation(
                 claim,
                 Arc::clone(&store),
                 root.clone(),
-                data_dir.clone(),
-                Arc::clone(&progress),
+                data_dir,
+                progress,
                 state.clone(),
-                hydration.clone(),
-            )
-        });
-        let mut shipper = loop {
-            if let Some(shipper) = already_claimed {
-                break shipper;
-            }
-            match Shipper::claim(
-                Arc::clone(&store),
-                root.clone(),
-                url.clone(),
-                data_dir.clone(),
-                Arc::clone(&progress),
-                state.clone(),
-                hydration.clone(),
-                take_over,
-            )
-            .await
-            {
-                Ok(shipper) => break shipper,
-                Err(ShipError::Fenced { newer_generation }) => {
-                    report_fenced(&state, None, newer_generation);
-                    return;
-                }
-                Err(error) => {
-                    state.metrics().record_replication_error();
-                    tracing::warn!(%error, "replication fence claim failed; retrying");
-                    tokio::select! {
-                        _ = tokio::time::sleep(interval.max(Duration::from_secs(1))) => {}
-                        _ = stopped.changed() => return,
+                hydration,
+            )),
+            None => {
+                let claiming = async {
+                    let mut has_read_baseline = false;
+                    loop {
+                        let claim = Shipper::claim(
+                            Arc::clone(&store),
+                            root.clone(),
+                            url.clone(),
+                            data_dir.clone(),
+                            Arc::clone(&progress),
+                            state.clone(),
+                            hydration.clone(),
+                            take_over,
+                        );
+                        match claim.await {
+                            Ok(shipper) => break Some(shipper),
+                            Err(ShipError::Fenced { newer_generation }) => {
+                                report_fenced(&state, None, newer_generation);
+                                break None;
+                            }
+                            Err(error) => {
+                                state.metrics().record_replication_error();
+                                tracing::warn!(%error, "replication fence claim failed; retrying");
+                            }
+                        }
+                        let reading = async {
+                            if !has_read_baseline {
+                                has_read_baseline = lag.read_baseline(store.as_ref(), &root).await;
+                            }
+                            std::future::pending::<()>().await;
+                        };
+                        tokio::select! {
+                            _ = tokio::time::sleep(retry_interval) => {}
+                            _ = stopped.changed() => break None,
+                            () = reading => unreachable!("it waits for the retry"),
+                        }
                     }
+                };
+                tokio::select! {
+                    biased;
+                    claimed = claiming => claimed,
+                    () = lag.keep_refreshing() => unreachable!("the refresh never ends"),
                 }
             }
         };
-        loop {
-            let stopping = *stopped.borrow();
-            if stopping {
-                shipper.pair_patience = Duration::ZERO;
+        let shipping = async {
+            if let Some(mut shipper) = claimed {
+                shipper.lag = lag.clone();
+                ship_until_stopped(shipper, &state, interval, &mut stopped).await;
             }
-            match shipper.cycle().await {
-                Ok(_) => {}
-                Err(ShipError::Fenced { newer_generation }) => {
-                    // Fail-stop, permanently: the successor owns the
-                    // bucket. The serve path is untouched — it keeps
-                    // answering from its local truth — but nothing
-                    // more leaves this process, and both the metric
-                    // and the audit line say so.
-                    report_fenced(&state, Some(shipper.claim.generation), newer_generation);
-                    break;
-                }
-                Err(ShipError::ClaimLost { generation }) => {
-                    report_claim_lost(&state, generation);
-                    break;
-                }
-                Err(ShipError::Io(error) | ShipError::Local(error)) => {
-                    // Transient by assumption: the cursors did not
-                    // advance past anything unshipped, so the next
-                    // cycle retries exactly where this one failed.
-                    tracing::warn!(%error, "replication cycle failed; will retry");
-                }
-                Err(ShipError::Permanent(error)) => {
-                    // Not fail-stop like `Fenced` — credentials can be
-                    // rotated back, a bucket policy can be relaxed —
-                    // but a bare "will retry" warning is exactly what
-                    // this class of failure does NOT deserve: it will
-                    // keep failing every cycle until an operator acts,
-                    // so it gets the same audit-log treatment `Fenced`
-                    // gets, minus the permanent latch.
-                    state.metrics().record_replication_permanent_error();
-                    // The ordinary log gets the store's own error text
-                    // (may name a path, a bucket, a rejected config
-                    // value); the audit line — like `Fenced`'s above —
-                    // stays fixed and structured, never interpolating
-                    // that external text, so audit output (often
-                    // shipped to a different, more broadly-read sink)
-                    // never carries whatever a cloud SDK chose to put
-                    // in an error message.
-                    tracing::warn!(
-                        %error,
-                        "replication cycle failed with a likely-permanent store error; \
-                         will keep retrying"
-                    );
-                    tracing::error!(
-                        target: "taguru::audit",
-                        kind = "permanent_store",
-                        "replication cycle failed with a likely-permanent store error \
-                         (credentials, an unsupported operation, or invalid config) — \
-                         will keep retrying, but this will not self-heal without \
-                         operator action; see the preceding warning for the store's own \
-                         error text",
-                    );
+            while !*stopped.borrow() {
+                lag.refresh().await;
+                tokio::select! {
+                    _ = tokio::time::sleep(interval) => {}
+                    _ = stopped.changed() => return,
                 }
             }
-            if stopping {
-                // The final cycle above drained the post-flush state;
-                // saying "cleanly stopped" is now true, and it is what
-                // lets the next writer against this bucket start
-                // without a takeover handshake.
-                shipper.retire_generation().await;
-                return;
+        };
+        let reading = async {
+            while !lag.read_baseline(store.as_ref(), &root).await {
+                tokio::time::sleep(retry_interval).await;
             }
-            tokio::select! {
-                _ = tokio::time::sleep(interval) => {}
-                _ = stopped.changed() => {}
-            }
-        }
-        while !*stopped.borrow() {
-            shipper.refresh_lag().await;
-            tokio::select! {
-                _ = tokio::time::sleep(interval) => {}
-                _ = stopped.changed() => return,
-            }
+            std::future::pending::<()>().await;
+        };
+        tokio::select! {
+            biased;
+            () = shipping => {}
+            () = reading => unreachable!("it waits for the shipping to end"),
         }
     });
     ShipperHandle { stop, task }
+}
+
+async fn ship_until_stopped(
+    mut shipper: Shipper,
+    state: &AppState,
+    interval: Duration,
+    stopped: &mut tokio::sync::watch::Receiver<bool>,
+) {
+    loop {
+        let stopping = *stopped.borrow();
+        if stopping {
+            shipper.pair_patience = Duration::ZERO;
+        }
+        match shipper.cycle().await {
+            Ok(_) => {}
+            Err(ShipError::Fenced { newer_generation }) => {
+                // Fail-stop, permanently: the successor owns the
+                // bucket. The serve path is untouched — it keeps
+                // answering from its local truth — but nothing
+                // more leaves this process, and both the metric
+                // and the audit line say so.
+                report_fenced(state, Some(shipper.claim.generation), newer_generation);
+                break;
+            }
+            Err(ShipError::ClaimLost { generation }) => {
+                report_claim_lost(state, generation);
+                break;
+            }
+            Err(ShipError::Io(error) | ShipError::Local(error)) => {
+                // Transient by assumption: the cursors did not
+                // advance past anything unshipped, so the next
+                // cycle retries exactly where this one failed.
+                tracing::warn!(%error, "replication cycle failed; will retry");
+            }
+            Err(ShipError::Permanent(error)) => {
+                // Not fail-stop like `Fenced` — credentials can be
+                // rotated back, a bucket policy can be relaxed —
+                // but a bare "will retry" warning is exactly what
+                // this class of failure does NOT deserve: it will
+                // keep failing every cycle until an operator acts,
+                // so it gets the same audit-log treatment `Fenced`
+                // gets, minus the permanent latch.
+                state.metrics().record_replication_permanent_error();
+                // The ordinary log gets the store's own error text
+                // (may name a path, a bucket, a rejected config
+                // value); the audit line — like `Fenced`'s above —
+                // stays fixed and structured, never interpolating
+                // that external text, so audit output (often
+                // shipped to a different, more broadly-read sink)
+                // never carries whatever a cloud SDK chose to put
+                // in an error message.
+                tracing::warn!(
+                    %error,
+                    "replication cycle failed with a likely-permanent store error; \
+                     will keep retrying"
+                );
+                tracing::error!(
+                    target: "taguru::audit",
+                    kind = "permanent_store",
+                    "replication cycle failed with a likely-permanent store error \
+                     (credentials, an unsupported operation, or invalid config) — \
+                     will keep retrying, but this will not self-heal without \
+                     operator action; see the preceding warning for the store's own \
+                     error text",
+                );
+            }
+        }
+        if stopping {
+            // The final cycle above drained the post-flush state;
+            // saying "cleanly stopped" is now true, and it is what
+            // lets the next writer against this bucket start
+            // without a takeover handshake.
+            shipper.retire_generation().await;
+            return;
+        }
+        tokio::select! {
+            _ = tokio::time::sleep(interval) => {}
+            _ = stopped.changed() => {}
+        }
+    }
 }
