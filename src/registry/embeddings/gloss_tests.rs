@@ -13,7 +13,8 @@ mod tests {
         stem_on_disk,
     };
     use crate::registry::{
-        AppState, BootOptions, ContextMeta, GlossLaneReport, SEMANTIC_RESOLVE_LIMIT, vectors_path,
+        AppState, BootOptions, ContextMeta, GlossLaneReport, LOAD_FAILURE_RETRY,
+        SEMANTIC_RESOLVE_LIMIT, vectors_path,
     };
     use crate::storage::{clear_persistence_fault, fail_persistence_ops_after};
 
@@ -3102,6 +3103,9 @@ mod tests {
 
         let entry = state.lookup_named("fruit").unwrap();
         assert!(state.evict_entry("fruit", &entry));
+        assert!(!sidecar.exists(), "the failure is too recent to try again");
+        entry.vectors_save.age_the_failure(LOAD_FAILURE_RETRY);
+        assert!(state.evict_entry("fruit", &entry));
         assert_eq!(entry.vectors_footprint(), 0);
         assert_eq!(refresh_fruit(&state).unwrap(), (0, 3));
         let _ = fs::remove_dir_all(dir);
@@ -3183,10 +3187,41 @@ mod tests {
         let entry = state.lookup_named("fruit").unwrap();
         fs::remove_dir(&sidecar).unwrap();
         state.delete(&state.id_of("fruit")).unwrap().unwrap();
+        entry.vectors_save.age_the_failure(LOAD_FAILURE_RETRY);
 
         state.evict_entry("fruit", &entry);
         assert_eq!(entry.vectors_footprint(), 0);
         assert!(!sidecar.exists());
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_flush_writes_the_graphs_before_the_owed_vectors() {
+        let dir = scratch_dir("gvec-flush-order");
+        let state = boot_fruit(&dir, &SwitchableEmbeddings::healthy("good"));
+        let sidecar = buy_glosses_a_blocked_disk_cannot_save(&dir, &state);
+        fs::remove_dir(&sidecar).unwrap();
+        let mut written_after_the_failure = vec!["fruit".to_string()];
+        written_after_the_failure.extend((0..8).map(|at| format!("other-{at}")));
+        for name in &written_after_the_failure[1..] {
+            state.create(name, ContextMeta::default()).unwrap();
+        }
+        for name in &written_after_the_failure {
+            state
+                .write_context(name, |context| {
+                    context.associate("みかん", "分類", "果物", 1.0).unwrap();
+                })
+                .map_err(|_| "write")
+                .unwrap();
+        }
+
+        assert_eq!(state.flush_dirty().len(), written_after_the_failure.len());
+        let written_at = |path: std::path::PathBuf| fs::metadata(path).unwrap().modified().unwrap();
+        let vectors_written_at = written_at(sidecar);
+        for name in &written_after_the_failure {
+            let image = crate::registry::image_path(&dir, &state.stem_of(name).unwrap());
+            assert!(written_at(image) <= vectors_written_at, "{name}");
+        }
         let _ = fs::remove_dir_all(dir);
     }
 

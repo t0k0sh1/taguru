@@ -1127,8 +1127,9 @@ Entries that change an on-disk format or a response shape say so.
   `.vectors.bin` or `.pvectors.bin` could not be written, for example on a
   full disk, the vectors were kept in memory only; an eviction or a restart
   dropped them, and the next refresh paid the provider for every row again.
-  The periodic flush, `POST /flush`, a clean shutdown and an eviction now
-  try the save again. While it keeps failing, an eviction frees the rest of
+  The periodic flush, `POST /flush` and a clean shutdown now try the save
+  again after the graphs are written, and so does an eviction when the last
+  attempt was at least 30 seconds ago. While it keeps failing, an eviction frees the rest of
   the context but keeps these vectors, so memory can stay over
   `TAGURU_CACHE_BYTES` by their size; each such eviction counts as
   `failed` in `taguru_cache_evictions_total`, and each failed save logs a

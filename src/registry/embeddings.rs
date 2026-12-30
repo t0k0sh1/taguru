@@ -756,7 +756,7 @@ impl AppState {
         // Claim the dirty flag up front: work that lands mid-refresh
         // re-marks it, so the ticker returns — never lost, never
         // double-claimed.
-        entry.passages_embed_dirty.store(false, Ordering::Relaxed);
+        let was_dirty = entry.passages_embed_dirty.swap(false, Ordering::Relaxed);
         let store = {
             let _fence = entry.read_unless_deleted()?;
             match self.entry_passages(&entry, &entry.id) {
@@ -993,6 +993,7 @@ impl AppState {
         // SERVED — the config-revision signal.
         let published_change =
             embedded > 0 || fresh.len() != existing.len() || (fresh_model && !fresh.is_empty());
+        let may_differ_from_the_sidecar = published_change || was_dirty;
         let _fence = entry.read_unless_deleted()?;
         if fresh_model
             && fresh.is_empty()
@@ -1010,7 +1011,7 @@ impl AppState {
         let saved = entry.passage_vectors_save.publish(
             &entry.passage_vectors,
             fresh,
-            published_change,
+            may_differ_from_the_sidecar,
             |store| store.save(&path),
         );
         if saved.is_err() {

@@ -60,25 +60,34 @@ impl AppState {
         }
     }
 
-    fn flush_vectors(&self, name: &str, entry: &Entry) {
-        if self.is_replica() || !entry.owes_a_vector_save() {
+    fn flush_vectors(&self, entry: &Entry) {
+        self.settle_vector_saves(entry, OwedSave::is_owed);
+    }
+
+    fn settle_vector_saves(&self, entry: &Entry, due: impl Fn(&OwedSave) -> bool) {
+        let glosses_due = due(&entry.vectors_save);
+        let passages_due = due(&entry.passage_vectors_save);
+        if self.is_replica() || !(glosses_due || passages_due) {
             return;
         }
-        let Some(_fence) = entry.read_unless_deleted() else {
+        let Some(fence) = entry.read_unless_deleted() else {
             return;
         };
-        let glosses = entry.vectors_save.settle(&entry.vectors, |store| {
-            store.save(&vectors_path(&self.0.data_dir, &entry.id))
-        });
-        if let Err(error) = glosses {
+        let name = &fence.name;
+        if glosses_due
+            && let Err(error) = entry.vectors_save.settle(&entry.vectors, |store| {
+                store.save(&vectors_path(&self.0.data_dir, &entry.id))
+            })
+        {
             tracing::warn!("gloss vectors for '{name}' not persisted (will retry): {error}");
         }
-        let passages = entry
-            .passage_vectors_save
-            .settle(&entry.passage_vectors, |store| {
-                store.save(&pvectors_path(&self.0.data_dir, &entry.id))
-            });
-        if let Err(error) = passages {
+        if passages_due
+            && let Err(error) = entry
+                .passage_vectors_save
+                .settle(&entry.passage_vectors, |store| {
+                    store.save(&pvectors_path(&self.0.data_dir, &entry.id))
+                })
+        {
             tracing::warn!("passage vectors for '{name}' not persisted (will retry): {error}");
         }
     }
@@ -103,16 +112,19 @@ impl AppState {
     /// name.
     pub(crate) fn flush_dirty_contexts(&self) -> Vec<(String, String)> {
         let mut flushed = Vec::new();
-        for entry in self.snapshot() {
+        let entries = self.snapshot();
+        for entry in &entries {
             // The display name, for logs and metrics — read once here;
             // the files are addressed by `entry.id`, which no rename
             // can move mid-flush.
             let name = entry.inner.read().name.clone();
-            self.flush_bm25(&name, &entry);
-            self.flush_vectors(&name, &entry);
-            if self.flush_entry(&name, &entry) {
+            self.flush_bm25(&name, entry);
+            if self.flush_entry(&name, entry) {
                 flushed.push((entry.id.clone(), name));
             }
+        }
+        for entry in &entries {
+            self.flush_vectors(entry);
         }
         // After the images land: every caller of this (the flusher
         // tick, POST /flush, the shutdown sweep) is exactly when "the
@@ -1158,7 +1170,6 @@ impl AppState {
         // cache the tailer owns.
         if !self.is_replica() {
             self.flush_bm25(name, entry);
-            self.flush_vectors(name, entry);
             self.flush_entry(name, entry);
         }
 
@@ -1257,6 +1268,7 @@ impl AppState {
                 }
             }
         }
+        self.settle_vector_saves(entry, |save| save.is_owed() && !save.failed_recently());
         freed |= entry
             .passage_vectors_save
             .drop_unless_owed(&entry.passage_vectors);
@@ -1278,10 +1290,6 @@ pub(crate) struct CacheResidency {
 }
 
 impl Entry {
-    fn owes_a_vector_save(&self) -> bool {
-        self.vectors_save.is_owed() || self.passage_vectors_save.is_owed()
-    }
-
     fn flush_is_owed_or_in_flight(&self) -> bool {
         self.dirty.load(Ordering::Relaxed) || self.flushing.load(Ordering::Relaxed)
     }

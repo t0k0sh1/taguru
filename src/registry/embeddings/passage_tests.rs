@@ -14,7 +14,8 @@ mod tests {
         scratch_dir, stem_on_disk,
     };
     use crate::registry::{
-        AppState, BootOptions, ContextMeta, PassageSearchLanes, VectorLaneStatus, pvectors_path,
+        AppState, BootOptions, ContextMeta, LOAD_FAILURE_RETRY, PassageSearchLanes,
+        VectorLaneStatus, pvectors_path,
     };
 
     #[test]
@@ -1690,6 +1691,9 @@ mod tests {
         fs::remove_dir(&sidecar).unwrap();
 
         let entry = state.lookup_named("sake").unwrap();
+        entry
+            .passage_vectors_save
+            .age_the_failure(LOAD_FAILURE_RETRY);
         assert!(state.evict_entry("sake", &entry));
         assert_eq!(entry.passage_vectors_footprint(), 0);
         assert_eq!(refresh_sake(&state).unwrap(), (0, 2));
@@ -1707,6 +1711,45 @@ mod tests {
         }
         let state = boot_sake(&dir, &SwitchableEmbeddings::healthy("good"));
         assert_eq!(refresh_sake(&state).unwrap(), (0, 2));
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_replaced_question_leaves_the_sidecar_when_another_one_is_repeated() {
+        let dir = scratch_dir("pvec-repeated-question");
+        let state = boot_sake(&dir, &SwitchableEmbeddings::healthy("good"));
+        state.create("sake", ContextMeta::default()).unwrap();
+        let ask = |first: &str, second: &str| {
+            let submission = crate::passages::PassageSubmission {
+                text: "一番目の段落。".to_string(),
+                questions: vec![(0, first.to_string()), (0, second.to_string())],
+                sections: Vec::new(),
+                locators: Vec::new(),
+                meta: crate::passages::SourceMeta::default(),
+            };
+            state
+                .store_passages(
+                    &state.id_of("sake"),
+                    BTreeMap::from([("doc".to_string(), submission)]),
+                )
+                .unwrap()
+                .unwrap();
+        };
+        let sidecar = pvectors_path(&dir, &state.stem_of("sake").unwrap());
+        let stored_questions = || {
+            let hashes: std::collections::BTreeSet<_> = PassageVectorStore::load(&sidecar)
+                .iter()
+                .filter_map(|(key, _)| key.question_hash)
+                .collect();
+            hashes.len()
+        };
+        ask("甲?", "乙?");
+        assert_eq!(refresh_sake(&state).unwrap(), (3, 3));
+        assert_eq!(stored_questions(), 2);
+
+        ask("甲?", "甲?");
+        assert_eq!(refresh_sake(&state).unwrap(), (0, 3));
+        assert_eq!(stored_questions(), 1);
         let _ = fs::remove_dir_all(dir);
     }
 }
