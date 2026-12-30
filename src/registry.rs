@@ -690,17 +690,18 @@ struct LoadedLogTail {
     wal_seq_at_load: u64,
 }
 
+#[derive(Clone, Copy)]
+struct LogResetOwed {
+    saved_seq: u64,
+    saved_image: crate::ship::FileSig,
+}
+
 impl EntryInner {
     fn last_logged_seq(&self) -> u64 {
         match self.loaded_log_tail {
             Some(tail) if tail.wal_seq_at_load == self.wal_seq => tail.seq,
             _ => self.wal_seq.saturating_sub(1),
         }
-    }
-
-    fn owes_reset_of_a_saved_log(&self) -> bool {
-        self.log_reset_owed_up_to
-            .is_some_and(|saved_seq| self.last_logged_seq() <= saved_seq)
     }
 }
 
@@ -739,7 +740,7 @@ impl Entry {
                 slot,
                 wal_seq: 1,
                 loaded_log_tail: None,
-                log_reset_owed_up_to: None,
+                log_reset_owed: None,
                 graph_revision: revision.graph,
                 // Every constructor seeds from a sidecar (or create's
                 // zeros) sitting beside the image it describes, so
@@ -1021,7 +1022,7 @@ struct EntryInner {
     /// hot; a cold load recomputes it from the replay's tail.
     wal_seq: u64,
     loaded_log_tail: Option<LoadedLogTail>,
-    log_reset_owed_up_to: Option<u64>,
+    log_reset_owed: Option<LogResetOwed>,
     /// [`ContextRevision::graph`]'s live value: applied graph write
     /// ops, bumped in `logged_write` by the count that actually landed.
     /// Deliberately NOT `wal_seq` — that field freezes with the WAL
@@ -3875,7 +3876,6 @@ fn ensure_hot(
             LOAD_FAILURE_RETRY.as_secs()
         ));
     }
-    let log_reset_owed_up_to = inner.log_reset_owed_up_to.take();
     // A lazy bucket boot materializes the family before its first
     // load; hydrated families return instantly. A family that cannot
     // be materialized cannot be loaded: same failure, same quarantine
@@ -3954,7 +3954,6 @@ fn ensure_hot(
         seq,
         wal_seq_at_load: top + 1,
     });
-    inner.log_reset_owed_up_to = log_reset_owed_up_to.filter(|_| nothing_was_replayed);
     // Floor, don't overwrite: after a crash the sidecar-seeded value
     // lags the WAL's tail and the replay top is the truth — but with
     // the WAL disabled (or a WAL-off history) the sidecar value is the

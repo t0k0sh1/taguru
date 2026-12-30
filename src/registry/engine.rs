@@ -361,24 +361,41 @@ impl AppState {
     /// storage-quota check never finds the content in neither. When
     /// that size cannot be read, the log stays for a later truncation.
     pub(super) fn truncate_wal(&self, name: &str, entry: &Entry, inner: &mut EntryInner) {
+        inner.log_reset_owed = if self.reset_saved_log(name, entry, inner) {
+            None
+        } else {
+            self.image_signature(entry).map(|saved_image| LogResetOwed {
+                saved_seq: inner.last_logged_seq(),
+                saved_image,
+            })
+        };
+    }
+
+    fn image_signature(&self, entry: &Entry) -> Option<crate::ship::FileSig> {
+        fs::metadata(image_path(&self.0.data_dir, &entry.id))
+            .ok()
+            .map(|image| crate::ship::FileSig::of(&image))
+    }
+
+    fn reset_saved_log(&self, name: &str, entry: &Entry, inner: &mut EntryInner) -> bool {
         let path = wal_path(&self.0.data_dir, &entry.id);
-        inner.log_reset_owed_up_to = Some(inner.last_logged_seq());
         if self.shipping_defers_the_reset_up_to(inner.last_logged_seq(), entry, inner) {
-            return;
+            return false;
         }
         if !self.refresh_entry_disk_usage(name, entry) {
-            return;
+            return false;
         }
         match wal::reset(&path) {
             Ok(()) => {
                 inner.wal_bytes = 0;
-                inner.log_reset_owed_up_to = None;
+                true
             }
             Err(error) => {
                 // `reset` may have shrunk the file and failed only its
                 // sync: count what is there, not what was.
                 inner.wal_bytes = wal::restat_len(&path, inner.wal_bytes);
                 tracing::warn!("WAL for '{name}' not truncated (harmless): {error}");
+                false
             }
         }
     }
@@ -387,9 +404,14 @@ impl AppState {
         let Some(inner) = entry.upgradable_unless_deleted() else {
             return;
         };
+        let Some(owed) = inner.log_reset_owed else {
+            return;
+        };
         if entry.flush_is_owed_or_in_flight()
-            || !inner.owes_reset_of_a_saved_log()
+            || inner.load_failure.is_some()
+            || inner.last_logged_seq() > owed.saved_seq
             || self.shipping_defers_the_reset_up_to(inner.last_logged_seq(), entry, &inner)
+            || self.image_signature(entry) != Some(owed.saved_image)
         {
             return;
         }
@@ -6117,21 +6139,51 @@ mod tests {
 
     #[test]
     fn an_owed_reset_keeps_the_records_missing_from_an_image_restored_from_a_backup() {
+        for loaded_before_the_flush in [true, false] {
+            let (dir, state, ship_progress, id) =
+                leave_a_reset_waiting_for_the_shipper("owed-reset-restored");
+            let wal = wal_path(&dir, &id);
+            let older_image = fs::read(image_path(&dir, &id)).unwrap();
+            dirty_write(&state, &id, "鈴木");
+            assert_eq!(state.flush_dirty(), ["sake"]);
+            assert!(state.evict_entry("sake", &state.lookup_id(&id).unwrap()));
+            fs::write(image_path(&dir, &id), older_image).unwrap();
+            if loaded_before_the_flush {
+                assert_eq!(objects(&state, &id), ["佐藤", "鈴木", "高瀬"]);
+            }
+
+            ship_progress.note_shipped(&wal, u64::MAX);
+            state.flush_dirty();
+
+            assert_eq!(
+                objects_after_a_restart(&dir, state, &id),
+                ["佐藤", "鈴木", "高瀬"]
+            );
+            let _ = fs::remove_dir_all(dir);
+        }
+    }
+
+    #[test]
+    fn an_owed_reset_waits_until_a_graph_that_failed_to_load_can_be_read_again() {
         let (dir, state, ship_progress, id) =
-            leave_a_reset_waiting_for_the_shipper("owed-reset-restored");
+            leave_a_reset_waiting_for_the_shipper("owed-reset-unreadable");
         let wal = wal_path(&dir, &id);
-        let older_image = fs::read(image_path(&dir, &id)).unwrap();
-        dirty_write(&state, &id, "鈴木");
-        assert_eq!(state.flush_dirty(), ["sake"]);
-        assert!(state.evict_entry("sake", &state.lookup_id(&id).unwrap()));
-        fs::write(image_path(&dir, &id), older_image).unwrap();
-        let log = fs::read(&wal).unwrap();
-        assert_eq!(objects(&state, &id), ["佐藤", "鈴木", "高瀬"]);
+        let image = image_path(&dir, &id);
+        let hidden = image.with_extension("hidden");
+        let entry = state.lookup_id(&id).unwrap();
+        assert!(state.evict_entry("sake", &entry));
+        fs::rename(&image, &hidden).unwrap();
+        assert!(state.read_context(&id, |_| ()).is_err());
+        fs::rename(&hidden, &image).unwrap();
 
-        ship_progress.note_shipped(&wal, u64::MAX);
+        ship_progress.note_shipped(&wal, 2);
         state.flush_dirty();
+        assert!(file_len(wal.clone()) > 0);
 
-        assert_eq!(fs::read(&wal).unwrap(), log);
+        entry.inner.write().load_failure.as_mut().unwrap().0 -= LOAD_FAILURE_RETRY;
+        assert_eq!(objects(&state, &id), ["佐藤", "高瀬"]);
+        state.flush_dirty();
+        assert_eq!(file_len(wal), 0);
         let _ = fs::remove_dir_all(dir);
     }
 
