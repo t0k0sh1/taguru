@@ -181,6 +181,11 @@ impl LaneState {
             local_seq: 0,
         }
     }
+
+    pub(super) fn is_prefix_of(&self, log: &[u8]) -> bool {
+        let prefix = log.get(..self.shipped_offset as usize);
+        prefix.is_some_and(|prefix| crate::crc32c::crc32c(prefix) == self.shipped_crc)
+    }
 }
 
 #[cfg(test)]

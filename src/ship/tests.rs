@@ -108,6 +108,7 @@ struct FlakyStore {
     undeletable: Option<&'static str>,
     refused: Refusals,
     next_get_fails: Arc<Mutex<Option<object_store::Error>>>,
+    listings_fail: Arc<Mutex<bool>>,
 }
 
 #[derive(Debug, Default, Clone)]
@@ -145,6 +146,7 @@ impl FlakyStore {
             undeletable: None,
             refused: Refusals::default(),
             next_get_fails: Arc::default(),
+            listings_fail: Arc::default(),
         }
     }
 }
@@ -260,6 +262,9 @@ impl ObjectStore for FlakyStore {
         prefix: Option<&StorePath>,
     ) -> futures_util::stream::BoxStream<'static, object_store::Result<object_store::ObjectMeta>>
     {
+        if *self.listings_fail.lock() {
+            return futures_util::stream::iter([Err(injected("list"))]).boxed();
+        }
         self.inner.list(prefix)
     }
 
@@ -310,6 +315,7 @@ struct RationedWriter {
     writes_left: Arc<Mutex<usize>>,
     refused: Refusals,
     next_get_fails: Arc<Mutex<Option<object_store::Error>>>,
+    listings_fail: Arc<Mutex<bool>>,
     state: AppState,
     progress: Arc<ShipProgress>,
     shipper_store: Arc<dyn ObjectStore>,
@@ -329,10 +335,12 @@ impl RationedWriter {
         let writes_left = Arc::new(Mutex::new(usize::MAX));
         let refused = Refusals::default();
         let next_get_fails = Arc::default();
+        let listings_fail = Arc::default();
         let store: Arc<dyn ObjectStore> = Arc::new(FlakyStore {
             writes_left: Arc::clone(&writes_left),
             refused: refused.clone(),
             next_get_fails: Arc::clone(&next_get_fails),
+            listings_fail: Arc::clone(&listings_fail),
             ..FlakyStore::over(&bucket)
         });
         let progress = Arc::new(ShipProgress::new(crate::registry::DEFAULT_WAL_MAX_BYTES));
@@ -344,6 +352,7 @@ impl RationedWriter {
             writes_left,
             refused,
             next_get_fails,
+            listings_fail,
             state,
             progress,
             shipper_store: store,
@@ -760,6 +769,156 @@ async fn a_log_shipped_behind_an_unreadable_file_still_shows_as_lag() {
     wal::append_batch(&log, 3, &[associate("third")]).unwrap();
     writer.cycle_with(usize::MAX).await.unwrap();
     assert!(writer.progress.allows_reset(&log, 3, 0));
+}
+
+fn graph_lag_seconds(stem: &str) -> String {
+    graph_lag(stem).replace("_records", "_seconds")
+}
+
+#[tokio::test]
+async fn the_lag_counts_every_unshipped_record_until_the_fence_check_is_answered_again() {
+    let mut writer = RationedWriter::with_two_shipped_contexts("fence-check-lag").await;
+    let log = writer.dir.join("ctx_a.wal.jsonl");
+    let new_log = writer.dir.join("ctx_c.wal.jsonl");
+    *writer.listings_fail.lock() = true;
+    writer.shipper.cycle().await.unwrap_err();
+    assert_eq!(writer.metric(&graph_lag("ctx_a")), 0);
+    tokio::time::sleep(Duration::from_millis(1100)).await;
+    wal::append_batch(&log, 2, &[associate("second"), associate("third")]).unwrap();
+    wal::append_batch(&new_log, 1, &[associate("first")]).unwrap();
+    writer.shipper.cycle().await.unwrap_err();
+    for (stem, behind) in [("ctx_a", 2), ("ctx_b", 0), ("ctx_c", 1)] {
+        assert_eq!(writer.metric(&graph_lag(stem)), behind, "{stem}");
+        assert_eq!(writer.metric(&graph_lag_seconds(stem)), 0, "{stem}");
+    }
+
+    tokio::time::sleep(Duration::from_millis(1100)).await;
+    wal::reset(&log).unwrap();
+    std::fs::remove_file(&new_log).unwrap();
+    writer.shipper.cycle().await.unwrap_err();
+    assert_eq!(writer.metric(&graph_lag("ctx_a")), 2);
+    assert!(writer.metric(&graph_lag_seconds("ctx_a")) >= 1);
+    assert_eq!(writer.metric(&graph_lag_seconds("ctx_b")), 0);
+    assert!(!writer.metrics().contains("ctx_c"));
+
+    wal::append_batch(&log, 4, &[associate("fourth")]).unwrap();
+    writer.shipper.cycle().await.unwrap_err();
+    assert_eq!(writer.metric(&graph_lag("ctx_a")), 3);
+
+    *writer.listings_fail.lock() = false;
+    writer.shipper.cycle().await.unwrap();
+    assert_eq!(writer.metric(&graph_lag("ctx_a")), 0);
+    assert_eq!(writer.metric(&graph_lag_seconds("ctx_a")), 0);
+
+    *writer.listings_fail.lock() = true;
+    wal::append_batch(&log, 5, &[associate("fifth")]).unwrap();
+    writer.shipper.cycle().await.unwrap_err();
+    assert_eq!(writer.metric(&graph_lag("ctx_a")), 1);
+    assert_eq!(writer.metric(&graph_lag_seconds("ctx_a")), 0);
+}
+
+#[tokio::test]
+async fn a_cycle_cut_short_anywhere_still_reports_the_lag_of_every_context() {
+    type CutShort = fn(&mut RationedWriter);
+    let cuts: [(&str, usize, CutShort); 4] = [
+        ("claim", 2, |writer| {
+            *writer.next_get_fails.lock() = Some(injected("get"));
+        }),
+        ("heartbeat", 1, |writer| {
+            writer.shipper.last_heartbeat = None;
+            writer.refused.set(&["/heartbeat"]);
+        }),
+        ("upload", 1, |writer| {
+            writer.refused.set(&["/wal/ctx_a.wal"])
+        }),
+        ("manifest", 2, |writer| writer.refused.set(&["/complete"])),
+    ];
+    for (tag, cycles_behind, cut_short) in cuts {
+        let mut writer = RationedWriter::with_two_shipped_contexts(&format!("cut-{tag}")).await;
+        for stem in ["ctx_a", "ctx_b"] {
+            let log = writer.dir.join(format!("{stem}.wal.jsonl"));
+            wal::append_batch(&log, 2, &[associate("second")]).unwrap();
+        }
+        for _ in 0..cycles_behind {
+            cut_short(&mut writer);
+            writer.shipper.cycle().await.unwrap_err();
+            for stem in ["ctx_a", "ctx_b"] {
+                assert_eq!(writer.metric(&graph_lag(stem)), 1, "{tag}: {stem}");
+            }
+        }
+
+        writer.refused.set(&[]);
+        writer.shipper.cycle().await.unwrap();
+        for stem in ["ctx_a", "ctx_b"] {
+            assert_eq!(writer.metric(&graph_lag(stem)), 0, "{tag}: {stem}");
+        }
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn the_lag_of_known_logs_grows_while_the_data_directory_cannot_be_listed() {
+    use std::os::unix::fs::PermissionsExt as _;
+    let mut writer = RationedWriter::with_two_shipped_contexts("unlistable").await;
+    let log = writer.dir.join("ctx_a.wal.jsonl");
+    wal::append_batch(&log, 2, &[associate("second")]).unwrap();
+    let set_mode = |mode| {
+        std::fs::set_permissions(&writer.dir, std::fs::Permissions::from_mode(mode)).unwrap()
+    };
+    set_mode(0o300);
+    let cycle = writer.shipper.cycle().await;
+    set_mode(0o755);
+    assert!(matches!(cycle, Err(ShipError::Local(_))), "{cycle:?}");
+    assert_eq!(writer.metric(&graph_lag("ctx_a")), 1);
+}
+
+#[tokio::test]
+async fn the_lag_keeps_growing_after_shipping_has_stopped_for_good() {
+    for newer_writer in [true, false] {
+        let writer = RationedWriter::with_two_shipped_contexts("stopped-lag").await;
+        if newer_writer {
+            let newer = fence_key(&StorePath::default(), 2);
+            let claim = PutPayload::from_static(b"{}");
+            writer.bucket.put(&newer, claim).await.unwrap();
+        } else {
+            empty(&writer.bucket).await;
+        }
+        let left_there = objects(&writer.bucket).await;
+        let shipping = spawn(
+            Arc::clone(&writer.shipper_store),
+            StorePath::default(),
+            ReplicateConfig {
+                url: "mem://test".to_string(),
+                interval: Duration::from_millis(5),
+            },
+            writer.dir.clone(),
+            Arc::clone(&writer.progress),
+            writer.state.clone(),
+            None,
+            false,
+            Some(writer.shipper.claim.clone()),
+        );
+        let log = writer.dir.join("ctx_a.wal.jsonl");
+        for seq in 2..5 {
+            wal::append_batch(&log, seq, &[associate("late")]).unwrap();
+            tokio::time::timeout(Duration::from_secs(20), async {
+                while !writer
+                    .metrics()
+                    .contains(&format!("{} {seq}\n", graph_lag("ctx_a")))
+                {
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+            })
+            .await
+            .unwrap_or_else(|_| panic!("record {seq} never showed: {}", writer.metrics()));
+        }
+        assert_eq!(writer.metric("taguru_replication_fenced"), 1);
+
+        tokio::time::timeout(Duration::from_secs(20), shipping.shutdown())
+            .await
+            .expect("a stopped shipper still shuts down");
+        assert_eq!(objects(&writer.bucket).await, left_there);
+    }
 }
 
 #[tokio::test]
@@ -3147,13 +3306,16 @@ async fn a_writer_still_hydrating_ships_nothing_more_once_its_claim_is_gone() {
     assert!(shipper.cycle().await.unwrap());
 
     empty(&store).await;
-    wal::append_batch(&log, 2, &[associate("b")]).unwrap();
+    wal::append_batch(&log, 2, &[associate("b"), associate("c")]).unwrap();
 
     let cycle = shipper.cycle().await;
     assert!(
         matches!(cycle, Err(ShipError::ClaimLost { generation: 2 })),
         "{cycle:?}"
     );
+    let gauges = shipper.state.gauge_snapshot();
+    let metrics = shipper.state.metrics().render_prometheus(&gauges);
+    assert!(metrics.contains(&format!("{} 2\n", graph_lag("ctx_a"))));
     assert_eq!(object_names(&store).await, [""; 0]);
     let _ = std::fs::remove_dir_all(&dir);
 }

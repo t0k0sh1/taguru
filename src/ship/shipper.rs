@@ -66,6 +66,7 @@ struct Cycle {
     damaged_stems: BTreeSet<String>,
     retried: bool,
     refused_stem: Option<String>,
+    settled_lanes: BTreeSet<String>,
 }
 
 impl Cycle {
@@ -88,10 +89,23 @@ impl Cycle {
     }
 }
 
-struct HeldLane {
-    since: Instant,
-    published_seq: u64,
+#[derive(Clone, Copy)]
+struct UnshippedLane {
+    pending_since: Option<Instant>,
+    shipped_seq: u64,
     newest_seq: u64,
+    last_seen_sig: Option<FileSig>,
+}
+
+impl UnshippedLane {
+    fn as_uploaded(lane: &LaneState) -> Self {
+        Self {
+            pending_since: lane.pending_since,
+            shipped_seq: lane.shipped_seq,
+            newest_seq: lane.local_seq,
+            last_seen_sig: lane.last_seen_sig,
+        }
+    }
 }
 
 struct LocalFile {
@@ -174,7 +188,7 @@ pub(crate) struct Shipper {
     owed_deletes: VecDeque<OwedDelete>,
     pub(super) last_failed_delete: Option<Instant>,
     progress: Arc<ShipProgress>,
-    state: AppState,
+    pub(super) state: AppState,
     /// Present when this boot hydrated lazily from the bucket: the
     /// manifest (`complete`) must not be written while `contexts` are
     /// still only in the PREDECESSOR generation — a `complete` written
@@ -198,8 +212,9 @@ pub(crate) struct Shipper {
     manifest_dirty: bool,
     manifest: Option<Manifest>,
     manifest_landed: bool,
+    landed_lanes: BTreeMap<String, ManifestLane>,
     refused: VecDeque<String>,
-    held_lanes: BTreeMap<String, HeldLane>,
+    unshipped_lanes: BTreeMap<String, UnshippedLane>,
     held_back: Vec<SchemaPair>,
     manifest_withheld_since: Option<Instant>,
     /// Stems known not to ship, unlike those that only wait for their
@@ -354,8 +369,9 @@ impl Shipper {
             manifest_dirty: false,
             manifest: None,
             manifest_landed: false,
+            landed_lanes: BTreeMap::new(),
             refused: VecDeque::new(),
-            held_lanes: BTreeMap::new(),
+            unshipped_lanes: BTreeMap::new(),
             held_back: Vec::new(),
             manifest_withheld_since: None,
             unshippable_since: BTreeMap::new(),
@@ -384,8 +400,19 @@ impl Shipper {
         let scan = self.scan().map_err(|error| {
             self.state.metrics().record_replication_error();
             ShipError::Local(error)
-        })?;
-        self.ship_scan(scan).await
+        });
+        match scan {
+            Ok(scan) => self.ship_scan(scan).await,
+            Err(error) => {
+                self.note_lag(&[], &Cycle::default());
+                Err(error)
+            }
+        }
+    }
+
+    pub(super) fn note_lag_while_stopped(&mut self) {
+        let lanes = self.scan().map(|scan| scan.lanes).unwrap_or_default();
+        self.note_lag(&lanes, &Cycle::default());
     }
 
     pub(super) async fn ship_scan(&mut self, scan: Scan) -> Result<bool, ShipError> {
@@ -415,13 +442,10 @@ impl Shipper {
         // ended — and never sooner, because a fenced check with
         // nothing to ship would fail-stop a server whose bucket
         // successor changes nothing about its local correctness.
-        let newer = self.fenced_by().await.inspect_err(|_| {
-            self.state.metrics().record_replication_error();
-        })?;
-        if let Some(newer_generation) = newer {
-            return Err(ShipError::Fenced { newer_generation });
+        if let Err(error) = self.refuse_if_deposed().await {
+            self.note_lag(&scan.lanes, &Cycle::default());
+            return Err(error);
         }
-        self.refuse_if_claim_lost().await?;
         let outcome = self.upload(&scan, dirty, heartbeat_due).await;
         if self.deletes_due() {
             if let Err(error) = self.refuse_if_claim_lost().await {
@@ -433,6 +457,16 @@ impl Shipper {
             self.delete_unreferenced().await;
         }
         outcome
+    }
+
+    async fn refuse_if_deposed(&self) -> Result<(), ShipError> {
+        let newer = self.fenced_by().await.inspect_err(|_| {
+            self.state.metrics().record_replication_error();
+        })?;
+        match newer {
+            Some(newer_generation) => Err(ShipError::Fenced { newer_generation }),
+            None => self.refuse_if_claim_lost().await,
+        }
     }
 
     async fn refuse_if_claim_lost(&self) -> Result<(), ShipError> {
@@ -455,10 +489,9 @@ impl Shipper {
             .run_cycle(scan, dirty, heartbeat_due, &mut cycle)
             .await
             .err();
-        self.note_lag_of_held_contexts(scan, &cycle);
-        match stopped {
-            Some(error) => cycle.record_failure(error),
-            None => self.forget_lag_of_settled_lanes(scan, &cycle),
+        self.note_lag(&scan.lanes, &cycle);
+        if let Some(error) = stopped {
+            cycle.record_failure(error);
         }
         if let Some(error) = cycle.failure {
             return Err(if self.baseline_complete {
@@ -575,6 +608,9 @@ impl Shipper {
             Ok(shipped) => {
                 cycle.shipped |= shipped;
                 cycle.store_answered |= shipped || unit == Unit::Heartbeat;
+                if let Unit::Lane(name) = unit {
+                    cycle.settled_lanes.insert(name);
+                }
                 return Ok(());
             }
             Err(error) => error,
@@ -600,51 +636,91 @@ impl Shipper {
         Ok(())
     }
 
-    fn note_lag_of_held_contexts(&mut self, scan: &Scan, cycle: &Cycle) {
-        for name in &scan.lanes {
-            if !cycle.held_stems.contains(family_stem(name)) {
-                continue;
+    fn note_lag(&mut self, scanned: &[String], cycle: &Cycle) {
+        let names: BTreeSet<String> = scanned
+            .iter()
+            .chain(self.lanes.keys())
+            .chain(self.unshipped_lanes.keys())
+            .cloned()
+            .collect();
+        for name in names {
+            let is_held = cycle.held_stems.contains(family_stem(&name));
+            let is_settled = cycle.settled_lanes.contains(&name);
+            if is_settled && !is_held && !self.awaits_a_manifest(&name) {
+                self.unshipped_lanes.remove(&name);
+            } else {
+                self.note_unshipped_lane(&name, is_held || is_settled);
             }
-            let Ok(bytes) = std::fs::read(self.data_dir.join(name)) else {
-                continue;
-            };
-            let published_seq = self.published_seq(name, &bytes);
-            let newest_seq = newest_seq(&bytes).unwrap_or(0);
-            let held = self.held_lanes.entry(name.clone()).or_insert(HeldLane {
-                since: Instant::now(),
-                published_seq,
-                newest_seq,
-            });
-            held.published_seq = held.published_seq.min(published_seq);
-            held.newest_seq = held.newest_seq.max(newest_seq);
-            let behind = held.newest_seq.saturating_sub(held.published_seq);
-            let since = (behind > 0).then_some(held.since);
-            note_lane_metric(&self.state, name, behind, since);
         }
+    }
+
+    fn awaits_a_manifest(&self, name: &str) -> bool {
+        let uploaded = self.lanes.get(name).map(|it| (it.series, it.shipped_seq));
+        let landed = self.landed_lanes.get(name).map(|it| (it.series, it.seq));
+        self.manifest.is_some() && uploaded != landed
+    }
+
+    fn note_unshipped_lane(&mut self, name: &str, against_the_manifest: bool) {
+        let sig = std::fs::metadata(self.data_dir.join(name)).map(|it| FileSig::of(&it));
+        if sig.as_ref().is_err_and(vanished_mid_cycle) {
+            self.unshipped_lanes.remove(name);
+            forget_lane_metric(&self.state, name);
+            return;
+        }
+        let earlier = self.unshipped_lanes.get(name).copied();
+        let measured =
+            sig.and_then(|sig| self.measure_unshipped(name, sig, against_the_manifest, earlier));
+        let Some(lane) = measured.ok().or(earlier) else {
+            return;
+        };
+        let behind = lane.newest_seq.saturating_sub(lane.shipped_seq);
+        note_lane_metric(&self.state, name, behind, lane.pending_since);
+        self.unshipped_lanes.insert(name.to_string(), lane);
+    }
+
+    fn measure_unshipped(
+        &self,
+        name: &str,
+        sig: FileSig,
+        against_the_manifest: bool,
+        earlier: Option<UnshippedLane>,
+    ) -> io::Result<UnshippedLane> {
+        let as_last_seen = earlier
+            .or_else(|| self.lanes.get(name).map(UnshippedLane::as_uploaded))
+            .filter(|it| !against_the_manifest && it.last_seen_sig == Some(sig));
+        if let Some(lane) = as_last_seen {
+            return Ok(lane);
+        }
+        let log = std::fs::read(self.data_dir.join(name))?;
+        let shipped_seq = if against_the_manifest {
+            self.published_seq(name, &log)
+        } else {
+            self.uploaded_seq(name, &log)
+        };
+        let newest_seq = newest_seq(&log).unwrap_or(0);
+        let shipped_seq = earlier.map_or(shipped_seq, |it| it.shipped_seq.min(shipped_seq));
+        let newest_seq = earlier.map_or(newest_seq, |it| it.newest_seq.max(newest_seq));
+        let pending_since = earlier.and_then(|it| it.pending_since);
+        Ok(UnshippedLane {
+            pending_since: (newest_seq > shipped_seq)
+                .then(|| pending_since.unwrap_or_else(Instant::now)),
+            shipped_seq,
+            newest_seq,
+            last_seen_sig: Some(sig),
+        })
     }
 
     fn published_seq(&self, name: &str, log: &[u8]) -> u64 {
-        let before_the_log = seqs_of_complete_lines(log)
-            .next()
-            .map(|oldest| oldest.saturating_sub(1));
-        let published = self.manifest.as_ref().and_then(|it| it.lanes.get(name));
-        match published.filter(|lane| lane.seq > 0) {
-            Some(lane) if lane.is_prefix_of(log) => lane.seq,
-            Some(lane) => before_the_log.map_or(lane.seq, |seq| seq.min(lane.seq)),
-            None => before_the_log.unwrap_or(0),
-        }
+        let published = self.landed_lanes.get(name);
+        seq_in_the_bucket(published.map(|it| (it.seq, it.is_prefix_of(log))), log)
     }
 
-    fn forget_lag_of_settled_lanes(&mut self, scan: &Scan, cycle: &Cycle) {
-        let kept = cycle.stems_kept_as_published();
-        let lanes = &self.lanes;
-        self.held_lanes.retain(|name, _| {
-            let present = scan.lanes.contains(name);
-            if !present && !lanes.contains_key(name) {
-                forget_lane_metric(&self.state, name);
-            }
-            present && kept.contains(family_stem(name))
-        });
+    fn uploaded_seq(&self, name: &str, log: &[u8]) -> u64 {
+        let uploaded = self.lanes.get(name);
+        seq_in_the_bucket(
+            uploaded.map(|it| (it.shipped_seq, it.is_prefix_of(log))),
+            log,
+        )
     }
 
     async fn beat(&mut self) -> Result<(), ShipError> {
@@ -950,6 +1026,7 @@ impl Shipper {
         let named = NamedObjects::of(&manifest, &generation_root);
         self.maybe_named.extend(named.clone());
         let bytes = serde_json::to_vec(&manifest).expect("no unserializable field");
+        let lanes = manifest.lanes.clone();
         self.manifest = Some(manifest);
         self.manifest_landed = false;
         self.manifest_dirty = true;
@@ -957,6 +1034,7 @@ impl Shipper {
         self.put(&generation_root.join(COMPLETE_MARKER), bytes)
             .await?;
         self.manifest_landed = true;
+        self.landed_lanes = lanes;
         self.maybe_named = named;
         Ok(())
     }
@@ -1290,9 +1368,7 @@ impl Shipper {
             };
 
             // Is the shipped prefix still literally the file's prefix?
-            let prefix_intact = bytes.len() as u64 >= lane.shipped_offset
-                && crate::crc32c::crc32c(&bytes[..lane.shipped_offset as usize])
-                    == lane.shipped_crc;
+            let prefix_intact = lane.is_prefix_of(&bytes);
 
             let starts_a_series = lane.shipped_offset == 0 || !prefix_intact;
             if starts_a_series && !self.ship_parent_snapshot(name).await? {
@@ -1458,6 +1534,17 @@ fn vanished_mid_cycle(error: &io::Error) -> bool {
 /// decision for a log that a load has already verified.
 pub(crate) fn newest_seq(bytes: &[u8]) -> Option<u64> {
     seqs_of_complete_lines(bytes).next_back()
+}
+
+fn seq_in_the_bucket(shipped: Option<(u64, bool)>, log: &[u8]) -> u64 {
+    let before_the_log = seqs_of_complete_lines(log)
+        .next()
+        .map(|oldest| oldest.saturating_sub(1));
+    match shipped.filter(|&(seq, _)| seq > 0) {
+        Some((seq, true)) => seq,
+        Some((seq, false)) => before_the_log.map_or(seq, |before| before.min(seq)),
+        None => before_the_log.unwrap_or(0),
+    }
 }
 
 fn seqs_of_complete_lines(bytes: &[u8]) -> impl DoubleEndedIterator<Item = u64> {
