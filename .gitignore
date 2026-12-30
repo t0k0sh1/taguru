@@ -32,5 +32,5 @@ examples/langchain/**/__pycache__/
 graphify-out/
 
 # Claude Code session state and local skills (never shared through the repo)
-.claude/*
-!.claude/rules/
+**/.claude/*
+!/.claude/rules/
