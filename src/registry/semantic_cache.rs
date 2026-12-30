@@ -322,7 +322,7 @@ impl AppState {
             return None;
         }
         let embedder = self.0.embedder.clone().expect("enabled implies a provider");
-        let embedding = self.cue_vector(&*embedder, query, deadline).ok()?;
+        let embedding = self.cue_vector(&*embedder, query, None, deadline).ok()?;
         let bucket = SemanticBucket::of(key, sans_query_params);
         let candidates = self.0.semantic_cache.lock().candidates(&bucket, &embedding);
         if candidates.is_empty() {
@@ -386,10 +386,12 @@ impl AppState {
     /// what a future rewrite must reproduce.
     pub(crate) fn semantic_register(&self, key: &RetrievalKey, fill: SemanticFill) {
         let bucket = SemanticBucket::of(key, &fill.params);
+        let searched_with = self.0.cue_cache.lock().get(&fill.query);
+        let embedding = searched_with.unwrap_or(fill.embedding);
         self.0
             .semantic_cache
             .lock()
-            .register(bucket, &fill.query, &fill.embedding, &key.params);
+            .register(bucket, &fill.query, &embedding, &key.params);
     }
 
     /// The scrape-time gauge.

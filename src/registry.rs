@@ -563,6 +563,7 @@ pub struct Entry {
     /// `vectors_load_failure`'s mirror for `passage_vectors` — see that
     /// field's doc.
     passage_vectors_load_failure: Mutex<Option<std::time::Instant>>,
+    vectors_replaced_at: Mutex<Option<std::time::Instant>>,
     /// Set when a passage store/retract lands, cleared when a passage
     /// embedding refresh claims it — the auto-refresh ticker's signal
     /// (passage writes do not mark the GRAPH dirty, so the flush list
@@ -701,6 +702,17 @@ impl EntryInner {
 }
 
 impl Entry {
+    fn stored_width(&self, width: usize) -> StoredWidth {
+        StoredWidth {
+            width,
+            replaced_at: *self.vectors_replaced_at.lock(),
+        }
+    }
+
+    fn note_replaced_vectors(&self) {
+        *self.vectors_replaced_at.lock() = Some(std::time::Instant::now());
+    }
+
     #[allow(clippy::too_many_arguments)] // every cold-load/register call site, not an API
     fn new(
         id: String,
@@ -753,6 +765,7 @@ impl Entry {
             bm25_dirty: AtomicBool::new(false),
             passage_vectors: Mutex::new(None),
             passage_vectors_load_failure: Mutex::new(None),
+            vectors_replaced_at: Mutex::new(None),
             passages_embed_dirty: AtomicBool::new(false),
             passage_refresh: Mutex::new(()),
             rename: Mutex::new(()),
@@ -2721,8 +2734,8 @@ struct StateInner {
     default_semantic_floor: f32,
     /// Process-lifetime cache of cue embeddings — an LLM client repeats
     /// query wording, and every hit saves a provider round trip on the
-    /// fallback path. Valid for the whole process because the provider
-    /// (and so the model) is fixed at boot.
+    /// fallback path. The model is fixed at boot, but its width is not:
+    /// see [`AppState::cue_vector`].
     cue_cache: Mutex<CueCache>,
     /// The output width the provider most recently produced, and when
     /// — shared across every `context` because the width is a property
@@ -2938,6 +2951,19 @@ struct CueCache {
     /// answer at all, so `insert` never sees a zero-length vector to
     /// begin with.
     width: Option<usize>,
+    last_embedding_started: Option<std::time::Instant>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CueAge {
+    Current,
+    PossiblyOutdated,
+    Outdated,
+}
+
+struct StoredWidth {
+    width: usize,
+    replaced_at: Option<std::time::Instant>,
 }
 
 impl CueCache {
@@ -2960,10 +2986,6 @@ impl CueCache {
     fn insert(&mut self, cue: String, vector: Arc<Vec<f32>>) {
         self.tick += 1;
         let tick = self.tick;
-        if let Some(entry) = self.vectors.get_mut(&cue) {
-            entry.1 = tick;
-            return;
-        }
         // A stable width is what makes every resident vector
         // comparable to the same gloss/paragraph table it scores
         // against. A backend swap behind an unchanged model name (the
@@ -2979,6 +3001,10 @@ impl CueCache {
             self.vectors.clear();
         }
         self.width = Some(vector.len());
+        if let Some(entry) = self.vectors.get_mut(&cue) {
+            entry.1 = tick;
+            return;
+        }
         if self.vectors.len() >= Self::CAP
             && let Some(oldest) = self
                 .vectors
@@ -3237,25 +3263,45 @@ impl AppState {
     }
 
     /// The query side of every embedding lookup: process cache first,
-    /// provider (as [`EmbedPurpose::Query`]) on a miss. No lock is held
-    /// across the provider call.
+    /// provider (as [`EmbedPurpose::Query`]) on a miss. A cached vector
+    /// that differs in width from the `stored` ones is embedded again when
+    /// a refresh has seen the provider answer another width, or another
+    /// process has replaced the stored vectors, since the last query
+    /// embedding. If only the latter is known and the provider fails, the
+    /// cached vector still answers. No lock is held across the provider
+    /// call.
     fn cue_vector(
         &self,
         embedder: &dyn EmbeddingProvider,
         cue: &str,
+        stored: Option<StoredWidth>,
         deadline: Deadline,
     ) -> Result<Arc<Vec<f32>>, String> {
-        if let Some(vector) = self.0.cue_cache.lock().get(cue) {
+        let (cached, last_embedding_started) = {
+            let mut cache = self.0.cue_cache.lock();
+            (cache.get(cue), cache.last_embedding_started)
+        };
+        let age = match (&cached, stored) {
+            (Some(vector), Some(stored)) if stored.width != vector.len() => {
+                self.cue_age(vector.len(), last_embedding_started, stored)
+            }
+            _ => CueAge::Current,
+        };
+        if let Some(vector) = &cached
+            && age == CueAge::Current
+        {
             // The one bit `taguru.embed` (the provider client span) has
             // no way to show, since it never opens on a cache hit: this
             // call resolved the query embedding without a round trip
             // (ADR 0008 §5). No cue text on the event — counts and
             // reasons only, per §8.
             tracing::info!(taguru.reason = "cue_cache_hit", "taguru.cache");
-            return Ok(vector);
+            return Ok(Arc::clone(vector));
         }
-        match self.timed_embed(embedder, &[cue], EmbedPurpose::Query, deadline) {
-            Ok(mut vectors) => {
+        let started = std::time::Instant::now();
+        let embedded = self
+            .timed_embed(embedder, &[cue], EmbedPurpose::Query, deadline)
+            .and_then(|mut vectors| {
                 let vector = vectors.pop().unwrap_or_default();
                 // `Ok` but zero-length (a malformed provider response,
                 // or an `unwrap_or_default` masking a shorter-than-
@@ -3267,25 +3313,50 @@ impl AppState {
                 // (issue #563 item 1). Treat it as the resolve failure
                 // it actually is instead.
                 if vector.is_empty() {
-                    self.0.metrics.record_embed_resolve(false);
                     return Err(format!(
                         "embedding provider returned an empty vector for the query cue \
                          (model {:?})",
                         embedder.model()
                     ));
                 }
+                Ok(vector)
+            });
+        match embedded {
+            Ok(vector) => {
                 self.0.metrics.record_embed_resolve(true);
                 let vector = Arc::new(vector);
-                self.0
-                    .cue_cache
-                    .lock()
-                    .insert(cue.to_string(), Arc::clone(&vector));
+                let mut cache = self.0.cue_cache.lock();
+                cache.insert(cue.to_string(), Arc::clone(&vector));
+                cache.last_embedding_started = Some(started);
                 Ok(vector)
             }
             Err(error) => {
                 self.0.metrics.record_embed_resolve(false);
-                Err(error)
+                cached
+                    .filter(|_| age == CueAge::PossiblyOutdated)
+                    .ok_or(error)
             }
+        }
+    }
+
+    fn cue_age(
+        &self,
+        cached_width: usize,
+        last_embedding_started: Option<std::time::Instant>,
+        stored: StoredWidth,
+    ) -> CueAge {
+        let refresh_saw_another_width = self
+            .0
+            .observed_embed_width
+            .lock()
+            .filter(|&(_, width)| width != cached_width)
+            .map(|(observed_at, _)| observed_at);
+        if last_embedding_started < refresh_saw_another_width {
+            CueAge::Outdated
+        } else if last_embedding_started < stored.replaced_at {
+            CueAge::PossiblyOutdated
+        } else {
+            CueAge::Current
         }
     }
 

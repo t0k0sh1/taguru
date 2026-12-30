@@ -456,6 +456,9 @@ impl Tailer {
         // paying the debt late costs one meta re-read, not a
         // re-hydration).
         self.pending_refresh.extend(report.stale.iter().cloned());
+        for stem in &report.stale {
+            self.state.replica_note_replaced_vectors(stem);
+        }
         for stem in &report.vanished {
             if let Some(name) = self.state.replica_deregister(stem) {
                 tracing::info!(context = %name, "the lineage no longer carries this context; dropping it");

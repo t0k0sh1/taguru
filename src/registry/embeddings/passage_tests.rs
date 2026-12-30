@@ -1379,4 +1379,270 @@ mod tests {
         assert!(!search_sake(&state).lanes.transiently_degraded());
         let _ = fs::remove_dir_all(dir);
     }
+
+    fn vector_lane_ran(state: &AppState) -> bool {
+        matches!(
+            search_sake(state).lanes,
+            PassageSearchLanes::Ran {
+                vector: VectorLaneStatus::Ran { .. }
+            }
+        )
+    }
+
+    #[test]
+    fn a_query_searched_before_a_width_change_reaches_the_vectors_after_the_refresh() {
+        let dir = scratch_dir("pvec-width-cached-query");
+        let provider = SwitchableEmbeddings::healthy("good");
+        let state = boot_sake(&dir, &provider);
+        state.create("sake", ContextMeta::default()).unwrap();
+        store_sake(&state, "doc-a", "一番目の段落。");
+        refresh_sake(&state).unwrap();
+        assert!(vector_lane_ran(&state));
+
+        provider.width.store(4, Ordering::Relaxed);
+        assert_eq!(refresh_sake(&state).unwrap(), (1, 1));
+
+        assert!(vector_lane_ran(&state));
+        provider.take_inputs_sold();
+        assert!(vector_lane_ran(&state));
+        assert_eq!(provider.take_inputs_sold(), 0);
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_cached_query_reaches_vectors_that_another_process_embedded_at_a_new_width() {
+        let dir = scratch_dir("pvec-width-other-process");
+        let provider = SwitchableEmbeddings::healthy("good");
+        let state = boot_sake(&dir, &provider);
+        state.create("sake", ContextMeta::default()).unwrap();
+        store_sake(&state, "doc-a", "一番目の段落。");
+        refresh_sake(&state).unwrap();
+        assert!(vector_lane_ran(&state));
+
+        let other_dir = scratch_dir("pvec-width-other-process-copy");
+        fs::create_dir_all(&other_dir).unwrap();
+        state.flush_dirty();
+        for file in fs::read_dir(&dir).unwrap().map(Result::unwrap) {
+            if file.file_type().unwrap().is_file() {
+                fs::copy(file.path(), other_dir.join(file.file_name())).unwrap();
+            }
+        }
+        provider.width.store(4, Ordering::Relaxed);
+        refresh_sake(&boot_sake(&other_dir, &provider)).unwrap();
+        let stem = state.stem_of("sake").unwrap();
+        fs::copy(pvectors_path(&other_dir, &stem), pvectors_path(&dir, &stem)).unwrap();
+        state.replica_note_replaced_vectors(&stem);
+        state.replica_refresh(&stem);
+
+        let keeps_the_cached_vector = || {
+            matches!(
+                search_sake(&state).lanes,
+                PassageSearchLanes::Ran {
+                    vector: VectorLaneStatus::WidthChanged {
+                        stored: 4,
+                        current: 2
+                    }
+                }
+            )
+        };
+        provider.fail_after(0);
+        assert!(keeps_the_cached_vector());
+        provider.fail_after(usize::MAX);
+        provider.width.store(0, Ordering::Relaxed);
+        assert!(keeps_the_cached_vector());
+        provider.width.store(4, Ordering::Relaxed);
+        assert!(vector_lane_ran(&state));
+        let _ = fs::remove_dir_all(dir);
+        let _ = fs::remove_dir_all(other_dir);
+    }
+
+    fn awaits_a_refresh(state: &AppState) -> bool {
+        matches!(
+            search_sake(state).lanes,
+            PassageSearchLanes::Ran {
+                vector: VectorLaneStatus::WidthChanged {
+                    stored: 2,
+                    current: 4
+                }
+            }
+        )
+    }
+
+    #[test]
+    fn a_cached_query_is_not_bought_again_while_the_vectors_await_a_refresh() {
+        let dir = scratch_dir("pvec-width-awaiting-refresh");
+        let provider = SwitchableEmbeddings::healthy("good");
+        let state = boot_sake(&dir, &provider);
+        state.create("sake", ContextMeta::default()).unwrap();
+        store_sake(&state, "doc-a", "一番目の段落。");
+        refresh_sake(&state).unwrap();
+        provider.width.store(4, Ordering::Relaxed);
+        assert!(awaits_a_refresh(&state));
+        assert_eq!(provider.take_inputs_sold(), 2);
+
+        state.age_width_observation(crate::registry::WIDTH_OBSERVATION_TRUST);
+        let entry = state.lookup_named("sake").unwrap();
+        *entry.passage_vectors.lock() = None;
+        provider.fail_after(0);
+        assert!(awaits_a_refresh(&state));
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_query_cached_during_a_width_change_that_was_undone_reaches_the_vectors_again() {
+        let dir = scratch_dir("pvec-width-undone");
+        let provider = SwitchableEmbeddings::healthy("good");
+        let state = boot_sake(&dir, &provider);
+        state.create("sake", ContextMeta::default()).unwrap();
+        store_sake(&state, "doc-a", "一番目の段落。");
+        refresh_sake(&state).unwrap();
+        provider.width.store(4, Ordering::Relaxed);
+        assert!(awaits_a_refresh(&state));
+
+        provider.width.store(2, Ordering::Relaxed);
+        assert_eq!(refresh_sake(&state).unwrap(), (0, 1));
+        assert!(vector_lane_ran(&state));
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn an_outdated_cached_query_is_not_reported_as_the_provider_s_current_width() {
+        let dir = scratch_dir("pvec-width-outdated-outage");
+        let provider = SwitchableEmbeddings::healthy("good");
+        let state = boot_sake(&dir, &provider);
+        state.create("sake", ContextMeta::default()).unwrap();
+        store_sake(&state, "doc-a", "一番目の段落。");
+        refresh_sake(&state).unwrap();
+        assert!(vector_lane_ran(&state));
+        provider.width.store(4, Ordering::Relaxed);
+        refresh_sake(&state).unwrap();
+
+        provider.fail_after(0);
+        assert!(matches!(
+            search_sake(&state).lanes,
+            PassageSearchLanes::Ran {
+                vector: VectorLaneStatus::QueryEmbeddingFailed(_)
+            }
+        ));
+        provider.fail_after(usize::MAX);
+        assert!(vector_lane_ran(&state));
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_search_whose_passages_cannot_be_read_leaves_the_vectors_unloaded() {
+        let dir = scratch_dir("pvec-width-unreadable-passages");
+        let provider = SwitchableEmbeddings::healthy("good");
+        {
+            let state = boot_sake(&dir, &provider);
+            state.create("sake", ContextMeta::default()).unwrap();
+            store_sake(&state, "doc-a", "一番目の段落。");
+            refresh_sake(&state).unwrap();
+        }
+        let state = boot_sake(&dir, &provider);
+        let log = crate::registry::passages_wal_path(&dir, &state.stem_of("sake").unwrap());
+        fs::remove_file(&log).unwrap();
+        fs::create_dir(&log).unwrap();
+
+        let searched = state.search_passages(
+            &state.id_of("sake"),
+            "一番目",
+            3,
+            None,
+            None,
+            Deadline::unbounded(),
+        );
+        assert!(searched.unwrap().is_err());
+        let entry = state.lookup_named("sake").unwrap();
+        assert!(entry.passage_vectors.lock().is_none());
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_cached_query_answers_for_every_context_that_awaits_a_refresh_while_the_provider_is_down() {
+        let dir = scratch_dir("pvec-width-many-contexts");
+        let names: Vec<String> = (0..20).map(|at| format!("mill-{at}")).collect();
+        let provider = SwitchableEmbeddings::healthy("good");
+        {
+            let state = boot_sake(&dir, &provider);
+            for name in &names {
+                state.create(name, ContextMeta::default()).unwrap();
+                let id = state.id_of(name);
+                state
+                    .write_context(name, |context| {
+                        context.associate("りんご", "分類", "果物", 1.0).unwrap();
+                    })
+                    .map_err(|_| "write")
+                    .unwrap();
+                let text = BTreeMap::from([("doc".to_string(), "一番目の段落。".to_string())]);
+                state.store_passages(&id, plain(text)).unwrap().unwrap();
+                state
+                    .refresh_embeddings(&id, Deadline::unbounded())
+                    .unwrap()
+                    .unwrap();
+                state
+                    .refresh_passage_embeddings(&id, Deadline::unbounded())
+                    .unwrap()
+                    .unwrap();
+            }
+            state.flush_dirty();
+        }
+        provider.width.store(4, Ordering::Relaxed);
+        let state = boot_sake(&dir, &provider);
+        provider.fail_after(1);
+
+        for name in &names {
+            let id = state.id_of(name);
+            let found = state
+                .search_passages(&id, "一番目", 3, None, None, Deadline::unbounded())
+                .unwrap()
+                .unwrap();
+            assert!(matches!(
+                found.lanes,
+                PassageSearchLanes::Ran {
+                    vector: VectorLaneStatus::WidthChanged {
+                        stored: 2,
+                        current: 4
+                    }
+                }
+            ));
+            let resolved = state
+                .semantic_resolve(&id, "一番目", false, None, Deadline::unbounded())
+                .unwrap();
+            assert_eq!(resolved, Ok(Vec::new()));
+        }
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_query_cached_during_an_undone_width_change_reaches_the_vectors_a_replica_picked_up() {
+        let dir = scratch_dir("pvec-width-undone-replica");
+        let provider = SwitchableEmbeddings::healthy("good");
+        let state = boot_sake(&dir, &provider);
+        state.create("sake", ContextMeta::default()).unwrap();
+        store_sake(&state, "doc-a", "一番目の段落。");
+        refresh_sake(&state).unwrap();
+        state.flush_dirty();
+        assert!(vector_lane_ran(&state));
+        provider.width.store(4, Ordering::Relaxed);
+        state
+            .search_passages(
+                &state.id_of("sake"),
+                "段落",
+                3,
+                None,
+                None,
+                Deadline::unbounded(),
+            )
+            .unwrap()
+            .unwrap();
+        assert!(awaits_a_refresh(&state));
+
+        provider.width.store(2, Ordering::Relaxed);
+        let stem = state.stem_of("sake").unwrap();
+        state.replica_note_replaced_vectors(&stem);
+        state.replica_refresh(&stem);
+        assert!(vector_lane_ran(&state));
+        let _ = fs::remove_dir_all(dir);
+    }
 }
