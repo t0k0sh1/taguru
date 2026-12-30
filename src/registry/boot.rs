@@ -1,5 +1,7 @@
 use super::*;
 
+const PRELOAD_ROUNDS: usize = 4;
+
 impl AppState {
     /// [`AppState::boot_with`] with the WAL on and the default log cap
     /// — the deployment defaults, and what the tests boot with (so the
@@ -208,7 +210,8 @@ impl AppState {
         Ok(state)
     }
 
-    /// Loads every pinned `context` now — in parallel, because this runs
+    /// Loads every pinned `context` now, and again once a lazy hydration
+    /// has landed every family — in parallel, because the first run is
     /// before the listener binds and its wall-clock IS the downtime a
     /// single-writer deploy pays (stop-then-start; see the README's
     /// rollout note), and chatty on purpose: a boot that spends
@@ -216,7 +219,7 @@ impl AppState {
     /// until "server ready". Entries have independent locks, so the
     /// workers never contend with each other. Uses [`parallel_map`],
     /// which generalizes exactly this divide-the-queue shape.
-    fn preload_pinned(&self) {
+    pub(super) fn preload_pinned(&self) {
         let pinned: Vec<Arc<Entry>> = self
             .snapshot()
             .into_iter()
@@ -226,29 +229,45 @@ impl AppState {
             .map(|n| n.get())
             .unwrap_or(1);
         parallel_map(pinned, workers, |entry| {
-            let mut inner = entry.inner.write();
-            if !inner.meta.pinned {
-                return;
-            }
-            let name = inner.name.clone();
-            let preload_started = std::time::Instant::now();
-            match ensure_hot(
-                &self.0.data_dir,
-                &entry.id,
-                &mut inner,
-                &self.0.metrics,
-                self.0.hydrator.as_deref(),
-            ) {
-                Ok(()) => tracing::info!(
-                    context = %name,
-                    ms = preload_started.elapsed().as_millis() as u64,
-                    "preloaded pinned context"
-                ),
-                Err(error) => {
-                    tracing::warn!("pinned context '{name}' not preloaded: {error}");
+            for _ in 0..PRELOAD_ROUNDS {
+                self.load_pinned(&entry);
+                let hydrator = self.0.hydrator.as_ref();
+                let has_moved =
+                    hydrator.is_some_and(|hydrator| hydrator.awaits_the_registry(&entry.id));
+                if !has_moved || self.reread_moved_sidecar(&entry.id).is_err() {
+                    return;
                 }
             }
         });
+    }
+
+    fn load_pinned(&self, entry: &Entry) {
+        let Some(mut inner) = entry.lock_unless_deleted() else {
+            return;
+        };
+        if !inner.meta.pinned || matches!(inner.slot, Slot::Hot(_)) {
+            return;
+        }
+        inner.load_failure = None;
+        let name = inner.name.clone();
+        let preload_started = std::time::Instant::now();
+        match ensure_hot(
+            &self.0.data_dir,
+            &entry.id,
+            &mut inner,
+            &self.0.metrics,
+            self.0.hydrator.as_deref(),
+        ) {
+            Ok(()) => tracing::info!(
+                context = %name,
+                ms = preload_started.elapsed().as_millis() as u64,
+                "preloaded pinned context"
+            ),
+            Err(error) => {
+                tracing::warn!("pinned context '{name}' not preloaded: {error}");
+            }
+        }
+        self.recount_entry(&mut inner);
     }
 }
 

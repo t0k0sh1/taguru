@@ -171,16 +171,20 @@ pub(super) fn write_meta(
 /// delete it if the `context` has no schema) so its recorded digest
 /// agrees with the file on disk again.
 pub(super) fn read_meta_file(dir: &Path, stem: &str) -> MetaFile {
+    readable_meta_file(dir, stem).unwrap_or_else(|error| {
+        tracing::warn!("sidecar for '{stem}' unreadable, falling back to defaults: {error}");
+        MetaFile::degraded()
+    })
+}
+
+pub(super) fn readable_meta_file(dir: &Path, stem: &str) -> io::Result<MetaFile> {
     match fs::read(meta_path(dir, stem)) {
-        Ok(bytes) => serde_json::from_slice(&bytes).unwrap_or_else(|error| {
+        Ok(bytes) => Ok(serde_json::from_slice(&bytes).unwrap_or_else(|error| {
             tracing::warn!("ignoring corrupt sidecar for '{stem}': {error}");
             MetaFile::degraded()
-        }),
-        Err(error) if error.kind() == io::ErrorKind::NotFound => MetaFile::default(),
-        Err(error) => {
-            tracing::warn!("sidecar for '{stem}' unreadable, falling back to defaults: {error}");
-            MetaFile::degraded()
-        }
+        })),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(MetaFile::default()),
+        Err(error) => Err(error),
     }
 }
 
@@ -320,6 +324,77 @@ pub(crate) fn schema_digest_in(sidecar: &[u8]) -> Option<String> {
     serde_json::from_slice::<MetaFile>(sidecar)
         .ok()?
         .schema_digest
+}
+
+type SidecarFields = serde_json::Map<String, serde_json::Value>;
+
+pub(crate) fn merge_shipped_sidecar(
+    dir: &Path,
+    stem: &str,
+    earlier_shipped: &[String],
+    shipped: &[u8],
+) -> io::Result<()> {
+    let path = meta_path(dir, stem);
+    let local = match fs::read(&path) {
+        Ok(local) => serde_json::from_slice::<SidecarFields>(&local).ok(),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => None,
+        Err(error) => return Err(error),
+    };
+    let Some(local) = local else {
+        return write_atomic(&path, shipped);
+    };
+    let Ok(shipped) = serde_json::from_slice::<SidecarFields>(shipped) else {
+        return Ok(());
+    };
+    let earlier_shipped: Vec<SidecarFields> = earlier_shipped
+        .iter()
+        .filter_map(|earlier| serde_json::from_str(earlier).ok())
+        .collect();
+    let mut merged = merge_sidecar_fields(&earlier_shipped, local.clone(), &shipped);
+    let mut revision = newest_revision(&local, &shipped);
+    if merged == local && revision == revision_in(&local) {
+        return Ok(());
+    }
+    revision.config += 1;
+    merged.insert("revision".to_string(), serde_json::to_value(revision)?);
+    write_atomic(&path, &serde_json::to_vec_pretty(&merged)?)
+}
+
+fn revision_in(sidecar: &SidecarFields) -> ContextRevision {
+    let revision = sidecar.get("revision").cloned();
+    revision
+        .and_then(|revision| serde_json::from_value(revision).ok())
+        .unwrap_or_default()
+}
+
+fn newest_revision(local: &SidecarFields, shipped: &SidecarFields) -> ContextRevision {
+    let (local, shipped) = (revision_in(local), revision_in(shipped));
+    ContextRevision {
+        graph: local.graph.max(shipped.graph),
+        passages: local.passages.max(shipped.passages),
+        config: local.config.max(shipped.config),
+    }
+}
+
+fn merge_sidecar_fields(
+    earlier_shipped: &[SidecarFields],
+    mut local: SidecarFields,
+    shipped: &SidecarFields,
+) -> SidecarFields {
+    let names: Vec<String> = local.keys().chain(shipped.keys()).cloned().collect();
+    for name in names {
+        let edited_locally = earlier_shipped
+            .iter()
+            .all(|earlier| earlier.get(&name) != local.get(&name));
+        if edited_locally && name != "schema_digest" {
+            continue;
+        }
+        match shipped.get(&name) {
+            Some(value) => local.insert(name, value.clone()),
+            None => local.remove(&name),
+        };
+    }
+    local
 }
 
 /// One `context`'s whole file family, by stem — the delete loop and the
@@ -621,5 +696,39 @@ mod tests {
             _ => panic!("an unreadable sidecar is the degraded-shape fallback"),
         }
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_merged_sidecar_counts_past_both_revisions_and_settles() {
+        let dir = scratch_dir("merged-revision");
+        fs::create_dir_all(&dir).unwrap();
+        let sidecar = |description: &str, digest: &str, graph: u64, config: u64| {
+            serde_json::json!({
+                "description": description,
+                "schema_digest": digest,
+                "revision": {"graph": graph, "passages": 0, "config": config},
+            })
+            .to_string()
+        };
+        let before = sidecar("landed", "a", 10, 5);
+        let shipped = sidecar("landed", "b", 20, 9);
+        fs::write(meta_path(&dir, "sake"), sidecar("edited", "a", 10, 6)).unwrap();
+
+        for base in [&before, &shipped] {
+            merge_shipped_sidecar(&dir, "sake", std::slice::from_ref(base), shipped.as_bytes())
+                .unwrap();
+
+            let merged = read_meta_file(&dir, "sake");
+            assert_eq!(merged.meta.description, "edited");
+            assert_eq!(merged.schema_digest.as_deref(), Some("b"));
+            assert_eq!((merged.revision.graph, merged.revision.config), (20, 10));
+        }
+        fs::write(meta_path(&dir, "sake"), b"{torn").unwrap();
+        merge_shipped_sidecar(&dir, "sake", &[before], shipped.as_bytes()).unwrap();
+        assert_eq!(
+            read_meta_file(&dir, "sake").schema_digest.as_deref(),
+            Some("b")
+        );
+        let _ = fs::remove_dir_all(dir);
     }
 }

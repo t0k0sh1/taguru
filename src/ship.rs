@@ -174,11 +174,11 @@ use error::store_error;
 pub(crate) use handle::spawn;
 use naming::{
     COMPLETE_MARKER, EntryKind, FENCE_PREFIX, FenceBody, HEARTBEAT_INTERVAL, SchemaPair, classify,
-    family_stem, is_rebuildable, lane_prefix,
+    is_rebuildable, lane_prefix,
 };
 pub(crate) use naming::{
     HEARTBEAT_MARKER, Manifest, ManifestFile, ManifestLane, PendingClaim, REPLICATION_RECORD,
-    RETIRED_MARKER, ReplicationRecord, TAKEOVER_GRACE, complete_key, fence_key,
+    RETIRED_MARKER, ReplicationRecord, TAKEOVER_GRACE, complete_key, family_stem, fence_key,
     forget_bid_before_serving, forget_landed_hydration, gen_root, lane_metric_labels, lane_stem,
     parent_snapshot_of, read_replication_record, segment_name, write_replication_record,
 };

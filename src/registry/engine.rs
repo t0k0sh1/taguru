@@ -422,9 +422,18 @@ impl AppState {
         if graph_quarantined && passages_quarantined {
             return;
         }
-        let fetched = hydrator.ensure_context(&entry.id);
-        let Some(mut inner) = entry.lock_unless_deleted() else {
-            return;
+        let (fetched, mut inner) = loop {
+            let fetched = hydrator.ensure_context(&entry.id);
+            let Some(inner) = entry.lock_unless_deleted() else {
+                return;
+            };
+            let was_taken_over_since = fetched
+                .as_ref()
+                .is_err_and(crate::hydrate::is_waiting_for_the_registry)
+                && !hydrator.awaits_the_registry(&entry.id);
+            if !was_taken_over_since {
+                break (fetched, inner);
+            }
         };
         // Another caller's retry may have fetched the family while this one
         // waited for the lock: the failure is stale then. Recording it would
