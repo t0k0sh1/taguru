@@ -480,12 +480,14 @@ async fn prepare_judged_by(
         .filter(|record| record.hydrated_from.is_some() && !may_drop_local_writes)
         .and_then(|record| record.claimed_generation)
         .filter(|claimed| lacks_claim_and_successors(Some(fence), *claimed));
-    let refuse_to_drop_local_writes = || match claim_with_local_writes {
+    let refuse_to_drop_local_writes = |warning: &str| match claim_with_local_writes {
         Some(claimed) => Err(claimed_before_the_bucket_was_replaced(
             claimed,
-            "starting this server could replace data that exists nowhere else with the \
-             bucket's. Its data was left as it is: save it with `taguru export`, then pass \
-             --take-over or set TAGURU_TAKEOVER=1",
+            &format!(
+                "{warning}starting this server could replace data that exists nowhere else with \
+                 the bucket's. Its data was left as it is: save it with `taguru export`, then \
+                 pass --take-over or set TAGURU_TAKEOVER=1"
+            ),
         )),
         None => Ok(()),
     };
@@ -495,15 +497,17 @@ async fn prepare_judged_by(
         && let Some(live) = liveness(store, root, fence).await?
         && live < ship::TAKEOVER_GRACE
     {
-        refuse_to_drop_local_writes()?;
-        return Err(io::Error::other(format!(
+        let would_depose = format!(
             "the bucket's newest generation ({}) showed life {}s ago and is not retired — \
-             a live writer may still own it, and starting this server would depose it \
-             (starting a writer against a bucket IS the takeover). If that is intended, \
-             pass --take-over or set TAGURU_TAKEOVER=1; a cleanly stopped writer never \
-             trips this, and a crashed one ages out of it in {}s",
+             a live writer may still own it, and starting this server would depose it",
             fence.generation,
             live.as_secs(),
+        );
+        refuse_to_drop_local_writes(&format!("{would_depose}; "))?;
+        return Err(io::Error::other(format!(
+            "{would_depose} (starting a writer against a bucket IS the takeover). If that is \
+             intended, pass --take-over or set TAGURU_TAKEOVER=1; a cleanly stopped writer \
+             never trips this, and a crashed one ages out of it in {}s",
             ship::TAKEOVER_GRACE.as_secs(),
         )));
     }
@@ -548,7 +552,7 @@ async fn prepare_judged_by(
         return resume_from(&last, data_dir, generation, manifest, owed).await;
     }
 
-    refuse_to_drop_local_writes()?;
+    refuse_to_drop_local_writes("")?;
     if !may_drop_local_writes
         && on_disk
             .as_ref()
@@ -6972,6 +6976,11 @@ mod tests {
             ] {
                 assert!(error.to_string().contains(advice), "{error}");
             }
+            assert_eq!(
+                error.to_string().contains("would depose"),
+                !retired,
+                "{error}"
+            );
             assert_eq!(std::fs::read(&created).unwrap(), b"local only");
             assert_eq!(std::fs::read(&record_file).unwrap(), record);
 
