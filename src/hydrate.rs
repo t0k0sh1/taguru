@@ -120,10 +120,10 @@ pub(crate) async fn prepare(
 
 pub(crate) struct Prepared {
     pub(crate) hydrator: Option<Arc<Hydrator>>,
-    pub(crate) claimed: Option<u64>,
+    pub(crate) claimed: Option<ship::WonClaim>,
     /// The generation this boot claimed, if the directory holds nothing
     /// the bucket lacks: no write is lost with it if the boot fails.
-    pub(crate) retire_on_failure: Option<u64>,
+    pub(crate) retire_on_failure: Option<ship::WonClaim>,
     pub(crate) dir_lock: std::fs::File,
 }
 
@@ -198,7 +198,11 @@ pub(crate) async fn prepare_and_claim(
             )));
         }
     };
-    prepared.retire_on_failure = (!holds_writes_of_its_own).then_some(generation);
+    let won = ship::WonClaim {
+        generation,
+        id: bid.id.clone(),
+    };
+    prepared.retire_on_failure = (!holds_writes_of_its_own).then(|| won.clone());
     let settled = hydrate_all_below(
         store,
         root,
@@ -210,11 +214,11 @@ pub(crate) async fn prepare_and_claim(
         &mut prepared.hydrator,
     );
     match settled.await {
-        Ok(true) => prepared.claimed = Some(generation),
+        Ok(true) => prepared.claimed = Some(won),
         Ok(false) => {}
         Err(error) => {
-            if let Some(generation) = prepared.retire_on_failure {
-                ship::retire_generation(store, root, generation).await;
+            if let Some(claim) = &prepared.retire_on_failure {
+                ship::retire_generation(store, root, claim).await;
             }
             return Err(error);
         }
@@ -6341,7 +6345,8 @@ mod tests {
     ) -> io::Result<(Option<Arc<Hydrator>>, Option<u64>)> {
         let root = StorePath::default();
         let prepared = prepare_and_claim(store, &root, &url_of(tag), target, take_over).await?;
-        Ok((prepared.hydrator, prepared.claimed))
+        let claimed = prepared.claimed.map(|claim| claim.generation);
+        Ok((prepared.hydrator, claimed))
     }
 
     async fn claimed_while_serving(
@@ -6934,7 +6939,8 @@ mod tests {
         let root = StorePath::default();
         for claimed in [Some(2), None] {
             let boot = prepare_and_claim(&store, &root, &url_of(tag), &target, false).await;
-            assert_eq!(boot.unwrap().retire_on_failure, claimed);
+            let to_retire = boot.unwrap().retire_on_failure;
+            assert_eq!(to_retire.map(|claim| claim.generation), claimed);
         }
         for dir in [bucket, writer, target] {
             let _ = std::fs::remove_dir_all(dir);

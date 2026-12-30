@@ -1114,7 +1114,9 @@ Entries that change an on-disk format or a response shape say so.
   `claim_id`, for this; older versions ignore it. A directory last claimed
   by an older version starts as before and is protected from its next
   claim on. If you delete an object under `fence/` in the bucket by hand,
-  the directory that made that claim is refused too (#1480).
+  the directory that made that claim is refused too; only `serve` on a
+  directory that never took its data from the bucket still starts, unless
+  a newer claim is left there (#1480).
 - A query used before the embedding provider changed its vector width
   behind the same model name finds the re-embedded vectors after the
   refresh. The server kept the query's old vector, so passage search and
@@ -1137,6 +1139,22 @@ Entries that change an on-disk format or a response shape say so.
   counts as `failed` in `taguru_cache_evictions_total`, and each failed
   save logs a warning. The vectors are still lost when the process ends
   before a save succeeds (#1467).
+- A running server no longer overwrites another writer's data in a
+  bucket that was recreated or rolled back under it. Before shipping it
+  only asked whether a claim with a higher number existed. When another
+  writer had claimed the server's own number meanwhile, the server's
+  next manifest replaced that writer's, and a restore then yielded none
+  of the other writer's data; when the server stopped, it also marked
+  that writer's generation as cleanly stopped. It now also reads its own
+  claim before it ships and again before it replaces the manifest or
+  deletes, one small request each time, and stops shipping when the
+  claim is gone or is another writer's, as it does after a newer claim:
+  it keeps answering from its local data, and
+  `taguru_replication_fenced` and the audit log report it. **If you
+  empty or recreate the bucket of a running server, save what the bucket
+  lacks with `taguru export`, then restart the server**; before, it went
+  on shipping into an emptied bucket that `taguru restore` refused
+  (#1483).
 
 ### Changed
 

@@ -687,7 +687,7 @@ impl Metrics {
             &mut out,
             "taguru_replication_fenced",
             "gauge",
-            "1 once a newer writer claimed the bucket and shipping fail-stopped (latched; restart with --take-over to contest).",
+            "1 once a newer writer claimed the bucket, or the bucket no longer held this writer's claim, and shipping fail-stopped (latched until a restart; the audit log line says which, and when --take-over applies).",
             u64::from(self.replication_fenced.load(Ordering::Relaxed)),
         );
         push_value(

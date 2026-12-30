@@ -454,11 +454,11 @@ async fn serve(
         }
         None => (None, None, None, None),
     };
-    let boot_heartbeat = match (claimed, &replicate) {
-        (Some(generation), Some((_, store, root))) => Some(ship::beat_until_aborted(
+    let boot_heartbeat = match (&claimed, &replicate) {
+        (Some(claim), Some((_, store, root))) => Some(ship::beat_until_aborted(
             Arc::clone(store),
-            root,
-            generation,
+            root.clone(),
+            claim.clone(),
         )),
         _ => None,
     };
@@ -483,8 +483,8 @@ async fn serve(
         // A held lock or an unreadable directory is an operator
         // problem, not a bug: one line, no backtrace.
         Err(error) => {
-            if let (Some(generation), Some((_, store, root))) = (retire_on_failure, &replicate) {
-                ship::retire_generation(store, root, generation).await;
+            if let (Some(claim), Some((_, store, root))) = (&retire_on_failure, &replicate) {
+                ship::retire_generation(store, root, claim).await;
             }
             tracing::error!(%error, "data directory is not usable");
             std::process::exit(1);
@@ -733,8 +733,8 @@ async fn serve(
                 "cannot bind — is the port already in use, or the address not local? \
                  Set TAGURU_ADDR to change where the server listens"
             );
-            if let (Some(generation), Some((_, store, root))) = (retire_on_failure, &replicate) {
-                ship::retire_generation(store, root, generation).await;
+            if let (Some(claim), Some((_, store, root))) = (&retire_on_failure, &replicate) {
+                ship::retire_generation(store, root, claim).await;
             }
             std::process::exit(1);
         }

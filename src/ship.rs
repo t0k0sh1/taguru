@@ -85,7 +85,11 @@
 //! to upload, the shipper asks whether `fence/{N+2}` exists; if it
 //! does, a newer claimant owns the bucket and this shipper FAIL-STOPS —
 //! permanently, loudly (metric + `taguru::audit` line) — while the
-//! serve path keeps running on its local truth. No TTL, no renewal, no
+//! serve path keeps running on its local truth. It does the same when
+//! `fence/{N+1}` is gone or carries another `claim_id`: the bucket was
+//! emptied, recreated or rolled back, and `gen-{N+1}/` may be another
+//! writer's now. It asks that again right before it replaces `complete`
+//! and before it deletes, because the uploads in between can take long. No TTL, no renewal, no
 //! clock: failure semantics stay fail-stop and human-legible. The
 //! fence object's body carries `{generation, holder, claimed_at}`, and
 //! the `claim_id` the claimant recorded locally before it bid, so a
@@ -190,8 +194,8 @@ pub(crate) use restore::{
     run, verify_file_bytes, write_restored_file,
 };
 pub(crate) use shipper::{
-    FenceInfo, OwnClaim, Shipper, beat_until_aborted, claim_next_generation, fence_holder,
-    landed_claim, newest_fence, newest_seq, newest_unseen_generation, own_claim,
+    FenceInfo, OwnClaim, Shipper, WonClaim, beat_until_aborted, claim_next_generation,
+    fence_holder, landed_claim, newest_fence, newest_seq, newest_unseen_generation, own_claim,
     recorded_claim_is_lost, retire_generation, with_won_bid,
 };
 // Re-exported only for the sibling test module below (`use super::*` in
