@@ -182,7 +182,7 @@ pub(crate) use naming::{
     forget_bid_before_serving, forget_landed_hydration, gen_root, lane_metric_labels, lane_stem,
     parent_snapshot_of, read_replication_record, segment_name, write_replication_record,
 };
-pub(crate) use progress::{FileSig, ShipProgress, ShippedExtent};
+pub(crate) use progress::{FileSig, ShipProgress};
 use progress::{LaneState, ShippedFile};
 use restore::claimed_generations_below;
 pub(crate) use restore::{
@@ -191,8 +191,8 @@ pub(crate) use restore::{
 };
 pub(crate) use shipper::{
     FenceInfo, OwnClaim, Shipper, beat_until_aborted, claim_next_generation, fence_holder,
-    landed_claim, newest_fence, newest_unseen_generation, own_claim, recorded_claim_is_lost,
-    retire_generation, with_won_bid,
+    landed_claim, newest_fence, newest_seq, newest_unseen_generation, own_claim,
+    recorded_claim_is_lost, retire_generation, with_won_bid,
 };
 // Re-exported only for the sibling test module below (`use super::*` in
 // ship/tests.rs) — not reachable from outside `#[cfg(test)]` builds.
@@ -201,7 +201,7 @@ use progress::DEFAULT_DEFER_CAP_BYTES;
 #[cfg(test)]
 use restore::restore_into;
 #[cfg(test)]
-use shipper::{newest_seq, update_pending_since};
+use shipper::update_pending_since;
 
 #[path = "ship/tests.rs"]
 #[cfg(test)]

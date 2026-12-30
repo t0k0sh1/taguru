@@ -322,19 +322,14 @@ impl AppState {
     /// that size cannot be read, the log stays for a later truncation.
     pub(super) fn truncate_wal(&self, name: &str, entry: &Entry, inner: &mut EntryInner) {
         let path = wal_path(&self.0.data_dir, &entry.id);
-        if self.shipping_defers_the_reset_up_to(inner.wal_seq.saturating_sub(1), entry, inner) {
+        if self.shipping_defers_the_reset_up_to(inner.last_logged_seq(), entry, inner) {
             return;
         }
         if !self.refresh_entry_disk_usage(name, entry) {
             return;
         }
         match wal::reset(&path) {
-            Ok(()) => {
-                inner.wal_bytes = 0;
-                if let Some(progress) = &self.0.ship_progress {
-                    progress.forget(&path);
-                }
-            }
+            Ok(()) => inner.wal_bytes = 0,
             Err(error) => {
                 // `reset` may have shrunk the file and failed only its
                 // sync: count what is there, not what was.
@@ -531,7 +526,7 @@ impl AppState {
             return;
         }
         self.recount_entry(&mut inner);
-        if !self.shipping_defers_the_reset_up_to(inner.wal_seq.saturating_sub(1), entry, &inner) {
+        if !self.shipping_defers_the_reset_up_to(inner.last_logged_seq(), entry, &inner) {
             self.empty_log_of_clean_entry(entry, &mut inner);
         }
         drop(inner);
@@ -1332,7 +1327,6 @@ mod tests {
     use crate::registry::test_support::{
         assoc_op, loaded_map, plain, rendered, scratch_dir, stem_on_disk, test_id,
     };
-    use crate::ship::ShippedExtent;
 
     #[test]
     fn ensure_hot_records_hits_and_loads() {
@@ -4918,7 +4912,7 @@ mod tests {
         assert!(!is_loaded(), "nothing has shipped: a load would be wasted");
 
         let wal = wal_path(&dir, &id);
-        ship_progress.note_shipped(&wal, ShippedExtent { seq: 1, bytes: 1 });
+        ship_progress.note_shipped(&wal, 1);
         let touched_before = last_touch();
         assert!(state.storage_quota_refusal(&id).is_some());
         assert!(is_loaded());
@@ -4933,11 +4927,7 @@ mod tests {
             "a deferred reset must save nothing"
         );
 
-        let whole_log = ShippedExtent {
-            seq: u64::MAX,
-            bytes: ceiling,
-        };
-        ship_progress.note_shipped(&wal, whole_log);
+        ship_progress.note_shipped(&wal, u64::MAX);
         dirty_write(&state, &id, "佐藤");
         assert!(image() != image_before);
         assert!(file_len(wal) < ceiling);
@@ -4959,40 +4949,12 @@ mod tests {
         fs::write(&wal, shorter_log).unwrap();
 
         let (state, ship_progress) = boot_shipping_with_storage_ceiling(&dir, ceiling);
-        let whole_log = ShippedExtent {
-            seq: watermark - 1,
-            bytes: ceiling,
-        };
-        ship_progress.note_shipped(&wal, whole_log);
+        ship_progress.note_shipped(&wal, watermark - 2);
+        assert!(state.storage_quota_refusal(&id).is_some());
+        ship_progress.note_shipped(&wal, watermark - 1);
         dirty_write(&state, &id, "鈴木");
         assert!(file_len(wal) < ceiling);
         assert_eq!(objects(&state, &id), ["佐藤", "鈴木", "高瀬", "高瀬"]);
-        let _ = fs::remove_dir_all(dir);
-    }
-
-    #[test]
-    fn a_log_written_after_a_reset_waits_for_its_own_shipping() {
-        let dir = scratch_dir("ship-extent-after-reset");
-        let (state, ship_progress) = boot_shipping_with_storage_ceiling(&dir, u64::MAX);
-        create_sake_with_one_association(&state);
-        let id = state.id_of("sake");
-        let wal = wal_path(&dir, &id);
-        let ship_whole_log = |seq| {
-            let bytes = file_len(wal.clone());
-            ship_progress.note_shipped(&wal, ShippedExtent { seq, bytes });
-            bytes
-        };
-        ship_whole_log(1);
-        state.flush_dirty();
-        dirty_write(&state, &id, "高瀬");
-        let shipped = ship_whole_log(2);
-        state.flush_dirty();
-        assert_eq!(file_len(wal.clone()), 0);
-
-        dirty_write(&state, &id, "佐藤");
-        state.flush_dirty();
-
-        assert_eq!(file_len(wal.clone()), shipped, "the new record is as long");
         let _ = fs::remove_dir_all(dir);
     }
 

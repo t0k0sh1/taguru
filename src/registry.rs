@@ -685,6 +685,21 @@ struct ContextDiskUsage {
     sidecar_bytes: u64,
 }
 
+#[derive(Clone, Copy)]
+struct LoadedLogTail {
+    seq: u64,
+    wal_seq_at_load: u64,
+}
+
+impl EntryInner {
+    fn last_logged_seq(&self) -> u64 {
+        match self.loaded_log_tail {
+            Some(tail) if tail.wal_seq_at_load == self.wal_seq => tail.seq,
+            _ => self.wal_seq.saturating_sub(1),
+        }
+    }
+}
+
 impl Entry {
     #[allow(clippy::too_many_arguments)] // every cold-load/register call site, not an API
     fn new(
@@ -708,6 +723,7 @@ impl Entry {
                 stats,
                 slot,
                 wal_seq: 1,
+                loaded_log_tail: None,
                 graph_revision: revision.graph,
                 // Every constructor seeds from a sidecar (or create's
                 // zeros) sitting beside the image it describes, so
@@ -968,6 +984,7 @@ struct EntryInner {
     /// write lock (append and flush both hold it). Meaningful while
     /// hot; a cold load recomputes it from the replay's tail.
     wal_seq: u64,
+    loaded_log_tail: Option<LoadedLogTail>,
     /// [`ContextRevision::graph`]'s live value: applied graph write
     /// ops, bumped in `logged_write` by the count that actually landed.
     /// Deliberately NOT `wal_seq` — that field freezes with the WAL
@@ -3823,6 +3840,11 @@ fn ensure_hot(
             return Err(error);
         }
     };
+    let nothing_was_replayed = top == context.applied_seq();
+    let last_seq_in_the_log = nothing_was_replayed
+        .then(|| fs::read(wal_path(data_dir, stem)).ok())
+        .flatten()
+        .and_then(|log| crate::ship::newest_seq(&log));
     metrics.record_cache_load(true);
     inner.load_failure = None;
     // The image carries knowledge only; tuning config lives in the
@@ -3831,6 +3853,10 @@ fn ensure_hot(
     inner.stats = ContextStats::of(&context);
     inner.slot = Slot::Hot(Box::new(context));
     inner.wal_seq = top + 1;
+    inner.loaded_log_tail = last_seq_in_the_log.map(|seq| LoadedLogTail {
+        seq,
+        wal_seq_at_load: top + 1,
+    });
     // Floor, don't overwrite: after a crash the sidecar-seeded value
     // lags the WAL's tail and the replay top is the truth — but with
     // the WAL disabled (or a WAL-off history) the sidecar value is the

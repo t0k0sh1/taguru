@@ -2380,15 +2380,9 @@ fn allows_reset_defers_until_shipped_and_caps_the_deferral() {
     // Nothing shipped yet: defer (the shipper will get there).
     assert!(!progress.allows_reset(log, 5, 1024));
     // Shipped past the watermark: reset freely.
-    let shipped = ShippedExtent {
-        seq: 5,
-        bytes: 1000,
-    };
-    progress.note_shipped(log, shipped);
+    progress.note_shipped(log, 5);
     assert!(progress.allows_reset(log, 5, 1024));
     assert!(!progress.allows_reset(log, 9, 1024));
-    assert!(progress.allows_reset(log, 9, 1000));
-    assert!(!progress.allows_reset(log, 9, 100));
     // Past the deferral budget the reset proceeds regardless — a
     // dead bucket must never walk the log into its cap.
     assert!(progress.allows_reset(log, 9, DEFAULT_DEFER_CAP_BYTES));
