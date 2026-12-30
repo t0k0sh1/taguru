@@ -807,6 +807,7 @@ impl AppState {
 
     fn servable_passage_width(&self, entry: &Entry) -> Option<usize> {
         let _fence = entry.read_unless_deleted()?;
+        self.entry_passages(entry, &entry.id).ok()?;
         match self.passage_vector_gate(entry, &entry.id) {
             PassageVectorGate::Ready(vectors) => Some(vectors.dim()),
             _ => None,

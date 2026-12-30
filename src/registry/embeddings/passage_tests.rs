@@ -1511,4 +1511,33 @@ mod tests {
         assert!(vector_lane_ran(&state));
         let _ = fs::remove_dir_all(dir);
     }
+
+    #[test]
+    fn a_search_whose_passages_cannot_be_read_leaves_the_vectors_unloaded() {
+        let dir = scratch_dir("pvec-width-unreadable-passages");
+        let provider = SwitchableEmbeddings::healthy("good");
+        {
+            let state = boot_sake(&dir, &provider);
+            state.create("sake", ContextMeta::default()).unwrap();
+            store_sake(&state, "doc-a", "一番目の段落。");
+            refresh_sake(&state).unwrap();
+        }
+        let state = boot_sake(&dir, &provider);
+        let log = crate::registry::passages_wal_path(&dir, &state.stem_of("sake").unwrap());
+        fs::remove_file(&log).unwrap();
+        fs::create_dir(&log).unwrap();
+
+        let searched = state.search_passages(
+            &state.id_of("sake"),
+            "一番目",
+            3,
+            None,
+            None,
+            Deadline::unbounded(),
+        );
+        assert!(searched.unwrap().is_err());
+        let entry = state.lookup_named("sake").unwrap();
+        assert!(entry.passage_vectors.lock().is_none());
+        let _ = fs::remove_dir_all(dir);
+    }
 }
