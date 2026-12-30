@@ -24,7 +24,10 @@
 //!   (`hydrated_from`, "cache mode" — then a newest complete generation
 //!   other than the one hydrated from, or one that changed since, means
 //!   the lineage moved on without us, and local files are re-verified
-//!   against the manifest instead of trusted).
+//!   against the manifest instead of trusted). If the bucket then holds
+//!   only claims older than the directory's own, no newer writer has
+//!   replaced it: the start is refused unless `--take-over` gives up the
+//!   local data.
 //! - A directory with real data and NO cache marker never hydrates:
 //!   that is the pre-#128 posture — local disk is the truth, restarting
 //!   a fenced writer contests the bucket rather than submitting to it —
@@ -472,19 +475,39 @@ async fn prepare_judged_by(
         return resume_hydration(store, root, data_dir, record.as_ref()).await;
     }
 
+    let claim_with_local_writes = record
+        .as_ref()
+        .filter(|record| record.hydrated_from.is_some() && !may_drop_local_writes)
+        .and_then(|record| record.claimed_generation)
+        .filter(|claimed| lacks_claim_and_successors(Some(fence), *claimed));
+    let refuse_to_drop_local_writes = |warning: &str| match claim_with_local_writes {
+        Some(claimed) => Err(claimed_before_the_bucket_was_replaced(
+            claimed,
+            &format!(
+                "{warning}starting this server could replace data that exists nowhere else with \
+                 the bucket's. Its data was left as it is: save it with `taguru export`, then \
+                 pass --take-over or set TAGURU_TAKEOVER=1"
+            ),
+        )),
+        None => Ok(()),
+    };
+
     if !take_over
         && !made_newest_claim
         && let Some(live) = liveness(store, root, fence).await?
         && live < ship::TAKEOVER_GRACE
     {
-        return Err(io::Error::other(format!(
+        let would_depose = format!(
             "the bucket's newest generation ({}) showed life {}s ago and is not retired — \
-             a live writer may still own it, and starting this server would depose it \
-             (starting a writer against a bucket IS the takeover). If that is intended, \
-             pass --take-over or set TAGURU_TAKEOVER=1; a cleanly stopped writer never \
-             trips this, and a crashed one ages out of it in {}s",
+             a live writer may still own it, and starting this server would depose it",
             fence.generation,
             live.as_secs(),
+        );
+        refuse_to_drop_local_writes(&format!("{would_depose}; "))?;
+        return Err(io::Error::other(format!(
+            "{would_depose} (starting a writer against a bucket IS the takeover). If that is \
+             intended, pass --take-over or set TAGURU_TAKEOVER=1; a cleanly stopped writer \
+             never trips this, and a crashed one ages out of it in {}s",
             ship::TAKEOVER_GRACE.as_secs(),
         )));
     }
@@ -529,6 +552,7 @@ async fn prepare_judged_by(
         return resume_from(&last, data_dir, generation, manifest, owed).await;
     }
 
+    refuse_to_drop_local_writes("")?;
     if !may_drop_local_writes
         && on_disk
             .as_ref()
@@ -650,6 +674,18 @@ fn served_beside_another_writer(generation: u64) -> io::Error {
         "this directory may hold changes the bucket never received, and another writer has \
          used the bucket since (generation {generation}). Its data was left as it is: save what the \
          bucket lacks with `taguru export`, then pass --take-over or set TAGURU_TAKEOVER=1"
+    ))
+}
+
+fn lacks_claim_and_successors(newest: Option<ship::FenceInfo>, claimed: u64) -> bool {
+    newest.is_none_or(|fence| fence.generation < claimed)
+}
+
+fn claimed_before_the_bucket_was_replaced(claimed: u64, consequence: &str) -> io::Error {
+    io::Error::other(format!(
+        "this directory claimed the bucket as a writer (generation {claimed}), and the \
+         bucket holds neither that claim nor a newer one (it was emptied, recreated or \
+         rolled back): {consequence}"
     ))
 }
 
@@ -1236,15 +1272,14 @@ pub(crate) async fn prepare_replica(
     };
 
     if let Some(claimed) = recorded_claim
-        && fence.is_none_or(|fence| fence.generation < claimed)
+        && lacks_claim_and_successors(fence, claimed)
     {
-        return Err(io::Error::other(format!(
-            "this directory claimed the bucket as a writer (generation {claimed}), and the \
-             bucket holds neither that claim nor a newer one (it was emptied, recreated or \
-             rolled back): a replica could delete data that exists nowhere else. Point the \
-             replica at an empty directory, and save what the bucket lacks with \
-             `taguru export` before you start this one again"
-        )));
+        return Err(claimed_before_the_bucket_was_replaced(
+            claimed,
+            "a replica could delete data that exists nowhere else. Point the replica at an \
+             empty directory, and save what the bucket lacks with `taguru export` before you \
+             start this one again",
+        ));
     }
 
     let record = match fence {
@@ -6906,6 +6941,109 @@ mod tests {
         }
     }
 
+    async fn recreated_bucket(tag: &str, retire: bool) -> (PathBuf, PathBuf) {
+        let writer = scratch(&format!("{tag}-writer"));
+        std::fs::write(writer.join(format!("{CTX_B}.ctx")), b"other").unwrap();
+        let bucket = ship_ctx_a(tag, &writer, retire).await;
+        (bucket, writer)
+    }
+
+    #[tokio::test]
+    async fn a_hydrated_writer_beside_only_older_claims_keeps_its_data_until_a_take_over() {
+        for retired in [true, false] {
+            let tag = format!("writer-beside-older-claims-{retired}");
+            let (bucket, writer) = shipped_bucket(&tag, true).await;
+            let (recreated, other_writer) =
+                recreated_bucket(&format!("{tag}-recreated"), retired).await;
+            let target = scratch(&format!("{tag}-target"));
+            let hydrator = prepared(&bucket, &target, &tag).await.unwrap();
+            hydrator.ensure_context(CTX_A).unwrap();
+            let claimed = recorded(&target).with_claim(&url_of(&tag), 3);
+            ship::write_replication_record(&target, &claimed).unwrap();
+            let created = target.join("created-since.ctx");
+            std::fs::write(&created, b"local only").unwrap();
+            let record_file = target.join(ship::REPLICATION_RECORD);
+            let record = std::fs::read(&record_file).unwrap();
+
+            let error = claimed_at_boot(&local_store(&recreated), &target, &tag, false)
+                .await
+                .expect_err("nobody has taken over from this writer");
+
+            for advice in [
+                "neither that claim nor a newer one",
+                "taguru export",
+                "--take-over",
+            ] {
+                assert!(error.to_string().contains(advice), "{error}");
+            }
+            assert_eq!(
+                error.to_string().contains("would depose"),
+                !retired,
+                "{error}"
+            );
+            assert_eq!(std::fs::read(&created).unwrap(), b"local only");
+            assert_eq!(std::fs::read(&record_file).unwrap(), record);
+
+            claimed_at_boot(&local_store(&recreated), &target, &tag, true)
+                .await
+                .expect("the operator gave up the local data");
+            assert!(!created.exists());
+            assert_eq!(recorded(&target).claimed_generation, Some(2));
+
+            for dir in [bucket, writer, recreated, other_writer, target] {
+                let _ = std::fs::remove_dir_all(dir);
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn a_writer_whose_data_the_bucket_cannot_replace_starts_beside_only_older_claims() {
+        let tag = "writer-starts-beside-older-claims";
+        let (bucket, writer) = shipped_bucket(tag, true).await;
+        let (recreated, other_writer) = recreated_bucket(&format!("{tag}-recreated"), true).await;
+        let emptied = scratch(&format!("{tag}-emptied"));
+        let hydrated = scratch(&format!("{tag}-hydrated"));
+        let hydrator = prepared(&bucket, &hydrated, tag).await.unwrap();
+        hydrator.ensure_context(CTX_A).unwrap();
+        let hydrated_record = recorded(&hydrated).with_claim(&url_of(tag), 3);
+        let never_hydrated = scratch(&format!("{tag}-never-hydrated"));
+        let own_truth = ship::ReplicationRecord::of_no_bucket().with_claim(&url_of(tag), 3);
+
+        for (store, target, record) in [
+            (&bucket, &hydrated, &hydrated_record),
+            (&emptied, &hydrated, &hydrated_record),
+            (&recreated, &never_hydrated, &own_truth),
+        ] {
+            ship::write_replication_record(target, record).unwrap();
+            let created = target.join("created-since.ctx");
+            std::fs::write(&created, b"local only").unwrap();
+            claimed_at_boot(&local_store(store), target, tag, false)
+                .await
+                .expect("no local data is at stake");
+            assert_eq!(std::fs::read(&created).unwrap(), b"local only");
+        }
+
+        let without_files = scratch(&format!("{tag}-without-files"));
+        ship::write_replication_record(&without_files, &hydrated_record).unwrap();
+        let (hydrator, _) = claimed_at_boot(&local_store(&recreated), &without_files, tag, false)
+            .await
+            .expect("an emptied directory holds nothing to lose");
+        assert!(hydrator.is_some());
+
+        for dir in [
+            bucket,
+            writer,
+            recreated,
+            other_writer,
+            emptied,
+            hydrated,
+            never_hydrated,
+            without_files,
+        ] {
+            let _ = std::fs::remove_dir_all(dir);
+        }
+    }
+
     #[tokio::test]
     async fn a_replica_starts_on_a_former_writers_emptied_directory_beside_an_empty_bucket() {
         let tag = "replica-emptied-directory";
@@ -8404,9 +8542,15 @@ mod tests {
         let sidecar = published_path(&bucket, 2, &format!("{CTX_A}.meta.json"));
         let intact = std::fs::read(&sidecar).unwrap();
         std::fs::write(&sidecar, b"rotten").unwrap();
-        try_prepared(&bucket, &target, tag)
-            .await
-            .expect_err("a shared file cannot be verified");
+        prepare(
+            &local_store(&bucket),
+            &StorePath::default(),
+            &url_of(tag),
+            &target,
+            true,
+        )
+        .await
+        .expect_err("a shared file cannot be verified");
         std::fs::write(&sidecar, intact).unwrap();
 
         lay_flushed_generation(&bucket, 3, Lane::Graph, Some(("foreign", 4)));

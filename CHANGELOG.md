@@ -1059,6 +1059,17 @@ Entries that change an on-disk format or a response shape say so.
   longer be started as a replica**; once the bucket is reachable, a former
   writer's directory becomes a replica as before. A replica's own cache
   still starts during an outage (#1399).
+- `serve` no longer deletes the data of a writer whose bucket was
+  recreated or rolled back under the same URL. A directory that was once
+  filled from the bucket, and whose own claim is newer than every claim
+  the bucket holds, was taken for a cache of that bucket: the start
+  deleted every `context` the bucket lacks and served the bucket's data.
+  It now refuses to start and changes nothing. **Such a start now needs a
+  decision**: save the data with `taguru export`, then start with
+  `--take-over` / `TAGURU_TAKEOVER=1` to continue from the bucket. A
+  start that keeps the local data is not refused: beside an empty bucket,
+  beside one rolled back to exactly what the directory was filled from,
+  and in a directory that never took its data from the bucket (#1476).
 
 ### Changed
 
