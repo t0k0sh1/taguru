@@ -563,12 +563,6 @@ fn the_destination_quota_gates_growth_before_the_batch_is_attempted() {
     assert!(message.contains("storage quota"), "{message}");
 }
 
-/// Holds the periodic flush off for the length of a test. The quota
-/// tests read disk usage, which a flush changes — it writes the image
-/// and truncates the WAL — so with the harness's 1-second interval the
-/// usage a test sees would depend on how long its setup took.
-const NO_FLUSH: (&str, &str) = ("TAGURU_FLUSH_SECS", "3600");
-
 /// The other half of the ceiling test above: when the destination
 /// clears its ceiling for the FIRST promoted batch but that batch's
 /// own growth tips it over, the SECOND batch's refusal reports a

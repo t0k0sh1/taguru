@@ -6,7 +6,7 @@
 
 use serde_json::json;
 
-use super::support::{Server, post_import, post_import_dry_run};
+use super::support::{NO_FLUSH, Server, post_import, post_import_dry_run};
 
 #[test]
 fn storage_quota_refuses_growth_with_507_and_keeps_the_ways_down_open() {
@@ -18,6 +18,7 @@ fn storage_quota_refuses_growth_with_507_and_keeps_the_ways_down_open() {
                 r#"{"5a194219-907f-4bed-a835-23b4776c9948": {"storage_bytes": 1, "cache_bytes": 1048576}}"#,
             ),
             ("TAGURU_METRICS_PER_CONTEXT", "1"),
+            NO_FLUSH,
         ],
     );
 
@@ -127,10 +128,13 @@ fn storage_quota_refuses_growth_with_507_and_keeps_the_ways_down_open() {
 fn import_stops_at_the_capped_batch_as_a_resumable_prefix() {
     let server = Server::start_with_env(
         "import-quota",
-        &[(
-            "TAGURU_CONTEXT_QUOTAS",
-            r#"{"5a194219-907f-4bed-a835-23b4776c9948": {"storage_bytes": 1}}"#,
-        )],
+        &[
+            (
+                "TAGURU_CONTEXT_QUOTAS",
+                r#"{"5a194219-907f-4bed-a835-23b4776c9948": {"storage_bytes": 1}}"#,
+            ),
+            NO_FLUSH,
+        ],
     );
 
     // Put the capped context at its ceiling before the import.
@@ -206,10 +210,13 @@ fn import_stops_at_the_capped_batch_as_a_resumable_prefix() {
 fn a_quota_follows_the_id_through_a_rename() {
     let server = Server::start_with_env(
         "quota-rename",
-        &[(
-            "TAGURU_CONTEXT_QUOTAS",
-            r#"{"5a194219-907f-4bed-a835-23b4776c9948": {"storage_bytes": 1}}"#,
-        )],
+        &[
+            (
+                "TAGURU_CONTEXT_QUOTAS",
+                r#"{"5a194219-907f-4bed-a835-23b4776c9948": {"storage_bytes": 1}}"#,
+            ),
+            NO_FLUSH,
+        ],
     );
     server.create_with_id(
         "5a194219-907f-4bed-a835-23b4776c9948",

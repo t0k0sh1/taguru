@@ -74,6 +74,8 @@ pub fn communities_artifact_id(source_id: &str) -> String {
     fixed_id(&format!("{source_id}::communities"))
 }
 
+pub const NO_FLUSH: (&str, &str) = ("TAGURU_FLUSH_SECS", "3600");
+
 /// One running server on its own port and data directory, killed and
 /// cleaned up on drop.
 pub struct Server {

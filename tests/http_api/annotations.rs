@@ -413,7 +413,7 @@ fn a_context_at_its_storage_quota_refuses_new_annotations() {
     let quotas = format!(r#"{{"{capped}": {{"storage_bytes": 1, "cache_bytes": 1048576}}}}"#);
     let server = Server::start_with_env(
         "annotations-quota",
-        &[("TAGURU_CONTEXT_QUOTAS", quotas.as_str())],
+        &[("TAGURU_CONTEXT_QUOTAS", quotas.as_str()), NO_FLUSH],
     );
     server.create_with_id(capped, json!({"name": "capped", "description": "d"}));
     server.ok(
@@ -438,7 +438,7 @@ fn a_promotion_whose_passage_crosses_the_quota_still_carries_its_annotations() {
     let quotas = format!(r#"{{"{capped}": {{"storage_bytes": 1, "cache_bytes": 1048576}}}}"#);
     let server = Server::start_with_env(
         "annotations-promote-quota",
-        &[("TAGURU_CONTEXT_QUOTAS", quotas.as_str())],
+        &[("TAGURU_CONTEXT_QUOTAS", quotas.as_str()), NO_FLUSH],
     );
     let scratch = seed(&server, "scratch", "本文。");
     server.create_with_id(capped, json!({"name": "capped", "description": "d"}));
