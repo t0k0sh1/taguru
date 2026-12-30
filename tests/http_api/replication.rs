@@ -792,8 +792,10 @@ fn a_second_writer_fences_the_first_which_fail_stops_but_keeps_serving() {
     let _ = std::fs::remove_dir_all(bucket);
 }
 
+#[cfg(unix)]
 #[test]
 fn a_superseded_writer_booted_during_an_outage_never_deposes_its_successor_unasked() {
+    use std::os::unix::fs::PermissionsExt as _;
     let bucket = scratch("outage-bucket");
     let url = bucket_url(&bucket);
     let env = [
@@ -815,12 +817,9 @@ fn a_superseded_writer_booted_during_an_outage_never_deposes_its_successor_unask
     let successor_dir = successor.stop_gracefully();
 
     let fence = bucket.join("fence");
-    let away = bucket.join("fence-away");
-    std::fs::rename(&fence, &away).unwrap();
-    std::fs::write(&fence, b"not a directory").unwrap();
+    std::fs::set_permissions(&fence, std::fs::Permissions::from_mode(0o000)).unwrap();
     let old = Server::start_on_with_env("repl-outage-return", old_dir, &env);
-    std::fs::remove_file(&fence).unwrap();
-    std::fs::rename(&away, &fence).unwrap();
+    std::fs::set_permissions(&fence, std::fs::Permissions::from_mode(0o755)).unwrap();
 
     wait_for("the fenced metric to latch", || reports_fenced(&old));
     assert!(!fence.join(format!("{:020}", 3)).exists());
