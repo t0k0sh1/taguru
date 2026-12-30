@@ -1113,6 +1113,88 @@ async fn a_context_whose_unshipped_log_was_compacted_catches_up_with_its_snapsho
 }
 
 #[tokio::test]
+async fn the_lag_does_not_age_while_every_slow_cycle_ships_what_it_found() {
+    let complete = complete_key(&gen_root(&StorePath::default(), 1));
+    let mut writer = LiveWriter::with_one_shipped_record("slow-cycles", complete.as_ref()).await;
+    writer.started.notified().await;
+    writer.associate();
+    for _ in 0..3 {
+        let (state, id) = (writer.state.clone(), writer.id.clone());
+        let (started, release) = (Arc::clone(&writer.started), Arc::clone(&writer.release));
+        let (cycle, ()) = tokio::join!(writer.shipper.cycle(), async {
+            started.notified().await;
+            associate_someone(&state, &id);
+            tokio::time::sleep(Duration::from_millis(1300)).await;
+            release.notify_one();
+        });
+        cycle.unwrap();
+        let [records, seconds] = writer.lag("graph");
+        assert_eq!(records, 1);
+        assert!(seconds <= 1, "{seconds}");
+    }
+}
+
+#[tokio::test]
+async fn a_context_left_out_of_the_first_manifest_shows_what_the_bucket_lacks() {
+    let dir = scratch_dir("left-out-lag");
+    let bucket = Arc::new(InMemory::new());
+    let store = FlakyStore::over(&bucket);
+    let mut shipper = shipper_of(&dir, store).await;
+    for stem in ["ctx_a", "ctx_b"] {
+        std::fs::write(dir.join(format!("{stem}.ctx")), b"image-v1").unwrap();
+        let log = dir.join(format!("{stem}.wal.jsonl"));
+        wal::append_batch(&log, 1, &[associate("first"), associate("second")]).unwrap();
+    }
+    for unreadable in ["ctx_b.sources.json", "ctx_a.sources.json"] {
+        let unreadable = dir.join(unreadable);
+        std::fs::write(&unreadable, b"{}").unwrap();
+        let scan = shipper.scan().unwrap();
+        replace_with_directory(&unreadable);
+        shipper.ship_scan(scan).await.unwrap_err();
+        std::fs::remove_dir(&unreadable).unwrap();
+        shipper.pair_patience = Duration::ZERO;
+    }
+    let shipped = manifest_of(&bucket, 1).await;
+    assert!(!shipped.lanes.contains_key("ctx_a.wal.jsonl"));
+    let gauges = shipper.state.gauge_snapshot();
+    let metrics = shipper.state.metrics().render_prometheus(&gauges);
+    for (stem, behind) in [("ctx_a", 2), ("ctx_b", 0)] {
+        assert!(
+            metrics.contains(&format!("{} {behind}\n", graph_lag(stem))),
+            "{metrics}"
+        );
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn a_snapshot_the_bucket_lacks_shows_as_lag_when_nothing_was_measured_before() {
+    let dir = scratch_dir("unmeasured-snapshot");
+    let bucket = Arc::new(InMemory::new());
+    let id = {
+        let state = state_for(&dir);
+        let id = state.create("sake", Default::default()).unwrap();
+        associate_someone(&state, &id);
+        state.flush_dirty();
+        id
+    };
+    let log = dir.join(format!("{id}{GRAPH_LOG}"));
+    assert_eq!(std::fs::metadata(&log).unwrap().len(), 0);
+    let store = FlakyStore::over(&bucket);
+    let listings_fail = Arc::clone(&store.listings_fail);
+    let mut shipper = shipper_of(&dir, store).await;
+    shipper.cycle().await.unwrap();
+    assert_eq!(lag_of_sake(&shipper.state, &id, "graph")[0], 0);
+
+    *listings_fail.lock() = true;
+    associate_someone(&shipper.state, &id);
+    shipper.state.flush_dirty();
+    assert_eq!(std::fs::metadata(&log).unwrap().len(), 0);
+    shipper.cycle().await.unwrap_err();
+    assert_eq!(lag_of_sake(&shipper.state, &id, "graph")[0], 1);
+}
+
+#[tokio::test]
 async fn a_new_context_whose_log_was_emptied_before_it_shipped_shows_as_lag() {
     let mut writer = LiveWriter::with_one_shipped_record("new-emptied", "none").await;
     *writer.listings_fail.lock() = true;

@@ -3,7 +3,7 @@
 //! primitives ([`newest_fence`], [`fence_holder`]) it claims and
 //! watches its generation against.
 
-use super::lag::{LAG_REFRESH, LagMeter, SettledLanes};
+use super::lag::{LAG_REFRESH, LagMeter, Landed, SettledLanes};
 use super::*;
 use std::io::Read;
 
@@ -396,8 +396,7 @@ impl Shipper {
 
     pub(super) async fn ship_scan(&mut self, scan: Scan) -> Result<bool, ShipError> {
         let lag = Arc::clone(&self.lag);
-        lag.lock().refresh();
-        let before = lag.lock().lanes();
+        let before = lag.lock().start_cycle();
         let outcome = {
             let shipping = self.ship(scan);
             tokio::pin!(shipping);
@@ -953,7 +952,12 @@ impl Shipper {
             .await?;
         self.manifest_landed = true;
         if let Some(manifest) = self.manifest.clone() {
-            self.lag.lock().note_landed(manifest);
+            let named = self
+                .files
+                .iter()
+                .filter(|(name, file)| manifest.files.get(*name) == Some(&file.content));
+            let files = named.map(|(name, file)| (name.clone(), file.sig)).collect();
+            self.lag.lock().note_landed(Landed { manifest, files });
         }
         self.maybe_named = named;
         Ok(())

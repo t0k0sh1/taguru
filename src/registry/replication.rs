@@ -38,6 +38,12 @@ impl AppState {
         self.0.replica.is_some()
     }
 
+    /// [`AppState::name_of_stem`] for a caller that must not wait while the
+    /// `context` is loaded or written.
+    pub(crate) fn name_unless_locked(&self, stem: &str) -> Option<String> {
+        Some(self.lookup_id(stem)?.inner.try_read()?.name.clone())
+    }
+
     /// The seq of the last record a client got an acknowledgement for,
     /// from the graph log or the passage log of `stem`. A log can end in
     /// a record whose write failed and is about to be rolled back, and a
@@ -501,7 +507,9 @@ mod tests {
         assert_eq!(ask(true, None), Some(2));
         assert_eq!(ask(true, Some(9)), Some(9));
 
+        assert_eq!(state.name_unless_locked(&id).as_deref(), Some("sake"));
         let being_written = entry.inner.write();
+        assert_eq!(state.name_unless_locked(&id), None);
         assert_eq!(ask(false, None), None);
         assert_eq!(ask(false, Some(1)), Some(1));
         drop(being_written);
