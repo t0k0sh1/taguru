@@ -191,8 +191,8 @@ pub(crate) use restore::{
 };
 pub(crate) use shipper::{
     FenceInfo, OwnClaim, Shipper, beat_until_aborted, claim_next_generation, fence_holder,
-    landed_claim, newest_fence, newest_unseen_generation, own_claim, recorded_claim_is_lost,
-    retire_generation, with_won_bid,
+    landed_claim, newest_fence, newest_seq, newest_unseen_generation, own_claim,
+    recorded_claim_is_lost, retire_generation, with_won_bid,
 };
 // Re-exported only for the sibling test module below (`use super::*` in
 // ship/tests.rs) — not reachable from outside `#[cfg(test)]` builds.
@@ -201,7 +201,7 @@ use progress::DEFAULT_DEFER_CAP_BYTES;
 #[cfg(test)]
 use restore::restore_into;
 #[cfg(test)]
-use shipper::{newest_seq, update_pending_since};
+use shipper::update_pending_since;
 
 #[path = "ship/tests.rs"]
 #[cfg(test)]

@@ -1395,12 +1395,11 @@ fn vanished_mid_cycle(error: &io::Error) -> bool {
 }
 
 /// The newest (highest) seq among the file's complete lines, ignoring
-/// integrity: this feeds the LAG metric only, where an honest "how far
+/// integrity: this feeds the LAG metric, where an honest "how far
 /// behind" matters more than validity — corrupt bytes will surface as
-/// a shipping error, not a hidden zero lag. `pub(super)` (not private)
-/// so `ship::tests` can pin it directly with byte inputs instead of
-/// only through a full `ship_lane` cycle.
-pub(super) fn newest_seq(bytes: &[u8]) -> Option<u64> {
+/// a shipping error, not a hidden zero lag — and the registry's reset
+/// decision for a log that a load has already verified.
+pub(crate) fn newest_seq(bytes: &[u8]) -> Option<u64> {
     seqs_of_complete_lines(bytes).next_back()
 }
 

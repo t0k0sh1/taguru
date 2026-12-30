@@ -15,7 +15,7 @@ use super::*;
 /// or the passage log's post-compaction reset, none of which consult
 /// this) just diverges the prefix, and the shipper answers with a
 /// parent-snapshot-first series restart. The passage lane is excluded
-/// on purpose: its reset rides a ratio-triggered compaction inside
+/// on purpose: its reset rides a ratio- or quota-triggered compaction inside
 /// the write path, and deferring it would re-fire whole-snapshot
 /// rewrites on every store while the bucket lags — see the
 /// `StateInner::ship_progress` doc in `registry.rs` for the full
@@ -73,7 +73,7 @@ impl ShipProgress {
     /// bucket. Called by the shipper only, and not while the log's
     /// `context` is held back from the manifest: a restore would lack
     /// those records, so the local log must keep them.
-    pub(super) fn note_shipped(&self, log: &FsPath, seq: u64) {
+    pub(crate) fn note_shipped(&self, log: &FsPath, seq: u64) {
         self.lanes.lock().insert(log.to_path_buf(), seq);
     }
 

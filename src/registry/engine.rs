@@ -322,9 +322,7 @@ impl AppState {
     /// that size cannot be read, the log stays for a later truncation.
     pub(super) fn truncate_wal(&self, name: &str, entry: &Entry, inner: &mut EntryInner) {
         let path = wal_path(&self.0.data_dir, &entry.id);
-        if let Some(progress) = &self.0.ship_progress
-            && !progress.allows_reset(&path, inner.wal_seq.saturating_sub(1), inner.wal_bytes)
-        {
+        if self.shipping_defers_the_reset_up_to(inner.last_logged_seq(), entry, inner) {
             return;
         }
         if !self.refresh_entry_disk_usage(name, entry) {
@@ -339,6 +337,21 @@ impl AppState {
                 tracing::warn!("WAL for '{name}' not truncated (harmless): {error}");
             }
         }
+    }
+
+    fn shipping_defers_the_reset_up_to(
+        &self,
+        watermark: u64,
+        entry: &Entry,
+        inner: &EntryInner,
+    ) -> bool {
+        self.0.ship_progress.as_ref().is_some_and(|progress| {
+            !progress.allows_reset(
+                &wal_path(&self.0.data_dir, &entry.id),
+                watermark,
+                inner.wal_bytes,
+            )
+        })
     }
 }
 
@@ -395,7 +408,7 @@ impl AppState {
     /// it would land past a gate that read zeros.
     ///
     /// Call with no entry lock held: this takes the write lock.
-    pub(super) fn count_hydrated_family(&self, entry: &Entry) {
+    fn count_hydrated_family(&self, entry: &Entry) {
         let Some(hydrator) = &self.0.hydrator else {
             return;
         };
@@ -458,6 +471,69 @@ impl AppState {
         }
     }
 
+    pub(super) fn prepare_storage_quota_gate(&self, entry: &Arc<Entry>) {
+        self.count_hydrated_family(entry);
+        self.empty_leftover_log_over_storage_quota(entry);
+        self.compact_passages_over_storage_quota(entry);
+    }
+
+    fn compact_passages_over_storage_quota(&self, entry: &Arc<Entry>) {
+        let passage_log_is_over_quota = entry.read_unless_deleted().is_some_and(|inner| {
+            entry.passages_disk_bytes(inner.passages_wal_bytes).log > 0
+                && self.storage_quota_excess(&inner, entry).is_some()
+        });
+        if !passage_log_is_over_quota {
+            return;
+        }
+        self.budgeted_entry_use(entry, |entry| {
+            let _fence = entry.read_unless_deleted()?;
+            self.entry_passages(entry, &entry.id)
+                .ok()
+                .map(|store| store.compact_pending_log())
+        });
+    }
+
+    fn empty_leftover_log_over_storage_quota(&self, entry: &Entry) {
+        let is_leftover_over_quota = |inner: &EntryInner| {
+            inner.wal_bytes > 0
+                && !entry.flush_is_owed_or_in_flight()
+                && self.storage_quota_excess(inner, entry).is_some()
+        };
+        if !entry
+            .read_unless_deleted()
+            .is_some_and(|inner| is_leftover_over_quota(&inner))
+        {
+            return;
+        }
+        let Some(mut inner) = entry.lock_unless_deleted() else {
+            return;
+        };
+        if !is_leftover_over_quota(&inner) {
+            return;
+        }
+        const FIRST_RECORD: u64 = 1;
+        if self.shipping_defers_the_reset_up_to(FIRST_RECORD, entry, &inner) {
+            return;
+        }
+        let loaded = ensure_hot(
+            &self.0.data_dir,
+            &entry.id,
+            &mut inner,
+            &self.0.metrics,
+            self.0.hydrator.as_deref(),
+        );
+        if loaded.is_err() {
+            return;
+        }
+        self.recount_entry(&mut inner);
+        if !self.shipping_defers_the_reset_up_to(inner.last_logged_seq(), entry, &inner) {
+            self.empty_log_of_clean_entry(entry, &mut inner);
+        }
+        drop(inner);
+        self.touch(entry);
+        self.enforce_budget(&entry.id);
+    }
+
     /// [`Self::storage_quota_excess`] for a caller holding no entry
     /// lock — `ingest::apply_batch`'s whole-batch admission. `None` for
     /// an unknown `context` too: creation is never quota-gated (a
@@ -465,7 +541,7 @@ impl AppState {
     /// about to create holds nothing yet to be over a ceiling with.
     pub fn storage_quota_refusal(&self, id: &str) -> Option<(u64, u64)> {
         let entry = self.lookup_id(id)?;
-        self.count_hydrated_family(&entry);
+        self.prepare_storage_quota_gate(&entry);
         let inner = entry.read_unless_deleted()?;
         self.storage_quota_excess(&inner, &entry)
     }
@@ -523,7 +599,7 @@ impl AppState {
     ) -> Result<T, AccessError> {
         let entry = self.resolved_id(id)?;
         if gate == QuotaGate::Check && ops.iter().any(WalOp::grows) {
-            self.count_hydrated_family(&entry);
+            self.prepare_storage_quota_gate(&entry);
         }
         let mut wal_behind = false;
         let result = 'write: {
@@ -585,7 +661,7 @@ impl AppState {
                 // persistently failing flush would grow it forever.
                 // Past the cap, refuse writes — loudly — instead.
                 if self.wal_is_at_its_cap(&inner) {
-                    self.empty_capped_log_of_clean_entry(&entry, &mut inner);
+                    self.empty_log_of_clean_entry(&entry, &mut inner);
                 }
                 if self.wal_is_at_its_cap(&inner) {
                     tracing::warn!(
@@ -950,13 +1026,20 @@ impl AppState {
         id: &str,
         cache_use: impl FnOnce(&Arc<Entry>) -> Option<R>,
     ) -> Option<R> {
-        let entry = self.lookup_id(id)?;
+        self.budgeted_entry_use(&self.lookup_id(id)?, cache_use)
+    }
+
+    pub(super) fn budgeted_entry_use<R>(
+        &self,
+        entry: &Arc<Entry>,
+        cache_use: impl FnOnce(&Arc<Entry>) -> Option<R>,
+    ) -> Option<R> {
         let before = entry.cache_residency();
-        let outcome = cache_use(&entry);
+        let outcome = cache_use(entry);
         let Some(gained) = entry.cache_bytes_gained_since(&before) else {
             return outcome;
         };
-        self.touch(&entry);
+        self.touch(entry);
         if let Some(gained) = std::num::NonZeroUsize::new(gained)
             && !entry.inner.read().meta.pinned
         {
@@ -1002,8 +1085,8 @@ impl AppState {
         self.0.wal_max_bytes > 0 && inner.wal_bytes >= self.0.wal_max_bytes as u64
     }
 
-    fn empty_capped_log_of_clean_entry(&self, entry: &Entry, inner: &mut EntryInner) {
-        if entry.dirty.load(Ordering::Relaxed) || entry.flushing.load(Ordering::Relaxed) {
+    fn empty_log_of_clean_entry(&self, entry: &Entry, inner: &mut EntryInner) {
+        if entry.flush_is_owed_or_in_flight() {
             return;
         }
         let name = inner.name.clone();
@@ -1012,7 +1095,7 @@ impl AppState {
         if let Err(error) = saved {
             tracing::warn!("flush of context '{name}' failed (will retry): {error}");
         }
-        if self.wal_is_at_its_cap(inner) {
+        if inner.wal_bytes > 0 {
             entry.dirty.store(true, Ordering::Relaxed);
         }
     }
@@ -1070,7 +1153,7 @@ impl AppState {
             // cost of a lock-held serialize+fsync only on the rare
             // path where flush and eviction land on the same entry at
             // the same instant.
-            if entry.dirty.load(Ordering::Relaxed) || entry.flushing.load(Ordering::Relaxed) {
+            if entry.flush_is_owed_or_in_flight() {
                 if let Err(error) = self.save_hot_image(name, entry, inner) {
                     tracing::warn!(
                         "context '{name}' stays resident, eviction save failed: {error}"
@@ -1165,6 +1248,10 @@ pub(crate) struct CacheResidency {
 }
 
 impl Entry {
+    fn flush_is_owed_or_in_flight(&self) -> bool {
+        self.dirty.load(Ordering::Relaxed) || self.flushing.load(Ordering::Relaxed)
+    }
+
     fn cache_residency(&self) -> CacheResidency {
         let passages = self.passages.lock();
         CacheResidency {
@@ -4594,12 +4681,12 @@ mod tests {
             + disk.sidecar_bytes
             + inner.wal_bytes
             + passages_wal;
-        drop(inner);
         assert_eq!(
-            state.storage_quota_refusal(&state.id_of("sake")),
+            state.storage_quota_excess(&inner, &entry),
             Some((expected, 1)),
             "used must be the exact five-lane sum"
         );
+        drop(inner);
 
         let row = state
             .gauge_snapshot()
@@ -4636,6 +4723,24 @@ mod tests {
         .unwrap()
     }
 
+    fn boot_shipping_with_storage_ceiling(
+        dir: &Path,
+        storage_bytes: u64,
+    ) -> (AppState, Arc<crate::ship::ShipProgress>) {
+        let ship_progress = Arc::new(crate::ship::ShipProgress::new(0));
+        let quota = ContextQuota {
+            storage_bytes: Some(storage_bytes),
+            cache_bytes: None,
+        };
+        let options = BootOptions {
+            ship_progress: Some(Arc::clone(&ship_progress)),
+            context_quotas: HashMap::from([(test_id("sake"), quota)]),
+            ..BootOptions::default()
+        };
+        let state = AppState::boot_with(dir.to_path_buf(), usize::MAX, None, options).unwrap();
+        (state, ship_progress)
+    }
+
     fn create_sake_with_one_association(state: &AppState) {
         state
             .create_if_absent(&test_id("sake"), "sake", ContextMeta::default())
@@ -4649,6 +4754,229 @@ mod tests {
             )
             .unwrap()
             .unwrap();
+    }
+
+    fn leave_an_unflushed_log_larger_than_its_graph(dir: &Path) -> u64 {
+        let state = boot_with_storage_ceiling(dir, u64::MAX);
+        create_sake_with_one_association(&state);
+        let id = state.id_of("sake");
+        state
+            .store_passages(&id, plain(BTreeMap::from([("a.md".into(), "蔵。".into())])))
+            .unwrap()
+            .unwrap();
+        for _ in 0..100 {
+            dirty_write(&state, &id, "高瀬");
+        }
+        file_len(wal_path(dir, &id))
+    }
+
+    type Admitted = fn(&AppState, &str) -> bool;
+
+    fn growth_gates() -> [(&'static str, Admitted); 4] {
+        [
+            ("associations", |state, id| {
+                let op = assoc_op("青嶺酒造", "杜氏", "佐藤", 1.0, None);
+                matches!(
+                    state.add_associations(id, vec![op], Deadline::unbounded()),
+                    Ok(Ok(_))
+                )
+            }),
+            ("batch", |state, id| {
+                state.storage_quota_refusal(id).is_none()
+            }),
+            ("passages", |state, id| {
+                let passage = plain(BTreeMap::from([("b.md".into(), "酒。".into())]));
+                matches!(state.store_passages(id, passage), Some(Ok(_)))
+            }),
+            ("annotation", |state, id| {
+                matches!(
+                    state.annotate(id, "a.md", None, "古い。".to_string(), None),
+                    Some(Ok(_))
+                )
+            }),
+        ]
+    }
+
+    #[test]
+    fn a_restart_over_the_storage_quota_admits_growth_the_emptied_log_makes_room_for() {
+        for (gate, admitted) in growth_gates() {
+            let dir = scratch_dir(&format!("quota-restart-{gate}"));
+            let ceiling = leave_an_unflushed_log_larger_than_its_graph(&dir);
+            let state = boot_with_storage_ceiling(&dir, ceiling);
+            let id = state.id_of("sake");
+
+            assert!(admitted(&state, &id), "{gate}");
+
+            assert!(file_len(wal_path(&dir, &id)) < ceiling, "{gate}");
+            assert!(state.metrics().flush_is_healthy(), "{gate}");
+            drop(state);
+            let state = boot_with_storage_ceiling(&dir, ceiling);
+            assert!(
+                objects(&state, &id).contains(&"高瀬".to_string()),
+                "{gate}: the emptied log's writes must be in the image"
+            );
+            let _ = fs::remove_dir_all(dir);
+        }
+    }
+
+    fn leave_a_passage_log_larger_than_its_passages(dir: &Path) -> u64 {
+        let state = boot_with_storage_ceiling(dir, u64::MAX);
+        create_sake_with_one_association(&state);
+        let id = state.id_of("sake");
+        for _ in 0..100 {
+            let passage = plain(BTreeMap::from([("a.md".into(), "蔵の記録。".into())]));
+            state.store_passages(&id, passage).unwrap().unwrap();
+        }
+        state.flush_dirty();
+        file_len(passages_wal_path(dir, &id))
+    }
+
+    #[test]
+    fn a_passage_log_over_the_storage_quota_is_compacted_before_growth_is_judged() {
+        for (gate, admitted) in growth_gates() {
+            let dir = scratch_dir(&format!("quota-passage-log-{gate}"));
+            let ceiling = leave_a_passage_log_larger_than_its_passages(&dir);
+            let state = boot_with_storage_ceiling(&dir, ceiling);
+            let id = state.id_of("sake");
+
+            assert!(admitted(&state, &id), "{gate}");
+
+            assert!(file_len(passages_wal_path(&dir, &id)) < ceiling, "{gate}");
+            drop(state);
+            let state = boot_with_storage_ceiling(&dir, ceiling);
+            let (found, missing, _) = state
+                .lookup_passages(&id, &["a.md".to_string()])
+                .unwrap()
+                .unwrap();
+            assert_eq!(found["a.md"], "蔵の記録。", "{gate}");
+            assert!(missing.is_empty(), "{gate}");
+            let _ = fs::remove_dir_all(dir);
+        }
+    }
+
+    #[test]
+    fn a_passage_log_over_the_storage_quota_that_cannot_be_compacted_refuses_growth() {
+        let dir = scratch_dir("quota-passage-log-failing");
+        let ceiling = leave_a_passage_log_larger_than_its_passages(&dir);
+        let state = boot_with_storage_ceiling(&dir, ceiling);
+        let id = state.id_of("sake");
+
+        crate::storage::fail_persistence_ops_after(0);
+        let refusal = state.storage_quota_refusal(&id);
+        assert!(!crate::storage::clear_persistence_fault());
+
+        assert!(refusal.is_some());
+        assert_eq!(file_len(passages_wal_path(&dir, &id)), ceiling);
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_restart_over_the_storage_quota_recovers_once_the_log_can_be_emptied() {
+        const OPS_BEFORE_THE_IMAGE_IS_SAVED: u32 = 0;
+        const OPS_BEFORE_THE_LOG_IS_TRUNCATED: u32 = 4;
+        for (ops_before_the_failure, image_saved) in [
+            (OPS_BEFORE_THE_IMAGE_IS_SAVED, false),
+            (OPS_BEFORE_THE_LOG_IS_TRUNCATED, true),
+        ] {
+            let dir = scratch_dir("quota-restart-failing");
+            let ceiling = leave_an_unflushed_log_larger_than_its_graph(&dir);
+            let state = boot_with_storage_ceiling(&dir, ceiling);
+            let id = state.id_of("sake");
+
+            crate::storage::fail_persistence_ops_after(ops_before_the_failure);
+            let refusal = state.storage_quota_refusal(&id);
+            assert!(!crate::storage::clear_persistence_fault());
+            assert!(refusal.is_some());
+            assert_eq!(state.metrics().flush_is_healthy(), image_saved);
+
+            assert_eq!(state.flush_dirty(), ["sake"]);
+            assert!(state.metrics().flush_is_healthy());
+            dirty_write(&state, &id, "佐藤");
+            let _ = fs::remove_dir_all(dir);
+        }
+    }
+
+    #[test]
+    fn a_log_over_the_storage_quota_is_emptied_once_it_has_been_shipped() {
+        let dir = scratch_dir("quota-restart-shipping");
+        let ceiling = leave_an_unflushed_log_larger_than_its_graph(&dir);
+        let (state, ship_progress) = boot_shipping_with_storage_ceiling(&dir, ceiling);
+        let id = state.id_of("sake");
+        let image = || fs::read(image_path(&dir, &id)).unwrap();
+        let image_before = image();
+        let entry = state.lookup_id(&id).unwrap();
+        let is_loaded = || matches!(entry.inner.read().slot, Slot::Hot(_));
+        let last_touch = || entry.last_touch.load(Ordering::Relaxed);
+
+        assert!(state.storage_quota_refusal(&id).is_some());
+        assert!(!is_loaded(), "nothing has shipped: a load would be wasted");
+
+        let wal = wal_path(&dir, &id);
+        ship_progress.note_shipped(&wal, 1);
+        let touched_before = last_touch();
+        assert!(state.storage_quota_refusal(&id).is_some());
+        assert!(is_loaded());
+        assert!(
+            last_touch() > touched_before,
+            "the graph a gate loaded must not be the next one evicted"
+        );
+        assert_eq!(state.flush_dirty(), Vec::<String>::new());
+        assert_eq!(file_len(wal_path(&dir, &id)), ceiling);
+        assert!(
+            image() == image_before,
+            "a deferred reset must save nothing"
+        );
+
+        ship_progress.note_shipped(&wal, u64::MAX);
+        dirty_write(&state, &id, "佐藤");
+        assert!(image() != image_before);
+        assert!(file_len(wal) < ceiling);
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_shipped_log_that_ends_before_its_images_watermark_is_emptied_over_the_storage_quota() {
+        let dir = scratch_dir("quota-restart-log-behind-image");
+        let ceiling = leave_an_unflushed_log_larger_than_its_graph(&dir);
+        let state = boot_with_storage_ceiling(&dir, u64::MAX);
+        let id = state.id_of("sake");
+        let wal = wal_path(&dir, &id);
+        let shorter_log = fs::read(&wal).unwrap();
+        dirty_write(&state, &id, "佐藤");
+        let watermark = state.lookup_id(&id).unwrap().inner.read().wal_seq - 1;
+        state.flush_dirty();
+        drop(state);
+        fs::write(&wal, shorter_log).unwrap();
+
+        let (state, ship_progress) = boot_shipping_with_storage_ceiling(&dir, ceiling);
+        ship_progress.note_shipped(&wal, watermark - 2);
+        assert!(state.storage_quota_refusal(&id).is_some());
+        ship_progress.note_shipped(&wal, watermark - 1);
+        dirty_write(&state, &id, "鈴木");
+        assert!(file_len(wal) < ceiling);
+        assert_eq!(objects(&state, &id), ["佐藤", "鈴木", "高瀬", "高瀬"]);
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_context_whose_image_alone_is_over_the_storage_quota_stays_refused_after_a_restart() {
+        let dir = scratch_dir("quota-restart-still-over");
+        leave_an_unflushed_log_larger_than_its_graph(&dir);
+        let state = boot_with_storage_ceiling(&dir, 1);
+        let id = state.id_of("sake");
+
+        let refusal = state.storage_quota_refusal(&id);
+
+        assert_eq!(file_len(wal_path(&dir, &id)), 0);
+        let family = fs::read_dir(&dir)
+            .unwrap()
+            .map(|file| file.unwrap())
+            .filter(|file| file.file_name().to_string_lossy().starts_with(&id))
+            .map(|file| file.metadata().unwrap().len())
+            .sum();
+        assert_eq!(refusal, Some((family, 1)));
+        assert_eq!(state.flush_dirty(), Vec::<String>::new());
+        let _ = fs::remove_dir_all(dir);
     }
 
     fn used_storage(state: &AppState) -> u64 {
