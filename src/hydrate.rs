@@ -5154,10 +5154,13 @@ mod tests {
 
             assert!(refused(&state), "{gate}");
 
-            for lane in ["ctx", "wal.jsonl", "passages.wal.jsonl"] {
+            let len_of = |lane: &str| {
                 let file = target.join(format!("{CTX_A}.{lane}"));
-                assert!(std::fs::metadata(file).unwrap().len() > 0, "{gate}: {lane}");
-            }
+                std::fs::metadata(file).unwrap().len()
+            };
+            assert!(len_of("ctx") > 0, "{gate}");
+            assert_eq!(len_of("wal.jsonl"), 0, "{gate}: emptied into the image");
+            assert!(len_of("passages.wal.jsonl") > 0, "{gate}");
             assert_eq!(
                 state.storage_quota_refusal(CTX_A),
                 Some((family_bytes(&target), ceiling)),

@@ -110,7 +110,7 @@ impl AppState {
     ) -> Option<Result<crate::passages::StoreOutcome, PassagesWriteError>> {
         self.budgeted_cache_use(id, |entry| {
             if gate == QuotaGate::Check {
-                self.count_hydrated_family(entry);
+                self.prepare_storage_quota_gate(entry);
             }
             let fence = entry.read_unless_deleted()?;
             // The storage-quota gate, before the store is even loaded: this
@@ -394,7 +394,7 @@ impl AppState {
         author: Option<String>,
     ) -> Option<Result<Annotation, AnnotationWriteError>> {
         self.budgeted_cache_use(id, |entry| {
-            self.count_hydrated_family(entry);
+            self.prepare_storage_quota_gate(entry);
             let fence = entry.read_unless_deleted()?;
             let admission = entry.passages_admission.lock();
             if let Some((used, ceiling)) = self.storage_quota_excess(&fence, entry) {

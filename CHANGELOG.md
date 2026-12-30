@@ -136,6 +136,15 @@ Entries that change an on-disk format or a response shape say so.
   the log, and the refusal came before that. Such a write now compacts the
   log before the cap is judged, and is refused only when that fails; later
   writes try again, at most every 30 seconds (#1462).
+- A write-ahead log left over from before a restart no longer keeps a
+  context at its `storage_bytes` quota. When the image and the log
+  together reached the quota but the image alone did not, every write that
+  grows the context (associations, aliases, passages, annotations, imports)
+  was refused with 507 `storage_full` until a retraction or a compaction;
+  `POST /flush` and another restart did not help. The first such write now
+  saves the image and empties the log before the quota is judged. When
+  that fails, the write is refused, the periodic flush retries, and
+  `/health` reports a failed save (#1463).
 - A server killed while it writes its first `.taguru.replication` on an
   empty directory now takes its state from the bucket when it starts
   again. The temporary file the kill left behind (`.taguru.tmp…`) counted
