@@ -690,6 +690,12 @@ struct LoadedLogTail {
     wal_seq_at_load: u64,
 }
 
+#[derive(Clone, Copy)]
+struct LogResetOwed {
+    saved_seq: u64,
+    saved_image: crate::ship::FileSig,
+}
+
 impl EntryInner {
     fn last_logged_seq(&self) -> u64 {
         match self.loaded_log_tail {
@@ -734,6 +740,7 @@ impl Entry {
                 slot,
                 wal_seq: 1,
                 loaded_log_tail: None,
+                log_reset_owed: None,
                 graph_revision: revision.graph,
                 // Every constructor seeds from a sidecar (or create's
                 // zeros) sitting beside the image it describes, so
@@ -906,6 +913,13 @@ impl Entry {
         (!matches!(guard.slot, Slot::Deleted)).then_some(guard)
     }
 
+    fn upgradable_unless_deleted(
+        &self,
+    ) -> Option<parking_lot::RwLockUpgradableReadGuard<'_, EntryInner>> {
+        let guard = self.inner.upgradable_read();
+        (!matches!(guard.slot, Slot::Deleted)).then_some(guard)
+    }
+
     /// Bytes the cached vector sidecar holds resident — zero when none
     /// is loaded. The cache budget and the gauges count it the same way.
     fn vectors_footprint(&self) -> usize {
@@ -1008,6 +1022,7 @@ struct EntryInner {
     /// hot; a cold load recomputes it from the replay's tail.
     wal_seq: u64,
     loaded_log_tail: Option<LoadedLogTail>,
+    log_reset_owed: Option<LogResetOwed>,
     /// [`ContextRevision::graph`]'s live value: applied graph write
     /// ops, bumped in `logged_write` by the count that actually landed.
     /// Deliberately NOT `wal_seq` — that field freezes with the WAL

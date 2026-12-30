@@ -655,12 +655,21 @@ fn a_pre_manifest_generation_is_refused_not_silently_restored() {
 /// MiB) or the WAL cap, neither of which this test would ever reach.
 #[test]
 fn the_local_graph_wal_resets_once_the_shipper_catches_up() {
-    let bucket = scratch("wal-reset-bucket");
+    assert_the_local_graph_wal_resets_once_shipped("wal-reset", "100");
+}
+
+#[test]
+fn the_local_graph_wal_of_an_idle_context_resets_when_it_shipped_after_the_flush() {
+    assert_the_local_graph_wal_resets_once_shipped("wal-reset-late", "3000");
+}
+
+fn assert_the_local_graph_wal_resets_once_shipped(tag: &str, replicate_interval_ms: &str) {
+    let bucket = scratch(&format!("{tag}-bucket"));
     let server = Server::start_with_env(
-        "repl-wal-reset",
+        &format!("repl-{tag}"),
         &[
             ("TAGURU_REPLICATE_URL", &bucket_url(&bucket)),
-            ("TAGURU_REPLICATE_INTERVAL_MS", "100"),
+            ("TAGURU_REPLICATE_INTERVAL_MS", replicate_interval_ms),
         ],
     );
     server.ok(
