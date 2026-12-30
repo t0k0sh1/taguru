@@ -108,11 +108,11 @@ impl AppState {
         passages: BTreeMap<String, crate::passages::PassageSubmission>,
         gate: QuotaGate,
     ) -> Option<Result<crate::passages::StoreOutcome, PassagesWriteError>> {
+        let entry = self.lookup_id(id)?;
         if gate == QuotaGate::Check {
-            let entry = self.lookup_id(id)?;
             self.prepare_storage_quota_gate(&entry);
         }
-        self.budgeted_cache_use(id, |entry| {
+        self.budgeted_entry_use(&entry, |entry| {
             let fence = entry.read_unless_deleted()?;
             // The storage-quota gate, before the store is even loaded: this
             // entrance only ever grows the context (retraction goes through
@@ -396,7 +396,7 @@ impl AppState {
     ) -> Option<Result<Annotation, AnnotationWriteError>> {
         let entry = self.lookup_id(id)?;
         self.prepare_storage_quota_gate(&entry);
-        self.budgeted_cache_use(id, |entry| {
+        self.budgeted_entry_use(&entry, |entry| {
             let fence = entry.read_unless_deleted()?;
             let admission = entry.passages_admission.lock();
             if let Some((used, ceiling)) = self.storage_quota_excess(&fence, entry) {

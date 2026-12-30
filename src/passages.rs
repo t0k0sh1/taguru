@@ -655,6 +655,7 @@ struct PassageStoreInner {
     compactions: u64,
     snapshot_bytes_written: u64,
     compaction_failed_at: Option<Instant>,
+    pending_log_compacted_at: Option<Instant>,
 }
 
 impl PassageStoreInner {
@@ -861,6 +862,7 @@ impl PassageStore {
                     compactions: 0,
                     snapshot_bytes_written: 0,
                     compaction_failed_at: None,
+                    pending_log_compacted_at: None,
                 }),
                 snapshot_path,
                 log_path,
@@ -1244,13 +1246,27 @@ impl PassageStore {
 
     pub(crate) fn compact_pending_log(&self) {
         let writer = self.writer.lock();
-        if self.pending_log_bytes() == 0 || self.compaction_failed_recently() {
+        if self.pending_log_bytes() == 0
+            || self.compaction_failed_recently()
+            || self.large_snapshot_was_rewritten_recently()
+        {
             return;
         }
         self.compact_or_warn(&writer);
-        if self.pending_log_bytes() > 0 {
-            self.inner.write().compaction_failed_at = Some(Instant::now());
+        let mut inner = self.inner.write();
+        if inner.log_bytes > 0 {
+            inner.compaction_failed_at = Some(Instant::now());
+        } else {
+            inner.pending_log_compacted_at = Some(Instant::now());
         }
+    }
+
+    fn large_snapshot_was_rewritten_recently(&self) -> bool {
+        let inner = self.inner.read();
+        inner.snapshot_bytes > COMPACT_FLOOR_BYTES
+            && inner
+                .pending_log_compacted_at
+                .is_some_and(|compacted_at| compacted_at.elapsed() < COMPACTION_RETRY)
     }
 
     /// [`Self::compact`] behind the write path's own worthwhile-test —
@@ -3340,6 +3356,32 @@ mod tests {
         store.compact_pending_log();
         assert_eq!(store.compaction_totals(), compactions);
         assert_eq!(text(&store, "b").as_deref(), Some("本文B"));
+    }
+
+    #[test]
+    fn a_large_snapshot_is_rewritten_for_its_pending_log_only_once_in_a_while() {
+        let dir = scratch_dir("pending-log-large-snapshot");
+        let store = open(&dir);
+        let large = "あ".repeat(COMPACT_FLOOR_BYTES as usize / 3 + 1);
+        store.store(batch(&[("large", &large)])).unwrap();
+        store.compact().unwrap();
+
+        store.store(batch(&[("a", "本文A")])).unwrap();
+        store.compact_pending_log();
+        assert_eq!(store.pending_log_bytes(), 0);
+
+        store.store(batch(&[("b", "本文B")])).unwrap();
+        store.compact_pending_log();
+        assert!(store.pending_log_bytes() > 0);
+
+        {
+            let mut inner = store.inner.write();
+            let compacted_at = inner.pending_log_compacted_at.unwrap();
+            inner.pending_log_compacted_at = compacted_at.checked_sub(COMPACTION_RETRY);
+            assert!(inner.pending_log_compacted_at.is_some());
+        }
+        store.compact_pending_log();
+        assert_eq!(store.pending_log_bytes(), 0);
     }
 
     #[test]

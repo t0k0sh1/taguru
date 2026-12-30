@@ -22,11 +22,10 @@ use super::*;
 /// argument.
 ///
 /// Everything here is advisory and non-blocking: one mutexed map
-/// touched by the shipper once per dirty cycle and read by the
-/// flusher once per reset decision. No write ever waits on it.
+/// touched by the shipper once per dirty cycle, and by the registry
+/// once per reset decision and once per reset. No write ever waits on it.
 pub(crate) struct ShipProgress {
-    /// Log path → highest seq shipped from it.
-    lanes: Mutex<BTreeMap<PathBuf, u64>>,
+    lanes: Mutex<BTreeMap<PathBuf, ShippedExtent>>,
     /// Past this many bytes of un-shipped log, resets proceed anyway:
     /// a dead bucket must degrade REPLICATION (to snapshot-grade RPO,
     /// via the series-restart path), never the local server — an
@@ -34,6 +33,12 @@ pub(crate) struct ShipProgress {
     /// into the WAL cap and start refusing writes, putting shipping
     /// back on the write path through the side door.
     defer_cap_bytes: u64,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct ShippedExtent {
+    pub(crate) seq: u64,
+    pub(crate) bytes: u64,
 }
 
 /// Deferral budget before a housekeeping reset stops waiting for the
@@ -69,19 +74,20 @@ impl ShipProgress {
         }
     }
 
-    /// Records that everything up to `seq` in `log` is durably in the
-    /// bucket. Called by the shipper only, and not while the log's
+    /// Records that `log`'s first `extent.bytes`, whose last record is
+    /// `extent.seq`, are durably in the bucket. Called by the shipper only, and not while the log's
     /// `context` is held back from the manifest: a restore would lack
     /// those records, so the local log must keep them.
-    pub(crate) fn note_shipped(&self, log: &FsPath, seq: u64) {
-        self.lanes.lock().insert(log.to_path_buf(), seq);
+    pub(crate) fn note_shipped(&self, log: &FsPath, extent: ShippedExtent) {
+        self.lanes.lock().insert(log.to_path_buf(), extent);
     }
 
-    /// Forgets a lane whose local file vanished (`context` deleted); a
+    /// Forgets a lane whose local file was reset or vanished (`context`
+    /// deleted); a
     /// re-created `context` must not inherit the old lane's high-water
     /// mark or its first flush would defer forever waiting for seqs
     /// the new lane will never reach — the new lane restarts at 1.
-    pub(super) fn forget(&self, log: &FsPath) {
+    pub(crate) fn forget(&self, log: &FsPath) {
         self.lanes.lock().remove(log);
     }
 
@@ -102,7 +108,10 @@ impl ShipProgress {
         // absent entry = shipped nothing = defer until the first
         // segment lands or the budget runs out.
         let lanes = self.lanes.lock();
-        lanes.get(log).copied().unwrap_or(0) >= watermark
+        match lanes.get(log) {
+            Some(shipped) => shipped.seq >= watermark || shipped.bytes == log_bytes,
+            None => watermark == 0,
+        }
     }
 }
 

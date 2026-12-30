@@ -322,14 +322,19 @@ impl AppState {
     /// that size cannot be read, the log stays for a later truncation.
     pub(super) fn truncate_wal(&self, name: &str, entry: &Entry, inner: &mut EntryInner) {
         let path = wal_path(&self.0.data_dir, &entry.id);
-        if self.shipping_defers_the_log_reset(entry, inner) {
+        if self.shipping_defers_the_reset_up_to(inner.wal_seq.saturating_sub(1), entry, inner) {
             return;
         }
         if !self.refresh_entry_disk_usage(name, entry) {
             return;
         }
         match wal::reset(&path) {
-            Ok(()) => inner.wal_bytes = 0,
+            Ok(()) => {
+                inner.wal_bytes = 0;
+                if let Some(progress) = &self.0.ship_progress {
+                    progress.forget(&path);
+                }
+            }
             Err(error) => {
                 // `reset` may have shrunk the file and failed only its
                 // sync: count what is there, not what was.
@@ -339,11 +344,16 @@ impl AppState {
         }
     }
 
-    fn shipping_defers_the_log_reset(&self, entry: &Entry, inner: &EntryInner) -> bool {
+    fn shipping_defers_the_reset_up_to(
+        &self,
+        watermark: u64,
+        entry: &Entry,
+        inner: &EntryInner,
+    ) -> bool {
         self.0.ship_progress.as_ref().is_some_and(|progress| {
             !progress.allows_reset(
                 &wal_path(&self.0.data_dir, &entry.id),
-                inner.wal_seq.saturating_sub(1),
+                watermark,
                 inner.wal_bytes,
             )
         })
@@ -466,13 +476,13 @@ impl AppState {
         }
     }
 
-    pub(super) fn prepare_storage_quota_gate(&self, entry: &Entry) {
+    pub(super) fn prepare_storage_quota_gate(&self, entry: &Arc<Entry>) {
         self.count_hydrated_family(entry);
         self.empty_leftover_log_over_storage_quota(entry);
         self.compact_passages_over_storage_quota(entry);
     }
 
-    fn compact_passages_over_storage_quota(&self, entry: &Entry) {
+    fn compact_passages_over_storage_quota(&self, entry: &Arc<Entry>) {
         let passage_log_is_over_quota = entry.read_unless_deleted().is_some_and(|inner| {
             entry.passages_disk_bytes(inner.passages_wal_bytes).log > 0
                 && self.storage_quota_excess(&inner, entry).is_some()
@@ -480,7 +490,7 @@ impl AppState {
         if !passage_log_is_over_quota {
             return;
         }
-        self.budgeted_cache_use(&entry.id, |entry| {
+        self.budgeted_entry_use(entry, |entry| {
             let _fence = entry.read_unless_deleted()?;
             self.entry_passages(entry, &entry.id)
                 .ok()
@@ -506,6 +516,10 @@ impl AppState {
         if !is_leftover_over_quota(&inner) {
             return;
         }
+        const FIRST_RECORD: u64 = 1;
+        if self.shipping_defers_the_reset_up_to(FIRST_RECORD, entry, &inner) {
+            return;
+        }
         let loaded = ensure_hot(
             &self.0.data_dir,
             &entry.id,
@@ -517,7 +531,7 @@ impl AppState {
             return;
         }
         self.recount_entry(&mut inner);
-        if !self.shipping_defers_the_log_reset(entry, &inner) {
+        if !self.shipping_defers_the_reset_up_to(inner.wal_seq.saturating_sub(1), entry, &inner) {
             self.empty_log_of_clean_entry(entry, &mut inner);
         }
         drop(inner);
@@ -1017,13 +1031,20 @@ impl AppState {
         id: &str,
         cache_use: impl FnOnce(&Arc<Entry>) -> Option<R>,
     ) -> Option<R> {
-        let entry = self.lookup_id(id)?;
+        self.budgeted_entry_use(&self.lookup_id(id)?, cache_use)
+    }
+
+    pub(super) fn budgeted_entry_use<R>(
+        &self,
+        entry: &Arc<Entry>,
+        cache_use: impl FnOnce(&Arc<Entry>) -> Option<R>,
+    ) -> Option<R> {
         let before = entry.cache_residency();
-        let outcome = cache_use(&entry);
+        let outcome = cache_use(entry);
         let Some(gained) = entry.cache_bytes_gained_since(&before) else {
             return outcome;
         };
-        self.touch(&entry);
+        self.touch(entry);
         if let Some(gained) = std::num::NonZeroUsize::new(gained)
             && !entry.inner.read().meta.pinned
         {
@@ -1311,6 +1332,7 @@ mod tests {
     use crate::registry::test_support::{
         assoc_op, loaded_map, plain, rendered, scratch_dir, stem_on_disk, test_id,
     };
+    use crate::ship::ShippedExtent;
 
     #[test]
     fn ensure_hot_records_hits_and_loads() {
@@ -4707,6 +4729,24 @@ mod tests {
         .unwrap()
     }
 
+    fn boot_shipping_with_storage_ceiling(
+        dir: &Path,
+        storage_bytes: u64,
+    ) -> (AppState, Arc<crate::ship::ShipProgress>) {
+        let ship_progress = Arc::new(crate::ship::ShipProgress::new(0));
+        let quota = ContextQuota {
+            storage_bytes: Some(storage_bytes),
+            cache_bytes: None,
+        };
+        let options = BootOptions {
+            ship_progress: Some(Arc::clone(&ship_progress)),
+            context_quotas: HashMap::from([(test_id("sake"), quota)]),
+            ..BootOptions::default()
+        };
+        let state = AppState::boot_with(dir.to_path_buf(), usize::MAX, None, options).unwrap();
+        (state, ship_progress)
+    }
+
     fn create_sake_with_one_association(state: &AppState) {
         state
             .create_if_absent(&test_id("sake"), "sake", ContextMeta::default())
@@ -4866,34 +4906,22 @@ mod tests {
     fn a_log_over_the_storage_quota_is_emptied_once_it_has_been_shipped() {
         let dir = scratch_dir("quota-restart-shipping");
         let ceiling = leave_an_unflushed_log_larger_than_its_graph(&dir);
-        let ship_progress = Arc::new(crate::ship::ShipProgress::new(0));
-        let state = AppState::boot_with(
-            dir.clone(),
-            usize::MAX,
-            None,
-            BootOptions {
-                ship_progress: Some(Arc::clone(&ship_progress)),
-                context_quotas: HashMap::from([(
-                    test_id("sake"),
-                    ContextQuota {
-                        storage_bytes: Some(ceiling),
-                        cache_bytes: None,
-                    },
-                )]),
-                ..BootOptions::default()
-            },
-        )
-        .unwrap();
+        let (state, ship_progress) = boot_shipping_with_storage_ceiling(&dir, ceiling);
         let id = state.id_of("sake");
         let image = || fs::read(image_path(&dir, &id)).unwrap();
         let image_before = image();
-        let last_touch = || {
-            let entry = state.lookup_id(&id).unwrap();
-            entry.last_touch.load(Ordering::Relaxed)
-        };
-        let touched_before = last_touch();
+        let entry = state.lookup_id(&id).unwrap();
+        let is_loaded = || matches!(entry.inner.read().slot, Slot::Hot(_));
+        let last_touch = || entry.last_touch.load(Ordering::Relaxed);
 
         assert!(state.storage_quota_refusal(&id).is_some());
+        assert!(!is_loaded(), "nothing has shipped: a load would be wasted");
+
+        let wal = wal_path(&dir, &id);
+        ship_progress.note_shipped(&wal, ShippedExtent { seq: 1, bytes: 1 });
+        let touched_before = last_touch();
+        assert!(state.storage_quota_refusal(&id).is_some());
+        assert!(is_loaded());
         assert!(
             last_touch() > touched_before,
             "the graph a gate loaded must not be the next one evicted"
@@ -4905,10 +4933,66 @@ mod tests {
             "a deferred reset must save nothing"
         );
 
-        ship_progress.note_shipped(&wal_path(&dir, &id), u64::MAX);
+        let whole_log = ShippedExtent {
+            seq: u64::MAX,
+            bytes: ceiling,
+        };
+        ship_progress.note_shipped(&wal, whole_log);
         dirty_write(&state, &id, "佐藤");
         assert!(image() != image_before);
-        assert!(file_len(wal_path(&dir, &id)) < ceiling);
+        assert!(file_len(wal) < ceiling);
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_shipped_log_that_ends_before_its_images_watermark_is_emptied_over_the_storage_quota() {
+        let dir = scratch_dir("quota-restart-log-behind-image");
+        let ceiling = leave_an_unflushed_log_larger_than_its_graph(&dir);
+        let state = boot_with_storage_ceiling(&dir, u64::MAX);
+        let id = state.id_of("sake");
+        let wal = wal_path(&dir, &id);
+        let shorter_log = fs::read(&wal).unwrap();
+        dirty_write(&state, &id, "佐藤");
+        let watermark = state.lookup_id(&id).unwrap().inner.read().wal_seq - 1;
+        state.flush_dirty();
+        drop(state);
+        fs::write(&wal, shorter_log).unwrap();
+
+        let (state, ship_progress) = boot_shipping_with_storage_ceiling(&dir, ceiling);
+        let whole_log = ShippedExtent {
+            seq: watermark - 1,
+            bytes: ceiling,
+        };
+        ship_progress.note_shipped(&wal, whole_log);
+        dirty_write(&state, &id, "鈴木");
+        assert!(file_len(wal) < ceiling);
+        assert_eq!(objects(&state, &id), ["佐藤", "鈴木", "高瀬", "高瀬"]);
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_log_written_after_a_reset_waits_for_its_own_shipping() {
+        let dir = scratch_dir("ship-extent-after-reset");
+        let (state, ship_progress) = boot_shipping_with_storage_ceiling(&dir, u64::MAX);
+        create_sake_with_one_association(&state);
+        let id = state.id_of("sake");
+        let wal = wal_path(&dir, &id);
+        let ship_whole_log = |seq| {
+            let bytes = file_len(wal.clone());
+            ship_progress.note_shipped(&wal, ShippedExtent { seq, bytes });
+            bytes
+        };
+        ship_whole_log(1);
+        state.flush_dirty();
+        dirty_write(&state, &id, "高瀬");
+        let shipped = ship_whole_log(2);
+        state.flush_dirty();
+        assert_eq!(file_len(wal.clone()), 0);
+
+        dirty_write(&state, &id, "佐藤");
+        state.flush_dirty();
+
+        assert_eq!(file_len(wal.clone()), shipped, "the new record is as long");
         let _ = fs::remove_dir_all(dir);
     }
 

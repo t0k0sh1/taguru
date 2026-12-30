@@ -182,7 +182,7 @@ pub(crate) use naming::{
     forget_bid_before_serving, forget_landed_hydration, gen_root, lane_metric_labels, lane_stem,
     parent_snapshot_of, read_replication_record, segment_name, write_replication_record,
 };
-pub(crate) use progress::{FileSig, ShipProgress};
+pub(crate) use progress::{FileSig, ShipProgress, ShippedExtent};
 use progress::{LaneState, ShippedFile};
 use restore::claimed_generations_below;
 pub(crate) use restore::{

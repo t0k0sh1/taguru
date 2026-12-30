@@ -148,7 +148,8 @@ Entries that change an on-disk format or a response shape say so.
   `/health` reports a failed image save, not a log that could not be
   emptied. A passage log that keeps a context at the quota is compacted
   before the quota is judged in the same way, whether or not the server was
-  restarted; after a failed compaction, later writes try again, at most
+  restarted. Until the next attempt, growing writes are refused: after a
+  failed compaction, and for a snapshot over 4 MiB, there is at most one
   every 30 seconds (#1463).
 - A server killed while it writes its first `.taguru.replication` on an
   empty directory now takes its state from the bucket when it starts

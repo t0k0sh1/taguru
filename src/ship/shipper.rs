@@ -688,8 +688,12 @@ impl Shipper {
         let kept_as_published = cycle.stems_kept_as_published();
         for (name, lane) in &self.lanes {
             if lane.shipped_seq > 0 && !kept_as_published.contains(family_stem(name)) {
+                let extent = ShippedExtent {
+                    seq: lane.shipped_seq,
+                    bytes: lane.shipped_offset,
+                };
                 self.progress
-                    .note_shipped(&self.data_dir.join(name), lane.shipped_seq);
+                    .note_shipped(&self.data_dir.join(name), extent);
             }
         }
     }
