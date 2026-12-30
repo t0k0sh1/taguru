@@ -1107,6 +1107,15 @@ Entries that change an on-disk format or a response shape say so.
   by an older version starts as before and is protected from its next
   claim on. If you delete an object under `fence/` in the bucket by hand,
   the directory that made that claim is refused too (#1480).
+- A query used before the embedding provider changed its vector width
+  behind the same model name finds the re-embedded vectors after the
+  refresh. The server kept the query's old vector, so passage search and
+  resolve went without their semantic lane for that wording, and reported
+  that the stored vectors await a refresh, although they were current,
+  until another new query reached the provider or the server restarted.
+  A kept query vector that differs in width from the stored vectors is
+  now embedded again; while the stored vectors really await a refresh,
+  this costs at most about one query embedding a minute (#1468).
 
 ### Changed
 

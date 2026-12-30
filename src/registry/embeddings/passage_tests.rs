@@ -1379,4 +1379,90 @@ mod tests {
         assert!(!search_sake(&state).lanes.transiently_degraded());
         let _ = fs::remove_dir_all(dir);
     }
+
+    fn vector_lane_ran(state: &AppState) -> bool {
+        matches!(
+            search_sake(state).lanes,
+            PassageSearchLanes::Ran {
+                vector: VectorLaneStatus::Ran { .. }
+            }
+        )
+    }
+
+    #[test]
+    fn a_query_searched_before_a_width_change_reaches_the_vectors_after_the_refresh() {
+        let dir = scratch_dir("pvec-width-cached-query");
+        let provider = SwitchableEmbeddings::healthy("good");
+        let state = boot_sake(&dir, &provider);
+        state.create("sake", ContextMeta::default()).unwrap();
+        store_sake(&state, "doc-a", "一番目の段落。");
+        refresh_sake(&state).unwrap();
+        assert!(vector_lane_ran(&state));
+
+        provider.width.store(4, Ordering::Relaxed);
+        assert_eq!(refresh_sake(&state).unwrap(), (1, 1));
+
+        assert!(vector_lane_ran(&state));
+        provider.take_inputs_sold();
+        assert!(vector_lane_ran(&state));
+        assert_eq!(provider.take_inputs_sold(), 0);
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_cached_query_reaches_vectors_that_another_process_embedded_at_a_new_width() {
+        let dir = scratch_dir("pvec-width-other-process");
+        let provider = SwitchableEmbeddings::healthy("good");
+        let state = boot_sake(&dir, &provider);
+        state.create("sake", ContextMeta::default()).unwrap();
+        store_sake(&state, "doc-a", "一番目の段落。");
+        refresh_sake(&state).unwrap();
+        assert!(vector_lane_ran(&state));
+
+        let other_dir = scratch_dir("pvec-width-other-process-copy");
+        fs::create_dir_all(&other_dir).unwrap();
+        state.flush_dirty();
+        for file in fs::read_dir(&dir).unwrap().map(Result::unwrap) {
+            if file.file_type().unwrap().is_file() {
+                fs::copy(file.path(), other_dir.join(file.file_name())).unwrap();
+            }
+        }
+        provider.width.store(4, Ordering::Relaxed);
+        refresh_sake(&boot_sake(&other_dir, &provider)).unwrap();
+        let stem = state.stem_of("sake").unwrap();
+        fs::copy(pvectors_path(&other_dir, &stem), pvectors_path(&dir, &stem)).unwrap();
+        let entry = state.lookup_named("sake").unwrap();
+        *entry.passage_vectors.lock() = None;
+        state.age_width_observation(crate::registry::WIDTH_OBSERVATION_TRUST);
+
+        assert!(vector_lane_ran(&state));
+        let _ = fs::remove_dir_all(dir);
+        let _ = fs::remove_dir_all(other_dir);
+    }
+
+    #[test]
+    fn a_cached_query_is_not_bought_on_every_search_while_the_vectors_await_a_refresh() {
+        let dir = scratch_dir("pvec-width-awaiting-refresh");
+        let provider = SwitchableEmbeddings::healthy("good");
+        let state = boot_sake(&dir, &provider);
+        state.create("sake", ContextMeta::default()).unwrap();
+        store_sake(&state, "doc-a", "一番目の段落。");
+        refresh_sake(&state).unwrap();
+        provider.width.store(4, Ordering::Relaxed);
+        provider.take_inputs_sold();
+
+        for _ in 0..3 {
+            assert!(matches!(
+                search_sake(&state).lanes,
+                PassageSearchLanes::Ran {
+                    vector: VectorLaneStatus::WidthChanged {
+                        stored: 2,
+                        current: 4
+                    }
+                }
+            ));
+        }
+        assert_eq!(provider.take_inputs_sold(), 1);
+        let _ = fs::remove_dir_all(dir);
+    }
 }

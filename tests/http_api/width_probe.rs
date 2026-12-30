@@ -244,3 +244,64 @@ fn a_width_change_is_named_on_every_surface_and_one_refresh_heals_it() {
         "{page}"
     );
 }
+
+#[test]
+fn wordings_used_before_a_width_change_reach_the_vectors_after_the_refresh() {
+    let width = Arc::new(AtomicUsize::new(3));
+    let provider = spawn_width_embeddings(Arc::clone(&width));
+    let server = Server::start_with_env(
+        "width-change-same-wording",
+        &[
+            ("TAGURU_EMBED_URL", provider.as_str()),
+            ("TAGURU_EMBED_MODEL", "titan-v2"),
+            ("TAGURU_EMBED_PASSAGES", "1"),
+        ],
+    );
+    server.ok(
+        "POST",
+        "/contexts",
+        Some(json!({"name": "mine", "description": "d"})),
+    );
+    let context = format!("/contexts/{}", server.cx("mine"));
+    server.ok(
+        "POST",
+        &format!("{context}/associations"),
+        Some(json!([{"subject": "琥珀", "label": "分類", "object": "宝石", "weight": 1.0}])),
+    );
+    server.ok(
+        "POST",
+        &format!("{context}/sources"),
+        Some(json!({"passages": {"docs/ore.md": "琥珀は樹脂の化石である。"}})),
+    );
+    let wording = "こはくいろ";
+    let ask =
+        |surface: &str, body: Value| server.ok("POST", &format!("{context}/{surface}"), Some(body));
+    let change_width_and_refresh = || {
+        width.fetch_add(1, Ordering::Relaxed);
+        server.ok("POST", &format!("{context}/embeddings/refresh"), None);
+    };
+    change_width_and_refresh();
+    ask("sources/search", json!({"query": wording}));
+
+    change_width_and_refresh();
+    let page = ask("sources/search", json!({"query": wording}));
+    assert_eq!(page["hits"][0]["source_id"], json!("docs/ore.md"), "{page}");
+
+    change_width_and_refresh();
+    let explained = ask(
+        "sources/search/explain",
+        json!({"query": wording, "source_id": "docs/ore.md"}),
+    );
+    assert_eq!(explained["vector"]["ran"], json!(true), "{explained}");
+
+    change_width_and_refresh();
+    let resolved = ask("resolve", json!({"cue": wording}));
+    assert_eq!(resolved[0]["tier"], json!("semantic"), "{resolved}");
+
+    change_width_and_refresh();
+    let explained = ask(
+        "resolve/explain",
+        json!({"cue": wording, "expected": "琥珀"}),
+    );
+    assert_eq!(explained["semantic"]["cosine"], json!(1.0), "{explained}");
+}

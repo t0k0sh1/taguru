@@ -89,7 +89,7 @@ impl AppState {
 
             // The semantic lane's query embedding runs BEFORE any lock: a
             // provider round trip must never extend the fence below.
-            let cue = self.passage_query_cue(query, deadline);
+            let cue = self.passage_query_cue(entry, query, deadline);
             if let Err(error) = &cue {
                 // Degrade, loudly: the lexical lane still answers, and the
                 // plan hands the caller the same account this line logs.
@@ -321,7 +321,7 @@ impl AppState {
             let cue = if query_grams.is_empty() {
                 Ok(None)
             } else {
-                self.passage_query_cue(query, deadline)
+                self.passage_query_cue(entry, query, deadline)
             };
 
             let fence = entry.read_unless_deleted()?;
@@ -789,6 +789,7 @@ impl AppState {
     /// the caller to log (search) or report (explain).
     fn passage_query_cue(
         &self,
+        entry: &Entry,
         query: &str,
         deadline: Deadline,
     ) -> Result<Option<Arc<Vec<f32>>>, String> {
@@ -796,7 +797,17 @@ impl AppState {
             return Ok(None);
         }
         let embedder = self.0.embedder.clone().expect("enabled implies a provider");
-        self.cue_vector(&*embedder, query, deadline).map(Some)
+        let stored_width = self.servable_passage_width(entry);
+        self.cue_vector(&*embedder, query, stored_width, deadline)
+            .map(Some)
+    }
+
+    fn servable_passage_width(&self, entry: &Entry) -> Option<usize> {
+        let _fence = entry.read_unless_deleted()?;
+        match self.passage_vector_gate(entry, &entry.id) {
+            PassageVectorGate::Ready(vectors) => Some(vectors.dim()),
+            _ => None,
+        }
     }
 
     /// Why the vector lane can or cannot sweep this entry's paragraphs.

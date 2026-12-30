@@ -1122,7 +1122,7 @@ impl AppState {
         if table.is_empty() {
             return Some(Ok(Vec::new()));
         }
-        let cue_vector = match self.cue_vector(&*embedder, cue, deadline) {
+        let cue_vector = match self.cue_vector(&*embedder, cue, store.width(), deadline) {
             Ok(vector) => vector,
             Err(error) => return Some(Err(error)),
         };
@@ -1200,7 +1200,7 @@ impl AppState {
         if table.is_empty() {
             return Some(GlossLaneReport::EmptyTable);
         }
-        let cue_vector = match self.cue_vector(&*embedder, cue, deadline) {
+        let cue_vector = match self.cue_vector(&*embedder, cue, store.width(), deadline) {
             Ok(vector) => vector,
             Err(error) => return Some(GlossLaneReport::QueryEmbeddingFailed(error)),
         };

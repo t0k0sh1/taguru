@@ -322,7 +322,7 @@ impl AppState {
             return None;
         }
         let embedder = self.0.embedder.clone().expect("enabled implies a provider");
-        let embedding = self.cue_vector(&*embedder, query, deadline).ok()?;
+        let embedding = self.cue_vector(&*embedder, query, None, deadline).ok()?;
         let bucket = SemanticBucket::of(key, sans_query_params);
         let candidates = self.0.semantic_cache.lock().candidates(&bucket, &embedding);
         if candidates.is_empty() {
