@@ -3196,6 +3196,22 @@ mod tests {
     }
 
     #[test]
+    fn a_periodic_flush_spaces_out_its_attempts_to_save_owed_gloss_vectors() {
+        let dir = scratch_dir("gvec-tick-spacing");
+        let state = boot_fruit(&dir, &SwitchableEmbeddings::healthy("good"));
+        let sidecar = buy_glosses_a_blocked_disk_cannot_save(&dir, &state);
+        fs::remove_dir(&sidecar).unwrap();
+        state.flush_dirty_contexts();
+        assert!(!sidecar.exists());
+
+        let entry = state.lookup_named("fruit").unwrap();
+        entry.vectors_save.age_the_failure(LOAD_FAILURE_RETRY);
+        state.flush_dirty_contexts();
+        assert_eq!(VectorStore::load(&sidecar).width(), Some(2));
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
     fn a_flush_writes_the_graphs_before_the_owed_vectors() {
         let dir = scratch_dir("gvec-flush-order");
         let state = boot_fruit(&dir, &SwitchableEmbeddings::healthy("good"));

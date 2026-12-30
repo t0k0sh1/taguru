@@ -60,11 +60,7 @@ impl AppState {
         }
     }
 
-    fn flush_vectors(&self, entry: &Entry) {
-        self.settle_vector_saves(entry, OwedSave::is_owed);
-    }
-
-    fn settle_vector_saves(&self, entry: &Entry, due: impl Fn(&OwedSave) -> bool) {
+    fn settle_vector_saves(&self, entry: &Entry, due: fn(&OwedSave) -> bool) {
         let glosses_due = due(&entry.vectors_save);
         let passages_due = due(&entry.passage_vectors_save);
         if self.is_replica() || !(glosses_due || passages_due) {
@@ -99,7 +95,7 @@ impl AppState {
     /// when that is enabled. Called once more on graceful shutdown; a
     /// failed save is retried on the next tick (the entry stays dirty).
     pub fn flush_dirty(&self) -> Vec<String> {
-        self.flush_dirty_contexts()
+        self.flush_contexts(OwedSave::is_owed)
             .into_iter()
             .map(|(_, name)| name)
             .collect()
@@ -109,8 +105,13 @@ impl AppState {
     /// `context` as `(id, display name)`. The flusher's auto embedding
     /// refresh addresses the `context` by the id (refreshes look up by
     /// id, and a display name is neither an id nor unique) and logs the
-    /// name.
+    /// name. Unlike [`AppState::flush_dirty`], it leaves vectors alone
+    /// whose last save failed within [`LOAD_FAILURE_RETRY`].
     pub(crate) fn flush_dirty_contexts(&self) -> Vec<(String, String)> {
+        self.flush_contexts(OwedSave::is_due_again)
+    }
+
+    fn flush_contexts(&self, vectors_due: fn(&OwedSave) -> bool) -> Vec<(String, String)> {
         let mut flushed = Vec::new();
         let entries = self.snapshot();
         for entry in &entries {
@@ -124,7 +125,7 @@ impl AppState {
             }
         }
         for entry in &entries {
-            self.flush_vectors(entry);
+            self.settle_vector_saves(entry, vectors_due);
         }
         // After the images land: every caller of this (the flusher
         // tick, POST /flush, the shutdown sweep) is exactly when "the
@@ -1268,7 +1269,7 @@ impl AppState {
                 }
             }
         }
-        self.settle_vector_saves(entry, |save| save.is_owed() && !save.failed_recently());
+        self.settle_vector_saves(entry, OwedSave::is_due_again);
         freed |= entry
             .passage_vectors_save
             .drop_unless_owed(&entry.passage_vectors);

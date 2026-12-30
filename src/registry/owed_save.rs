@@ -17,8 +17,8 @@ impl OwedSave {
         self.failed_at.lock().is_some()
     }
 
-    pub(super) fn failed_recently(&self) -> bool {
-        quarantined(&self.failed_at)
+    pub(super) fn is_due_again(&self) -> bool {
+        self.is_owed() && !quarantined(&self.failed_at)
     }
 
     pub(super) fn publish<S>(
