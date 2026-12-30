@@ -1129,13 +1129,14 @@ Entries that change an on-disk format or a response shape say so.
   dropped them, and the next refresh paid the provider for every row again.
   `POST /flush` and a clean shutdown now try the save again after the
   graphs are written, and so do the periodic flush and an eviction once the
-  last attempt is 30 seconds old. While it keeps failing, an eviction frees
-  the rest of the context but keeps these vectors. They still count towards
-  `TAGURU_CACHE_BYTES`, so other contexts are evicted earlier, and memory
-  can stay over it when they alone exceed it. Each such eviction counts as
-  `failed` in `taguru_cache_evictions_total`, and each failed save logs a
-  warning. The vectors are still lost when the process ends before a save
-  succeeds (#1467).
+  last attempt is 30 seconds old; automatic embedding still tries paragraph
+  vectors at every flush. While it keeps failing, an eviction frees the
+  rest of the context but keeps these vectors. They still count towards
+  `TAGURU_CACHE_BYTES`, so other contexts are evicted earlier, and
+  memory can stay over it when they alone exceed it. Each such eviction
+  counts as `failed` in `taguru_cache_evictions_total`, and each failed
+  save logs a warning. The vectors are still lost when the process ends
+  before a save succeeds (#1467).
 
 ### Changed
 
