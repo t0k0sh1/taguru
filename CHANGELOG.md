@@ -1195,7 +1195,7 @@ Entries that change an on-disk format or a response shape say so.
   claimed the bucket or the writer's claim was gone. Every cycle now
   updates both for every `context`, a record counts as shipped only when
   the bucket's manifest names it (until this writer's first manifest: when
-  it is uploaded), and they keep counting after shipping has stopped. An
+  it is uploaded), and both keep counting after shipping has stopped. An
   alert on them can therefore fire during an outage and after
   `taguru_replication_fenced` turned 1, where it was silent before (#1492).
 

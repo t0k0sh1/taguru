@@ -94,18 +94,8 @@ struct UnshippedLane {
     pending_since: Option<Instant>,
     shipped_seq: u64,
     newest_seq: u64,
-    last_seen_sig: Option<FileSig>,
-}
-
-impl UnshippedLane {
-    fn as_uploaded(lane: &LaneState) -> Self {
-        Self {
-            pending_since: lane.pending_since,
-            shipped_seq: lane.shipped_seq,
-            newest_seq: lane.local_seq,
-            last_seen_sig: lane.last_seen_sig,
-        }
-    }
+    last_seen_sig: FileSig,
+    landed: Option<ManifestLane>,
 }
 
 struct LocalFile {
@@ -212,7 +202,7 @@ pub(crate) struct Shipper {
     manifest_dirty: bool,
     manifest: Option<Manifest>,
     manifest_landed: bool,
-    landed_lanes: BTreeMap<String, ManifestLane>,
+    landed_lanes: Option<BTreeMap<String, ManifestLane>>,
     refused: VecDeque<String>,
     unshipped_lanes: BTreeMap<String, UnshippedLane>,
     held_back: Vec<SchemaPair>,
@@ -369,7 +359,7 @@ impl Shipper {
             manifest_dirty: false,
             manifest: None,
             manifest_landed: false,
-            landed_lanes: BTreeMap::new(),
+            landed_lanes: None,
             refused: VecDeque::new(),
             unshipped_lanes: BTreeMap::new(),
             held_back: Vec::new(),
@@ -433,6 +423,7 @@ impl Shipper {
             .last_heartbeat
             .is_none_or(|at| at.elapsed() >= HEARTBEAT_INTERVAL);
         if !dirty && !heartbeat_due {
+            self.note_lag(&scan.lanes, &Cycle::default());
             return Ok(false);
         }
         // The fence check gates UPLOADS, not local reads: an idle
@@ -600,7 +591,7 @@ impl Shipper {
                 }
             }),
             Unit::Lane(name) => self
-                .ship_lane(name)
+                .ship_lane(name, cycle)
                 .await
                 .map_err(|error| error.about(name)),
         };
@@ -608,9 +599,6 @@ impl Shipper {
             Ok(shipped) => {
                 cycle.shipped |= shipped;
                 cycle.store_answered |= shipped || unit == Unit::Heartbeat;
-                if let Unit::Lane(name) = unit {
-                    cycle.settled_lanes.insert(name);
-                }
                 return Ok(());
             }
             Err(error) => error,
@@ -646,30 +634,30 @@ impl Shipper {
         for name in names {
             let is_held = cycle.held_stems.contains(family_stem(&name));
             let is_settled = cycle.settled_lanes.contains(&name);
-            if is_settled && !is_held && !self.awaits_a_manifest(&name) {
-                self.unshipped_lanes.remove(&name);
-            } else {
-                self.note_unshipped_lane(&name, is_held || is_settled);
-            }
+            self.note_lag_of_lane(&name, is_held, is_settled);
         }
     }
 
-    fn awaits_a_manifest(&self, name: &str) -> bool {
-        let uploaded = self.lanes.get(name).map(|it| (it.series, it.shipped_seq));
-        let landed = self.landed_lanes.get(name).map(|it| (it.series, it.seq));
-        self.manifest.is_some() && uploaded != landed
-    }
-
-    fn note_unshipped_lane(&mut self, name: &str, against_the_manifest: bool) {
+    fn note_lag_of_lane(&mut self, name: &str, is_held: bool, is_settled: bool) {
         let sig = std::fs::metadata(self.data_dir.join(name)).map(|it| FileSig::of(&it));
         if sig.as_ref().is_err_and(vanished_mid_cycle) {
             self.unshipped_lanes.remove(name);
             forget_lane_metric(&self.state, name);
             return;
         }
+        let is_first_look = !self.unshipped_lanes.contains_key(name);
+        let caught_up = self.uploaded_and_published(name).filter(|lane| {
+            let is_unchanged = lane.last_seen_sig == sig.as_ref().ok().copied();
+            !is_held && (is_settled || (is_first_look && is_unchanged))
+        });
+        if let Some(lane) = caught_up {
+            let behind = lane.local_seq.saturating_sub(lane.shipped_seq);
+            note_lane_metric(&self.state, name, behind, lane.pending_since);
+            self.unshipped_lanes.remove(name);
+            return;
+        }
+        let measured = sig.and_then(|sig| self.measure_unshipped(name, sig, is_held));
         let earlier = self.unshipped_lanes.get(name).copied();
-        let measured =
-            sig.and_then(|sig| self.measure_unshipped(name, sig, against_the_manifest, earlier));
         let Some(lane) = measured.ok().or(earlier) else {
             return;
         };
@@ -678,49 +666,54 @@ impl Shipper {
         self.unshipped_lanes.insert(name.to_string(), lane);
     }
 
+    fn uploaded_and_published(&self, name: &str) -> Option<&LaneState> {
+        let landed = self.landed_lanes.as_ref().map(|it| it.get(name).copied());
+        self.lanes
+            .get(name)
+            .filter(|lane| landed.is_none_or(|it| it == Some(lane.extent())))
+    }
+
     fn measure_unshipped(
         &self,
         name: &str,
         sig: FileSig,
-        against_the_manifest: bool,
-        earlier: Option<UnshippedLane>,
+        is_held: bool,
     ) -> io::Result<UnshippedLane> {
-        let as_last_seen = earlier
-            .or_else(|| self.lanes.get(name).map(UnshippedLane::as_uploaded))
-            .filter(|it| !against_the_manifest && it.last_seen_sig == Some(sig));
-        if let Some(lane) = as_last_seen {
-            return Ok(lane);
+        let landed_lanes = self.landed_lanes.as_ref();
+        let landed = landed_lanes.and_then(|it| it.get(name)).copied();
+        let earlier = self.unshipped_lanes.get(name).copied();
+        let earlier = earlier.filter(|it| it.last_seen_sig.is_same_file(sig));
+        let unchanged = earlier.filter(|it| it.last_seen_sig == sig && it.landed == landed);
+        if let Some(unchanged) = unchanged.filter(|_| !is_held) {
+            return Ok(unchanged);
         }
         let log = std::fs::read(self.data_dir.join(name))?;
-        let shipped_seq = if against_the_manifest {
-            self.published_seq(name, &log)
+        let uploaded = self.lanes.get(name);
+        let in_the_bucket = if is_held || landed_lanes.is_some() {
+            landed
         } else {
-            self.uploaded_seq(name, &log)
+            uploaded.map(LaneState::extent)
         };
-        let newest_seq = newest_seq(&log).unwrap_or(0);
-        let shipped_seq = earlier.map_or(shipped_seq, |it| it.shipped_seq.min(shipped_seq));
-        let newest_seq = earlier.map_or(newest_seq, |it| it.newest_seq.max(newest_seq));
+        let shipped_seq = shipped_seq(in_the_bucket, &log);
+        let shipped_seq = earlier
+            .filter(|it| it.landed == landed)
+            .map_or(shipped_seq, |it| it.shipped_seq.min(shipped_seq));
+        let newest_before_a_reset = || {
+            let uploaded = uploaded
+                .filter(|it| it.last_seen_sig.is_some_and(|seen| seen.is_same_file(sig)))
+                .map(|it| it.local_seq);
+            uploaded.max(earlier.map(|it| it.newest_seq))
+        };
+        let newest_seq = newest_seq(&log).or_else(newest_before_a_reset).unwrap_or(0);
         let pending_since = earlier.and_then(|it| it.pending_since);
         Ok(UnshippedLane {
             pending_since: (newest_seq > shipped_seq)
                 .then(|| pending_since.unwrap_or_else(Instant::now)),
             shipped_seq,
             newest_seq,
-            last_seen_sig: Some(sig),
+            last_seen_sig: sig,
+            landed,
         })
-    }
-
-    fn published_seq(&self, name: &str, log: &[u8]) -> u64 {
-        let published = self.landed_lanes.get(name);
-        seq_in_the_bucket(published.map(|it| (it.seq, it.is_prefix_of(log))), log)
-    }
-
-    fn uploaded_seq(&self, name: &str, log: &[u8]) -> u64 {
-        let uploaded = self.lanes.get(name);
-        seq_in_the_bucket(
-            uploaded.map(|it| (it.shipped_seq, it.is_prefix_of(log))),
-            log,
-        )
     }
 
     async fn beat(&mut self) -> Result<(), ShipError> {
@@ -877,16 +870,7 @@ impl Shipper {
         manifest.lanes.extend(
             shipped_lanes
                 .filter(|(name, _)| !is_kept(family_stem(name)))
-                .map(|(name, lane)| {
-                    let shipped = ManifestLane {
-                        series: lane.series,
-                        segments: lane.next_seg,
-                        len: lane.shipped_offset,
-                        crc: lane.shipped_crc,
-                        seq: lane.shipped_seq,
-                    };
-                    (name.clone(), shipped)
-                }),
+                .map(|(name, lane)| (name.clone(), lane.extent())),
         );
         manifest
     }
@@ -1034,7 +1018,7 @@ impl Shipper {
         self.put(&generation_root.join(COMPLETE_MARKER), bytes)
             .await?;
         self.manifest_landed = true;
-        self.landed_lanes = lanes;
+        self.landed_lanes = Some(lanes);
         self.maybe_named = named;
         Ok(())
     }
@@ -1327,7 +1311,7 @@ impl Shipper {
     /// segment PUT succeeds: a failed upload re-reads and re-ships the
     /// same bytes next cycle under the same segment name — idempotent,
     /// since the name encodes the position.
-    async fn ship_lane(&mut self, name: &str) -> Result<bool, ShipError> {
+    async fn ship_lane(&mut self, name: &str, cycle: &mut Cycle) -> Result<bool, ShipError> {
         let path = self.data_dir.join(name);
         let stat = match std::fs::metadata(&path) {
             Ok(metadata) => metadata,
@@ -1368,7 +1352,7 @@ impl Shipper {
             };
 
             // Is the shipped prefix still literally the file's prefix?
-            let prefix_intact = lane.is_prefix_of(&bytes);
+            let prefix_intact = lane.extent().is_prefix_of(&bytes);
 
             let starts_a_series = lane.shipped_offset == 0 || !prefix_intact;
             if starts_a_series && !self.ship_parent_snapshot(name).await? {
@@ -1429,9 +1413,8 @@ impl Shipper {
         // Lag bookkeeping, shipped or not: how far the local log's
         // newest record is beyond the shipped one, and for how long.
         update_pending_since(&mut lane);
-        let behind = lane.local_seq.saturating_sub(lane.shipped_seq);
-        note_lane_metric(&self.state, name, behind, lane.pending_since);
         self.lanes.insert(name.to_string(), lane);
+        cycle.settled_lanes.insert(name.to_string());
         Ok(shipped)
     }
 
@@ -1536,13 +1519,13 @@ pub(crate) fn newest_seq(bytes: &[u8]) -> Option<u64> {
     seqs_of_complete_lines(bytes).next_back()
 }
 
-fn seq_in_the_bucket(shipped: Option<(u64, bool)>, log: &[u8]) -> u64 {
+fn shipped_seq(in_the_bucket: Option<ManifestLane>, log: &[u8]) -> u64 {
     let before_the_log = seqs_of_complete_lines(log)
         .next()
         .map(|oldest| oldest.saturating_sub(1));
-    match shipped.filter(|&(seq, _)| seq > 0) {
-        Some((seq, true)) => seq,
-        Some((seq, false)) => before_the_log.map_or(seq, |before| before.min(seq)),
+    match in_the_bucket.filter(|lane| lane.seq > 0) {
+        Some(lane) if lane.is_prefix_of(log) => lane.seq,
+        Some(lane) => before_the_log.map_or(lane.seq, |seq| seq.min(lane.seq)),
         None => before_the_log.unwrap_or(0),
     }
 }

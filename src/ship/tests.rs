@@ -818,6 +818,82 @@ async fn the_lag_counts_every_unshipped_record_until_the_fence_check_is_answered
 }
 
 #[tokio::test]
+async fn a_context_created_again_during_an_outage_starts_its_lag_over() {
+    let mut writer = RationedWriter::with_two_shipped_contexts("recreated-lag").await;
+    let log = writer.dir.join("ctx_a.wal.jsonl");
+    let old_log = writer.dir.join("old-log");
+    let late = ["second", "third", "fourth"].map(associate);
+    wal::append_batch(&log, 2, &late).unwrap();
+    *writer.listings_fail.lock() = true;
+    writer.shipper.cycle().await.unwrap_err();
+    assert_eq!(writer.metric(&graph_lag("ctx_a")), 3);
+
+    std::fs::rename(&log, &old_log).unwrap();
+    std::fs::write(&log, b"").unwrap();
+    writer.shipper.cycle().await.unwrap_err();
+    assert_eq!(writer.metric(&graph_lag("ctx_a")), 0);
+    wal::append_batch(&log, 1, &[associate("anew"), associate("again")]).unwrap();
+    writer.shipper.cycle().await.unwrap_err();
+    assert_eq!(writer.metric(&graph_lag("ctx_a")), 2);
+}
+
+#[tokio::test]
+async fn a_context_deleted_before_it_ever_shipped_takes_its_lag_along() {
+    let dir = scratch_dir("only-new-deleted");
+    let store = FlakyStore::over(&Arc::new(InMemory::new()));
+    let listings_fail = Arc::clone(&store.listings_fail);
+    let mut shipper = shipper_of(&dir, store).await;
+    shipper.cycle().await.unwrap();
+    let lag_is_shown = |shipper: &Shipper| {
+        let gauges = shipper.state.gauge_snapshot();
+        let metrics = shipper.state.metrics().render_prometheus(&gauges);
+        metrics.contains(&format!("{} 1\n", graph_lag("ctx_c")))
+    };
+
+    let log = dir.join("ctx_c.wal.jsonl");
+    wal::append_batch(&log, 1, &[associate("first")]).unwrap();
+    *listings_fail.lock() = true;
+    shipper.cycle().await.unwrap_err();
+    assert!(lag_is_shown(&shipper));
+
+    *listings_fail.lock() = false;
+    std::fs::remove_file(&log).unwrap();
+    assert!(!shipper.cycle().await.unwrap());
+    assert!(!lag_is_shown(&shipper));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn a_log_emptied_while_its_manifest_was_refused_still_shows_as_lag() {
+    let writer = RationedWriter::with_two_shipped_contexts("emptied-lag").await;
+    let log = writer.dir.join("ctx_a.wal.jsonl");
+    let started = Arc::new(tokio::sync::Notify::new());
+    let release = Arc::new(tokio::sync::Notify::new());
+    let store = Arc::new(PausingStore {
+        inner: Arc::clone(&writer.shipper_store),
+        pause_on: complete_key(&gen_root(&StorePath::default(), 2)),
+        started: Arc::clone(&started),
+        release: Arc::clone(&release),
+    });
+    let mut shipper = claimed_dyn(store, &writer.dir, &writer.state, &writer.progress).await;
+    release.notify_one();
+    shipper.cycle().await.unwrap();
+    started.notified().await;
+
+    wal::append_batch(&log, 2, &[associate("second")]).unwrap();
+    writer.refused.set(&["/complete"]);
+    let cycle = tokio::spawn(async move { shipper.cycle().await });
+    tokio::time::timeout(Duration::from_secs(5), started.notified())
+        .await
+        .expect("the manifest upload starts");
+    wal::reset(&log).unwrap();
+    release.notify_one();
+    cycle.await.unwrap().unwrap_err();
+
+    assert_eq!(writer.metric(&graph_lag("ctx_a")), 1);
+}
+
+#[tokio::test]
 async fn a_cycle_cut_short_anywhere_still_reports_the_lag_of_every_context() {
     type CutShort = fn(&mut RationedWriter);
     let cuts: [(&str, usize, CutShort); 4] = [

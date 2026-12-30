@@ -130,6 +130,10 @@ impl FileSig {
             ino,
         }
     }
+
+    pub(super) fn is_same_file(self, other: Self) -> bool {
+        self.ino == other.ino
+    }
 }
 
 /// One published file as last shipped: the change signature the scan
@@ -182,9 +186,14 @@ impl LaneState {
         }
     }
 
-    pub(super) fn is_prefix_of(&self, log: &[u8]) -> bool {
-        let prefix = log.get(..self.shipped_offset as usize);
-        prefix.is_some_and(|prefix| crate::crc32c::crc32c(prefix) == self.shipped_crc)
+    pub(super) fn extent(&self) -> ManifestLane {
+        ManifestLane {
+            series: self.series,
+            segments: self.next_seg,
+            len: self.shipped_offset,
+            crc: self.shipped_crc,
+            seq: self.shipped_seq,
+        }
     }
 }
 
