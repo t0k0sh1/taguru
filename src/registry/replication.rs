@@ -1,5 +1,28 @@
 use super::*;
 
+enum LoggedSeq {
+    InMemory(u64),
+    LastKnown(u64),
+}
+
+impl Entry {
+    fn newest_graph_seq(&self) -> Option<LoggedSeq> {
+        let inner = self.inner.try_read()?;
+        let seq = inner.last_logged_seq();
+        Some(match inner.slot {
+            Slot::Hot(_) => LoggedSeq::InMemory(seq),
+            Slot::Cold | Slot::Deleted => LoggedSeq::LastKnown(seq),
+        })
+    }
+
+    fn newest_passage_seq(&self) -> Option<LoggedSeq> {
+        Some(match self.passages.try_lock()?.as_ref() {
+            Some(store) => LoggedSeq::InMemory(store.watermark()),
+            None => LoggedSeq::LastKnown(self.passage_revision.load(Ordering::Relaxed)),
+        })
+    }
+}
+
 impl AppState {
     /// Under `serve --replica`: the write-refusal's payload, and the
     /// flag every locally-derived persistence path checks.
@@ -13,6 +36,34 @@ impl AppState {
 
     pub fn is_replica(&self) -> bool {
         self.0.replica.is_some()
+    }
+
+    /// The seq of the last record a client got an acknowledgement for,
+    /// from the graph log or the passage log of `stem`. A log can end in
+    /// a record whose write failed and is about to be rolled back, and a
+    /// save empties it, so what `newest_in_log` says is only the answer
+    /// while the `context` is not in memory. Never waits for a lock.
+    pub(crate) fn newest_acknowledged_seq(
+        &self,
+        stem: &str,
+        of_passages: bool,
+        newest_in_log: Option<u64>,
+    ) -> Option<u64> {
+        let known = self.lookup_id(stem).and_then(|entry| {
+            if of_passages {
+                entry.newest_passage_seq()
+            } else {
+                entry.newest_graph_seq()
+            }
+        });
+        match (known, newest_in_log) {
+            (Some(LoggedSeq::InMemory(seq)), Some(in_log)) => Some(seq.min(in_log)),
+            (_, Some(in_log)) => Some(in_log),
+            (Some(LoggedSeq::InMemory(seq) | LoggedSeq::LastKnown(seq)), None) => {
+                Some(seq).filter(|&seq| seq > 0)
+            }
+            (None, None) => None,
+        }
     }
 
     /// Replica tailer: registers a `context` a newer manifest introduced

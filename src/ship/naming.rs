@@ -599,6 +599,10 @@ pub(crate) fn lane_stem(lane_name: &str) -> &str {
         .unwrap_or(lane_name)
 }
 
+pub(super) fn is_passage_log(lane_name: &str) -> bool {
+    lane_name.ends_with(".passages.wal.jsonl")
+}
+
 /// The per-lane label pair the lag metric carries: the `context`'s
 /// display name — resolved through the registry, since the stem is
 /// the id and no longer encodes it (ADR 0045) — plus which lane. The
@@ -607,7 +611,7 @@ pub(crate) fn lane_metric_labels(
     state: &crate::registry::AppState,
     lane_name: &str,
 ) -> (String, &'static str) {
-    let kind = if lane_name.ends_with(".passages.wal.jsonl") {
+    let kind = if is_passage_log(lane_name) {
         "passages"
     } else {
         "graph"

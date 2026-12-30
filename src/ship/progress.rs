@@ -134,10 +134,6 @@ impl FileSig {
     pub(super) fn is_same_file(self, other: Self) -> bool {
         self.ino == other.ino
     }
-
-    pub(super) fn has_at_least(self, len: u64) -> bool {
-        self.len >= len
-    }
 }
 
 /// One published file as last shipped: the change signature the scan
@@ -162,18 +158,12 @@ pub(super) struct LaneState {
     /// Highest record seq shipped — [`ShipProgress`] and the lag
     /// metric speak seqs, not offsets.
     pub(super) shipped_seq: u64,
-    /// When un-shipped local records were first observed, for the lag
-    /// age metric; cleared when the lane catches up.
-    pub(super) pending_since: Option<Instant>,
     /// The file's signature as of the last full read. Unchanged since
     /// then means that read already found everything the file
     /// currently has, so [`super::shipper::Shipper::ship_lane`] can
-    /// skip straight to the lag metric instead of re-reading the file
-    /// and re-hashing the whole shipped prefix.
+    /// skip re-reading the file and re-hashing the whole shipped
+    /// prefix.
     pub(super) last_seen_sig: Option<FileSig>,
-    /// `newest_seq` as of that same read, cached for the lag metric on
-    /// a cycle the signature check above short-circuits.
-    pub(super) local_seq: u64,
 }
 
 impl LaneState {
@@ -184,9 +174,7 @@ impl LaneState {
             shipped_offset: 0,
             shipped_crc: 0,
             shipped_seq: 0,
-            pending_since: None,
             last_seen_sig: None,
-            local_seq: 0,
         }
     }
 

@@ -163,6 +163,8 @@ mod config;
 mod error;
 #[path = "ship/handle.rs"]
 mod handle;
+#[path = "ship/lag.rs"]
+mod lag;
 #[path = "ship/naming.rs"]
 mod naming;
 #[path = "ship/progress.rs"]
@@ -178,7 +180,7 @@ use error::store_error;
 pub(crate) use handle::spawn;
 use naming::{
     COMPLETE_MARKER, EntryKind, FENCE_PREFIX, FenceBody, HEARTBEAT_INTERVAL, SchemaPair, classify,
-    is_rebuildable, lane_prefix,
+    is_passage_log, is_rebuildable, lane_prefix,
 };
 pub(crate) use naming::{
     HEARTBEAT_MARKER, Manifest, ManifestFile, ManifestLane, PendingClaim, REPLICATION_RECORD,
@@ -205,8 +207,6 @@ pub(crate) use shipper::{
 use progress::DEFAULT_DEFER_CAP_BYTES;
 #[cfg(test)]
 use restore::restore_into;
-#[cfg(test)]
-use shipper::update_pending_since;
 
 #[path = "ship/tests.rs"]
 #[cfg(test)]
