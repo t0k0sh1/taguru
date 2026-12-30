@@ -188,7 +188,7 @@ pub(crate) fn spawn(
             }
         }
         while !*stopped.borrow() {
-            shipper.note_lag_while_stopped();
+            shipper.note_lag_without_shipping();
             tokio::select! {
                 _ = tokio::time::sleep(interval) => {}
                 _ = stopped.changed() => return,

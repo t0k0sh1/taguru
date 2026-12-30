@@ -109,6 +109,7 @@ struct FlakyStore {
     refused: Refusals,
     next_get_fails: Arc<Mutex<Option<object_store::Error>>>,
     listings_fail: Arc<Mutex<bool>>,
+    listings_hang: Arc<Mutex<bool>>,
 }
 
 #[derive(Debug, Default, Clone)]
@@ -147,6 +148,7 @@ impl FlakyStore {
             refused: Refusals::default(),
             next_get_fails: Arc::default(),
             listings_fail: Arc::default(),
+            listings_hang: Arc::default(),
         }
     }
 }
@@ -262,6 +264,9 @@ impl ObjectStore for FlakyStore {
         prefix: Option<&StorePath>,
     ) -> futures_util::stream::BoxStream<'static, object_store::Result<object_store::ObjectMeta>>
     {
+        if *self.listings_hang.lock() {
+            return futures_util::stream::pending().boxed();
+        }
         if *self.listings_fail.lock() {
             return futures_util::stream::iter([Err(injected("list"))]).boxed();
         }
@@ -817,6 +822,46 @@ async fn the_lag_counts_every_unshipped_record_until_the_fence_check_is_answered
     writer.shipper.cycle().await.unwrap_err();
     assert_eq!(writer.metric(&graph_lag("ctx_a")), 1);
     assert_eq!(writer.metric(&graph_lag_seconds("ctx_a")), 0);
+}
+
+#[tokio::test]
+async fn the_lag_grows_while_the_fence_check_waits_for_an_answer() {
+    let dir = scratch_dir("hanging-fence-check");
+    let log = dir.join("ctx_a.wal.jsonl");
+    wal::append_batch(&log, 1, &[associate("first")]).unwrap();
+    let store = FlakyStore::over(&Arc::new(InMemory::new()));
+    let listings_hang = Arc::clone(&store.listings_hang);
+    let mut shipper = shipper_of(&dir, store).await;
+    shipper.cycle().await.unwrap();
+    let state = shipper.state.clone();
+    let lag_reaches = async |records: u64| {
+        let row = format!("{} {records}\n", graph_lag("ctx_a"));
+        let shows = || {
+            let metrics = state.metrics().render_prometheus(&state.gauge_snapshot());
+            metrics.contains(&row)
+        };
+        while !shows() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    };
+
+    *listings_hang.lock() = true;
+    let writes = async {
+        for seq in 2..4 {
+            wal::append_batch(&log, seq, &[associate("late")]).unwrap();
+            lag_reaches(seq - 1).await;
+        }
+    };
+    tokio::select! {
+        cycle = shipper.cycle() => panic!("the check was not answered: {cycle:?}"),
+        () = writes => {}
+        () = tokio::time::sleep(Duration::from_secs(20)) => panic!("the lag never showed"),
+    }
+
+    *listings_hang.lock() = false;
+    shipper.cycle().await.unwrap();
+    lag_reaches(0).await;
+    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[tokio::test]
@@ -3776,7 +3821,7 @@ async fn records_that_came_from_the_bucket_are_no_lag() {
 
     let log = dir.join("ctx_h.wal.jsonl");
     wal::append_batch(&log, 3, &[associate("local")]).unwrap();
-    shipper.note_lag_while_stopped();
+    shipper.note_lag_without_shipping();
     assert!(lag_is(&shipper, 1));
     let _ = std::fs::remove_dir_all(&dir);
 }

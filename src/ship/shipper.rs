@@ -7,6 +7,7 @@ use super::*;
 use std::io::{Read, Seek};
 
 const PAIR_PATIENCE: Duration = Duration::from_secs(60);
+const LAG_REFRESH: Duration = Duration::from_secs(1);
 
 fn epoch_secs() -> u64 {
     SystemTime::now()
@@ -140,6 +141,23 @@ pub(crate) struct WonClaim {
 }
 
 impl WonClaim {
+    /// Whether a newer claimant has taken the bucket. One listing per
+    /// dirty cycle: a successor claims exactly `our generation + 1`
+    /// upward, and every claim is caused by a real claimant, so the
+    /// first successor's fence is the one to watch for.
+    async fn refuse_if_deposed(
+        &self,
+        store: &Arc<dyn ObjectStore>,
+        root: &StorePath,
+    ) -> Result<(), ShipError> {
+        match newest_fence(store, root).await? {
+            Some(newest) if newest.generation > self.generation => Err(ShipError::Fenced {
+                newer_generation: newest.generation,
+            }),
+            _ => self.refuse_if_lost(store, root).await,
+        }
+    }
+
     async fn refuse_if_lost(
         &self,
         store: &Arc<dyn ObjectStore>,
@@ -370,19 +388,6 @@ impl Shipper {
         }
     }
 
-    /// Whether a newer claimant has taken the bucket. One listing per
-    /// dirty cycle: a successor claims exactly `our generation + 1`
-    /// upward, and every claim is caused by a real claimant, so the
-    /// first successor's fence is the one to watch for.
-    async fn fenced_by(&self) -> Result<Option<u64>, ShipError> {
-        match newest_fence(&self.store, &self.root).await? {
-            Some(newest) if newest.generation > self.claim.generation => {
-                Ok(Some(newest.generation))
-            }
-            _ => Ok(None),
-        }
-    }
-
     /// One poll cycle: scan, and if anything changed (or a heartbeat
     /// is due), re-check the fence and ship the difference. Returns
     /// whether anything shipped. `Fenced` and `ClaimLost` are terminal —
@@ -401,7 +406,7 @@ impl Shipper {
         }
     }
 
-    pub(super) fn note_lag_while_stopped(&mut self) {
+    pub(super) fn note_lag_without_shipping(&mut self) {
         let lanes = self.scan().map(|scan| scan.lanes).unwrap_or_default();
         self.note_lag(&lanes, &Cycle::default());
     }
@@ -451,23 +456,36 @@ impl Shipper {
         outcome
     }
 
-    async fn refuse_if_deposed(&self) -> Result<(), ShipError> {
-        let newer = self.fenced_by().await.inspect_err(|_| {
-            self.state.metrics().record_replication_error();
-        })?;
-        match newer {
-            Some(newer_generation) => Err(ShipError::Fenced { newer_generation }),
-            None => self.refuse_if_claim_lost().await,
-        }
+    async fn refuse_if_deposed(&mut self) -> Result<(), ShipError> {
+        let (claim, store, root) = (
+            self.claim.clone(),
+            Arc::clone(&self.store),
+            self.root.clone(),
+        );
+        let check = claim.refuse_if_deposed(&store, &root);
+        tokio::pin!(check);
+        let outcome = loop {
+            tokio::select! {
+                biased;
+                outcome = &mut check => break outcome,
+                _ = tokio::time::sleep(LAG_REFRESH) => self.note_lag_without_shipping(),
+            }
+        };
+        outcome.inspect_err(|error| self.count_unless_terminal(error))
     }
 
     async fn refuse_if_claim_lost(&self) -> Result<(), ShipError> {
         let held = self.claim.refuse_if_lost(&self.store, &self.root).await;
-        held.inspect_err(|error| {
-            if !matches!(error, ShipError::ClaimLost { .. }) {
-                self.state.metrics().record_replication_error();
-            }
-        })
+        held.inspect_err(|error| self.count_unless_terminal(error))
+    }
+
+    fn count_unless_terminal(&self, error: &ShipError) {
+        if !matches!(
+            error,
+            ShipError::Fenced { .. } | ShipError::ClaimLost { .. }
+        ) {
+            self.state.metrics().record_replication_error();
+        }
     }
 
     async fn upload(
