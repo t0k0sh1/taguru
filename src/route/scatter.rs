@@ -26,7 +26,7 @@ pub(super) struct Scatter {
 /// ([`FirstRefusal`]).
 pub(super) async fn plan_scatter(
     state: &RouterState,
-    map: &RouteMap,
+    map: &RequestMap,
     context_ids: &[String],
     group_ids: &[String],
     headers: &HeaderMap,

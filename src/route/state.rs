@@ -42,7 +42,7 @@ impl RouterMetrics {
 
 pub(super) struct RouterInner {
     /// Swapped whole by a hot reload (SIGHUP, or the map-file watch —
-    /// issue #515); read as one `Arc` snapshot per request via
+    /// issue #515); read as one snapshot per request via
     /// [`RouterState::map`].
     pub(super) map: parking_lot::RwLock<Arc<RouteMap>>,
     pub(super) client: reqwest::Client,
@@ -69,8 +69,8 @@ impl RouterState {
     /// shard indices are positions in one map's shard list, so mixing
     /// two snapshots inside one request could route a resolved index
     /// to a different shard's URL after a hot reload swaps the map.
-    pub(super) fn map(&self) -> Arc<RouteMap> {
-        Arc::clone(&self.inner.map.read())
+    pub(super) fn map(&self) -> RequestMap {
+        RequestMap::new(Arc::clone(&self.inner.map.read()))
     }
 
     /// The hot-reload swap: requests already in flight keep the
@@ -263,12 +263,12 @@ impl RouterState {
     /// [`Self::call_shard`] across a shard set, concurrently and
     /// within [`FAN_OUT_SHARE`] of what `deadline` leaves; answers
     /// come back labeled by shard index (into `map`, the caller's
-    /// request-scoped snapshot). A shard under
-    /// [`config::ProbeSilence`] is not called and comes back `Err`.
+    /// request-scoped snapshot). A shard the request gives up on
+    /// ([`RequestMap`]) is not called and comes back `Err`.
     #[allow(clippy::too_many_arguments)]
     pub(super) async fn fan_out<F>(
         &self,
-        map: &RouteMap,
+        map: &RequestMap,
         shards: &[usize],
         method: Method,
         path_and_query: &str,
@@ -284,7 +284,7 @@ impl RouterState {
             let method = method.clone();
             let body = body_for(shard);
             async move {
-                if map.probe_silence.holds(shard) {
+                if map.gives_up_on(shard) {
                     return (shard, Err(Unanswered::probe_silent().error));
                 }
                 (

@@ -138,7 +138,7 @@ struct StoppedBroadcast {
 #[allow(clippy::too_many_arguments)]
 async fn broadcast_group_write<F>(
     state: &RouterState,
-    map: &RouteMap,
+    map: &RequestMap,
     method: Method,
     path: &str,
     involved_groups: &[String],
@@ -159,7 +159,7 @@ where
             applied: Vec::new(),
         });
     }
-    if let Some(silent) = map.all().find(|&shard| map.probe_silence.holds(shard))
+    if let Some(silent) = map.all().find(|&shard| map.gives_up_on(shard))
         && let Err(refusal) = merge_fate(
             map,
             silent,
@@ -305,7 +305,7 @@ fn child_group_ids(
 /// <https://github.com/t0k0sh1/taguru/issues/1282>
 async fn refuse_beyond_grant_on_any_shard(
     state: &RouterState,
-    map: &RouteMap,
+    map: &RequestMap,
     involved_groups: &[String],
     headers: &HeaderMap,
     deadline: Deadline,
@@ -368,7 +368,7 @@ async fn refuse_beyond_grant_on_any_shard(
 #[allow(clippy::too_many_arguments)]
 async fn project_body(
     state: &RouterState,
-    map: &RouteMap,
+    map: &RequestMap,
     base: &Value,
     checked: &[&str],
     unchecked: &[&str],

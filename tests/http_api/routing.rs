@@ -3133,6 +3133,7 @@ fn an_out_of_range_semantic_floor_through_the_router_is_clamped_not_dropped() {
 
 const MUTE_SHARD_BUDGET: Duration = Duration::from_secs(4);
 const MUTE_SHARD_BUDGET_ENV: &[(&str, &str)] = &[("TAGURU_REQUEST_TIMEOUT_SECS", "4")];
+const NOT_ASKED_AGAIN: &str = "gave an earlier probe no answer, not asked again yet";
 
 fn timed<T>(call: impl FnOnce() -> T) -> (T, Duration) {
     let started = Instant::now();
@@ -3195,10 +3196,88 @@ fn a_shard_that_never_answers_is_labeled_unreached_from_the_first_search_to_the_
                     .contains("no answer within"),
                 "{body}"
             );
+        } else {
+            assert_eq!(
+                body["unreached"][0]["error"],
+                json!(NOT_ASKED_AGAIN),
+                "search {round}: {body}"
+            );
         }
         took.push(elapsed);
     }
     assert!(took[1..].iter().all(|later| *later <= took[0]), "{took:?}");
+}
+
+fn fleet_whose_probes_outlast_the_silence_of_a_mute_shard(
+    tag: &str,
+) -> (Server, MuteShard, FakeShard, Server, Vec<String>) {
+    let healthy = Server::start(&format!("{tag}-healthy"));
+    let mute = MuteShard::start();
+    let slow = FakeShard::start_answering_after(
+        MUTE_SHARD_BUDGET / 10,
+        404,
+        json!({"status": "error", "time": 0.0, "code": "no_context", "error": "not found"}),
+    );
+    let probed: Vec<String> = (0..4)
+        .map(|index| fixed_id(&format!("{tag}-probed-{index}")))
+        .collect();
+    let id_lines: String = probed
+        .iter()
+        .map(|id| format!("{id} = {}\n", healthy.base))
+        .collect();
+    let router = Server::start_router(
+        tag,
+        &format!(
+            "{id_lines}sake = {}\n* = {}\nslow = {}\n",
+            healthy.base, mute.endpoint, slow.endpoint
+        ),
+        MUTE_SHARD_BUDGET_ENV,
+    );
+    (healthy, mute, slow, router, probed)
+}
+
+#[test]
+fn a_search_whose_probes_outlast_the_silence_does_not_wait_for_the_mute_shard_again() {
+    let (_healthy, mute, _slow, router, _) =
+        fleet_whose_probes_outlast_the_silence_of_a_mute_shard("mute-outlasted-search");
+    let sake = router.create_context("sake");
+    let nowhere = (0..4).map(|index| fixed_id(&format!("mute-outlasted-nowhere-{index}")));
+    let context_ids: Vec<String> = std::iter::once(sake).chain(nowhere).collect();
+    let (status, body) = router.call(
+        "POST",
+        "/recall",
+        Some(json!({"context_ids": context_ids, "cue": "麹"})),
+    );
+    assert_eq!(status, 200, "{body}");
+    let unreached = body["unreached"].as_array().unwrap();
+    let mute_entry = unreached
+        .iter()
+        .find(|entry| entry["shard"] == json!(mute.endpoint))
+        .unwrap_or_else(|| panic!("{body}"));
+    assert_eq!(mute_entry["context_ids"], json!(context_ids[1..]), "{body}");
+    assert_eq!(mute_entry["error"], json!(NOT_ASKED_AGAIN), "{body}");
+}
+
+#[test]
+fn a_group_write_whose_probes_outlast_the_silence_is_refused_before_any_shard_applies_it() {
+    let (healthy, mute, _slow, router, members) =
+        fleet_whose_probes_outlast_the_silence_of_a_mute_shard("mute-outlasted-group");
+    for (index, id) in members.iter().enumerate() {
+        healthy.create_with_id(id, json!({"name": format!("sake-{index}")}));
+    }
+    let (status, body) = router.call(
+        "POST",
+        "/groups",
+        Some(json!({"name": "brewing", "context_ids": members})),
+    );
+    assert_eq!(status, 502, "{body}");
+    assert_eq!(body["code"], "shard_unreachable", "{body}");
+    assert!(
+        body["error"].as_str().unwrap().contains(&mute.endpoint),
+        "{body}"
+    );
+    let listed = healthy.ok("GET", "/groups", None);
+    assert_eq!(listed["total"], 0, "{listed}");
 }
 
 #[test]

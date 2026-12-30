@@ -177,7 +177,7 @@ mod server;
 #[path = "route/state.rs"]
 mod state;
 
-use config::RouteMap;
+use config::{RequestMap, RouteMap};
 use cross::{cross_query, cross_recall, cross_search_passages, merge_contexts};
 use endpoints::{health, proxy_protocol, render_metrics};
 use groups::{
