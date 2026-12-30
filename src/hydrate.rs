@@ -24,10 +24,10 @@
 //!   (`hydrated_from`, "cache mode" — then a newest complete generation
 //!   other than the one hydrated from, or one that changed since, means
 //!   the lineage moved on without us, and local files are re-verified
-//!   against the manifest instead of trusted). If the bucket then holds
-//!   only claims older than the directory's own, no newer writer has
-//!   replaced it: the start is refused unless `--take-over` gives up the
-//!   local data.
+//!   against the manifest instead of trusted). If the bucket then no
+//!   longer holds the directory's own claim, no writer that knew its data
+//!   has replaced it: the start is refused unless `--take-over` gives up
+//!   the local data.
 //! - A directory with real data and NO cache marker never hydrates:
 //!   that is the pre-#128 posture — local disk is the truth, restarting
 //!   a fenced writer contests the bucket rather than submitting to it —
@@ -49,7 +49,8 @@
 //! writer refuses to start unless the operator states the intent —
 //! `--take-over` / `TAGURU_TAKEOVER=1`. Starting a writer against a
 //! bucket IS the promotion act; the guard just makes it a stated one.
-//! A writer that never hydrated and finds a newer claim than its own
+//! A writer that never hydrated and finds a newer claim than its own,
+//! or another writer's under its own number,
 //! needs that statement even when the newer writer retired: its local
 //! data would replace that writer's. A bucket it could not reach at boot
 //! is asked again before the first claim.
@@ -183,8 +184,8 @@ pub(crate) async fn prepare_and_claim(
 
     let claim = claim_before_serving(store, root, url, data_dir, !holds_writes_of_its_own);
     let claim = within_patience(claim).await;
-    let generation = match claim {
-        Ok(generation) => generation,
+    let (generation, bid) = match claim {
+        Ok(won) => won,
         Err(error) if is_cache && record.holds_a_hydration() => {
             tracing::warn!(%error, "could not claim the replication fence at boot; retrying later");
             record_serving_unclaimed(data_dir, url)?;
@@ -205,7 +206,7 @@ pub(crate) async fn prepare_and_claim(
         data_dir,
         take_over,
         former.as_ref(),
-        generation,
+        (generation, bid),
         &mut prepared.hydrator,
     );
     match settled.await {
@@ -244,7 +245,9 @@ async fn is_current_writer(
             return Ok(false);
         };
         let landed = ship::landed_claim(store, root, url, record, newest.generation).await?;
-        Ok(landed.max(record.claimed_generation) == Some(newest.generation))
+        let newest = Some(newest.generation);
+        Ok(landed.max(record.claimed_generation) == newest
+            && (landed == newest || !ship::recorded_claim_is_lost(store, root, record).await?))
     };
     within_patience(made_the_newest_claim()).await
 }
@@ -257,18 +260,26 @@ async fn hydrate_all_below(
     data_dir: &FsPath,
     take_over: bool,
     former: Option<&ship::ReplicationRecord>,
-    generation: u64,
+    (generation, bid): (u64, ship::PendingClaim),
     hydrator: &mut Option<Arc<Hydrator>>,
 ) -> io::Result<bool> {
     loop {
         let record = recorded_or_none(data_dir)?;
-        let lookup = ship::newest_unseen_generation(store, root, url, &record, generation);
-        let unseen = match within_patience(lookup).await {
-            Ok(None) => {
-                ship::write_replication_record(data_dir, &record.with_claim(url, generation))?;
+        let lookup = async || -> io::Result<Result<ship::ReplicationRecord, u64>> {
+            let unseen = ship::newest_unseen_generation(store, root, url, &record, generation);
+            if let Some(unseen) = unseen.await? {
+                return Ok(Err(unseen));
+            }
+            let bid = bid.clone();
+            let claimed = ship::with_won_bid(store, root, url, &record, generation, bid);
+            claimed.await.map(Ok)
+        };
+        let unseen = match within_patience(lookup()).await {
+            Ok(Ok(claimed)) => {
+                ship::write_replication_record(data_dir, &claimed)?;
                 return Ok(true);
             }
-            Ok(Some(unseen)) => unseen,
+            Ok(Err(unseen)) => unseen,
             Err(error) if record.url == url && record.holds_a_hydration() => {
                 tracing::warn!(%error, generation, "could not verify the claim at boot; retrying later");
                 record_serving_unclaimed(data_dir, url)?;
@@ -331,7 +342,7 @@ async fn claim_before_serving(
     url: &str,
     data_dir: &FsPath,
     before_serving: bool,
-) -> io::Result<u64> {
+) -> io::Result<(u64, ship::PendingClaim)> {
     let mut record = recorded_or_none(data_dir)?;
     let newest_generation = async || -> io::Result<u64> {
         let newest = ship::newest_fence(store, root).await?;
@@ -355,13 +366,14 @@ async fn claim_before_serving(
         admit_all,
     );
     let error = match claim.await {
-        Ok(generation) => return Ok(generation),
+        Ok(won) => return Ok(won),
         Err(error) => error,
     };
     let record = recorded_or_none(data_dir)?;
     let newest_now = newest_generation().await?;
     let landed = ship::landed_claim(store, root, url, &record, newest_now).await?;
-    match landed.filter(|generation| *generation > newest) {
+    let landed = landed.filter(|generation| *generation > newest);
+    match landed.zip(record.pending_claim) {
         Some(answer_was_lost) => Ok(answer_was_lost),
         None => Err(error.into()),
     }
@@ -467,8 +479,19 @@ async fn prepare_judged_by(
             ..pending
         });
     let cache_mode = marks_bucket_cache(&record);
-
-    if record.as_ref().and_then(|record| record.claimed_generation) == Some(fence.generation) {
+    let claim_is_lost = match bucket_lost_claim(store, root, record.as_ref(), Some(fence)).await {
+        Err(error) if !empty && !cache_mode => {
+            tracing::warn!(
+                %error,
+                "cannot look up this directory's claim at boot; continuing on local truth"
+            );
+            false
+        }
+        looked_up => looked_up?,
+    };
+    if !claim_is_lost
+        && record.as_ref().and_then(|record| record.claimed_generation) == Some(fence.generation)
+    {
         // The bucket's newest writer was this very directory: local
         // disk is the lineage's tip (plus any un-shipped tail, which
         // WAL replay recovers) — the warm restart.
@@ -479,9 +502,9 @@ async fn prepare_judged_by(
         .as_ref()
         .filter(|record| record.hydrated_from.is_some() && !may_drop_local_writes)
         .and_then(|record| record.claimed_generation)
-        .filter(|claimed| lacks_claim_and_successors(Some(fence), *claimed));
+        .filter(|_| claim_is_lost);
     let refuse_to_drop_local_writes = |warning: &str| match claim_with_local_writes {
-        Some(claimed) => Err(claimed_before_the_bucket_was_replaced(
+        Some(claimed) => Err(bucket_no_longer_holds_claim(
             claimed,
             &format!(
                 "{warning}starting this server could replace data that exists nowhere else with \
@@ -516,7 +539,13 @@ async fn prepare_judged_by(
         // Real data, no cache marker: the pre-#128 posture, preserved —
         // local disk is the truth and the claim will contest the
         // bucket, not submit to it.
-        return contest_from_local_disk(data_dir, record.as_ref(), fence.generation, take_over);
+        return contest_from_local_disk(
+            data_dir,
+            record.as_ref(),
+            fence.generation,
+            claim_is_lost,
+            take_over,
+        );
     }
 
     let generation = match ship::newest_complete_generation(store.as_ref(), root).await {
@@ -529,7 +558,13 @@ async fn prepare_judged_by(
                 error = %error,
                 "the bucket has no complete generation; starting fresh from local disk"
             );
-            return contest_from_local_disk(data_dir, record.as_ref(), fence.generation, take_over);
+            return contest_from_local_disk(
+                data_dir,
+                record.as_ref(),
+                fence.generation,
+                claim_is_lost && !empty,
+                take_over,
+            );
         }
         Err(error) => return Err(error),
     };
@@ -616,6 +651,7 @@ async fn prepare_judged_by(
         &ship::ReplicationRecord {
             url: url.to_string(),
             claimed_generation: None,
+            claim_id: None,
             claims_since: None,
             hydrated_from: judged_from,
             hydrated_manifest: judged_manifest,
@@ -631,6 +667,7 @@ async fn prepare_judged_by(
         &ship::ReplicationRecord {
             url: url.to_string(),
             claimed_generation: None,
+            claim_id: None,
             claims_since: None,
             hydrated_from: Some(generation),
             hydrated_manifest,
@@ -677,15 +714,40 @@ fn served_beside_another_writer(generation: u64) -> io::Error {
     ))
 }
 
-fn lacks_claim_and_successors(newest: Option<ship::FenceInfo>, claimed: u64) -> bool {
-    newest.is_none_or(|fence| fence.generation < claimed)
+async fn bucket_lost_claim(
+    store: &Arc<dyn ObjectStore>,
+    root: &StorePath,
+    record: Option<&ship::ReplicationRecord>,
+    newest: Option<ship::FenceInfo>,
+) -> io::Result<bool> {
+    let Some(record) = record else {
+        return Ok(false);
+    };
+    let Some(claimed) = record.claimed_generation else {
+        return Ok(false);
+    };
+    match newest {
+        Some(newest) if newest.generation >= claimed => {
+            let looked_up = ship::recorded_claim_is_lost(store, root, record).await;
+            looked_up.map_err(|error| {
+                io::Error::new(
+                    error.kind(),
+                    format!(
+                        "cannot tell whether the bucket still holds this directory's claim \
+                         (generation {claimed}): {error}"
+                    ),
+                )
+            })
+        }
+        _ => Ok(true),
+    }
 }
 
-fn claimed_before_the_bucket_was_replaced(claimed: u64, consequence: &str) -> io::Error {
+fn bucket_no_longer_holds_claim(claimed: u64, consequence: &str) -> io::Error {
     io::Error::other(format!(
         "this directory claimed the bucket as a writer (generation {claimed}), and the \
-         bucket holds neither that claim nor a newer one (it was emptied, recreated or \
-         rolled back): {consequence}"
+         bucket no longer holds that claim (it was emptied, recreated or rolled back, or \
+         the claim's object under fence/ was deleted): {consequence}"
     ))
 }
 
@@ -792,6 +854,7 @@ impl<'a> LastShipment<'a> {
             return Ok(None);
         };
         if let Some(claimed) = record.claimed_generation
+            && !ship::recorded_claim_is_lost(self.store, self.root, record).await?
             && let Some(shipment) = self.shipped_since(record.claims_since, claimed).await?
         {
             return Ok(Some(shipment));
@@ -837,9 +900,12 @@ fn contest_from_local_disk(
     data_dir: &FsPath,
     record: Option<&ship::ReplicationRecord>,
     newest_generation: u64,
+    claim_is_lost: bool,
     take_over: bool,
 ) -> io::Result<Option<Arc<Hydrator>>> {
-    if !take_over && record.is_some_and(|record| record.is_superseded_writer(newest_generation)) {
+    let is_superseded =
+        record.is_some_and(|record| record.is_superseded_writer(newest_generation, claim_is_lost));
+    if !take_over && is_superseded {
         return Err(io::Error::other(format!(
             "another writer claimed the bucket (generation {newest_generation}) after this \
              directory last did, and starting this server would replace that writer's data \
@@ -1165,9 +1231,9 @@ fn clear_hydrating_durably(data_dir: &FsPath, stem: &str) -> io::Result<()> {
 ///   would discard its un-shipped tail — data with no other home. A
 ///   FORMER writer (its claim deposed by a newer one) demotes freely;
 ///   its divergent tail is already lost to the lineage, and truncating
-///   it merely says so. A bucket that is unreachable, holds no claim,
-///   or holds only claims older than the recorded one (emptied, or
-///   rolled back) cannot show that a newer writer exists, so the
+///   it merely says so. A bucket that is unreachable, or no longer
+///   holds the recorded claim (emptied, recreated or rolled back),
+///   cannot show that a newer writer took over from this one, so the
 ///   directory is refused there.
 /// - An unreachable bucket degrades a replica's own cache to serving
 ///   its last watermark (the tailer keeps trying) and refuses an empty
@@ -1272,9 +1338,9 @@ pub(crate) async fn prepare_replica(
     };
 
     if let Some(claimed) = recorded_claim
-        && lacks_claim_and_successors(fence, claimed)
+        && bucket_lost_claim(store, root, record.as_ref(), fence).await?
     {
-        return Err(claimed_before_the_bucket_was_replaced(
+        return Err(bucket_no_longer_holds_claim(
             claimed,
             "a replica could delete data that exists nowhere else. Point the replica at an \
              empty directory, and save what the bucket lacks with `taguru export` before you \
@@ -1319,6 +1385,7 @@ pub(crate) async fn prepare_replica(
                 &ship::ReplicationRecord {
                     url: url.to_string(),
                     claimed_generation: None,
+                    claim_id: None,
                     claims_since: None,
                     hydrated_from: record.as_ref().and_then(|record| record.hydrated_from),
                     hydrated_manifest: None,
@@ -1363,6 +1430,7 @@ pub(crate) async fn prepare_replica(
         &ship::ReplicationRecord {
             url: url.to_string(),
             claimed_generation: None,
+            claim_id: None,
             claims_since: None,
             hydrated_from: record.as_ref().and_then(|record| record.hydrated_from),
             hydrated_manifest: record.as_ref().and_then(|record| record.hydrated_manifest),
@@ -1385,6 +1453,7 @@ pub(crate) async fn prepare_replica(
         &ship::ReplicationRecord {
             url: url.to_string(),
             claimed_generation: None,
+            claim_id: None,
             claims_since: None,
             hydrated_from: Some(generation),
             hydrated_manifest: None,
@@ -5399,6 +5468,7 @@ mod tests {
                 &ship::ReplicationRecord {
                     url: url.clone(),
                     claimed_generation,
+                    claim_id: None,
                     claims_since: None,
                     hydrated_from,
                     hydrated_manifest: None,
@@ -5502,6 +5572,7 @@ mod tests {
             &ship::ReplicationRecord {
                 url: url.clone(),
                 claimed_generation: Some(2),
+                claim_id: None,
                 claims_since: None,
                 hydrated_from: Some(1),
                 hydrated_manifest: None,
@@ -5712,6 +5783,7 @@ mod tests {
             &ship::ReplicationRecord {
                 url: url_of(tag),
                 claimed_generation: Some(generation),
+                claim_id: None,
                 claims_since: None,
                 hydrated_from: from,
                 hydrated_manifest: None,
@@ -6834,7 +6906,7 @@ mod tests {
         ship::write_replication_record(&target, &kept).unwrap();
         let (store, root, url) = (local_store(&bucket), StorePath::default(), url_of(tag));
 
-        let claimed = claim_before_serving(&store, &root, &url, &target, true)
+        let (claimed, _) = claim_before_serving(&store, &root, &url, &target, true)
             .await
             .unwrap();
         let record = recorded(&target);
@@ -6912,11 +6984,8 @@ mod tests {
 
             for (store, reason) in [
                 (unreachable, "cannot reach the replication bucket"),
-                (local_store(&emptied), "neither that claim nor a newer one"),
-                (
-                    local_store(&rolled_back),
-                    "neither that claim nor a newer one",
-                ),
+                (local_store(&emptied), "no longer holds that claim"),
+                (local_store(&rolled_back), "no longer holds that claim"),
                 (local_store(&bucket), "newest writer"),
             ] {
                 let error = prepare_replica(&store, &StorePath::default(), &url_of(&tag), &target)
@@ -6969,11 +7038,7 @@ mod tests {
                 .await
                 .expect_err("nobody has taken over from this writer");
 
-            for advice in [
-                "neither that claim nor a newer one",
-                "taguru export",
-                "--take-over",
-            ] {
+            for advice in ["no longer holds that claim", "taguru export", "--take-over"] {
                 assert!(error.to_string().contains(advice), "{error}");
             }
             assert_eq!(
@@ -7040,6 +7105,374 @@ mod tests {
             never_hydrated,
             without_files,
         ] {
+            let _ = std::fs::remove_dir_all(dir);
+        }
+    }
+
+    fn claimed_by_another_writer(bucket: &FsPath, generation: u64) {
+        let fence = bucket.join("fence").join(format!("{generation:020}"));
+        std::fs::write(&fence, b"{}").unwrap();
+        age(&fence, ship::TAKEOVER_GRACE.as_secs());
+    }
+
+    /// A directory filled from `bucket` that then made generation 2 there,
+    /// and a write that never shipped.
+    async fn writer_of_generation_2(
+        bucket: &FsPath,
+        tag: &str,
+        claims_before_serving: bool,
+    ) -> (PathBuf, PathBuf) {
+        let store = local_store(bucket);
+        let target = scratch(&format!("{tag}-target"));
+        let hydrator = match claims_before_serving {
+            true => {
+                let (hydrator, claimed) =
+                    claimed_at_boot(&store, &target, tag, false).await.unwrap();
+                assert_eq!(claimed, Some(2));
+                hydrator
+            }
+            false => {
+                let hydrator = prepared(bucket, &target, tag).await;
+                drop(claimed_while_serving(&store, &target, tag).await.unwrap());
+                hydrator
+            }
+        };
+        hydrator.unwrap().ensure_context(CTX_A).unwrap();
+        assert_eq!(recorded(&target).claimed_generation, Some(2));
+        let created = target.join("created-since.ctx");
+        std::fs::write(&created, b"local only").unwrap();
+        (target, created)
+    }
+
+    #[tokio::test]
+    async fn a_writer_whose_number_another_writer_reached_keeps_its_data_until_a_take_over() {
+        for claims_before_serving in [true, false] {
+            for newest in [2, 3] {
+                let tag = format!("number-reached-{newest}-{claims_before_serving}");
+                let (bucket, writer) = shipped_bucket(&tag, true).await;
+                let (target, created) =
+                    writer_of_generation_2(&bucket, &tag, claims_before_serving).await;
+                let (recreated, other_writer) =
+                    recreated_bucket(&format!("{tag}-recreated"), true).await;
+                for _ in 1..newest {
+                    ship_generation_2(&recreated, &other_writer, &tag).await;
+                }
+                let store = local_store(&recreated);
+                let record_file = target.join(ship::REPLICATION_RECORD);
+                let record = std::fs::read(&record_file).unwrap();
+
+                let as_writer = claimed_at_boot(&store, &target, &tag, false)
+                    .await
+                    .expect_err("the bucket holds another writer's data");
+                let as_replica =
+                    prepare_replica(&store, &StorePath::default(), &url_of(&tag), &target)
+                        .await
+                        .expect_err("the bucket holds another writer's data");
+
+                for error in [&as_writer, &as_replica] {
+                    let error = error.to_string();
+                    assert!(error.contains("no longer holds that claim"), "{error}");
+                    assert!(error.contains("taguru export"), "{error}");
+                }
+                assert!(as_writer.to_string().contains("--take-over"), "{as_writer}");
+                assert_eq!(std::fs::read(&created).unwrap(), b"local only");
+                assert_eq!(std::fs::read(&record_file).unwrap(), record);
+                assert_eq!(newest_fence_in(&recreated), newest);
+
+                let (hydrator, claimed) = claimed_at_boot(&store, &target, &tag, true)
+                    .await
+                    .expect("the operator gave up the local data");
+                assert_eq!(hydrator.unwrap().context_stems(), [CTX_A, CTX_B]);
+                assert_eq!(claimed, Some(newest + 1));
+                assert!(!created.exists());
+
+                for dir in [bucket, writer, recreated, other_writer, target] {
+                    let _ = std::fs::remove_dir_all(dir);
+                }
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn a_writer_whose_claim_object_was_deleted_is_refused_beside_a_newer_claim() {
+        let tag = "claim-object-deleted";
+        let (bucket, writer) = shipped_bucket(tag, true).await;
+        let (target, created) = writer_of_generation_2(&bucket, tag, true).await;
+        ship_generation_2(&bucket, &writer, tag).await;
+        std::fs::remove_file(bucket.join("fence").join(format!("{:020}", 2))).unwrap();
+
+        let error = try_prepared(&bucket, &target, tag).await.unwrap_err();
+
+        assert!(error.to_string().contains("under fence/"), "{error}");
+        assert_eq!(std::fs::read(&created).unwrap(), b"local only");
+        for dir in [bucket, writer, target] {
+            let _ = std::fs::remove_dir_all(dir);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_writer_whose_claim_the_bucket_still_holds_starts_as_before() {
+        for deposed in [false, true] {
+            let tag = format!("claim-still-held-{deposed}");
+            let (bucket, writer) = shipped_bucket(&tag, true).await;
+            let (target, created) = writer_of_generation_2(&bucket, &tag, true).await;
+            if deposed {
+                ship_generation_2(&bucket, &writer, &tag).await;
+            }
+
+            claimed_at_boot(&local_store(&bucket), &target, &tag, false)
+                .await
+                .expect("the bucket holds this directory's claim");
+
+            assert_eq!(created.exists(), !deposed);
+            for dir in [bucket, writer, target] {
+                let _ = std::fs::remove_dir_all(dir);
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn a_claim_recorded_without_its_id_is_judged_by_its_number() {
+        for newest in [2, 3] {
+            let tag = format!("claim-without-id-{newest}");
+            let (bucket, writer) = shipped_bucket(&tag, true).await;
+            let (target, created) = writer_of_generation_2(&bucket, &tag, true).await;
+            let record_file = target.join(ship::REPLICATION_RECORD);
+            let mut record: serde_json::Value =
+                serde_json::from_slice(&std::fs::read(&record_file).unwrap()).unwrap();
+            assert!(record["claim_id"].is_string(), "{record}");
+            record.as_object_mut().unwrap().remove("claim_id");
+            std::fs::write(&record_file, record.to_string()).unwrap();
+            let (recreated, other_writer) =
+                recreated_bucket(&format!("{tag}-recreated"), true).await;
+            for _ in 1..newest {
+                ship_generation_2(&recreated, &other_writer, &tag).await;
+            }
+
+            claimed_at_boot(&local_store(&recreated), &target, &tag, false)
+                .await
+                .expect("nothing says whose claim it was");
+
+            let is_taken_for_the_newest_writer = newest == 2;
+            assert_eq!(created.exists(), is_taken_for_the_newest_writer);
+            for dir in [bucket, writer, recreated, other_writer, target] {
+                let _ = std::fs::remove_dir_all(dir);
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn a_writer_whose_data_the_bucket_cannot_replace_starts_although_its_claim_is_lost() {
+        for newest_generation_is_what_it_hydrated in [true, false] {
+            let tag = format!("lost-claim-starts-{newest_generation_is_what_it_hydrated}");
+            let (bucket, writer) = shipped_bucket(&tag, true).await;
+            let (target, created) = writer_of_generation_2(&bucket, &tag, true).await;
+            claimed_by_another_writer(&bucket, 2);
+            claimed_by_another_writer(&bucket, 3);
+            if !newest_generation_is_what_it_hydrated {
+                drop(unfinish_baseline(&bucket, 1));
+            }
+
+            claimed_at_boot(&local_store(&bucket), &target, &tag, false)
+                .await
+                .expect("the bucket has nothing to put in place of the local data");
+
+            assert_eq!(std::fs::read(&created).unwrap(), b"local only");
+            for dir in [bucket, writer, target] {
+                let _ = std::fs::remove_dir_all(dir);
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn a_never_hydrated_writer_does_not_replace_the_data_of_one_that_reached_its_number() {
+        let tag = "own-truth-number-reached";
+        let (bucket, writer) = shipped_bucket(tag, true).await;
+        let (recreated, other_writer) = recreated_bucket(&format!("{tag}-recreated"), true).await;
+        let store = local_store(&recreated);
+
+        let error = claimed_at_boot(&store, &writer, tag, false)
+            .await
+            .expect_err("the bucket holds another writer's data");
+
+        assert!(error.to_string().contains("--take-over"), "{error}");
+        assert_eq!(newest_fence_in(&recreated), 1);
+
+        let (hydrator, _) = claimed_at_boot(&store, &writer, tag, true).await.unwrap();
+        assert!(hydrator.is_none(), "its own data stays the truth");
+
+        for file in std::fs::read_dir(&writer).unwrap() {
+            let file = file.unwrap();
+            if file.file_name() != ship::REPLICATION_RECORD {
+                std::fs::remove_file(file.path()).unwrap();
+            }
+        }
+        let (hydrator, claimed) = claimed_at_boot(&store, &writer, tag, false)
+            .await
+            .expect("an emptied directory holds nothing to lose");
+        assert!(hydrator.is_some());
+        assert_eq!(claimed, Some(2));
+
+        for dir in [bucket, writer, recreated, other_writer] {
+            let _ = std::fs::remove_dir_all(dir);
+        }
+    }
+
+    #[tokio::test]
+    async fn an_emptied_directory_whose_claim_is_lost_claims_before_it_serves() {
+        for hydrated_from in [Some(1), None] {
+            let tag = format!("emptied-claim-lost-{hydrated_from:?}");
+            let (bucket, writer) = shipped_bucket(&tag, true).await;
+            let (target, _) = writer_of_generation_2(&bucket, &tag, true).await;
+            let record = ship::ReplicationRecord {
+                hydrated_from,
+                ..recorded(&target)
+            };
+            std::fs::remove_dir_all(&target).unwrap();
+            std::fs::create_dir(&target).unwrap();
+            ship::write_replication_record(&target, &record).unwrap();
+            claimed_by_another_writer(&bucket, 2);
+            drop(unfinish_baseline(&bucket, 1));
+
+            let (_, claimed) = claimed_at_boot(&local_store(&bucket), &target, &tag, false)
+                .await
+                .unwrap();
+
+            assert_eq!(claimed, Some(3));
+            for dir in [bucket, writer, target] {
+                let _ = std::fs::remove_dir_all(dir);
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn a_claim_after_a_lost_one_does_not_count_the_lost_number_as_its_own() {
+        for claims_before_serving in [true, false] {
+            let tag = format!("claims-since-lost-{claims_before_serving}");
+            let (bucket, writer) = shipped_bucket(&tag, true).await;
+            let (target, _) = writer_of_generation_2(&bucket, &tag, true).await;
+            claimed_by_another_writer(&bucket, 2);
+            let store = local_store(&bucket);
+
+            match claims_before_serving {
+                true => drop(claimed_at_boot(&store, &target, &tag, true).await.unwrap()),
+                false => drop(claimed_while_serving(&store, &target, &tag).await.unwrap()),
+            }
+
+            let record = recorded(&target);
+            assert_eq!(record.claimed_generation, Some(3));
+            assert_eq!(record.claims_since, Some(3));
+            for dir in [bucket, writer, target] {
+                let _ = std::fs::remove_dir_all(dir);
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn a_boot_claim_overtaken_before_the_second_hydration_keeps_its_id() {
+        let tag = "overtaken-boot-claim";
+        let (bucket, writer) = shipped_bucket(tag, true).await;
+        ship_generation_2(&bucket, &writer, tag).await;
+        let finish_baseline = unfinish_baseline(&bucket, 2);
+        let overtaken = bucket.clone();
+        let store = interrupting_claim(&bucket, 3, move || {
+            claimed_by_another_writer(&overtaken, 4);
+            finish_baseline()
+        });
+        let target = scratch(&format!("{tag}-target"));
+
+        let (_, claimed) = claimed_at_boot(&store, &target, tag, true).await.unwrap();
+
+        assert_eq!(claimed, Some(3));
+        let record = recorded(&target);
+        assert_eq!(record.hydrated_from, Some(2));
+        assert!(record.claim_id.is_some());
+        let lost = ship::recorded_claim_is_lost(&store, &StorePath::default(), &record).await;
+        assert!(!lost.unwrap());
+        for dir in [bucket, writer, target] {
+            let _ = std::fs::remove_dir_all(dir);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_higher_hydrated_number_does_not_vouch_after_the_claim_is_lost() {
+        let tag = "higher-hydrated-number";
+        let (bucket, writer) = shipped_bucket(tag, true).await;
+        ship_generation_2(&bucket, &writer, tag).await;
+        let target = scratch(&format!("{tag}-target"));
+        claimed_at_boot(&local_store(&bucket), &target, tag, false)
+            .await
+            .unwrap();
+        assert_eq!(recorded(&target).claimed_generation, Some(3));
+        assert_eq!(recorded(&target).hydrated_from, Some(2));
+        let (recreated, other_writer) = recreated_bucket(&format!("{tag}-recreated"), true).await;
+
+        let refused = claimed_while_serving(&local_store(&recreated), &target, tag).await;
+
+        assert!(matches!(
+            refused.err(),
+            Some(ship::ShipError::Fenced {
+                newer_generation: 1
+            })
+        ));
+        for dir in [bucket, writer, recreated, other_writer, target] {
+            let _ = std::fs::remove_dir_all(dir);
+        }
+    }
+
+    #[tokio::test]
+    async fn an_unreadable_claim_stops_only_a_start_that_depends_on_the_bucket() {
+        let tag = "claim-unreadable";
+        let (bucket, writer) = shipped_bucket(tag, true).await;
+        let (target, created) = writer_of_generation_2(&bucket, tag, true).await;
+        let own_truth = scratch(&format!("{tag}-own-truth"));
+        std::fs::write(own_truth.join("created-since.ctx"), b"local only").unwrap();
+        let record = ship::ReplicationRecord {
+            hydrated_from: None,
+            ..recorded(&target)
+        };
+        ship::write_replication_record(&own_truth, &record).unwrap();
+        let unreadable = || {
+            interrupting_claim(&bucket, 2, || {
+                Err(object_store::Error::Generic {
+                    store: "test",
+                    source: "outage".into(),
+                })
+            })
+        };
+
+        let error = claimed_at_boot(&unreadable(), &target, tag, false)
+            .await
+            .unwrap_err();
+        assert!(error.to_string().contains("still holds"), "{error}");
+        assert_eq!(std::fs::read(&created).unwrap(), b"local only");
+        claimed_at_boot(&unreadable(), &own_truth, tag, false)
+            .await
+            .expect("local disk is its truth");
+
+        for dir in [bucket, writer, target, own_truth] {
+            let _ = std::fs::remove_dir_all(dir);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_claim_made_while_serving_does_not_displace_a_writer_that_reached_its_number() {
+        let tag = "number-reached-while-serving";
+        let (bucket, writer) = shipped_bucket(tag, true).await;
+        let (target, _) = writer_of_generation_2(&bucket, tag, true).await;
+        let (recreated, other_writer) = recreated_bucket(&format!("{tag}-recreated"), true).await;
+        ship_generation_2(&recreated, &other_writer, tag).await;
+
+        let refused = claimed_while_serving(&local_store(&recreated), &target, tag).await;
+
+        assert!(matches!(
+            refused.err(),
+            Some(ship::ShipError::Fenced {
+                newer_generation: 2
+            })
+        ));
+        assert_eq!(newest_fence_in(&recreated), 2);
+        for dir in [bucket, writer, recreated, other_writer, target] {
             let _ = std::fs::remove_dir_all(dir);
         }
     }
@@ -7961,6 +8394,7 @@ mod tests {
             &ship::ReplicationRecord {
                 url: url.clone(),
                 claimed_generation: None,
+                claim_id: None,
                 claims_since: None,
                 hydrated_from: Some(1),
                 hydrated_manifest: None,
@@ -8004,6 +8438,7 @@ mod tests {
             &ship::ReplicationRecord {
                 url: url.clone(),
                 claimed_generation: None,
+                claim_id: None,
                 claims_since: None,
                 hydrated_from: Some(1),
                 hydrated_manifest: None,
@@ -8565,6 +9000,33 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_generation_that_only_shares_our_number_does_not_vouch_for_a_tail() {
+        for (claim_id, kept) in [(Some("ours".to_string()), false), (None, true)] {
+            let tag = format!("shared-number-{kept}");
+            let bucket = scratch(&format!("{tag}-bucket"));
+            let target = scratch(&format!("{tag}-target"));
+            lay_flushed_generation(&bucket, 1, Lane::Graph, Some(("foreign", 4)));
+            let local = Some(("ahead", 5));
+            let tail = lay_former_writer(&bucket, &target, &tag, Lane::Graph, local, 5);
+            lay_flushed_generation(&bucket, 2, Lane::Graph, Some(("foreign", 4)));
+            let record = ship::ReplicationRecord {
+                claim_id,
+                ..recorded(&target)
+            };
+            ship::write_replication_record(&target, &record).unwrap();
+
+            claimed_at_boot(&local_store(&bucket), &target, &tag, true)
+                .await
+                .expect("the operator gave up the local data");
+
+            assert_tail(&target, Lane::Graph, &tail, kept, &tag);
+            for dir in [bucket, target] {
+                let _ = std::fs::remove_dir_all(dir);
+            }
+        }
+    }
+
+    #[tokio::test]
     async fn a_replica_drops_a_log_the_lineage_does_not_list() {
         let tag = "unlisted-replica";
         let bucket = scratch(&format!("{tag}-bucket"));
@@ -8690,6 +9152,7 @@ mod tests {
                 &ship::ReplicationRecord {
                     url: url_of(&tag),
                     claimed_generation: claimed,
+                    claim_id: None,
                     claims_since,
                     hydrated_from,
                     hydrated_manifest: Some(manifest.digest()),
@@ -9093,6 +9556,7 @@ mod tests {
             &ship::ReplicationRecord {
                 url: url.clone(),
                 claimed_generation: None,
+                claim_id: None,
                 claims_since: None,
                 hydrated_from: Some(1),
                 hydrated_manifest: None,
@@ -9142,6 +9606,7 @@ mod tests {
             &ship::ReplicationRecord {
                 url: url.clone(),
                 claimed_generation: None,
+                claim_id: None,
                 claims_since: None,
                 hydrated_from: Some(1),
                 hydrated_manifest: None,
@@ -9194,6 +9659,7 @@ mod tests {
             &ship::ReplicationRecord {
                 url: url_of("gone"),
                 claimed_generation: None,
+                claim_id: None,
                 claims_since: None,
                 hydrated_from: Some(1),
                 hydrated_manifest: None,
@@ -9228,6 +9694,7 @@ mod tests {
             &ship::ReplicationRecord {
                 url: url_of("gone"),
                 claimed_generation: None,
+                claim_id: None,
                 claims_since: None,
                 hydrated_from: None,
                 hydrated_manifest: None,

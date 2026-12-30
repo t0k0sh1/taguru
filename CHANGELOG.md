@@ -1078,6 +1078,20 @@ Entries that change an on-disk format or a response shape say so.
   start that keeps the local data is not refused: beside an empty bucket,
   beside one rolled back to exactly what the directory was filled from,
   and in a directory that never took its data from the bucket (#1476).
+- `serve` and `serve --replica` no longer mistake another writer's claim
+  for the directory's own when a bucket was recreated or rolled back under
+  the same URL. Claims were compared by number only. Once another writer
+  had claimed such a bucket often enough to pass the directory's number,
+  the start deleted every `context` the bucket lacks; at the same number,
+  `serve` superseded what the other writer had shipped. Both now refuse to
+  start and change nothing. **Such a start of `serve` now needs a
+  decision**, as in the entry above; in a directory that never took its
+  data from the bucket, `--take-over` keeps the local data, as before. The
+  directory's record `.taguru.replication` has a new optional field,
+  `claim_id`, for this; older versions ignore it. A directory last claimed
+  by an older version starts as before and is protected from its next
+  claim on. If you delete an object under `fence/` in the bucket by hand,
+  the directory that made that claim is refused too (#1480).
 
 ### Changed
 

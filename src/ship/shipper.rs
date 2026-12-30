@@ -226,11 +226,17 @@ impl Shipper {
             },
             None => None,
         };
+        let claim_is_lost = match &record {
+            Some(record) if record.url == url => {
+                recorded_claim_is_lost(&store, &root, record).await?
+            }
+            _ => false,
+        };
         let refuse_if_superseded = |newer_generation| match &record {
             Some(record)
                 if !take_over
                     && record.url == url
-                    && record.is_superseded_writer(newer_generation) =>
+                    && record.is_superseded_writer(newer_generation, claim_is_lost) =>
             {
                 Err(ShipError::Fenced { newer_generation })
             }
@@ -249,7 +255,7 @@ impl Shipper {
         if let Some(record) = &record {
             refuse_if_unseen(record, newest + 1).await?;
         }
-        let generation = claim_next_generation(
+        let (generation, bid) = claim_next_generation(
             &store,
             &root,
             &url,
@@ -273,7 +279,8 @@ impl Shipper {
                 );
             }
             verified?;
-            write_replication_record(&data_dir, &record.with_claim(&url, generation))?;
+            let claimed = with_won_bid(&store, &root, &url, record, generation, bid).await?;
+            write_replication_record(&data_dir, &claimed)?;
         }
         Ok(Self::of_claimed_generation(
             generation, store, root, data_dir, progress, state, hydration,
@@ -1539,7 +1546,7 @@ pub(crate) async fn claim_next_generation(
     newest: u64,
     before_serving: bool,
     admit_past: impl Fn(u64) -> Result<(), ShipError>,
-) -> Result<u64, ShipError> {
+) -> Result<(u64, PendingClaim), ShipError> {
     let mut generation = newest + 1;
     let pending = record
         .and_then(|record| record.pending_claim.clone())
@@ -1606,7 +1613,7 @@ pub(crate) async fn claim_next_generation(
         generation,
         "replication generation claimed",
     );
-    Ok(generation)
+    Ok((generation, pending))
 }
 
 /// What the claim a [`ReplicationRecord`] still lists as pending came to.
@@ -1632,9 +1639,37 @@ pub(crate) async fn own_claim(
         return Ok(OwnClaim::NotMade);
     };
     let unseen = newest_unseen_generation(store, root, url, record, claimed).await?;
-    Ok(match unseen {
-        Some(unseen) => OwnClaim::LeftUnverified { claimed, unseen },
-        None => OwnClaim::Holds(record.with_claim(url, claimed)),
+    Ok(match (unseen, record.pending_claim.clone()) {
+        (Some(unseen), _) => OwnClaim::LeftUnverified { claimed, unseen },
+        (None, Some(bid)) => {
+            OwnClaim::Holds(with_won_bid(store, root, url, record, claimed, bid).await?)
+        }
+        (None, None) => OwnClaim::NotMade,
+    })
+}
+
+/// `record` after `bid` won `generation`. A lost claim before it does not
+/// count as this directory's own.
+pub(crate) async fn with_won_bid(
+    store: &Arc<dyn ObjectStore>,
+    root: &StorePath,
+    url: &str,
+    record: &ReplicationRecord,
+    generation: u64,
+    bid: PendingClaim,
+) -> io::Result<ReplicationRecord> {
+    let won = ReplicationRecord {
+        pending_claim: Some(bid),
+        ..record.clone()
+    }
+    .with_claim(url, generation);
+    let claims_since = match recorded_claim_is_lost(store, root, record).await? {
+        true => Some(generation),
+        false => won.claims_since,
+    };
+    Ok(ReplicationRecord {
+        claims_since,
+        ..won
     })
 }
 
@@ -1662,10 +1697,11 @@ pub(crate) async fn newest_unseen_generation(
     let claimed_since = record
         .claimed_generation
         .is_some_and(|claimed| (newest..claim).contains(&claimed));
-    let made_it = newest == claim || claimed_since;
     let hydrated_a_newer_one = record.hydration_landed && record.hydrated_from > Some(newest);
-    let seen = made_it
-        || hydrated_a_newer_one
+    let numbers_vouch = (claimed_since || hydrated_a_newer_one)
+        && !recorded_claim_is_lost(store, root, record).await?;
+    let seen = newest == claim
+        || numbers_vouch
         || read_manifest(store.as_ref(), &gen_root(root, newest))
             .await?
             .is_some_and(|manifest| record.names_landed_hydration(newest, &manifest));
@@ -1682,6 +1718,20 @@ async fn newest_complete_generation_up_to(
         Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
         Err(error) => Err(error),
     }
+}
+
+/// Whether the bucket holds no claim, or another writer's, under the number
+/// of the recorded one: it is not the bucket that claim was made on, or was
+/// rolled back since. A claim recorded without its id counts as held.
+pub(crate) async fn recorded_claim_is_lost(
+    store: &Arc<dyn ObjectStore>,
+    root: &StorePath,
+    record: &ReplicationRecord,
+) -> io::Result<bool> {
+    let (Some(claimed), Some(id)) = (record.claimed_generation, &record.claim_id) else {
+        return Ok(false);
+    };
+    Ok(fence_claim_id(store, root, claimed).await?.as_ref() != Some(id))
 }
 
 async fn fence_claim_id(

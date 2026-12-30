@@ -572,6 +572,7 @@ impl Tailer {
                 &ship::ReplicationRecord {
                     url: self.url.clone(),
                     claimed_generation: None,
+                    claim_id: None,
                     claims_since: None,
                     hydrated_from: Some(generation),
                     hydrated_manifest: None,
