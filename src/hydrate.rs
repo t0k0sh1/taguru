@@ -1950,9 +1950,9 @@ impl Hydrator {
             .collect()
     }
 
-    pub(crate) fn manifest(&self) -> Option<Manifest> {
+    pub(crate) fn shipped_lane(&self, name: &str) -> Option<ManifestLane> {
         let inner = self.inner.lock();
-        inner.target.as_ref().map(|target| target.manifest.clone())
+        inner.target.as_ref()?.manifest.lanes.get(name).copied()
     }
 
     /// Whether every family is settled (hydrated or vetoed): the

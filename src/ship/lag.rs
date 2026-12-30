@@ -16,6 +16,7 @@ const FIRST_ANSWER_PATIENCE: Duration = Duration::from_secs(5);
 pub(super) struct LagMeter {
     data_dir: PathBuf,
     state: AppState,
+    hydration: Option<Arc<crate::hydrate::Hydrator>>,
     baseline: Option<Manifest>,
     has_landed: bool,
     first_answer_due: Option<Instant>,
@@ -145,14 +146,14 @@ impl LagMeter {
     pub(super) fn new(
         data_dir: PathBuf,
         state: AppState,
-        hydration: Option<&crate::hydrate::Hydrator>,
+        hydration: Option<Arc<crate::hydrate::Hydrator>>,
     ) -> Self {
-        let baseline = hydration.and_then(crate::hydrate::Hydrator::manifest);
-        let awaits_an_answer = baseline.is_none();
+        let awaits_an_answer = hydration.is_none();
         Self {
             data_dir,
             state,
-            baseline,
+            hydration,
+            baseline: None,
             has_landed: false,
             first_answer_due: awaits_an_answer.then(|| Instant::now() + FIRST_ANSWER_PATIENCE),
             lanes: BTreeMap::new(),
@@ -181,9 +182,13 @@ impl LagMeter {
     fn start_over_from(&mut self, baseline: Manifest) {
         self.baseline = Some(baseline);
         self.first_answer_due = None;
-        for lane in self.lanes.values_mut() {
-            lane.shipped_seq = None;
+        let mut lanes = std::mem::take(&mut self.lanes);
+        for (name, lane) in &mut lanes {
+            if self.baseline_lane(name).is_some() || self.lacks_the_snapshot_of(name) {
+                lane.shipped_seq = None;
+            }
         }
+        self.lanes = lanes;
     }
 
     fn refresh(&mut self) {
@@ -341,18 +346,24 @@ impl LagMeter {
         if known.is_some_and(|known| before_the_log.is_none_or(|before| before >= known)) {
             return known;
         }
-        let baseline = self.baseline.as_ref();
-        let lane = baseline.and_then(|it| it.lanes.get(name));
-        let shipped_seq = match lane.filter(|lane| lane.seq > 0) {
+        let shipped_seq = match self.baseline_lane(name) {
             Some(lane) if lane.is_prefix_of(log) => Some(lane.seq),
             Some(lane) => {
-                let is_of_a_deleted_log = newest_seq.is_some_and(|newest| newest < lane.seq);
+                let is_of_a_deleted_log =
+                    self.has_landed && newest_seq.is_some_and(|newest| newest < lane.seq);
                 let without_records = if is_of_a_deleted_log { 0 } else { lane.seq };
                 Some(before_the_log.map_or(without_records, |seq| seq.min(lane.seq)))
             }
             None => before_the_log,
         };
         shipped_seq.into_iter().chain(known).min()
+    }
+
+    fn baseline_lane(&self, name: &str) -> Option<ManifestLane> {
+        let hydration = self.hydration.as_ref().filter(|_| !self.has_landed);
+        let hydrated = hydration.and_then(|it| it.shipped_lane(name));
+        let read = || self.baseline.as_ref()?.lanes.get(name).copied();
+        hydrated.or_else(read).filter(|lane| lane.seq > 0)
     }
 
     fn lacks_the_snapshot_of(&self, name: &str) -> bool {

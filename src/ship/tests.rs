@@ -110,6 +110,7 @@ struct FlakyStore {
     next_get_fails: Arc<Mutex<Option<object_store::Error>>>,
     listings_fail: Arc<Mutex<bool>>,
     listings_hang: Arc<Mutex<bool>>,
+    manifest_reads_take: Duration,
 }
 
 #[derive(Debug, Default, Clone)]
@@ -149,6 +150,7 @@ impl FlakyStore {
             next_get_fails: Arc::default(),
             listings_fail: Arc::default(),
             listings_hang: Arc::default(),
+            manifest_reads_take: Duration::ZERO,
         }
     }
 }
@@ -228,6 +230,9 @@ impl ObjectStore for FlakyStore {
     ) -> object_store::Result<object_store::GetResult> {
         if let Some(error) = self.next_get_fails.lock().take() {
             return Err(error);
+        }
+        if location.filename() == Some(COMPLETE_MARKER) && !options.head {
+            tokio::time::sleep(self.manifest_reads_take).await;
         }
         self.inner.get_opts(location, options).await
     }
@@ -986,6 +991,7 @@ struct LiveWriter {
     dir: PathBuf,
     state: AppState,
     id: String,
+    store: Arc<dyn ObjectStore>,
     shipper: Shipper,
     listings_fail: Arc<Mutex<bool>>,
     refused: Refusals,
@@ -1003,18 +1009,19 @@ impl LiveWriter {
         let refused = store.refused.clone();
         let started = Arc::new(tokio::sync::Notify::new());
         let release = Arc::new(tokio::sync::Notify::new());
-        let store = Arc::new(PausingStore {
+        let store: Arc<dyn ObjectStore> = Arc::new(PausingStore {
             inner: Arc::new(store),
             pause_on: StorePath::parse(pause_on).unwrap(),
             started: Arc::clone(&started),
             release: Arc::clone(&release),
         });
         let progress = Arc::new(ShipProgress::new(crate::registry::DEFAULT_WAL_MAX_BYTES));
-        let shipper = claimed_dyn(store, &dir, &state, &progress).await;
+        let shipper = claimed_dyn(Arc::clone(&store), &dir, &state, &progress).await;
         let mut writer = Self {
             dir,
             state,
             id,
+            store,
             shipper,
             listings_fail,
             refused,
@@ -1046,6 +1053,18 @@ impl LiveWriter {
 
     fn lag(&self, lane: &str) -> [u64; 2] {
         lag_of_sake(&self.state, &self.id, lane)
+    }
+
+    async fn restart(&mut self) {
+        let progress = Arc::new(ShipProgress::new(crate::registry::DEFAULT_WAL_MAX_BYTES));
+        let store = Arc::clone(&self.store);
+        self.shipper = claimed_dyn(store, &self.dir, &self.state, &progress).await;
+    }
+
+    async fn read_baseline(&self) {
+        let root = StorePath::default();
+        let is_read = self.shipper.lag.read_baseline(self.store.as_ref(), &root);
+        assert!(is_read.await);
     }
 
     async fn cycle_paused_by(&mut self, meanwhile: impl Fn(&AppState, &str)) {
@@ -1207,6 +1226,63 @@ async fn a_writer_that_cannot_claim_yet_shows_its_lag() {
     writer.shows_lag("ctx_a", 0).await;
     writer.stops(shipping).await;
     assert_eq!(count_objects(&writer.bucket, "fence/").await, 2);
+}
+
+#[tokio::test]
+async fn a_manifest_read_slower_than_the_claim_retries_still_counts() {
+    let mut writer = RationedWriter::with_two_shipped_contexts("slow-manifest").await;
+    let refused = Refusals::default();
+    refused.set(&["fence/"]);
+    writer.shipper_store = Arc::new(FlakyStore {
+        refused,
+        manifest_reads_take: Duration::from_millis(1500),
+        ..FlakyStore::over(&writer.bucket)
+    });
+    let shipping = writer.spawned(None);
+    writer.shows("taguru_replication_errors_total 3").await;
+    writer.shows_lag("ctx_b", 0).await;
+    writer.stops(shipping).await;
+}
+
+#[tokio::test]
+async fn passages_compacted_before_the_first_manifest_show_as_lag_however_often_it_is_read() {
+    let mut writer = LiveWriter::with_one_shipped_record("reread-baseline", "none").await;
+    let log = writer.log(".passages.wal.jsonl");
+    writer.store_passage("first");
+    std::fs::write(writer.log(".passages.bin"), b"snapshot").unwrap();
+    wal::reset(&log).unwrap();
+    writer.shipper.cycle().await.unwrap();
+
+    writer.restart().await;
+    writer.read_baseline().await;
+    assert_eq!(writer.lag("passages")[0], 0);
+    writer.store_passage("second");
+    writer.shipper.refresh_lag().await;
+    assert_eq!(writer.lag("passages")[0], 1);
+    wal::reset(&log).unwrap();
+    writer.read_baseline().await;
+    assert_eq!(writer.lag("passages")[0], 1);
+    writer.shipper.cycle().await.unwrap();
+    assert_eq!(writer.lag("passages")[0], 0);
+}
+
+#[tokio::test]
+async fn a_newer_writer_that_went_on_with_a_log_holds_what_was_flushed_here() {
+    let mut writer = LiveWriter::with_one_shipped_record("overtaken-log", "none").await;
+    let complete = complete_key(&gen_root(&StorePath::default(), 1));
+    let manifest = fetch(writer.store.as_ref(), &complete).await.unwrap();
+    let mut manifest: Manifest = serde_json::from_slice(&manifest).unwrap();
+    let lane = manifest.lanes.get_mut(&format!("{}{GRAPH_LOG}", writer.id));
+    let lane = lane.unwrap();
+    lane.seq += 2;
+    lane.len += 100;
+    let manifest = serde_json::to_vec(&manifest).unwrap();
+    writer.store.put(&complete, manifest.into()).await.unwrap();
+
+    wal::reset(&writer.log(GRAPH_LOG)).unwrap();
+    writer.restart().await;
+    writer.read_baseline().await;
+    assert_eq!(writer.lag("graph")[0], 0);
 }
 
 #[tokio::test]
@@ -4317,6 +4393,8 @@ async fn records_that_came_from_the_bucket_are_no_lag() {
     let (store, dir, mut shipper) = shipper_with_undrained_hydration("hydrated-lag").await;
     empty(&store).await;
     append_hydrated_records(&dir);
+    let root = StorePath::default();
+    assert!(shipper.lag.read_baseline(store.as_ref(), &root).await);
     let cycle = shipper.cycle().await;
     assert!(
         matches!(cycle, Err(ShipError::ClaimLost { .. })),

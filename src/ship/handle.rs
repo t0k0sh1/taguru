@@ -77,9 +77,15 @@ pub(crate) fn spawn(
         let lag = LagReporter::new(LagMeter::new(
             data_dir.clone(),
             state.clone(),
-            hydration.as_deref(),
+            hydration.clone(),
         ));
         let retry_interval = interval.max(Duration::from_secs(1));
+        let reading_baseline = async || {
+            while !lag.read_baseline(store.as_ref(), &root).await {
+                tokio::time::sleep(retry_interval).await;
+            }
+            std::future::pending::<()>().await;
+        };
         let claimed = match claimed {
             Some(claim) => Some(Shipper::of_claimed_generation(
                 claim,
@@ -92,7 +98,6 @@ pub(crate) fn spawn(
             )),
             None => {
                 let claiming = async {
-                    let mut has_read_baseline = false;
                     loop {
                         let claim = Shipper::claim(
                             Arc::clone(&store),
@@ -115,22 +120,16 @@ pub(crate) fn spawn(
                                 tracing::warn!(%error, "replication fence claim failed; retrying");
                             }
                         }
-                        let reading = async {
-                            if !has_read_baseline {
-                                has_read_baseline = lag.read_baseline(store.as_ref(), &root).await;
-                            }
-                            std::future::pending::<()>().await;
-                        };
                         tokio::select! {
                             _ = tokio::time::sleep(retry_interval) => {}
                             _ = stopped.changed() => break None,
-                            () = reading => unreachable!("it waits for the retry"),
                         }
                     }
                 };
                 tokio::select! {
                     biased;
                     claimed = claiming => claimed,
+                    () = reading_baseline() => unreachable!("it waits for the claim to end"),
                     () = lag.keep_refreshing() => unreachable!("the refresh never ends"),
                 }
             }
@@ -148,16 +147,10 @@ pub(crate) fn spawn(
                 }
             }
         };
-        let reading = async {
-            while !lag.read_baseline(store.as_ref(), &root).await {
-                tokio::time::sleep(retry_interval).await;
-            }
-            std::future::pending::<()>().await;
-        };
         tokio::select! {
             biased;
             () = shipping => {}
-            () = reading => unreachable!("it waits for the shipping to end"),
+            () = reading_baseline() => unreachable!("it waits for the shipping to end"),
         }
     });
     ShipperHandle { stop, task }

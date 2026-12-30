@@ -331,7 +331,7 @@ impl Shipper {
         state: AppState,
         hydration: Option<Arc<crate::hydrate::Hydrator>>,
     ) -> Self {
-        let lag = LagMeter::new(data_dir.clone(), state.clone(), hydration.as_deref());
+        let lag = LagMeter::new(data_dir.clone(), state.clone(), hydration.clone());
         let lag = LagReporter::new(lag);
         Self {
             store,
