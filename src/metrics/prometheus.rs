@@ -72,7 +72,7 @@ impl Metrics {
         push_outcomes(
             &mut out,
             "taguru_cache_evictions_total",
-            "Contexts evicted from the resident cache, by outcome (a failed eviction save keeps the context resident).",
+            "Contexts evicted from the resident cache, by outcome (a failed eviction save keeps what it could not save resident).",
             &self.evictions_ok,
             &self.evictions_failed,
         );

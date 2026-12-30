@@ -59,6 +59,34 @@ impl AppState {
             tracing::warn!("BM25 index for '{name}' not persisted (will retry): {error}");
         }
     }
+
+    fn settle_vector_saves(&self, entry: &Entry, due: fn(&OwedSave) -> bool) {
+        let glosses_due = due(&entry.vectors_save);
+        let passages_due = due(&entry.passage_vectors_save);
+        if self.is_replica() || !(glosses_due || passages_due) {
+            return;
+        }
+        let Some(fence) = entry.read_unless_deleted() else {
+            return;
+        };
+        let name = &fence.name;
+        if glosses_due
+            && let Err(error) = entry.vectors_save.settle(&entry.vectors, |store| {
+                store.save(&vectors_path(&self.0.data_dir, &entry.id))
+            })
+        {
+            tracing::warn!("gloss vectors for '{name}' not persisted (will retry): {error}");
+        }
+        if passages_due
+            && let Err(error) = entry
+                .passage_vectors_save
+                .settle(&entry.passage_vectors, |store| {
+                    store.save(&pvectors_path(&self.0.data_dir, &entry.id))
+                })
+        {
+            tracing::warn!("passage vectors for '{name}' not persisted (will retry): {error}");
+        }
+    }
 }
 
 impl AppState {
@@ -67,7 +95,7 @@ impl AppState {
     /// when that is enabled. Called once more on graceful shutdown; a
     /// failed save is retried on the next tick (the entry stays dirty).
     pub fn flush_dirty(&self) -> Vec<String> {
-        self.flush_dirty_contexts()
+        self.flush_contexts(OwedSave::is_owed)
             .into_iter()
             .map(|(_, name)| name)
             .collect()
@@ -77,18 +105,27 @@ impl AppState {
     /// `context` as `(id, display name)`. The flusher's auto embedding
     /// refresh addresses the `context` by the id (refreshes look up by
     /// id, and a display name is neither an id nor unique) and logs the
-    /// name.
+    /// name. Unlike [`AppState::flush_dirty`], it leaves vectors alone
+    /// whose last save failed within [`LOAD_FAILURE_RETRY`].
     pub(crate) fn flush_dirty_contexts(&self) -> Vec<(String, String)> {
+        self.flush_contexts(OwedSave::is_due_again)
+    }
+
+    fn flush_contexts(&self, vectors_due: fn(&OwedSave) -> bool) -> Vec<(String, String)> {
         let mut flushed = Vec::new();
-        for entry in self.snapshot() {
+        let entries = self.snapshot();
+        for entry in &entries {
             // The display name, for logs and metrics — read once here;
             // the files are addressed by `entry.id`, which no rename
             // can move mid-flush.
             let name = entry.inner.read().name.clone();
-            self.flush_bm25(&name, &entry);
-            if self.flush_entry(&name, &entry) {
+            self.flush_bm25(&name, entry);
+            if self.flush_entry(&name, entry) {
                 flushed.push((entry.id.clone(), name));
             }
+        }
+        for entry in &entries {
+            self.settle_vector_saves(entry, vectors_due);
         }
         // After the images land: every caller of this (the flusher
         // tick, POST /flush, the shutdown sweep) is exactly when "the
@@ -1004,7 +1041,8 @@ impl AppState {
                 continue;
             }
             if self.evict_entry(&name, &entry) {
-                total = total.saturating_sub(bytes);
+                total =
+                    total.saturating_sub(bytes.saturating_sub(entry.unsaved_vectors_footprint()));
             }
         }
         self.0
@@ -1101,8 +1139,9 @@ impl AppState {
     }
 
     /// One entry's eviction: persist if dirty, drop the graph, clear
-    /// the cached vectors. `false` means nothing was freed — the entry
-    /// got pinned since the caller's sweep, its save failed (it stays
+    /// the cached vectors except those whose save failed. `false`
+    /// means nothing was freed — the entry got pinned since the
+    /// caller's sweep, its save failed (it stays
     /// resident rather than losing writes), or a concurrent eviction
     /// already cleared it. That last case matters: two budget sweeps
     /// snapshot the directory under a shared lock and can carry the
@@ -1142,8 +1181,9 @@ impl AppState {
         if inner.meta.pinned {
             return false;
         }
+        let dropped_the_graph = matches!(inner.slot, Slot::Hot(_));
         let mut freed = false;
-        if matches!(inner.slot, Slot::Hot(_)) {
+        if dropped_the_graph {
             // Still dirty/flushing after the attempt above: either a
             // rival flush was already mid-flight (its own claim swap
             // made `flush_entry` above a no-op) or `flush_entry` itself
@@ -1181,7 +1221,6 @@ impl AppState {
             // returns makes the delta this applies here redundant but
             // harmless for that caller.
             self.recount_entry(inner);
-            self.0.metrics.record_eviction(true);
             freed = true;
         }
         drop(guard);
@@ -1230,11 +1269,15 @@ impl AppState {
                 }
             }
         }
-        if entry.passage_vectors.lock().take().is_some() {
-            freed = true;
-        }
-        if entry.vectors.lock().take().is_some() {
-            freed = true;
+        self.settle_vector_saves(entry, OwedSave::is_due_again);
+        freed |= entry
+            .passage_vectors_save
+            .drop_unless_owed(&entry.passage_vectors);
+        freed |= entry.vectors_save.drop_unless_owed(&entry.vectors);
+        if entry.unsaved_vectors_footprint() > 0 {
+            self.0.metrics.record_eviction(false);
+        } else if dropped_the_graph {
+            self.0.metrics.record_eviction(true);
         }
         freed
     }

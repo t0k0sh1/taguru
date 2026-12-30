@@ -322,12 +322,6 @@ impl AppState {
                 return Some(Err(error));
             }
         };
-        // Claim the save-pending flag up front: it only ever reflects a
-        // prior pass's save failure (this pass owns the whole write
-        // side via `_serial`, so nothing else can set it mid-flight),
-        // and tells this pass to retry the write below even if its own
-        // diff buys nothing new.
-        let was_pending = entry.vectors_save_pending.swap(false, Ordering::Relaxed);
         let mut fresh_model = existing.model != embedder.model();
         // ONE width agreement across both tables: without it, a provider
         // mid-migration could answer the concept call at one width and
@@ -482,9 +476,6 @@ impl AppState {
         let _fence = entry.read_unless_deleted()?;
         let nothing_to_embed = concepts.is_empty() && labels.is_empty();
         if fresh_model && newly_embedded == 0 && !nothing_to_embed {
-            entry
-                .vectors_save_pending
-                .store(was_pending, Ordering::Relaxed);
             return Some(Err(failure.unwrap_or_else(|| {
                 "the embedding provider keeps changing its vector width".to_string()
             })));
@@ -528,38 +519,29 @@ impl AppState {
             .retain(|name, _| live_labels.contains(name.as_str()));
         let total = store.concepts.len() + store.labels.len();
         let pruned = before_prune - total;
-        // `was_pending` covers a prior save that failed after already
-        // buying rows: this pass's own diff can land on newly_embedded
-        // == 0 and pruned == 0 (everything it needs is already carried
-        // from `existing`, which reads the memory cache — see above)
-        // while the disk image is still whatever the failed save left
-        // it as. Without this, that state would never retry the write.
-        let save_error = if newly_embedded > 0 || pruned > 0 || was_pending {
-            store.save(&path).err()
-        } else {
-            None
-        };
-        if save_error.is_some() {
-            entry.vectors_save_pending.store(true, Ordering::Relaxed);
-        }
+        let published_change = newly_embedded > 0 || pruned > 0;
         // Publish the fresh store so queries never re-read the sidecar.
         // On a failed save too: the provider already sold
         // `embedded_concepts`/`embedded_labels`, and caching the merged
         // store is what keeps the next refresh's `existing` (read from
         // this same cache, not the disk — see above) from buying them a
         // second time. Only the sidecar write failed, not this.
-        *entry.vectors.lock() = Some(Arc::new(store));
+        let saved = entry
+            .vectors_save
+            .publish(&entry.vectors, store, published_change, |store| {
+                store.save(&path)
+            });
         drop(_fence);
         // Served content changed the moment the merge published above —
         // save success or not — so the config revision moves with it. A
-        // `was_pending`-only rewrite republished bytes the cache already
-        // served and bumps nothing. After the fence: the bump takes the
+        // rewrite that only settles an owed save republished bytes the
+        // cache already served and bumps nothing. After the fence: the bump takes the
         // entry's write lock, and its own tombstone check covers the
         // delete race the fence covered here.
-        if newly_embedded > 0 || pruned > 0 {
+        if published_change {
             self.bump_config_revision(&entry);
         }
-        if let Some(error) = save_error {
+        if let Err(error) = saved {
             return Some(Err(format!("vector store not persisted: {error}")));
         }
         // What landed is durable; a provider failure still returns Err so
@@ -773,12 +755,7 @@ impl AppState {
         let _serial = entry.passage_refresh.lock();
         // Claim the dirty flag up front: work that lands mid-refresh
         // re-marks it, so the ticker returns — never lost, never
-        // double-claimed. The prior value still matters: besides a
-        // fresh passage store/retract, it is also how a save that
-        // failed after buying rows (see `changed` below) tells this
-        // pass to retry the write even if its own diff finds nothing
-        // new — otherwise a would-be-`changed: false` pass would never
-        // flush the cache the failed save left behind onto disk.
+        // double-claimed.
         let was_dirty = entry.passages_embed_dirty.swap(false, Ordering::Relaxed);
         let store = {
             let _fence = entry.read_unless_deleted()?;
@@ -1012,22 +989,11 @@ impl AppState {
         // touches the entry's own data, only `entry.passage_vectors`
         // (its own lock) and the sidecar file, so graph reads need not
         // block for the length of this save.
-        // `was_dirty` covers a prior save that failed after already
-        // buying rows: this pass's own diff can land on `changed:
-        // false` (everything it needs is already carried from
-        // `existing`, which reads the memory cache — see above) while
-        // the disk image is still whatever the failed save left it
-        // as. Without this, that state would never retry the write.
-        let changed = embedded > 0
-            || fresh.len() != existing.len()
-            || (fresh_model && !fresh.is_empty())
-            || was_dirty;
-        // `changed` minus the `was_dirty`-only save retry: whether the
-        // rows about to publish differ from what was being SERVED — the
-        // config-revision signal, as opposed to the rewrite-the-sidecar
-        // signal above.
+        // Whether the rows about to publish differ from what was being
+        // SERVED — the config-revision signal.
         let published_change =
             embedded > 0 || fresh.len() != existing.len() || (fresh_model && !fresh.is_empty());
+        let may_differ_from_the_sidecar = published_change || was_dirty;
         let _fence = entry.read_unless_deleted()?;
         if fresh_model
             && fresh.is_empty()
@@ -1037,20 +1003,20 @@ impl AppState {
             return Some(Err(error));
         }
         let total_rows = fresh.len();
-        let save_error = if changed {
-            fresh.save(&path).err()
-        } else {
-            None
-        };
-        if save_error.is_some() {
-            entry.passages_embed_dirty.store(true, Ordering::Relaxed);
-        }
         // Publish on a failed save too: the provider already sold
         // `embedded` of these rows, and caching them is what keeps the
         // next refresh's `existing` (read from this same cache, not the
         // disk — see above) from buying them a second time. Only the
         // sidecar write failed, not this.
-        *entry.passage_vectors.lock() = Some(Arc::new(fresh));
+        let saved = entry.passage_vectors_save.publish(
+            &entry.passage_vectors,
+            fresh,
+            may_differ_from_the_sidecar,
+            |store| store.save(&path),
+        );
+        if saved.is_err() {
+            entry.passages_embed_dirty.store(true, Ordering::Relaxed);
+        }
         drop(_fence);
         // Served content changed with the publish above, so the config
         // revision moves with it — after the fence, exactly as the
@@ -1058,7 +1024,7 @@ impl AppState {
         if published_change {
             self.bump_config_revision(&entry);
         }
-        if let Some(error) = save_error {
+        if let Err(error) = saved {
             return Some(Err(format!("passage vectors not persisted: {error}")));
         }
         match failure {
@@ -1249,7 +1215,8 @@ impl AppState {
     }
 
     /// The entry's vector store, loaded from its sidecar on first use
-    /// and held until refresh replaces it or eviction clears it.
+    /// and held until refresh replaces it or eviction, once it is
+    /// saved, clears it.
     ///
     /// A genuine read failure (not simply "nothing embedded yet") is
     /// quarantined exactly like `entry_passages`' load failure (issue
