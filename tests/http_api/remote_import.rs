@@ -2508,9 +2508,11 @@ fn group_records_are_sent_whole_after_a_413_for_a_request_that_carried_sources_t
 fn group_records_over_the_request_budget_are_split_with_every_child_ahead_of_its_parent() {
     let tag = "remote-import-nested-groups-over-budget";
     let parents = 4;
-    let children = 1_040;
+    let children = 172;
+    let description_sent_at_six_times_its_size = "\u{1}".repeat(4_096);
     let child_name = |index: usize| format!("child-{index:04}");
     let mut content = String::new();
+    let mut groups_without_a_parent = String::new();
     for index in 0..parents {
         let child = child_name(children - 1 - index);
         content.push_str(&format!(
@@ -2522,16 +2524,25 @@ fn group_records_over_the_request_budget_are_split_with_every_child_ahead_of_its
     }
     for index in 0..children {
         let name = child_name(index);
-        content.push_str(&format!(
+        let line = format!(
             "{}\n",
             json!({"type": "group", "id": numbered_group_id(&name), "name": name,
-                "description": "d".repeat(4_000)})
-        ));
+                "description": description_sent_at_six_times_its_size})
+        );
+        content.push_str(&line);
+        if index < children - parents {
+            groups_without_a_parent.push_str(&line);
+        }
     }
     assert!(content.len() > 4 * 1024 * 1024 + 4_096 * parents);
     let file = stream_file(tag, &content);
 
-    let server = Server::start(tag);
+    let already_restored = stream_file(&format!("{tag}-standing"), &groups_without_a_parent);
+    let data_dir = batch_dir(&format!("{tag}-data"));
+    let (code, _stdout, stderr) = run_import(&data_dir, &[already_restored.to_str().unwrap()]);
+    assert_eq!(code, 0, "{stderr}");
+
+    let server = Server::start_on(tag, data_dir);
     let (code, stdout, stderr) = remote_import(&server, &file);
     assert_eq!(code, 0, "stdout: {stdout}\nstderr: {stderr}");
     assert!(
@@ -2541,18 +2552,19 @@ fn group_records_over_the_request_budget_are_split_with_every_child_ahead_of_its
         )),
         "{stdout}"
     );
+    assert_eq!(stdout.matches("— created").count(), 2 * parents, "{stdout}");
     assert!(stdout.contains("in 2 request(s)"), "{stdout}");
     let sent = restored_group_names(&stdout);
     assert_eq!(
         sent[..9],
         [
-            "child-1039",
+            "child-0171",
             "parent-0",
-            "child-1038",
+            "child-0170",
             "parent-1",
-            "child-1037",
+            "child-0169",
             "parent-2",
-            "child-1036",
+            "child-0168",
             "parent-3",
             "child-0000"
         ]
