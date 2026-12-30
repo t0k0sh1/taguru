@@ -279,11 +279,8 @@ impl Shipper {
                 );
             }
             verified?;
-            let record = ReplicationRecord {
-                pending_claim: Some(bid),
-                ..record.clone()
-            };
-            write_replication_record(&data_dir, &record.with_claim(&url, generation))?;
+            let claimed = with_won_bid(&store, &root, &url, record, generation, bid).await?;
+            write_replication_record(&data_dir, &claimed)?;
         }
         Ok(Self::of_claimed_generation(
             generation, store, root, data_dir, progress, state, hydration,
@@ -1642,9 +1639,37 @@ pub(crate) async fn own_claim(
         return Ok(OwnClaim::NotMade);
     };
     let unseen = newest_unseen_generation(store, root, url, record, claimed).await?;
-    Ok(match unseen {
-        Some(unseen) => OwnClaim::LeftUnverified { claimed, unseen },
-        None => OwnClaim::Holds(record.with_claim(url, claimed)),
+    Ok(match (unseen, record.pending_claim.clone()) {
+        (Some(unseen), _) => OwnClaim::LeftUnverified { claimed, unseen },
+        (None, Some(bid)) => {
+            OwnClaim::Holds(with_won_bid(store, root, url, record, claimed, bid).await?)
+        }
+        (None, None) => OwnClaim::NotMade,
+    })
+}
+
+/// `record` after `bid` won `generation`. A lost claim before it does not
+/// count as this directory's own.
+pub(crate) async fn with_won_bid(
+    store: &Arc<dyn ObjectStore>,
+    root: &StorePath,
+    url: &str,
+    record: &ReplicationRecord,
+    generation: u64,
+    bid: PendingClaim,
+) -> io::Result<ReplicationRecord> {
+    let won = ReplicationRecord {
+        pending_claim: Some(bid),
+        ..record.clone()
+    }
+    .with_claim(url, generation);
+    let claims_since = match recorded_claim_is_lost(store, root, record).await? {
+        true => Some(generation),
+        false => won.claims_since,
+    };
+    Ok(ReplicationRecord {
+        claims_since,
+        ..won
     })
 }
 
@@ -1671,12 +1696,12 @@ pub(crate) async fn newest_unseen_generation(
     }
     let claimed_since = record
         .claimed_generation
-        .is_some_and(|claimed| (newest..claim).contains(&claimed))
-        && !recorded_claim_is_lost(store, root, record).await?;
-    let made_it = newest == claim || claimed_since;
+        .is_some_and(|claimed| (newest..claim).contains(&claimed));
     let hydrated_a_newer_one = record.hydration_landed && record.hydrated_from > Some(newest);
-    let seen = made_it
-        || hydrated_a_newer_one
+    let numbers_vouch = (claimed_since || hydrated_a_newer_one)
+        && !recorded_claim_is_lost(store, root, record).await?;
+    let seen = newest == claim
+        || numbers_vouch
         || read_manifest(store.as_ref(), &gen_root(root, newest))
             .await?
             .is_some_and(|manifest| record.names_landed_hydration(newest, &manifest));
