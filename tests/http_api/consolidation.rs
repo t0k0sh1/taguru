@@ -943,56 +943,121 @@ fn every_candidate_of_a_section_is_judged_over_several_default_pages() {
 
 fn judges_every_candidate(tag: &str, counts: &[usize]) {
     let server = Server::start_with_env(tag, &[("TAGURU_WAL", "0")]);
-    let calls = Arc::new(Mutex::new(0usize));
-    let chat_url = stub_judge(Arc::clone(&calls));
-    let extract_env = [
-        ("TAGURU_EXTRACT_URL", chat_url.as_str()),
-        ("TAGURU_EXTRACT_MODEL", "stub-model"),
-    ];
     for &count in counts {
         let id = seed_stale(&server, &format!("stale-{count}"), count);
-        let args = ["--context", id.as_str(), "--checks", "staleness"];
-        let before = *calls.lock().unwrap();
-
         let (code, stdout, stderr) = run_consolidation(
-            &[&args[..], &["--dry-run", &server.base]].concat(),
-            &extract_env,
+            &[
+                "--context",
+                &id,
+                "--checks",
+                "staleness",
+                "--dry-run",
+                &server.base,
+            ],
+            &[],
         );
-        assert_eq!(code, 0, "{count}: {stdout}\n{stderr}");
+        assert_eq!(
+            code, 0,
+            "{count}: a dry run needs no model: {stdout}\n{stderr}"
+        );
         assert!(
             stdout.contains(&format!(
                 "dry run: {count} to judge, 0 reused, nothing written"
             )),
             "{count}: {stdout}"
         );
-        assert_eq!(
-            *calls.lock().unwrap(),
-            before,
-            "{count}: a dry run judges nothing"
+        every_unstored_candidate_is_asked_for_and_every_stored_one_reused(&server, &id, count, 0);
+    }
+}
+
+const CANDIDATES_PER_REQUEST: usize = 99;
+const USABLE_REPLIES_PER_REQUEST: usize = 10;
+
+fn is_usable_reply(call: usize) -> bool {
+    (call - 1) % CANDIDATES_PER_REQUEST < USABLE_REPLIES_PER_REQUEST
+}
+
+fn reply_that_keeps_imports_small(call: usize) -> Reply {
+    if is_usable_reply(call) {
+        Reply::Judgment
+    } else {
+        Reply::Junk
+    }
+}
+
+fn every_unstored_candidate_is_asked_for_and_every_stored_one_reused(
+    server: &Server,
+    id: &str,
+    count: usize,
+    already_stored: usize,
+) {
+    let calls = Arc::new(Mutex::new(0usize));
+    let chat_url = stub_judge_replying(Arc::clone(&calls), |call, _| {
+        reply_that_keeps_imports_small(call)
+    });
+    let run = || {
+        *calls.lock().unwrap() = 0;
+        let (code, stdout, stderr) = run_consolidation(
+            &["--context", id, "--checks", "staleness", &server.base],
+            &[
+                ("TAGURU_EXTRACT_URL", chat_url.as_str()),
+                ("TAGURU_EXTRACT_MODEL", "stub-model"),
+            ],
         );
+        (code, stdout, stderr, *calls.lock().unwrap())
+    };
 
-        let (code, stdout, stderr) =
-            run_consolidation(&[&args[..], &[&server.base]].concat(), &extract_env);
-        assert_eq!(code, 0, "{count}: {stdout}\n{stderr}");
-        let first_run = if count == 0 {
-            "judgments up to date (0 reused, no LLM calls)".to_string()
+    if already_stored < count {
+        let asked = count - already_stored;
+        let judged = (1..=asked).filter(|&call| is_usable_reply(call)).count();
+        let failed = asked - judged;
+        let unfinished = if failed == 0 {
+            String::new()
         } else {
-            format!("judged {count} ({count} apply, 0 dismiss), 0 reused")
+            format!(", {failed} failed")
         };
-        assert!(stdout.contains(&first_run), "{count}: {stdout}");
-        assert_eq!(*calls.lock().unwrap(), before + count, "{count}");
-
-        let (code, stdout, stderr) =
-            run_consolidation(&[&args[..], &[&server.base]].concat(), &extract_env);
-        assert_eq!(code, 0, "{count}: {stdout}\n{stderr}");
+        let (code, stdout, stderr, called) = run();
+        assert_eq!(code, i32::from(failed > 0), "{count}: {stdout}\n{stderr}");
         assert!(
             stdout.contains(&format!(
-                "judgments up to date ({count} reused, no LLM calls)"
+                "judged {judged} ({judged} apply, 0 dismiss), {already_stored} reused{unfinished} → "
             )),
-            "{count}: {stdout}"
+            "{count}: {stdout}\n{stderr}"
         );
-        assert_eq!(*calls.lock().unwrap(), before + count, "{count}");
+        assert_eq!(called, asked, "{count}");
+        let stored = store_the_missing_judgments_in_one_write(server, id);
+        assert_eq!(stored, already_stored + judged, "{count}");
     }
+
+    let (code, stdout, stderr, called) = run();
+    assert_eq!(code, 0, "{count}: {stdout}\n{stderr}");
+    assert!(
+        stdout.contains(&format!(
+            "judgments up to date ({count} reused, no LLM calls)"
+        )),
+        "{count}: {stdout}"
+    );
+    assert_eq!(called, 0, "{count}");
+}
+
+fn store_the_missing_judgments_in_one_write(server: &Server, id: &str) -> usize {
+    let artifact = fixed_id(&format!("{id}::consolidation"));
+    let stored = stored_judgment_ids(server, &artifact);
+    let missing: serde_json::Map<String, Value> = walk(server, id, "staleness", 1000)
+        .0
+        .iter()
+        .map(|fingerprint| format!("judgment:{fingerprint}"))
+        .filter(|source| !stored.contains(source))
+        .map(|source| (source, json!("{}")))
+        .collect();
+    if !missing.is_empty() {
+        server.ok(
+            "POST",
+            &format!("/contexts/{artifact}/sources"),
+            Some(json!({"passages": missing})),
+        );
+    }
+    stored.len()
 }
 
 fn fingerprints(section: &Value) -> Vec<String> {
@@ -2048,12 +2113,13 @@ fn a_run_killed_while_judging_keeps_every_batch_it_imported() {
     let artifact = fixed_id(&format!("{id}::consolidation"));
     let calls = Arc::new(Mutex::new(0usize));
     let chat_url = stub_judge_replying(Arc::clone(&calls), |call, _| {
-        if call == 101 {
+        if call == CANDIDATES_PER_REQUEST + 2 {
             Reply::Hang
         } else {
-            Reply::Judgment
+            reply_that_keeps_imports_small(call)
         }
     });
+    let stderr_path = batch_dir("consolidation-killed-stderr").join("stderr");
     let mut command = Command::new(env!("CARGO_BIN_EXE_taguru"));
     common::scrub_taguru_env(&mut command)
         .args(["consolidation", "--context", &id, "--checks", "staleness"])
@@ -2061,11 +2127,11 @@ fn a_run_killed_while_judging_keeps_every_batch_it_imported() {
         .env("TAGURU_EXTRACT_URL", &chat_url)
         .env("TAGURU_EXTRACT_MODEL", "stub-model")
         .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null());
+        .stderr(std::fs::File::create(&stderr_path).unwrap());
     let mut child = command.spawn().expect("consolidation must start");
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(90);
     let mut reached = true;
-    while *calls.lock().unwrap() < 101 {
+    while *calls.lock().unwrap() < CANDIDATES_PER_REQUEST + 2 {
         if std::time::Instant::now() > deadline || child.try_wait().unwrap().is_some() {
             reached = false;
             break;
@@ -2074,29 +2140,24 @@ fn a_run_killed_while_judging_keeps_every_batch_it_imported() {
     }
     let _ = child.kill();
     child.wait().unwrap();
-    assert!(reached, "the run never waited on the second batch's call");
+    assert!(
+        reached,
+        "the run never waited on the second batch's call: {}",
+        std::fs::read_to_string(&stderr_path).unwrap()
+    );
     let stored = stored_judgment_ids(&server, &artifact);
     assert_eq!(
         stored.len(),
-        99,
+        USABLE_REPLIES_PER_REQUEST,
         "the first batch landed before the run was killed"
     );
 
-    let healed_calls = Arc::new(Mutex::new(0usize));
-    let healed_url = stub_judge(Arc::clone(&healed_calls));
-    let (code, stdout, stderr) = run_consolidation(
-        &["--context", &id, "--checks", "staleness", &server.base],
-        &[
-            ("TAGURU_EXTRACT_URL", healed_url.as_str()),
-            ("TAGURU_EXTRACT_MODEL", "stub-model"),
-        ],
+    every_unstored_candidate_is_asked_for_and_every_stored_one_reused(
+        &server,
+        &id,
+        101,
+        stored.len(),
     );
-    assert_eq!(code, 0, "{stdout}\n{stderr}");
-    assert!(
-        stdout.contains("judged 2 (2 apply, 0 dismiss), 99 reused → "),
-        "{stdout}"
-    );
-    assert_eq!(*healed_calls.lock().unwrap(), 2);
 }
 
 #[test]
