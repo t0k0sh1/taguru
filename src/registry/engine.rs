@@ -469,6 +469,23 @@ impl AppState {
     pub(super) fn prepare_storage_quota_gate(&self, entry: &Entry) {
         self.count_hydrated_family(entry);
         self.empty_leftover_log_over_storage_quota(entry);
+        self.compact_passages_over_storage_quota(entry);
+    }
+
+    fn compact_passages_over_storage_quota(&self, entry: &Entry) {
+        let passage_log_is_over_quota = entry.read_unless_deleted().is_some_and(|inner| {
+            entry.passages_disk_bytes(inner.passages_wal_bytes).log > 0
+                && self.storage_quota_excess(&inner, entry).is_some()
+        });
+        if !passage_log_is_over_quota {
+            return;
+        }
+        self.budgeted_cache_use(&entry.id, |entry| {
+            let _fence = entry.read_unless_deleted()?;
+            self.entry_passages(entry, &entry.id)
+                .ok()
+                .map(|store| store.compact_pending_log())
+        });
     }
 
     fn empty_leftover_log_over_storage_quota(&self, entry: &Entry) {
@@ -4719,10 +4736,10 @@ mod tests {
         file_len(wal_path(dir, &id))
     }
 
-    #[test]
-    fn a_restart_over_the_storage_quota_admits_growth_the_emptied_log_makes_room_for() {
-        type Admitted = fn(&AppState, &str) -> bool;
-        let gates: [(&str, Admitted); 4] = [
+    type Admitted = fn(&AppState, &str) -> bool;
+
+    fn growth_gates() -> [(&'static str, Admitted); 4] {
+        [
             ("associations", |state, id| {
                 let op = assoc_op("青嶺酒造", "杜氏", "佐藤", 1.0, None);
                 matches!(
@@ -4743,8 +4760,12 @@ mod tests {
                     Some(Ok(_))
                 )
             }),
-        ];
-        for (gate, admitted) in gates {
+        ]
+    }
+
+    #[test]
+    fn a_restart_over_the_storage_quota_admits_growth_the_emptied_log_makes_room_for() {
+        for (gate, admitted) in growth_gates() {
             let dir = scratch_dir(&format!("quota-restart-{gate}"));
             let ceiling = leave_an_unflushed_log_larger_than_its_graph(&dir);
             let state = boot_with_storage_ceiling(&dir, ceiling);
@@ -4762,6 +4783,57 @@ mod tests {
             );
             let _ = fs::remove_dir_all(dir);
         }
+    }
+
+    fn leave_a_passage_log_larger_than_its_passages(dir: &Path) -> u64 {
+        let state = boot_with_storage_ceiling(dir, u64::MAX);
+        create_sake_with_one_association(&state);
+        let id = state.id_of("sake");
+        for _ in 0..100 {
+            let passage = plain(BTreeMap::from([("a.md".into(), "蔵の記録。".into())]));
+            state.store_passages(&id, passage).unwrap().unwrap();
+        }
+        state.flush_dirty();
+        file_len(passages_wal_path(dir, &id))
+    }
+
+    #[test]
+    fn a_passage_log_over_the_storage_quota_is_compacted_before_growth_is_judged() {
+        for (gate, admitted) in growth_gates() {
+            let dir = scratch_dir(&format!("quota-passage-log-{gate}"));
+            let ceiling = leave_a_passage_log_larger_than_its_passages(&dir);
+            let state = boot_with_storage_ceiling(&dir, ceiling);
+            let id = state.id_of("sake");
+
+            assert!(admitted(&state, &id), "{gate}");
+
+            assert!(file_len(passages_wal_path(&dir, &id)) < ceiling, "{gate}");
+            drop(state);
+            let state = boot_with_storage_ceiling(&dir, ceiling);
+            let (found, missing, _) = state
+                .lookup_passages(&id, &["a.md".to_string()])
+                .unwrap()
+                .unwrap();
+            assert_eq!(found["a.md"], "蔵の記録。", "{gate}");
+            assert!(missing.is_empty(), "{gate}");
+            let _ = fs::remove_dir_all(dir);
+        }
+    }
+
+    #[test]
+    fn a_passage_log_over_the_storage_quota_that_cannot_be_compacted_refuses_growth() {
+        let dir = scratch_dir("quota-passage-log-failing");
+        let ceiling = leave_a_passage_log_larger_than_its_passages(&dir);
+        let state = boot_with_storage_ceiling(&dir, ceiling);
+        let id = state.id_of("sake");
+
+        crate::storage::fail_persistence_ops_after(0);
+        let refusal = state.storage_quota_refusal(&id);
+        assert!(!crate::storage::clear_persistence_fault());
+
+        assert!(refusal.is_some());
+        assert_eq!(file_len(passages_wal_path(&dir, &id)), ceiling);
+        let _ = fs::remove_dir_all(dir);
     }
 
     #[test]

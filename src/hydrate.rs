@@ -5036,7 +5036,8 @@ mod tests {
     }
 
     /// A retired bucket holding one real context — an image, and bytes
-    /// in both log lanes — and the family's size.
+    /// in both log lanes — and the smallest size the family has
+    /// while a storage-quota gate empties the logs one after the other.
     async fn real_family_bucket(tag: &str) -> (PathBuf, u64) {
         let bucket = scratch(&format!("{tag}-bucket"));
         let writer = scratch(&format!("{tag}-writer"));
@@ -5066,14 +5067,35 @@ mod tests {
         .unwrap();
         shipper.cycle().await.unwrap();
         shipper.retire_generation().await;
-        let bytes = family_bytes(&writer);
+        drop(shipper);
+        let len_of = |lane: &str| {
+            let file = writer.join(format!("{CTX_A}.{lane}"));
+            std::fs::metadata(file).unwrap().len()
+        };
+        let with_both_logs = family_bytes(&writer);
+        let passage_log = len_of("passages.wal.jsonl");
+        let options = crate::registry::BootOptions {
+            context_quotas: HashMap::from([(
+                CTX_A.to_string(),
+                crate::registry::ContextQuota {
+                    storage_bytes: Some(1),
+                    cache_bytes: None,
+                },
+            )]),
+            ..crate::registry::BootOptions::default()
+        };
+        let state = AppState::boot_with(writer.clone(), usize::MAX, None, options).unwrap();
+        let (without_logs, _) = state.storage_quota_refusal(CTX_A).unwrap();
+        let with_passage_log = without_logs - len_of("passages.bin") + passage_log;
+        drop(state);
         let _ = std::fs::remove_dir_all(&writer);
-        (bucket, bytes)
+        let smallest = with_both_logs.min(with_passage_log).min(without_logs);
+        (bucket, smallest)
     }
 
     /// Boots `target` lazily from `bucket`, under `ceiling` when given.
-    /// The family's whole size is the sharpest one: a gate that misses
-    /// any file of it reads the context as under quota.
+    /// [`real_family_bucket`]'s size is the sharpest one: a gate that
+    /// misses any file of the family reads the context as under quota.
     async fn lazy_boot(
         tag: &str,
         bucket: &FsPath,
@@ -5158,9 +5180,10 @@ mod tests {
                 let file = target.join(format!("{CTX_A}.{lane}"));
                 std::fs::metadata(file).unwrap().len()
             };
-            assert!(len_of("ctx") > 0, "{gate}");
-            assert_eq!(len_of("wal.jsonl"), 0, "{gate}: emptied into the image");
-            assert!(len_of("passages.wal.jsonl") > 0, "{gate}");
+            for (snapshot, log) in [("ctx", "wal.jsonl"), ("passages.bin", "passages.wal.jsonl")] {
+                assert!(len_of(snapshot) > 0, "{gate}: {snapshot}");
+                assert_eq!(len_of(log), 0, "{gate}: {log}");
+            }
             assert_eq!(
                 state.storage_quota_refusal(CTX_A),
                 Some((family_bytes(&target), ceiling)),
@@ -5218,7 +5241,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&target);
 
         let target = scratch(&format!("{tag}-read"));
-        let state = lazy_boot(tag, &bucket, &target, Some(ceiling)).await;
+        let state = lazy_boot(tag, &bucket, &target, Some(1)).await;
         outage(&|| assert!(state.read_context(CTX_A, |_| ()).is_err()));
         assert!(passage_refused_by_quota(&state));
         drop(state);

@@ -144,8 +144,12 @@ Entries that change an on-disk format or a response shape say so.
   `POST /flush` and another restart did not help. The first such write now
   saves the image and empties the log before the quota is judged; with
   replication on, it does so once the log has reached the bucket. When
-  that fails, the write is refused, the periodic flush retries, and
-  `/health` reports a failed save (#1463).
+  that fails, the write is refused and the periodic flush retries;
+  `/health` reports a failed image save, not a log that could not be
+  emptied. A passage log that keeps a context at the quota is compacted
+  before the quota is judged in the same way, whether or not the server was
+  restarted; after a failed compaction, later writes try again, at most
+  every 30 seconds (#1463).
 - A server killed while it writes its first `.taguru.replication` on an
   empty directory now takes its state from the bucket when it starts
   again. The temporary file the kill left behind (`.taguru.tmp…`) counted

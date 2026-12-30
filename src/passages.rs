@@ -602,7 +602,7 @@ const COMPACT_FLOOR_BYTES: u64 = 4 * 1024 * 1024;
 /// Compact when the pending log outgrows RATIO × the last snapshot
 /// (see the module doc for why a ratio, never a fixed threshold).
 const COMPACT_RATIO: u64 = 1;
-const BACKSTOP_COMPACTION_RETRY: Duration = Duration::from_secs(30);
+const COMPACTION_RETRY: Duration = Duration::from_secs(30);
 
 const SNAPSHOT_MAGIC: &[u8; 8] = b"TAGURUS7";
 const S6_SNAPSHOT_MAGIC: &[u8; 8] = b"TAGURUS6";
@@ -654,7 +654,7 @@ struct PassageStoreInner {
     /// test pins the latter against total stored bytes.
     compactions: u64,
     snapshot_bytes_written: u64,
-    backstop_compaction_failed_at: Option<Instant>,
+    compaction_failed_at: Option<Instant>,
 }
 
 impl PassageStoreInner {
@@ -860,7 +860,7 @@ impl PassageStore {
                     resident_bytes,
                     compactions: 0,
                     snapshot_bytes_written: 0,
-                    backstop_compaction_failed_at: None,
+                    compaction_failed_at: None,
                 }),
                 snapshot_path,
                 log_path,
@@ -1114,30 +1114,30 @@ impl PassageStore {
             && inner.log_bytes >= 2 * inner.snapshot_bytes
     }
 
-    fn backstop_compaction_failed_recently(&self) -> bool {
+    fn compaction_failed_recently(&self) -> bool {
         self.inner
             .read()
-            .backstop_compaction_failed_at
-            .is_some_and(|failed_at| failed_at.elapsed() < BACKSTOP_COMPACTION_RETRY)
+            .compaction_failed_at
+            .is_some_and(|failed_at| failed_at.elapsed() < COMPACTION_RETRY)
     }
 
     fn make_room_below_backstop(&self, writer: &MutexGuard<'_, ()>) -> io::Result<()> {
         if !self.is_past_backstop() {
             return Ok(());
         }
-        if !self.backstop_compaction_failed_recently() {
+        if !self.compaction_failed_recently() {
             self.compact_or_warn(writer);
             if !self.is_past_backstop() {
                 return Ok(());
             }
-            self.inner.write().backstop_compaction_failed_at = Some(Instant::now());
+            self.inner.write().compaction_failed_at = Some(Instant::now());
         }
         Err(io::Error::other(format!(
             "the passage log is at {} bytes (cap {}) with compaction failing (retried at most \
              every {}s) — check disk space and the server log",
             self.pending_log_bytes(),
             self.max_log_bytes,
-            BACKSTOP_COMPACTION_RETRY.as_secs()
+            COMPACTION_RETRY.as_secs()
         )))
     }
 
@@ -1242,6 +1242,17 @@ impl PassageStore {
         self.compact_locked(&writer)
     }
 
+    pub(crate) fn compact_pending_log(&self) {
+        let writer = self.writer.lock();
+        if self.pending_log_bytes() == 0 || self.compaction_failed_recently() {
+            return;
+        }
+        self.compact_or_warn(&writer);
+        if self.pending_log_bytes() > 0 {
+            self.inner.write().compaction_failed_at = Some(Instant::now());
+        }
+    }
+
     /// [`Self::compact`] behind the write path's own worthwhile-test —
     /// pending log over `COMPACT_RATIO` × snapshot — but with a
     /// caller-supplied floor in place of [`COMPACT_FLOOR_BYTES`].
@@ -1327,7 +1338,7 @@ impl PassageStore {
             match wal::reset(&self.log_path) {
                 Ok(()) => {
                     inner.log_bytes = 0;
-                    inner.backstop_compaction_failed_at = None;
+                    inner.compaction_failed_at = None;
                 }
                 Err(error) => {
                     // Harmless: the fresh watermark makes every logged
@@ -3302,9 +3313,33 @@ mod tests {
 
     fn age_the_failed_compaction(store: &PassageStore) {
         let mut inner = store.inner.write();
-        let failed_at = inner.backstop_compaction_failed_at.unwrap();
-        inner.backstop_compaction_failed_at = failed_at.checked_sub(BACKSTOP_COMPACTION_RETRY);
-        assert!(inner.backstop_compaction_failed_at.is_some());
+        let failed_at = inner.compaction_failed_at.unwrap();
+        inner.compaction_failed_at = failed_at.checked_sub(COMPACTION_RETRY);
+        assert!(inner.compaction_failed_at.is_some());
+    }
+
+    #[test]
+    fn a_pending_log_that_could_not_be_compacted_is_tried_again_only_after_a_while() {
+        let dir = scratch_dir("pending-log-retry");
+        leave_an_uncompacted_log(&dir);
+        let store = open(&dir);
+        let pending = store.pending_log_bytes();
+
+        crate::storage::fail_persistence_ops_after(0);
+        store.compact_pending_log();
+        assert!(!crate::storage::clear_persistence_fault());
+        assert_eq!(store.pending_log_bytes(), pending);
+
+        store.compact_pending_log();
+        assert_eq!(store.pending_log_bytes(), pending);
+
+        age_the_failed_compaction(&store);
+        store.compact_pending_log();
+        assert_eq!(store.pending_log_bytes(), 0);
+        let compactions = store.compaction_totals();
+        store.compact_pending_log();
+        assert_eq!(store.compaction_totals(), compactions);
+        assert_eq!(text(&store, "b").as_deref(), Some("本文B"));
     }
 
     #[test]
