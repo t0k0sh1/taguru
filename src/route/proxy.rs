@@ -281,7 +281,7 @@ impl FirstRefusal {
 /// [`probe_owner`] instead.
 pub(super) async fn locate_owner(
     state: &RouterState,
-    map: &RouteMap,
+    map: &RequestMap,
     id: &str,
     headers: &HeaderMap,
     deadline: Deadline,
@@ -304,7 +304,7 @@ pub(super) async fn locate_owner(
 /// shard answered.
 pub(super) async fn probe_owner(
     state: &RouterState,
-    map: &RouteMap,
+    map: &RequestMap,
     id: &str,
     headers: &HeaderMap,
     deadline: Deadline,
@@ -330,7 +330,7 @@ pub(super) async fn probe_owner(
 /// for the caller to place on [`RouteMap::pinned`].
 pub(super) async fn probe_placement(
     state: &RouterState,
-    map: &RouteMap,
+    map: &RequestMap,
     id: &str,
     headers: &HeaderMap,
     deadline: Deadline,
@@ -373,7 +373,7 @@ fn pin_conflict(
 /// [`config::ProbeSilence`] is not asked and counts as unreached.
 pub(super) async fn ask_shards(
     state: &RouterState,
-    map: &RouteMap,
+    map: &RequestMap,
     shards: &[usize],
     id: &str,
     headers: &HeaderMap,
@@ -387,7 +387,7 @@ pub(super) async fn ask_shards(
     let outcomes = futures_util::future::join_all(shards.iter().map(|&shard| {
         let (path, forwarded) = (&path, &forwarded);
         async move {
-            if map.probe_silence.holds(shard) {
+            if map.skips_probe_of(shard) {
                 return (shard, Err(Unanswered::probe_silent()));
             }
             let asked = state
@@ -412,6 +412,9 @@ pub(super) async fn ask_shards(
     let mut unreached_shards: Vec<usize> = Vec::new();
     let mut gave_no_answer: Vec<String> = Vec::new();
     for (shard, outcome) in outcomes {
+        if outcome.is_ok() {
+            map.probe_answered(shard);
+        }
         match outcome {
             Ok(answer) if answer.status.is_success() => owners.push(shard),
             // 404 = "not here"; anything else (a scoped key's 403, a
@@ -421,7 +424,7 @@ pub(super) async fn ask_shards(
             Ok(answer) => refused = refused.or(Some(answer)),
             Err(unanswered) => {
                 if unanswered.timed_out {
-                    map.probe_silence.keep_for(shard, waited);
+                    map.probe_timed_out(shard, waited);
                 }
                 let named = format!("{}: {}", map.url(shard), unanswered.error);
                 if unanswered.timed_out || unanswered.probe_silent {
@@ -509,7 +512,7 @@ pub(super) async fn ask_shards(
 
 async fn resolve_owner(
     state: &RouterState,
-    map: &RouteMap,
+    map: &RequestMap,
     id: &str,
     only_reads: bool,
     headers: &HeaderMap,
@@ -807,6 +810,45 @@ mod tests {
         map.probe_silence.keep_for(1, Duration::ZERO);
         map.probe_silence.keep_for(1, Duration::from_secs(60));
         assert!(map.probe_silence.holds(1));
+    }
+
+    fn two_shard_map() -> Arc<RouteMap> {
+        Arc::new(RouteMap::parse("a = http://a:1\nb = http://b:1\n").unwrap())
+    }
+
+    #[test]
+    fn a_request_gives_up_on_a_shard_its_probe_skipped_or_timed_out_on_after_the_silence_ends() {
+        let map = two_shard_map();
+        let skipped = RequestMap::new(Arc::clone(&map));
+        let timed_out = RequestMap::new(Arc::clone(&map));
+        timed_out.probe_timed_out(0, Duration::from_millis(300));
+        assert!(skipped.skips_probe_of(0));
+        std::thread::sleep(Duration::from_millis(400));
+        for request in [&skipped, &timed_out] {
+            assert!(request.gives_up_on(0));
+            assert!(!request.gives_up_on(1));
+            assert!(!request.skips_probe_of(0));
+        }
+        assert!(!RequestMap::new(map).gives_up_on(0));
+    }
+
+    #[test]
+    fn a_request_asks_a_shard_again_whose_later_probe_answered() {
+        let request = RequestMap::new(two_shard_map());
+        request.probe_timed_out(0, Duration::ZERO);
+        assert!(request.gives_up_on(0));
+        request.probe_answered(0);
+        assert!(!request.gives_up_on(0));
+    }
+
+    #[test]
+    fn a_request_whose_probes_met_no_silence_gives_up_only_while_one_holds() {
+        let map = two_shard_map();
+        let bystander = RequestMap::new(Arc::clone(&map));
+        RequestMap::new(map).probe_timed_out(0, Duration::from_millis(300));
+        assert!(bystander.gives_up_on(0));
+        std::thread::sleep(Duration::from_millis(400));
+        assert!(!bystander.gives_up_on(0));
     }
 
     /// A hot reload builds a new map, and the new map's cache starts

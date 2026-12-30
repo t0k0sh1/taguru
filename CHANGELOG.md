@@ -248,7 +248,9 @@ Entries that change an on-disk format or a response shape say so.
   does not know, and that only the silent shard could hold, answers `502
   shard_unreachable` and is sent nowhere, and a group write that finds a
   shard in that state is refused the same way before any shard applies
-  it. The router remembers which shard holds a context only when every
+  it. A request whose own question found the shard in that state treats
+  it so to its end, unless the shard answers a later question of that
+  request. The router remembers which shard holds a context only when every
   shard answered the question; while a shard cannot be asked, a context
   the router has not placed yet is asked for on every request, and a
   second copy on that shard is the `409` as soon as it answers. When
@@ -263,7 +265,7 @@ Entries that change an on-disk format or a response shape say so.
   /groups` and `POST /flush` through the router
   give each shard nine tenths of the budget too, and answer when it is
   spent. A shard that refuses connections is handled as before. No
-  response shape changed (#1333).
+  response shape changed (#1333, #1496).
 - A dry run of an import or a promotion (`POST /import?dry_run=true`,
   `POST /contexts/{id}/promote?dry_run=true`, `taguru import --url
   --dry-run`) judges each source against what the sources before it in

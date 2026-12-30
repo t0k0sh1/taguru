@@ -46,6 +46,50 @@ impl ProbeSilence {
     }
 }
 
+#[derive(Debug)]
+pub(super) struct RequestMap {
+    map: Arc<RouteMap>,
+    given_up: Mutex<BTreeSet<usize>>,
+}
+
+impl RequestMap {
+    pub(super) fn new(map: Arc<RouteMap>) -> Self {
+        Self {
+            map,
+            given_up: Mutex::default(),
+        }
+    }
+
+    pub(super) fn gives_up_on(&self, shard: usize) -> bool {
+        self.given_up.lock().contains(&shard) || self.map.probe_silence.holds(shard)
+    }
+
+    pub(super) fn skips_probe_of(&self, shard: usize) -> bool {
+        let silent = self.map.probe_silence.holds(shard);
+        if silent {
+            self.given_up.lock().insert(shard);
+        }
+        silent
+    }
+
+    pub(super) fn probe_answered(&self, shard: usize) {
+        self.given_up.lock().remove(&shard);
+    }
+
+    pub(super) fn probe_timed_out(&self, shard: usize, waited: Duration) {
+        self.map.probe_silence.keep_for(shard, waited);
+        self.given_up.lock().insert(shard);
+    }
+}
+
+impl std::ops::Deref for RequestMap {
+    type Target = RouteMap;
+
+    fn deref(&self) -> &RouteMap {
+        &self.map
+    }
+}
+
 /// How many id→shard verdicts one map snapshot remembers. About 100
 /// bytes an entry, so the cap holds the router near 6 MiB however
 /// many distinct ids its callers name.
