@@ -59,6 +59,29 @@ impl AppState {
             tracing::warn!("BM25 index for '{name}' not persisted (will retry): {error}");
         }
     }
+
+    fn flush_vectors(&self, name: &str, entry: &Entry) {
+        if self.is_replica() || !entry.owes_a_vector_save() {
+            return;
+        }
+        let Some(_fence) = entry.read_unless_deleted() else {
+            return;
+        };
+        let glosses = entry.vectors_save.settle(&entry.vectors, |store| {
+            store.save(&vectors_path(&self.0.data_dir, &entry.id))
+        });
+        if let Err(error) = glosses {
+            tracing::warn!("gloss vectors for '{name}' not persisted (will retry): {error}");
+        }
+        let passages = entry
+            .passage_vectors_save
+            .settle(&entry.passage_vectors, |store| {
+                store.save(&pvectors_path(&self.0.data_dir, &entry.id))
+            });
+        if let Err(error) = passages {
+            tracing::warn!("passage vectors for '{name}' not persisted (will retry): {error}");
+        }
+    }
 }
 
 impl AppState {
@@ -86,6 +109,7 @@ impl AppState {
             // can move mid-flush.
             let name = entry.inner.read().name.clone();
             self.flush_bm25(&name, &entry);
+            self.flush_vectors(&name, &entry);
             if self.flush_entry(&name, &entry) {
                 flushed.push((entry.id.clone(), name));
             }
@@ -1004,7 +1028,8 @@ impl AppState {
                 continue;
             }
             if self.evict_entry(&name, &entry) {
-                total = total.saturating_sub(bytes);
+                total =
+                    total.saturating_sub(bytes.saturating_sub(entry.unsaved_vectors_footprint()));
             }
         }
         self.0
@@ -1101,8 +1126,9 @@ impl AppState {
     }
 
     /// One entry's eviction: persist if dirty, drop the graph, clear
-    /// the cached vectors. `false` means nothing was freed — the entry
-    /// got pinned since the caller's sweep, its save failed (it stays
+    /// the cached vectors except those whose save failed. `false`
+    /// means nothing was freed — the entry got pinned since the
+    /// caller's sweep, its save failed (it stays
     /// resident rather than losing writes), or a concurrent eviction
     /// already cleared it. That last case matters: two budget sweeps
     /// snapshot the directory under a shared lock and can carry the
@@ -1132,6 +1158,7 @@ impl AppState {
         // cache the tailer owns.
         if !self.is_replica() {
             self.flush_bm25(name, entry);
+            self.flush_vectors(name, entry);
             self.flush_entry(name, entry);
         }
 
@@ -1142,8 +1169,9 @@ impl AppState {
         if inner.meta.pinned {
             return false;
         }
+        let dropped_the_graph = matches!(inner.slot, Slot::Hot(_));
         let mut freed = false;
-        if matches!(inner.slot, Slot::Hot(_)) {
+        if dropped_the_graph {
             // Still dirty/flushing after the attempt above: either a
             // rival flush was already mid-flight (its own claim swap
             // made `flush_entry` above a no-op) or `flush_entry` itself
@@ -1181,7 +1209,6 @@ impl AppState {
             // returns makes the delta this applies here redundant but
             // harmless for that caller.
             self.recount_entry(inner);
-            self.0.metrics.record_eviction(true);
             freed = true;
         }
         drop(guard);
@@ -1230,11 +1257,14 @@ impl AppState {
                 }
             }
         }
-        if entry.passage_vectors.lock().take().is_some() {
-            freed = true;
-        }
-        if entry.vectors.lock().take().is_some() {
-            freed = true;
+        freed |= entry
+            .passage_vectors_save
+            .drop_unless_owed(&entry.passage_vectors);
+        freed |= entry.vectors_save.drop_unless_owed(&entry.vectors);
+        if entry.unsaved_vectors_footprint() > 0 {
+            self.0.metrics.record_eviction(false);
+        } else if dropped_the_graph {
+            self.0.metrics.record_eviction(true);
         }
         freed
     }
@@ -1248,6 +1278,10 @@ pub(crate) struct CacheResidency {
 }
 
 impl Entry {
+    fn owes_a_vector_save(&self) -> bool {
+        self.vectors_save.is_owed() || self.passage_vectors_save.is_owed()
+    }
+
     fn flush_is_owed_or_in_flight(&self) -> bool {
         self.dirty.load(Ordering::Relaxed) || self.flushing.load(Ordering::Relaxed)
     }

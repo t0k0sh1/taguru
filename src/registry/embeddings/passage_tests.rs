@@ -1645,4 +1645,68 @@ mod tests {
         assert!(vector_lane_ran(&state));
         let _ = fs::remove_dir_all(dir);
     }
+
+    fn buy_passage_vectors_a_blocked_disk_cannot_save(
+        dir: &std::path::Path,
+        state: &AppState,
+    ) -> std::path::PathBuf {
+        state.create("sake", ContextMeta::default()).unwrap();
+        store_sake(state, "doc-a", "一番目の段落。\n\n二番目の段落。");
+        let sidecar = pvectors_path(dir, &state.stem_of("sake").unwrap());
+        state.embeddings_status(&state.id_of("sake")).unwrap();
+        fs::create_dir(&sidecar).unwrap();
+        let error = refresh_sake(state).unwrap_err();
+        assert!(error.contains("not persisted"), "{error}");
+        sidecar
+    }
+
+    #[test]
+    fn an_eviction_keeps_passage_vectors_it_cannot_save() {
+        let dir = scratch_dir("pvec-evict-unsaved");
+        let state = boot_sake(&dir, &SwitchableEmbeddings::healthy("good"));
+        let sidecar = buy_passage_vectors_a_blocked_disk_cannot_save(&dir, &state);
+        let entry = state.lookup_named("sake").unwrap();
+
+        assert!(state.evict_entry("sake", &entry));
+        assert_eq!(entry.passages_footprint(), 0);
+        let kept = entry.passage_vectors_footprint();
+        assert!(kept > 0);
+        assert_eq!(entry.unsaved_vectors_footprint(), kept);
+        assert!(vector_lane_ran(&state));
+
+        fs::remove_dir(&sidecar).unwrap();
+        assert_eq!(refresh_sake(&state).unwrap(), (0, 2));
+        assert_eq!(PassageVectorStore::load(&sidecar).len(), 2);
+        assert!(state.evict_entry("sake", &entry));
+        assert_eq!(entry.passage_vectors_footprint(), 0);
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn an_eviction_saves_owed_passage_vectors_before_it_drops_them() {
+        let dir = scratch_dir("pvec-evict-saves");
+        let state = boot_sake(&dir, &SwitchableEmbeddings::healthy("good"));
+        let sidecar = buy_passage_vectors_a_blocked_disk_cannot_save(&dir, &state);
+        fs::remove_dir(&sidecar).unwrap();
+
+        let entry = state.lookup_named("sake").unwrap();
+        assert!(state.evict_entry("sake", &entry));
+        assert_eq!(entry.passage_vectors_footprint(), 0);
+        assert_eq!(refresh_sake(&state).unwrap(), (0, 2));
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_flush_saves_owed_passage_vectors_for_the_next_process() {
+        let dir = scratch_dir("pvec-flush-saves");
+        {
+            let state = boot_sake(&dir, &SwitchableEmbeddings::healthy("good"));
+            let sidecar = buy_passage_vectors_a_blocked_disk_cannot_save(&dir, &state);
+            fs::remove_dir(&sidecar).unwrap();
+            state.flush_dirty();
+        }
+        let state = boot_sake(&dir, &SwitchableEmbeddings::healthy("good"));
+        assert_eq!(refresh_sake(&state).unwrap(), (0, 2));
+        let _ = fs::remove_dir_all(dir);
+    }
 }

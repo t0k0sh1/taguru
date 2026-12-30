@@ -3048,4 +3048,177 @@ mod tests {
         assert_eq!(refresh_fruit(&state).unwrap(), (0, 0));
         let _ = fs::remove_dir_all(dir);
     }
+
+    fn buy_glosses_a_blocked_disk_cannot_save(
+        dir: &std::path::Path,
+        state: &AppState,
+    ) -> std::path::PathBuf {
+        create_fruit(state);
+        let sidecar = vectors_path(dir, &state.stem_of("fruit").unwrap());
+        state.embeddings_status(&state.id_of("fruit")).unwrap();
+        fs::create_dir(&sidecar).unwrap();
+        let error = refresh_fruit(state).unwrap_err();
+        assert!(error.contains("not persisted"), "{error}");
+        sidecar
+    }
+
+    #[test]
+    fn an_eviction_keeps_gloss_vectors_it_cannot_save_and_drops_the_rest() {
+        let dir = scratch_dir("gvec-evict-unsaved");
+        let provider = SwitchableEmbeddings::healthy("good");
+        let state = boot_fruit(&dir, &provider);
+        let sidecar = buy_glosses_a_blocked_disk_cannot_save(&dir, &state);
+        let entry = state.lookup_named("fruit").unwrap();
+
+        assert!(state.evict_entry("fruit", &entry));
+        assert!(!state.directory_entry("fruit").unwrap().loaded);
+        assert!(!state.evict_entry("fruit", &entry));
+        assert_eq!(stored_gloss_width(&state), Some(2));
+        let metrics = rendered(&state);
+        assert!(
+            metrics.contains("taguru_cache_evictions_total{outcome=\"failed\"} 2"),
+            "{metrics}"
+        );
+        assert!(
+            metrics.contains("taguru_cache_evictions_total{outcome=\"ok\"} 0"),
+            "{metrics}"
+        );
+
+        fs::remove_dir(&sidecar).unwrap();
+        provider.take_inputs_sold();
+        assert_eq!(refresh_fruit(&state).unwrap(), (0, 3));
+        assert_eq!(VectorStore::load(&sidecar).width(), Some(2));
+        assert!(state.evict_entry("fruit", &entry));
+        assert_eq!(entry.vectors_footprint(), 0);
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn an_eviction_saves_owed_gloss_vectors_before_it_drops_them() {
+        let dir = scratch_dir("gvec-evict-saves");
+        let state = boot_fruit(&dir, &SwitchableEmbeddings::healthy("good"));
+        let sidecar = buy_glosses_a_blocked_disk_cannot_save(&dir, &state);
+        fs::remove_dir(&sidecar).unwrap();
+
+        let entry = state.lookup_named("fruit").unwrap();
+        assert!(state.evict_entry("fruit", &entry));
+        assert_eq!(entry.vectors_footprint(), 0);
+        assert_eq!(refresh_fruit(&state).unwrap(), (0, 3));
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_flush_saves_owed_gloss_vectors_for_the_next_process() {
+        let dir = scratch_dir("gvec-flush-saves");
+        {
+            let state = boot_fruit(&dir, &SwitchableEmbeddings::healthy("good"));
+            let sidecar = buy_glosses_a_blocked_disk_cannot_save(&dir, &state);
+            state.flush_dirty();
+            assert_eq!(stored_gloss_width(&state), Some(2));
+            fs::remove_dir(&sidecar).unwrap();
+            state.flush_dirty();
+            let saved = fs::read(&sidecar).unwrap();
+            fs::remove_file(&sidecar).unwrap();
+            state.flush_dirty();
+            assert!(!sidecar.exists(), "a saved sidecar is not written again");
+            fs::write(&sidecar, saved).unwrap();
+        }
+        let state = boot_fruit(&dir, &SwitchableEmbeddings::healthy("good"));
+        assert_eq!(refresh_fruit(&state).unwrap(), (0, 3));
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn an_eviction_during_a_failing_gloss_refresh_keeps_the_vectors_an_earlier_one_bought() {
+        struct EvictsDuringTheProbe {
+            state: std::sync::OnceLock<AppState>,
+            healthy: Arc<SwitchableEmbeddings>,
+        }
+        impl EmbeddingProvider for EvictsDuringTheProbe {
+            fn model(&self) -> &str {
+                "good"
+            }
+            fn embed(
+                &self,
+                texts: &[&str],
+                purpose: EmbedPurpose,
+                deadline: Deadline,
+            ) -> Result<Vec<Vec<f32>>, String> {
+                if let Some(state) = self.state.get() {
+                    let entry = state.lookup_named("fruit").unwrap();
+                    state.evict_entry("fruit", &entry);
+                }
+                self.healthy.embed(texts, purpose, deadline)
+            }
+        }
+
+        let dir = scratch_dir("gvec-evict-mid-refresh");
+        let healthy = SwitchableEmbeddings::healthy("good");
+        let provider = Arc::new(EvictsDuringTheProbe {
+            state: std::sync::OnceLock::new(),
+            healthy: Arc::clone(&healthy),
+        });
+        let embedder = Arc::clone(&provider) as Arc<dyn EmbeddingProvider>;
+        let state = AppState::boot(dir.clone(), usize::MAX, Some(embedder)).unwrap();
+        let sidecar = buy_glosses_a_blocked_disk_cannot_save(&dir, &state);
+        provider.state.set(state.clone()).ok().unwrap();
+
+        healthy.width.store(4, Ordering::Relaxed);
+        healthy.fail_after(1);
+        assert!(refresh_fruit(&state).unwrap_err().contains("provider down"));
+        assert_eq!(stored_gloss_width(&state), Some(2));
+
+        fs::remove_dir(&sidecar).unwrap();
+        healthy.width.store(2, Ordering::Relaxed);
+        healthy.fail_after(usize::MAX);
+        assert_eq!(refresh_fruit(&state).unwrap(), (0, 3));
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn owed_gloss_vectors_of_a_deleted_context_are_never_written() {
+        let dir = scratch_dir("gvec-delete-unsaved");
+        let state = boot_fruit(&dir, &SwitchableEmbeddings::healthy("good"));
+        let sidecar = buy_glosses_a_blocked_disk_cannot_save(&dir, &state);
+        let entry = state.lookup_named("fruit").unwrap();
+        fs::remove_dir(&sidecar).unwrap();
+        state.delete(&state.id_of("fruit")).unwrap().unwrap();
+
+        state.evict_entry("fruit", &entry);
+        assert_eq!(entry.vectors_footprint(), 0);
+        assert!(!sidecar.exists());
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn owed_gloss_vectors_survive_a_rename() {
+        let dir = scratch_dir("gvec-rename-unsaved");
+        let state = boot_fruit(&dir, &SwitchableEmbeddings::healthy("good"));
+        let sidecar = buy_glosses_a_blocked_disk_cannot_save(&dir, &state);
+        let id = state.id_of("fruit");
+        state.rename_context(&id, "orchard").unwrap();
+        fs::remove_dir(&sidecar).unwrap();
+        state.flush_dirty();
+        assert_eq!(VectorStore::load(&sidecar).width(), Some(2));
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn the_cache_budget_still_counts_vectors_an_eviction_could_not_save() {
+        let dir = scratch_dir("gvec-budget-unsaved");
+        let provider = SwitchableEmbeddings::healthy("good") as Arc<dyn EmbeddingProvider>;
+        let state = AppState::boot(dir.clone(), 1, Some(provider)).unwrap();
+        buy_glosses_a_blocked_disk_cannot_save(&dir, &state);
+        let entry = state.lookup_named("fruit").unwrap();
+
+        state.enforce_budget("another context");
+        assert!(!state.directory_entry("fruit").unwrap().loaded);
+        let kept = entry.vectors_footprint();
+        assert!(kept > 1);
+        assert_eq!(
+            state.0.resident_estimate.load(Ordering::Relaxed),
+            kept as i64
+        );
+        let _ = fs::remove_dir_all(dir);
+    }
 }

@@ -92,6 +92,8 @@ mod group_ops;
 mod lifecycle;
 #[path = "registry/meta_io.rs"]
 mod meta_io;
+#[path = "registry/owed_save.rs"]
+mod owed_save;
 #[path = "registry/passages.rs"]
 mod passages;
 #[path = "registry/paths.rs"]
@@ -139,6 +141,7 @@ pub(crate) use meta_io::{ScannedMeta, read_scanned_meta};
 pub(crate) use meta_io::{
     context_files, merge_shipped_sidecar, schema_digest_in, schema_digest_of,
 };
+use owed_save::OwedSave;
 use paths::wal_lane_bytes;
 #[cfg(test)]
 pub(crate) use wal_replay::force_write_rejection_at_op;
@@ -502,8 +505,9 @@ pub struct Entry {
     last_touch: AtomicU64,
     /// The vector sidecar, held after first use so the semantic
     /// fallback never re-reads a many-megabyte file per query. Replaced
-    /// by refresh, cleared by eviction, and counted against the cache
-    /// budget. Lock order: `inner` before `vectors`, never the reverse.
+    /// by refresh, cleared by eviction unless `vectors_save` is still
+    /// owed, and counted against the cache budget. Lock order: `inner`
+    /// before `vectors`, never the reverse.
     vectors: Mutex<Option<Arc<VectorStore>>>,
     /// The vector sidecar's last failed load, while it is being
     /// remembered — `passages_load_failure`'s counterpart, so a
@@ -521,14 +525,7 @@ pub struct Entry {
     /// the merge, so a slower refresh of an older gloss can never
     /// finish after — and clobber — a faster refresh of a newer one.
     vectors_refresh: Mutex<()>,
-    /// Set when a gloss-embedding refresh's save to the sidecar fails
-    /// after the provider already sold it the rows — `vectors` above
-    /// caches them even though the disk does not have them yet.
-    /// Cleared on the save that finally lands. The next refresh reads
-    /// this, not just its own diff (which reads that same cache and so
-    /// can land on "nothing new to buy"), to decide whether to retry
-    /// the write even when its own pass bought nothing.
-    vectors_save_pending: AtomicBool,
+    vectors_save: OwedSave,
     glosses_embed_owed: AtomicBool,
     /// The passage store, resident after first use (see
     /// [`crate::passages::PassageStore`]) and counted against the cache
@@ -560,6 +557,7 @@ pub struct Entry {
     /// vector lane's mirror of `vectors`, in its own slot so resolve's
     /// small hot gloss store never shares a fate with this big one.
     passage_vectors: Mutex<Option<Arc<PassageVectorStore>>>,
+    passage_vectors_save: OwedSave,
     /// `vectors_load_failure`'s mirror for `passage_vectors` — see that
     /// field's doc.
     passage_vectors_load_failure: Mutex<Option<std::time::Instant>>,
@@ -758,12 +756,13 @@ impl Entry {
             vectors: Mutex::new(None),
             vectors_load_failure: Mutex::new(None),
             vectors_refresh: Mutex::new(()),
-            vectors_save_pending: AtomicBool::new(false),
+            vectors_save: OwedSave::default(),
             glosses_embed_owed: AtomicBool::new(false),
             passages: Mutex::new(None),
             bm25: RwLock::new(None),
             bm25_dirty: AtomicBool::new(false),
             passage_vectors: Mutex::new(None),
+            passage_vectors_save: OwedSave::default(),
             passage_vectors_load_failure: Mutex::new(None),
             vectors_replaced_at: Mutex::new(None),
             passages_embed_dirty: AtomicBool::new(false),
@@ -942,6 +941,17 @@ impl Entry {
             .as_ref()
             .map(|store| store.footprint())
             .unwrap_or(0)
+    }
+
+    fn unsaved_vectors_footprint(&self) -> usize {
+        let mut bytes = 0;
+        if self.vectors_save.is_owed() {
+            bytes += self.vectors_footprint();
+        }
+        if self.passage_vectors_save.is_owed() {
+            bytes += self.passage_vectors_footprint();
+        }
+        bytes
     }
 
     /// Every non-graph cache lane this entry holds resident, summed —
@@ -3032,9 +3042,9 @@ impl AppState {
     /// documented on Entry — the caller holds `inner` across this
     /// call.
     ///
-    /// Only `dirty` is cleared here — `flushing`, `vectors_save_pending`,
-    /// `bm25_dirty`, `passages_embed_dirty`, and `usage_dirty` are left
-    /// exactly as they were. Every current reader of those flags is
+    /// Only `dirty` is cleared here — `flushing`, `vectors_save`,
+    /// `passage_vectors_save`, `bm25_dirty`, `passages_embed_dirty`, and
+    /// `usage_dirty` are left exactly as they were. Every current reader of those flags is
     /// safe regardless: each one either runs under this SAME write
     /// lock (which every caller already holds across this call, so
     /// nothing else can observe the in-between state), or re-checks
