@@ -1206,7 +1206,10 @@ Entries that change an on-disk format or a response shape say so.
   shipped when the newest complete generation in the bucket holds it.
   While the bucket cannot be read, every record in the local log counts,
   so the value can be too high until the bucket answers. It is shown as
-  soon as a read has failed, or after 5 seconds without an answer (#1502).
+  soon as a read has failed, or after 5 seconds without an answer. It can
+  also stay too high after another writer won the claim and went on with
+  the same log, and it is 0 for a `context` that was not loaded since the
+  start and whose log is empty (#1502).
 
 ### Changed
 
