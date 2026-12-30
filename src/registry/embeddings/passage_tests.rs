@@ -1440,8 +1440,20 @@ mod tests {
         let _ = fs::remove_dir_all(other_dir);
     }
 
+    fn awaits_a_refresh(state: &AppState) -> bool {
+        matches!(
+            search_sake(state).lanes,
+            PassageSearchLanes::Ran {
+                vector: VectorLaneStatus::WidthChanged {
+                    stored: 2,
+                    current: 4
+                }
+            }
+        )
+    }
+
     #[test]
-    fn a_cached_query_is_not_bought_on_every_search_while_the_vectors_await_a_refresh() {
+    fn a_cached_query_is_bought_once_a_minute_while_the_vectors_await_a_refresh() {
         let dir = scratch_dir("pvec-width-awaiting-refresh");
         let provider = SwitchableEmbeddings::healthy("good");
         let state = boot_sake(&dir, &provider);
@@ -1449,20 +1461,64 @@ mod tests {
         store_sake(&state, "doc-a", "一番目の段落。");
         refresh_sake(&state).unwrap();
         provider.width.store(4, Ordering::Relaxed);
+        assert!(awaits_a_refresh(&state));
         provider.take_inputs_sold();
 
-        for _ in 0..3 {
-            assert!(matches!(
-                search_sake(&state).lanes,
-                PassageSearchLanes::Ran {
-                    vector: VectorLaneStatus::WidthChanged {
-                        stored: 2,
-                        current: 4
-                    }
-                }
-            ));
+        for bought in [0, 1, 1] {
+            for _ in 0..3 {
+                assert!(awaits_a_refresh(&state));
+            }
+            assert_eq!(provider.take_inputs_sold(), bought);
+            state.age_width_observation(crate::registry::WIDTH_OBSERVATION_TRUST);
         }
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_cached_query_answers_as_before_when_its_width_cannot_be_rechecked() {
+        let dir = scratch_dir("pvec-width-recheck-outage");
+        let provider = SwitchableEmbeddings::healthy("good");
+        let state = boot_sake(&dir, &provider);
+        state.create("sake", ContextMeta::default()).unwrap();
+        store_sake(&state, "doc-a", "一番目の段落。");
+        refresh_sake(&state).unwrap();
+        provider.width.store(4, Ordering::Relaxed);
+        assert!(awaits_a_refresh(&state));
+        provider.take_inputs_sold();
+        state.age_width_observation(crate::registry::WIDTH_OBSERVATION_TRUST);
+
+        provider.fail_after(0);
+        assert!(awaits_a_refresh(&state));
+        provider.fail_after(usize::MAX);
+        assert!(awaits_a_refresh(&state));
+        assert_eq!(provider.take_inputs_sold(), 0);
+        state.age_width_observation(crate::registry::WIDTH_OBSERVATION_TRUST);
+        assert!(awaits_a_refresh(&state));
         assert_eq!(provider.take_inputs_sold(), 1);
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn an_outdated_cached_query_is_not_reported_as_the_provider_s_current_width() {
+        let dir = scratch_dir("pvec-width-outdated-outage");
+        let provider = SwitchableEmbeddings::healthy("good");
+        let state = boot_sake(&dir, &provider);
+        state.create("sake", ContextMeta::default()).unwrap();
+        store_sake(&state, "doc-a", "一番目の段落。");
+        refresh_sake(&state).unwrap();
+        assert!(vector_lane_ran(&state));
+        provider.width.store(4, Ordering::Relaxed);
+        refresh_sake(&state).unwrap();
+
+        provider.fail_after(0);
+        assert!(matches!(
+            search_sake(&state).lanes,
+            PassageSearchLanes::Ran {
+                vector: VectorLaneStatus::QueryEmbeddingFailed(_)
+            }
+        ));
+        provider.fail_after(usize::MAX);
+        assert!(vector_lane_ran(&state));
         let _ = fs::remove_dir_all(dir);
     }
 }

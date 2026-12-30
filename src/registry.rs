@@ -2729,10 +2729,11 @@ struct StateInner {
     /// of the PROVIDER, not of any one `context`'s data. Lets a refresh
     /// skip its width probe (`embeddings.rs`) when a recent-enough
     /// observation already agrees with what is carried, instead of
-    /// paying a provider round trip on every no-op pass, and a query
-    /// keep a cached vector that differs from the stored ones. See
+    /// paying a provider round trip on every no-op pass, and tells a
+    /// query whether its cached vector is outdated. See
     /// [`AppState::provider_width_recently_confirmed`].
     observed_embed_width: Mutex<Option<(std::time::Instant, usize)>>,
+    cue_width_rechecked: Mutex<Option<std::time::Instant>>,
     /// The exact-match retrieval cache (issue #150): an identical
     /// request against an identical corpus state answers from the
     /// stored response. Unlike `cue_cache`, validity is
@@ -3206,23 +3207,34 @@ impl AppState {
         *self.0.observed_embed_width.lock() = Some((std::time::Instant::now(), width));
     }
 
-    /// Whether a refresh may skip its own width probe, or a query keep
-    /// its cached vector: the provider's most recently observed output
-    /// width, from ANY `context`'s embed call, is both fresh
-    /// (`WIDTH_OBSERVATION_TRUST`) and equal to `carried` — the width
-    /// the sidecar or the cached vector already holds.
+    /// Whether a refresh may skip its own width probe: the provider's
+    /// most recently observed output width, from ANY `context`'s embed
+    /// call, is both fresh (`WIDTH_OBSERVATION_TRUST`) and equal to
+    /// `carried` — the width this refresh's own sidecar already holds.
     /// Deliberately one-sided: a stale-or-absent observation, or one
     /// that disagrees with `carried`, answers `false` and lets the
     /// caller fall back to spending an actual provider round trip —
     /// an unconfirmed skip could hide a real width change, but an
     /// unconfirmed probe only ever costs one extra call.
     fn provider_width_recently_confirmed(&self, carried: usize) -> bool {
+        self.recently_observed_width() == Some(carried)
+    }
+
+    fn recently_observed_width(&self) -> Option<usize> {
         self.0
             .observed_embed_width
             .lock()
-            .is_some_and(|(observed_at, width)| {
-                width == carried && width_observation_fresh(&observed_at)
-            })
+            .filter(|(observed_at, _)| width_observation_fresh(observed_at))
+            .map(|(_, width)| width)
+    }
+
+    fn claim_cue_width_recheck(&self) -> bool {
+        let mut rechecked = self.0.cue_width_rechecked.lock();
+        if rechecked.as_ref().is_some_and(width_observation_fresh) {
+            return false;
+        }
+        *rechecked = Some(std::time::Instant::now());
+        true
     }
 
     /// Test-only: rewinds the remembered provider width observation so
@@ -3235,13 +3247,19 @@ impl AppState {
                 .checked_sub(by)
                 .expect("test ages within the Instant range");
         }
+        if let Some(rechecked_at) = &mut *self.0.cue_width_rechecked.lock() {
+            *rechecked_at = rechecked_at
+                .checked_sub(by)
+                .expect("test ages within the Instant range");
+        }
     }
 
     /// The query side of every embedding lookup: process cache first,
     /// provider (as [`EmbedPurpose::Query`]) on a miss. A cached vector
-    /// that differs from `stored_width` is embedded again unless the
-    /// provider is known to still answer its width. No lock is held
-    /// across the provider call.
+    /// that differs from `stored_width` is embedded again when the
+    /// provider is known to answer another width by now, and once per
+    /// `WIDTH_OBSERVATION_TRUST` when its width is not known. No lock is
+    /// held across the provider call.
     fn cue_vector(
         &self,
         embedder: &dyn EmbeddingProvider,
@@ -3250,9 +3268,13 @@ impl AppState {
         deadline: Deadline,
     ) -> Result<Arc<Vec<f32>>, String> {
         let cached = self.0.cue_cache.lock().get(cue);
-        if let Some(vector) = cached
+        let provider_width = self.recently_observed_width();
+        if let Some(vector) = &cached
             && (stored_width.is_none_or(|width| width == vector.len())
-                || self.provider_width_recently_confirmed(vector.len()))
+                || match provider_width {
+                    Some(width) => width == vector.len(),
+                    None => !self.claim_cue_width_recheck(),
+                })
         {
             // The one bit `taguru.embed` (the provider client span) has
             // no way to show, since it never opens on a cache hit: this
@@ -3260,8 +3282,9 @@ impl AppState {
             // (ADR 0008 §5). No cue text on the event — counts and
             // reasons only, per §8.
             tracing::info!(taguru.reason = "cue_cache_hit", "taguru.cache");
-            return Ok(vector);
+            return Ok(Arc::clone(vector));
         }
+        let not_known_outdated = cached.filter(|_| provider_width.is_none());
         match self.timed_embed(embedder, &[cue], EmbedPurpose::Query, deadline) {
             Ok(mut vectors) => {
                 let vector = vectors.pop().unwrap_or_default();
@@ -3293,7 +3316,7 @@ impl AppState {
             }
             Err(error) => {
                 self.0.metrics.record_embed_resolve(false);
-                Err(error)
+                not_known_outdated.ok_or(error)
             }
         }
     }

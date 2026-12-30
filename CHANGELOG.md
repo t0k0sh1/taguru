@@ -1115,7 +1115,7 @@ Entries that change an on-disk format or a response shape say so.
   until another new query reached the provider or the server restarted.
   A kept query vector that differs in width from the stored vectors is
   now embedded again; while the stored vectors really await a refresh,
-  this costs at most about one query embedding a minute (#1468).
+  this costs at most one query embedding a minute (#1468).
 
 ### Changed
 
