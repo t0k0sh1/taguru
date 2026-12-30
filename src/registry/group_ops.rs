@@ -220,7 +220,7 @@ impl GroupWrite<'_> {
         // half-done.
         groups.insert(requested);
         commit_group_mutation(
-            &self.state.0.data_dir,
+            self.state,
             groups,
             &id,
             |groups| {
@@ -321,7 +321,7 @@ impl GroupWrite<'_> {
             record.description = description;
         }
         commit_group_mutation(
-            &self.state.0.data_dir,
+            self.state,
             groups,
             &id,
             |groups| {
@@ -524,7 +524,7 @@ impl GroupWrite<'_> {
                     }
                 }
             };
-            if let Err(error) = groups::write_group(&self.state.0.data_dir, record) {
+            if let Err(error) = write_group(self.state, record) {
                 // A rename that landed before its directory fsync
                 // failed has published the record: its `.group` file
                 // re-registers at the next boot whatever this call
@@ -563,6 +563,7 @@ impl GroupWrite<'_> {
     pub fn delete(mut self, id: &str) -> Option<(String, io::Result<()>)> {
         let groups = &mut *self.groups;
         let removed = groups.remove(id)?;
+        let recorded = self.state.record_unshipped_write();
         // Nesting must not outlive the child — the same sweep a
         // deleted context gets, on the child field, under the write
         // lock already held (best effort past the removal; boot
@@ -572,7 +573,7 @@ impl GroupWrite<'_> {
         });
         Some((
             removed.name,
-            groups::remove_group_file(&self.state.0.data_dir, id),
+            recorded.and_then(|()| groups::remove_group_file(&self.state.0.data_dir, id)),
         ))
     }
 
@@ -603,7 +604,7 @@ impl GroupWrite<'_> {
         }
         let mut record = standing.clone();
         record.name = to.to_string();
-        if let Err(error) = groups::write_group(&self.state.0.data_dir, &record) {
+        if let Err(error) = write_group(self.state, &record) {
             // Published but undurable: the file holds the new name, and
             // so must memory.
             if crate::storage::is_published_unsynced(&error) {
@@ -796,7 +797,7 @@ fn check_member_caps(
 /// create under the same id converges on the standing record instead
 /// of racing a resurrected one.
 fn commit_group_mutation<E>(
-    data_dir: &Path,
+    state: &AppState,
     groups: &mut GroupTable,
     id: &str,
     rollback: impl FnOnce(&mut GroupTable),
@@ -811,13 +812,18 @@ fn commit_group_mutation<E>(
     let record = groups
         .get(id)
         .expect("the caller just inserted or edited it");
-    if let Err(error) = groups::write_group(data_dir, record) {
+    if let Err(error) = write_group(state, record) {
         if !crate::storage::is_published_unsynced(&error) {
             rollback(groups);
         }
         return Err(on_io(error));
     }
     Ok(())
+}
+
+fn write_group(state: &AppState, record: &StoredGroup) -> io::Result<()> {
+    state.record_unshipped_write()?;
+    groups::write_group(&state.0.data_dir, record)
 }
 
 /// Shared body of the two membership sweeps — a deleted `context` out of

@@ -308,6 +308,7 @@ impl AppState {
         // means a delete-recreate of the same name RESTARTS the
         // counters; a cache keyed on them must treat that as a new
         // lineage (see ContextRevision's doc).
+        self.record_unshipped_write().map_err(CreateError::Io)?;
         save_files(
             &self.0.data_dir,
             id,
@@ -402,6 +403,7 @@ impl AppState {
         // next start, and a surviving `.ctx` can never resurrect a
         // context the API reported gone. Written before the first
         // unlink; removed only after the last one succeeds.
+        let recorded = self.record_unshipped_write();
         let marker = deleted_marker_path(&self.0.data_dir, &stem);
         if let Err(error) = write_atomic(&marker, b"") {
             tracing::warn!(context = %name, %error, "deletion marker not persisted; a partial delete would not resume at boot");
@@ -415,8 +417,11 @@ impl AppState {
         // un-restorable until every family settles one way or the
         // other, so the deleted family cannot resurrect from either
         // generation.
-        let mut outcome =
-            crate::hydrate::abandon_family(self.0.hydrator.as_deref(), &self.0.data_dir, &stem);
+        let mut outcome = recorded.and(crate::hydrate::abandon_family(
+            self.0.hydrator.as_deref(),
+            &self.0.data_dir,
+            &stem,
+        ));
         // Membership must not outlive the member: drop the name from
         // every group now, before the unlink loop's disk time. Best
         // effort — the delete's own durability rides on the marker
@@ -517,6 +522,8 @@ impl AppState {
         if inner.name == to {
             return Ok(None);
         }
+        self.record_unshipped_write()
+            .map_err(RenameContextError::Io)?;
         let previous = std::mem::replace(&mut inner.name, to.to_string());
         // The revision counters deliberately do NOT move: a rename is
         // the same content under a new name, exactly as before ids —
@@ -607,17 +614,24 @@ impl AppState {
             if changed {
                 inner.config_revision += 1;
             }
-            let result = write_meta(
-                &self.0.data_dir,
-                &entry.id,
-                &inner.name,
-                &inner.meta,
-                &inner.stats,
-                &entry.usage.snapshot(),
-                entry.sidecar_revision(inner, self.0.wal_enabled),
-                inner.schema_digest.as_deref(),
-            )
-            .map(|()| inner.meta.clone());
+            let recorded = match changed {
+                true => self.record_unshipped_write(),
+                false => Ok(()),
+            };
+            let result = recorded
+                .and_then(|()| {
+                    write_meta(
+                        &self.0.data_dir,
+                        &entry.id,
+                        &inner.name,
+                        &inner.meta,
+                        &inner.stats,
+                        &entry.usage.snapshot(),
+                        entry.sidecar_revision(inner, self.0.wal_enabled),
+                        inner.schema_digest.as_deref(),
+                    )
+                })
+                .map(|()| inner.meta.clone());
             if result.is_err() {
                 if changed {
                     inner.config_revision -= 1;
@@ -851,6 +865,8 @@ impl AppState {
             // document never churns the retrieval cache.
             if inner.schema.is_some() && inner.schema_digest.as_deref() == Some(digest.as_str()) {
                 Ok(installed.document().clone())
+            } else if let Err(error) = self.record_unshipped_write() {
+                Err(PutSchemaError::Io(error))
             } else {
                 let stem = entry.id.clone();
                 let previous_digest = inner.schema_digest.clone();

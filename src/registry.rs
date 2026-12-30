@@ -2891,6 +2891,7 @@ struct StateInner {
     /// write-refusal names: the writer's URL and the bucket's fence
     /// holder.
     replica: Option<Arc<crate::replica::ReplicaInfo>>,
+    unshipped_write_is_recorded: Mutex<bool>,
     /// Ids an [`AppState::create_if_absent`] is currently writing a
     /// family under — the import header's own id, or a derived one.
     /// Checked and inserted under the registry read guard so two

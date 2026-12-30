@@ -735,6 +735,11 @@ impl AppState {
                     ceiling,
                 )));
             }
+            if !ops.is_empty()
+                && let Err(error) = self.record_unshipped_write()
+            {
+                break 'write Err(AccessError::Unpersisted(error.to_string()));
+            }
             let first_seq = inner.wal_seq;
             let mut staged = None;
             if self.0.wal_enabled {
