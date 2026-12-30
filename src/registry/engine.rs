@@ -122,6 +122,8 @@ impl AppState {
             self.flush_bm25(&name, entry);
             if self.flush_entry(&name, entry) {
                 flushed.push((entry.id.clone(), name));
+            } else {
+                self.settle_owed_log_reset(&name, entry);
             }
         }
         for entry in &entries {
@@ -342,7 +344,8 @@ impl AppState {
     /// Truncates a `context`'s log once an image covering everything in
     /// it has published. Failure is harmless — the image's watermark
     /// already makes the logged records replay-inert — so it warns and
-    /// moves on.
+    /// leaves the reset owed: later flushes try again until it lands,
+    /// whether or not the `context` is written to.
     ///
     /// With replication on, the reset additionally waits (by skipping,
     /// never by blocking) until the shipper has read the records it is
@@ -359,6 +362,7 @@ impl AppState {
     /// that size cannot be read, the log stays for a later truncation.
     pub(super) fn truncate_wal(&self, name: &str, entry: &Entry, inner: &mut EntryInner) {
         let path = wal_path(&self.0.data_dir, &entry.id);
+        inner.log_reset_owed_up_to = Some(inner.last_logged_seq());
         if self.shipping_defers_the_reset_up_to(inner.last_logged_seq(), entry, inner) {
             return;
         }
@@ -366,7 +370,10 @@ impl AppState {
             return;
         }
         match wal::reset(&path) {
-            Ok(()) => inner.wal_bytes = 0,
+            Ok(()) => {
+                inner.wal_bytes = 0;
+                inner.log_reset_owed_up_to = None;
+            }
             Err(error) => {
                 // `reset` may have shrunk the file and failed only its
                 // sync: count what is there, not what was.
@@ -374,6 +381,19 @@ impl AppState {
                 tracing::warn!("WAL for '{name}' not truncated (harmless): {error}");
             }
         }
+    }
+
+    fn settle_owed_log_reset(&self, name: &str, entry: &Entry) {
+        let Some(inner) = entry.upgradable_unless_deleted() else {
+            return;
+        };
+        if !inner.owes_reset_of_a_saved_log()
+            || self.shipping_defers_the_reset_up_to(inner.last_logged_seq(), entry, &inner)
+        {
+            return;
+        }
+        let mut inner = parking_lot::RwLockUpgradableReadGuard::upgrade(inner);
+        self.truncate_wal(name, entry, &mut inner);
     }
 
     fn shipping_defers_the_reset_up_to(
@@ -5979,6 +5999,141 @@ mod tests {
              caught up to"
         );
 
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    fn leave_a_reset_waiting_for_the_shipper(
+        tag: &str,
+    ) -> (PathBuf, AppState, Arc<crate::ship::ShipProgress>, String) {
+        let dir = scratch_dir(tag);
+        let (state, ship_progress) = boot_shipping_with_storage_ceiling(&dir, u64::MAX);
+        let id = state.create("sake", ContextMeta::default()).unwrap();
+        dirty_write(&state, &id, "高瀬");
+        dirty_write(&state, &id, "佐藤");
+        assert_eq!(state.flush_dirty(), ["sake"]);
+        assert!(file_len(wal_path(&dir, &id)) > 0);
+        (dir, state, ship_progress, id)
+    }
+
+    fn objects_after_a_restart(dir: &Path, state: AppState, id: &str) -> Vec<String> {
+        drop(state);
+        objects(
+            &AppState::boot(dir.to_path_buf(), usize::MAX, None).unwrap(),
+            id,
+        )
+    }
+
+    #[test]
+    fn a_reset_that_waited_for_the_shipper_runs_while_the_context_is_idle() {
+        let (dir, state, ship_progress, id) =
+            leave_a_reset_waiting_for_the_shipper("owed-reset-idle");
+        let wal = wal_path(&dir, &id);
+        let log = fs::read(&wal).unwrap();
+        let image = fs::read(image_path(&dir, &id)).unwrap();
+        let entry = state.lookup_id(&id).unwrap();
+
+        ship_progress.note_shipped(&wal, 1);
+        assert_eq!(state.flush_dirty(), Vec::<String>::new());
+        assert_eq!(
+            fs::read(&wal).unwrap(),
+            log,
+            "the bucket lacks the last record"
+        );
+
+        ship_progress.note_shipped(&wal, 2);
+        assert_eq!(state.flush_dirty(), Vec::<String>::new());
+        assert_eq!(file_len(wal), 0);
+        assert_eq!(entry.inner.read().wal_bytes, 0);
+        assert_eq!(fs::read(image_path(&dir, &id)).unwrap(), image);
+        assert_eq!(objects_after_a_restart(&dir, state, &id), ["佐藤", "高瀬"]);
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_reset_that_waited_for_the_shipper_runs_after_an_eviction_without_loading_the_graph() {
+        let (dir, state, ship_progress, id) =
+            leave_a_reset_waiting_for_the_shipper("owed-reset-evicted");
+        let wal = wal_path(&dir, &id);
+        let entry = state.lookup_id(&id).unwrap();
+        assert!(state.evict_entry("sake", &entry));
+
+        ship_progress.note_shipped(&wal, 2);
+        state.flush_dirty();
+
+        assert_eq!(file_len(wal), 0);
+        assert!(matches!(entry.inner.read().slot, Slot::Cold));
+        assert_eq!(objects_after_a_restart(&dir, state, &id), ["佐藤", "高瀬"]);
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn an_owed_reset_keeps_a_record_that_is_only_in_the_log() {
+        let (dir, state, ship_progress, id) =
+            leave_a_reset_waiting_for_the_shipper("owed-reset-unsaved");
+        let wal = wal_path(&dir, &id);
+        let logged_but_not_applied = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            state.logged_write(
+                &id,
+                &[WalOp::Associate(assoc_op(
+                    "青嶺酒造",
+                    "杜氏",
+                    "鈴木",
+                    1.0,
+                    None,
+                ))],
+                |_| -> usize { panic!("the write stops between its log record and the graph") },
+                |applied| *applied,
+            )
+        }));
+        assert!(logged_but_not_applied.is_err());
+        let log = fs::read(&wal).unwrap();
+
+        ship_progress.note_shipped(&wal, u64::MAX);
+        state.flush_dirty();
+
+        assert_eq!(fs::read(&wal).unwrap(), log);
+        assert_eq!(
+            objects_after_a_restart(&dir, state, &id),
+            ["佐藤", "鈴木", "高瀬"]
+        );
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn an_owed_reset_of_a_deleted_context_leaves_its_successors_log_alone() {
+        let (dir, state, ship_progress, id) =
+            leave_a_reset_waiting_for_the_shipper("owed-reset-deleted");
+        let wal = wal_path(&dir, &id);
+        let deleted = state.lookup_id(&id).unwrap();
+        state.delete(&id).unwrap().unwrap();
+        state
+            .create_if_absent(&id, "sake", ContextMeta::default())
+            .map_err(|_| "create")
+            .unwrap();
+        dirty_write(&state, &id, "鈴木");
+        let log = fs::read(&wal).unwrap();
+
+        ship_progress.note_shipped(&wal, u64::MAX);
+        state.settle_owed_log_reset("sake", &deleted);
+
+        assert_eq!(fs::read(&wal).unwrap(), log);
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_failed_reset_is_tried_again_while_the_context_is_idle() {
+        let (dir, state, ship_progress, id) =
+            leave_a_reset_waiting_for_the_shipper("owed-reset-failed");
+        let wal = wal_path(&dir, &id);
+        ship_progress.note_shipped(&wal, 2);
+
+        crate::storage::fail_persistence_ops_after(0);
+        state.flush_dirty();
+        assert!(!crate::storage::clear_persistence_fault());
+        assert!(file_len(wal.clone()) > 0);
+
+        state.flush_dirty();
+        assert_eq!(file_len(wal), 0);
         let _ = fs::remove_dir_all(dir);
     }
 

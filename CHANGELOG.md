@@ -1155,6 +1155,12 @@ Entries that change an on-disk format or a response shape say so.
   lacks with `taguru export`, then restart the server**; before, it went
   on shipping into an emptied bucket that `taguru restore` refused
   (#1483).
+- With replication on, a `context`'s graph log that was still waiting to
+  be shipped when its image was saved is now emptied by a later flush,
+  once the bucket holds it. Before, nothing tried again until the next
+  write or compaction, so the log of an idle `context` kept up to 64 MiB
+  on disk and in its storage quota. A log that could not be emptied for
+  another reason, such as a disk error, is also tried again (#1484).
 
 ### Changed
 
