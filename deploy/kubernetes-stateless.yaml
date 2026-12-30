@@ -64,7 +64,9 @@ spec:
             # Must carry TAGURU_REPLICATE_URL — truth lives there now —
             # with the pod granted that cloud's identity (IRSA /
             # Workload Identity); the client rides the default
-            # credential chain.
+            # credential chain. The identity must be able to delete
+            # objects too: every flush replaces some, and without the
+            # permission the old ones pile up in the bucket.
             - secretRef:
                 name: taguru-keys
           env:

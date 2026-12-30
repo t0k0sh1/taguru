@@ -25,8 +25,11 @@ Before you upgrade:
 - **Replication: upgrade read replicas, and any host that runs `taguru
   restore`, before the writer.** The bucket format changes (#1277):
   0.13.1 and older cannot restore, or boot from, a generation this
-  release ships. This release reads the older ones. The writer's
-  credentials now need delete permission after every flush.
+  release ships, and a 0.13.1 replica that is already running fails
+  reads until it is upgraded. This release reads the older ones. One
+  `kubectl apply` of `deploy/kustomize/overlays/replicas` does not keep
+  this order; see `deploy/kustomize/README.md`. The writer's credentials
+  now need delete permission after every flush.
 - **Some starts are now refused** instead of dropping data or serving
   without authentication: on a directory with writes the bucket lacks
   beside another writer's data (#1476, #1480, #1491), with `--replica` on

@@ -45,6 +45,17 @@
 #     not a routing one, so a bucket outage does not eject the whole
 #     pool from the Service at once.
 #
+# Upgrading from 0.13.1 or older to 0.14.0 or newer: this pool first,
+# the writer second. Once a 0.14.0 writer ships, an older replica fails
+# reads of the contexts it has not taken over and refuses to restart,
+# until it is upgraded too. One apply of both manifests does not order
+# them:
+#
+#   kubectl -n taguru set image deployment/taguru-replicas \
+#     taguru=ghcr.io/t0k0sh1/taguru:0.14.0
+#   kubectl -n taguru rollout status deployment/taguru-replicas
+#   # then apply the writer manifest, or the overlay
+#
 # Manual promotion (the runbook, spelled out in docs/architecture.html):
 # a replica is read scale first, warm standby second. To promote after
 # losing the writer: (1) make sure the old writer is really stopped —
