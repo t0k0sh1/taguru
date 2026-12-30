@@ -504,6 +504,7 @@ impl AppState {
             self.empty_log_of_clean_entry(entry, &mut inner);
         }
         drop(inner);
+        self.touch(entry);
         self.enforce_budget(&entry.id);
     }
 
@@ -4814,8 +4815,17 @@ mod tests {
         let id = state.id_of("sake");
         let image = || fs::read(image_path(&dir, &id)).unwrap();
         let image_before = image();
+        let last_touch = || {
+            let entry = state.lookup_id(&id).unwrap();
+            entry.last_touch.load(Ordering::Relaxed)
+        };
+        let touched_before = last_touch();
 
         assert!(state.storage_quota_refusal(&id).is_some());
+        assert!(
+            last_touch() > touched_before,
+            "the graph a gate loaded must not be the next one evicted"
+        );
         assert_eq!(state.flush_dirty(), Vec::<String>::new());
         assert_eq!(file_len(wal_path(&dir, &id)), ceiling);
         assert!(
