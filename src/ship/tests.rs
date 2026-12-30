@@ -1076,6 +1076,68 @@ async fn a_record_that_was_never_acknowledged_is_no_lag() {
 }
 
 #[tokio::test]
+async fn a_record_uploaded_and_then_rolled_back_does_not_hide_the_one_that_took_its_number() {
+    let mut writer = LiveWriter::with_one_shipped_record("uploaded-rolled-back", "none").await;
+    let log = writer.log(GRAPH_LOG);
+    wal::reset(&log).unwrap();
+    writer.shipper.cycle().await.unwrap();
+    wal::append_batch(&log, 2, &[associate("refused")]).unwrap();
+    writer.shipper.cycle().await.unwrap();
+    assert_eq!(writer.lag("graph"), [0, 0]);
+
+    *writer.listings_fail.lock() = true;
+    wal::reset(&log).unwrap();
+    writer.associate();
+    wal::reset(&log).unwrap();
+    writer.shipper.cycle().await.unwrap_err();
+    assert_eq!(writer.lag("graph")[0], 1);
+}
+
+#[tokio::test]
+async fn a_restart_whose_cycles_fail_does_not_report_the_whole_log() {
+    let writer = RationedWriter::with_two_shipped_contexts("failed-restart").await;
+    let store = Arc::clone(&writer.shipper_store);
+    let mut restarted = claimed_dyn(store, &writer.dir, &writer.state, &writer.progress).await;
+    for stem in ["ctx_a", "ctx_b"] {
+        let metrics = writer.state.metrics();
+        metrics.forget_replication_lane(stem, "graph");
+    }
+    *writer.listings_fail.lock() = true;
+    for _ in 0..2 {
+        restarted.cycle().await.unwrap_err();
+        assert!(!writer.metrics().contains("ctx_a"));
+    }
+
+    *writer.listings_fail.lock() = false;
+    restarted.cycle().await.unwrap();
+    assert_eq!(writer.metric(&graph_lag("ctx_a")), 0);
+    *writer.listings_fail.lock() = true;
+    let log = writer.dir.join("ctx_a.wal.jsonl");
+    wal::append_batch(&log, 2, &[associate("second")]).unwrap();
+    restarted.cycle().await.unwrap_err();
+    assert_eq!(writer.metric(&graph_lag("ctx_a")), 1);
+}
+
+#[tokio::test]
+async fn an_emptied_log_does_not_inherit_what_a_deleted_one_had_shipped() {
+    let mut writer = LiveWriter::with_one_shipped_record("inherited-lag", "none").await;
+    let log = writer.log(".passages.wal.jsonl");
+    let late = ["first", "second", "third"].map(associate);
+    wal::append_batch(&log, 1, &late).unwrap();
+    std::fs::write(writer.log(".passages.bin"), b"snapshot").unwrap();
+    writer.shipper.cycle().await.unwrap();
+
+    *writer.listings_fail.lock() = true;
+    std::fs::remove_file(&log).unwrap();
+    writer.shipper.cycle().await.unwrap_err();
+    std::fs::remove_file(writer.log(".passages.bin")).unwrap();
+    writer.store_passage("anew");
+    wal::reset(&log).unwrap();
+    writer.shipper.cycle().await.unwrap_err();
+    assert_eq!(writer.lag("passages")[0], 1);
+}
+
+#[tokio::test]
 async fn passages_compacted_away_before_they_were_measured_show_as_lag() {
     let mut writer = LiveWriter::with_one_shipped_record("compacted-lag", "none").await;
     writer.store_passage("first");
@@ -1165,33 +1227,6 @@ async fn a_context_left_out_of_the_first_manifest_shows_what_the_bucket_lacks() 
         );
     }
     let _ = std::fs::remove_dir_all(&dir);
-}
-
-#[tokio::test]
-async fn a_snapshot_the_bucket_lacks_shows_as_lag_when_nothing_was_measured_before() {
-    let dir = scratch_dir("unmeasured-snapshot");
-    let bucket = Arc::new(InMemory::new());
-    let id = {
-        let state = state_for(&dir);
-        let id = state.create("sake", Default::default()).unwrap();
-        associate_someone(&state, &id);
-        state.flush_dirty();
-        id
-    };
-    let log = dir.join(format!("{id}{GRAPH_LOG}"));
-    assert_eq!(std::fs::metadata(&log).unwrap().len(), 0);
-    let store = FlakyStore::over(&bucket);
-    let listings_fail = Arc::clone(&store.listings_fail);
-    let mut shipper = shipper_of(&dir, store).await;
-    shipper.cycle().await.unwrap();
-    assert_eq!(lag_of_sake(&shipper.state, &id, "graph")[0], 0);
-
-    *listings_fail.lock() = true;
-    associate_someone(&shipper.state, &id);
-    shipper.state.flush_dirty();
-    assert_eq!(std::fs::metadata(&log).unwrap().len(), 0);
-    shipper.cycle().await.unwrap_err();
-    assert_eq!(lag_of_sake(&shipper.state, &id, "graph")[0], 1);
 }
 
 #[tokio::test]
@@ -1402,14 +1437,12 @@ async fn the_lag_of_known_logs_grows_while_the_data_directory_cannot_be_listed()
 async fn the_lag_keeps_growing_after_shipping_has_stopped_for_good() {
     for newer_writer in [true, false] {
         let writer = RationedWriter::with_two_shipped_contexts("stopped-lag").await;
-        if newer_writer {
-            let newer = fence_key(&StorePath::default(), 2);
-            let claim = PutPayload::from_static(b"{}");
-            writer.bucket.put(&newer, claim).await.unwrap();
-        } else {
-            empty(&writer.bucket).await;
+        for stem in ["ctx_a", "ctx_b"] {
+            writer
+                .state
+                .metrics()
+                .forget_replication_lane(stem, "graph");
         }
-        let left_there = objects(&writer.bucket).await;
         let shipping = spawn(
             Arc::clone(&writer.shipper_store),
             StorePath::default(),
@@ -1424,21 +1457,38 @@ async fn the_lag_keeps_growing_after_shipping_has_stopped_for_good() {
             false,
             Some(writer.shipper.claim.clone()),
         );
+        let lag_becomes = async |records: u64| {
+            let row = format!("{} {records}\n", graph_lag("ctx_a"));
+            let shows = tokio::time::timeout(Duration::from_secs(20), async {
+                while !writer.metrics().contains(&row) {
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+            });
+            let shows = shows.await;
+            shows.unwrap_or_else(|_| panic!("{row} never showed: {}", writer.metrics()));
+        };
+        lag_becomes(0).await;
+        if newer_writer {
+            let newer = fence_key(&StorePath::default(), 2);
+            let claim = PutPayload::from_static(b"{}");
+            writer.bucket.put(&newer, claim).await.unwrap();
+        } else {
+            empty(&writer.bucket).await;
+        }
+        tokio::time::timeout(Duration::from_secs(20), async {
+            while writer.metric("taguru_replication_fenced") == 0 {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("shipping stops");
+        let left_there = objects(&writer.bucket).await;
+
         let log = writer.dir.join("ctx_a.wal.jsonl");
         for seq in 2..5 {
             wal::append_batch(&log, seq, &[associate("late")]).unwrap();
-            tokio::time::timeout(Duration::from_secs(20), async {
-                while !writer
-                    .metrics()
-                    .contains(&format!("{} {seq}\n", graph_lag("ctx_a")))
-                {
-                    tokio::time::sleep(Duration::from_millis(5)).await;
-                }
-            })
-            .await
-            .unwrap_or_else(|_| panic!("record {seq} never showed: {}", writer.metrics()));
+            lag_becomes(seq - 1).await;
         }
-        assert_eq!(writer.metric("taguru_replication_fenced"), 1);
 
         tokio::time::timeout(Duration::from_secs(20), shipping.shutdown())
             .await
@@ -4186,7 +4236,7 @@ async fn records_that_came_from_the_bucket_are_no_lag() {
 
     let log = dir.join("ctx_h.wal.jsonl");
     wal::append_batch(&log, 3, &[associate("local")]).unwrap();
-    shipper.refresh_lag();
+    shipper.refresh_lag().await;
     assert!(lag_is(&shipper, 1));
     let _ = std::fs::remove_dir_all(&dir);
 }

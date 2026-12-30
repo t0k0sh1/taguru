@@ -3,7 +3,7 @@
 //! primitives ([`newest_fence`], [`fence_holder`]) it claims and
 //! watches its generation against.
 
-use super::lag::{LAG_REFRESH, LagMeter, Landed};
+use super::lag::{LAG_REFRESH, LagMeter, off_the_runtime};
 use super::*;
 use std::io::Read;
 
@@ -379,21 +379,23 @@ impl Shipper {
     /// whether anything shipped. `Fenced` and `ClaimLost` are terminal —
     /// the caller stops the loop.
     pub(crate) async fn cycle(&mut self) -> Result<bool, ShipError> {
-        let scan = self.scan().map_err(|error| {
-            self.lag.lock().finish_cycle();
-            self.state.metrics().record_replication_error();
-            ShipError::Local(error)
-        })?;
-        self.ship_scan(scan).await
+        match self.scan() {
+            Ok(scan) => self.ship_scan(scan).await,
+            Err(error) => {
+                self.state.metrics().record_replication_error();
+                self.refresh_lag().await;
+                Err(ShipError::Local(error))
+            }
+        }
     }
 
-    pub(super) fn refresh_lag(&self) {
-        self.lag.lock().refresh();
+    pub(super) async fn refresh_lag(&self) {
+        off_the_runtime(&self.lag, LagMeter::refresh).await;
     }
 
     pub(super) async fn ship_scan(&mut self, scan: Scan) -> Result<bool, ShipError> {
         let lag = Arc::clone(&self.lag);
-        lag.lock().start_cycle();
+        off_the_runtime(&lag, LagMeter::start_cycle).await;
         let outcome = {
             let shipping = self.ship(scan);
             tokio::pin!(shipping);
@@ -401,11 +403,14 @@ impl Shipper {
                 tokio::select! {
                     biased;
                     outcome = &mut shipping => break outcome,
-                    _ = tokio::time::sleep(LAG_REFRESH) => lag.lock().refresh(),
+                    _ = tokio::time::sleep(LAG_REFRESH) => {
+                        off_the_runtime(&lag, LagMeter::refresh).await;
+                    }
                 }
             }
         };
-        lag.lock().finish_cycle();
+        let has_succeeded = outcome.is_ok();
+        off_the_runtime(&lag, move |lag| lag.finish_cycle(has_succeeded)).await;
         outcome
     }
 
@@ -942,12 +947,7 @@ impl Shipper {
             .await?;
         self.manifest_landed = true;
         if let Some(manifest) = self.manifest.clone() {
-            let named = self
-                .files
-                .iter()
-                .filter(|(name, file)| manifest.files.get(*name) == Some(&file.content));
-            let files = named.map(|(name, file)| (name.clone(), file.sig)).collect();
-            self.lag.lock().note_landed(Landed { manifest, files });
+            self.lag.lock().note_landed(manifest);
         }
         self.maybe_named = named;
         Ok(())
