@@ -2779,6 +2779,7 @@ async fn a_claim_carries_hydrated_from_forward_only_for_the_same_bucket_url() {
         &ReplicationRecord {
             url: "mem://test".to_string(),
             claimed_generation: None,
+            claim_id: None,
             claims_since: None,
             hydrated_from: Some(5),
             hydrated_manifest: ManifestFile::of(b"as hydrated").sha256,
@@ -2818,6 +2819,7 @@ async fn a_claim_carries_hydrated_from_forward_only_for_the_same_bucket_url() {
         &ReplicationRecord {
             url: "mem://a-different-bucket".to_string(),
             claimed_generation: None,
+            claim_id: None,
             claims_since: None,
             hydrated_from: Some(5),
             hydrated_manifest: ManifestFile::of(b"as hydrated").sha256,
@@ -2879,6 +2881,7 @@ async fn a_writer_overtaken_while_claiming_is_fenced_unless_told_to_take_over() 
             &ReplicationRecord {
                 url: "mem://test".to_string(),
                 claimed_generation: Some(1),
+                claim_id: None,
                 claims_since: None,
                 hydrated_from: None,
                 hydrated_manifest: None,
@@ -2940,23 +2943,31 @@ async fn a_writer_overtaken_while_claiming_is_fenced_unless_told_to_take_over() 
 }
 
 #[test]
-fn only_a_never_hydrated_writer_with_an_older_claim_is_superseded() {
-    for (claimed_generation, hydrated_from, superseded) in [
-        (Some(1), None, true),
-        (Some(2), None, false),
-        (Some(1), Some(1), false),
-        (None, None, false),
+fn only_a_never_hydrated_writer_with_an_older_or_lost_claim_is_superseded() {
+    for (claimed_generation, hydrated_from, claim_is_lost, superseded) in [
+        (Some(1), None, false, true),
+        (Some(2), None, false, false),
+        (Some(2), None, true, true),
+        (Some(3), None, true, false),
+        (Some(1), Some(1), false, false),
+        (Some(2), Some(1), true, false),
+        (None, None, false, false),
     ] {
         let record = ReplicationRecord {
             url: "mem://test".to_string(),
             claimed_generation,
+            claim_id: None,
             claims_since: None,
             hydrated_from,
             hydrated_manifest: None,
             hydration_landed: false,
             pending_claim: None,
         };
-        assert_eq!(record.is_superseded_writer(2), superseded, "{record:?}");
+        assert_eq!(
+            record.is_superseded_writer(2, claim_is_lost),
+            superseded,
+            "{record:?}"
+        );
     }
 }
 
@@ -2976,6 +2987,30 @@ async fn bid(
         false,
     )
     .await
+}
+
+#[tokio::test]
+async fn a_writer_does_not_supersede_one_that_reached_its_number_in_a_recreated_bucket() {
+    let dir = scratch_dir("number-reached");
+    let other_dir = scratch_dir("number-reached-other");
+    let state = state_for(&dir);
+    let recreated: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    bid(Arc::new(InMemory::new()), &dir, &state).await.unwrap();
+    bid(Arc::clone(&recreated), &other_dir, &state)
+        .await
+        .unwrap();
+
+    assert!(matches!(
+        bid(Arc::clone(&recreated), &dir, &state).await,
+        Err(ShipError::Fenced {
+            newer_generation: 1
+        })
+    ));
+    let other = bid(recreated, &other_dir, &state).await.unwrap();
+    assert_eq!(other.generation, 2);
+    for dir in [dir, other_dir] {
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }
 
 fn losing_the_next_answer(bucket: &Arc<InMemory>) -> Arc<dyn ObjectStore> {
@@ -3089,6 +3124,7 @@ async fn an_unfinished_claim_leaves_what_the_record_said_before_in_place() {
     let elsewhere = ReplicationRecord {
         url: "mem://a-different-bucket".to_string(),
         claimed_generation: Some(4),
+        claim_id: None,
         claims_since: Some(2),
         hydrated_from: Some(1),
         hydrated_manifest: ManifestFile::of(b"as hydrated").sha256,

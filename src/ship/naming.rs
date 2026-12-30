@@ -50,6 +50,10 @@ pub(crate) struct ReplicationRecord {
     /// The generation this directory's writer last claimed; `None`
     /// between a hydration creating the directory and its first claim.
     pub(crate) claimed_generation: Option<u64>,
+    /// The `claim_id` of the fence object that made `claimed_generation`.
+    /// Absent: an older version recorded the claim.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) claim_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) claims_since: Option<u64>,
     /// Present iff the directory began life as a materialization of
@@ -84,6 +88,7 @@ impl ReplicationRecord {
         Self {
             url: String::new(),
             claimed_generation: None,
+            claim_id: None,
             claims_since: None,
             hydrated_from: None,
             hydrated_manifest: None,
@@ -102,9 +107,15 @@ impl ReplicationRecord {
             .claimed_generation
             .filter(|claimed| claimed + 1 == generation)
             .map_or(generation, |claimed| known.claims_since.unwrap_or(claimed));
+        let claim_id = self
+            .pending_claim
+            .as_ref()
+            .filter(|bid| bid.url == url)
+            .map(|bid| bid.id.clone());
         Self {
             url: url.to_string(),
             claimed_generation: Some(generation),
+            claim_id,
             claims_since: Some(claims_since),
             pending_claim: None,
             ..known
@@ -167,11 +178,11 @@ impl ReplicationRecord {
             && self.hydrated_manifest == Some(manifest.digest())
     }
 
-    pub(crate) fn is_superseded_writer(&self, newest_generation: u64) -> bool {
+    pub(crate) fn is_superseded_writer(&self, newest_generation: u64, claim_is_lost: bool) -> bool {
         self.hydrated_from.is_none()
-            && self
-                .claimed_generation
-                .is_some_and(|claimed| claimed < newest_generation)
+            && self.claimed_generation.is_some_and(|claimed| {
+                claimed < newest_generation || (claimed == newest_generation && claim_is_lost)
+            })
     }
 }
 
