@@ -387,7 +387,8 @@ impl AppState {
         let Some(inner) = entry.upgradable_unless_deleted() else {
             return;
         };
-        if !inner.owes_reset_of_a_saved_log()
+        if entry.flush_is_owed_or_in_flight()
+            || !inner.owes_reset_of_a_saved_log()
             || self.shipping_defers_the_reset_up_to(inner.last_logged_seq(), entry, &inner)
         {
             return;
@@ -6092,6 +6093,72 @@ mod tests {
         state.flush_dirty();
 
         assert_eq!(fs::read(&wal).unwrap(), log);
+        assert_eq!(
+            objects_after_a_restart(&dir, state, &id),
+            ["佐藤", "鈴木", "高瀬"]
+        );
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_reset_that_waited_for_the_shipper_still_runs_after_the_graph_was_loaded_again() {
+        let (dir, state, ship_progress, id) =
+            leave_a_reset_waiting_for_the_shipper("owed-reset-reloaded");
+        let wal = wal_path(&dir, &id);
+        assert!(state.evict_entry("sake", &state.lookup_id(&id).unwrap()));
+        assert_eq!(objects(&state, &id), ["佐藤", "高瀬"]);
+
+        ship_progress.note_shipped(&wal, 2);
+        state.flush_dirty();
+
+        assert_eq!(file_len(wal), 0);
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn an_owed_reset_keeps_the_records_missing_from_an_image_restored_from_a_backup() {
+        let (dir, state, ship_progress, id) =
+            leave_a_reset_waiting_for_the_shipper("owed-reset-restored");
+        let wal = wal_path(&dir, &id);
+        let older_image = fs::read(image_path(&dir, &id)).unwrap();
+        dirty_write(&state, &id, "鈴木");
+        assert_eq!(state.flush_dirty(), ["sake"]);
+        assert!(state.evict_entry("sake", &state.lookup_id(&id).unwrap()));
+        fs::write(image_path(&dir, &id), older_image).unwrap();
+        let log = fs::read(&wal).unwrap();
+        assert_eq!(objects(&state, &id), ["佐藤", "鈴木", "高瀬"]);
+
+        ship_progress.note_shipped(&wal, u64::MAX);
+        state.flush_dirty();
+
+        assert_eq!(fs::read(&wal).unwrap(), log);
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn an_owed_reset_keeps_an_acknowledged_record_whose_append_reported_a_failure() {
+        let (dir, state, ship_progress, id) =
+            leave_a_reset_waiting_for_the_shipper("owed-reset-leaked");
+        let wal = wal_path(&dir, &id);
+        let associate = |object| WalOp::Associate(assoc_op("青嶺酒造", "杜氏", object, 1.0, None));
+        let batch = [associate("鈴木"), associate("田中")];
+        let image = fs::read(image_path(&dir, &id)).unwrap();
+        block_image(&dir, &id);
+        wal::fail_appends_after(1);
+        let acknowledged = state.logged_write(
+            &id,
+            &batch,
+            |context| apply_op(context, &batch[0]).map(|_| 1).unwrap(),
+            |applied| *applied,
+        );
+        assert!(matches!(acknowledged, Ok(1)));
+        wal::append_batch(&wal, 3, &batch[..1]).unwrap();
+
+        ship_progress.note_shipped(&wal, u64::MAX);
+        state.flush_dirty();
+
+        unblock_image(&dir, &id);
+        fs::write(image_path(&dir, &id), image).unwrap();
         assert_eq!(
             objects_after_a_restart(&dir, state, &id),
             ["佐藤", "鈴木", "高瀬"]

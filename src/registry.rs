@@ -3875,6 +3875,7 @@ fn ensure_hot(
             LOAD_FAILURE_RETRY.as_secs()
         ));
     }
+    let log_reset_owed_up_to = inner.log_reset_owed_up_to.take();
     // A lazy bucket boot materializes the family before its first
     // load; hydrated families return instantly. A family that cannot
     // be materialized cannot be loaded: same failure, same quarantine
@@ -3953,6 +3954,7 @@ fn ensure_hot(
         seq,
         wal_seq_at_load: top + 1,
     });
+    inner.log_reset_owed_up_to = log_reset_owed_up_to.filter(|_| nothing_was_replayed);
     // Floor, don't overwrite: after a crash the sidecar-seeded value
     // lags the WAL's tail and the replay top is the truth — but with
     // the WAL disabled (or a WAL-off history) the sidecar value is the
