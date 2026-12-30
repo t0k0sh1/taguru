@@ -6712,6 +6712,28 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_former_replica_of_an_empty_bucket_does_not_serve_before_it_holds_a_claim() {
+        let tag = "empty-replica-unclaimed";
+        let bucket = scratch(&format!("{tag}-bucket"));
+        let target = scratch(&format!("{tag}-target"));
+        let (store, root) = (local_store(&bucket), StorePath::default());
+        prepare_replica(&store, &root, &url_of(tag), &target)
+            .await
+            .unwrap();
+        let record = recorded(&target);
+        assert_eq!((record.url, record.hydrated_from), (url_of(tag), None));
+
+        let error = claimed_at_boot(&unwritable_fence(&bucket, 1), &target, tag, false)
+            .await
+            .unwrap_err();
+
+        assert!(error.to_string().contains("cannot claim"), "{error}");
+        for dir in [bucket, target] {
+            let _ = std::fs::remove_dir_all(dir);
+        }
+    }
+
+    #[tokio::test]
     async fn an_emptied_directory_with_an_older_claim_claims_before_it_serves() {
         let tag = "emptied-older-claim";
         let (bucket, writer) = shipped_bucket(tag, true).await;
@@ -7181,6 +7203,70 @@ mod tests {
             let to_retire = boot.unwrap().retire_on_failure;
             assert_eq!(to_retire.map(|claim| claim.generation), claimed);
         }
+        for dir in [bucket, writer, target] {
+            let _ = std::fs::remove_dir_all(dir);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_generation_claimed_over_unshipped_writes_is_never_retired() {
+        for take_over in [false, true] {
+            let tag = format!("retire-unshipped-{take_over}");
+            let (bucket, writer) = shipped_bucket(&tag, true).await;
+            let target = scratch(&format!("{tag}-target"));
+            let hydrator = prepared(&bucket, &target, &tag).await.unwrap();
+            hydrator.ensure_context(CTX_A).unwrap();
+            let created = created_without_the_bucket(&target);
+            let (store, root) = (local_store(&bucket), StorePath::default());
+
+            let boot = prepare_and_claim(&store, &root, &url_of(&tag), &target, take_over).await;
+
+            let boot = boot.unwrap();
+            let claimed = boot.claimed.map(|claim| claim.generation);
+            assert_eq!(claimed, take_over.then_some(2));
+            assert_eq!(boot.retire_on_failure, None);
+            assert!(created.exists());
+            for dir in [bucket, writer, target] {
+                let _ = std::fs::remove_dir_all(dir);
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn a_writer_that_cannot_look_up_its_claim_leaves_the_next_one_to_the_shipper() {
+        let tag = "claim-lookup-lost";
+        let (bucket, writer) = shipped_bucket(tag, true).await;
+        let target = scratch(&format!("{tag}-target"));
+        let (hydrator, claimed) = claimed_at_boot(&local_store(&bucket), &target, tag, false)
+            .await
+            .unwrap();
+        assert_eq!(claimed, Some(2));
+        hydrator.unwrap().ensure_context(CTX_A).unwrap();
+        let record = target.join(ship::REPLICATION_RECORD);
+        let before = std::fs::read(&record).unwrap();
+        let interruption: Arc<Mutex<Option<Interruption>>> = Arc::default();
+        let next = Arc::clone(&interruption);
+        *interruption.lock() = Some(Box::new(move || {
+            *next.lock() = Some(Box::new(|| {
+                Err(object_store::Error::Generic {
+                    store: "test",
+                    source: "the second lookup failed".into(),
+                })
+            }));
+            Ok(())
+        }));
+        let store: Arc<dyn ObjectStore> = Arc::new(InterruptedStore {
+            inner: local_store(&bucket),
+            at: ship::fence_key(&StorePath::default(), 2),
+            interruption: Arc::clone(&interruption),
+        });
+
+        let (_, claimed) = claimed_at_boot(&store, &target, tag, true).await.unwrap();
+
+        assert!(interruption.lock().is_none(), "the lookup never failed");
+        assert_eq!(claimed, None);
+        assert_eq!(newest_fence_in(&bucket), 2);
+        assert_eq!(std::fs::read(&record).unwrap(), before);
         for dir in [bucket, writer, target] {
             let _ = std::fs::remove_dir_all(dir);
         }
@@ -8953,7 +9039,7 @@ mod tests {
         let base = Some(("base", 3));
         let ahead = Some(("ahead", 5));
         let foreign = Some(("foreign", 4));
-        let cases: [Case; 11] = [
+        let cases: [Case; 12] = [
             ("diverged", Some(base), foreign, base, 4, false),
             (
                 "diverged-same-seq",
@@ -8964,6 +9050,7 @@ mod tests {
                 false,
             ),
             ("same-snapshot", None, base, base, 4, true),
+            ("same-snapshot-gap", None, base, base, 5, true),
             ("flushed-unshipped", Some(base), base, ahead, 4, true),
             ("flushed-overlap", Some(base), base, ahead, 2, true),
             ("flushed-gap", Some(base), base, ahead, 5, false),
@@ -9805,6 +9892,61 @@ mod tests {
             .expect_err("an unreadable snapshot is not proof the tail diverged");
 
         assert_eq!(std::fs::read(target.join(Lane::Graph.log())).unwrap(), tail);
+        for dir in [bucket, target] {
+            let _ = std::fs::remove_dir_all(dir);
+        }
+    }
+
+    #[test]
+    fn only_a_missing_local_snapshot_counts_as_one_that_holds_nothing() {
+        let target = scratch("snapshot-missing-or-unreadable");
+        let (snapshot, log) = (Lane::Graph.snapshot(), Lane::Graph.log());
+        wal::append_batch(&target.join(&log), 1, &[associate("t0")]).unwrap();
+        let hydrator = Hydrator::new(
+            local_store(&target),
+            1,
+            StorePath::default(),
+            target.clone(),
+            Manifest::default(),
+            LanePolicy::KeepAckedTail,
+        );
+        assert!(
+            hydrator
+                .replays_over_local_snapshot(&snapshot, &log)
+                .unwrap()
+        );
+
+        std::fs::create_dir(target.join(&snapshot)).unwrap();
+
+        hydrator
+            .replays_over_local_snapshot(&snapshot, &log)
+            .expect_err("an unreadable snapshot may hold anything");
+        let _ = std::fs::remove_dir_all(target);
+    }
+
+    #[tokio::test]
+    async fn an_outage_while_a_tail_is_judged_refuses_the_boot_and_leaves_the_tail() {
+        let tag = "tail-judged-in-an-outage";
+        let bucket = scratch(&format!("{tag}-bucket"));
+        let target = scratch(&format!("{tag}-target"));
+        let base = Some(("base", 3));
+        lay_flushed_generation(&bucket, 1, Lane::Graph, base);
+        lay_flushed_generation(&bucket, 2, Lane::Graph, base);
+        let ahead = Some(("ahead", 5));
+        let tail = lay_former_writer(&bucket, &target, tag, Lane::Graph, ahead, 4);
+        let snapshot = published_key(&bucket, 2, &Lane::Graph.snapshot());
+        let store = interrupted_at(&bucket, snapshot, || {
+            Err(object_store::Error::Generic {
+                store: "test",
+                source: "outage".into(),
+            })
+        });
+
+        let (root, url) = (StorePath::default(), url_of(tag));
+        let refused = prepare(&store, &root, &url, &target, false).await;
+
+        assert!(refused.is_err(), "an outage is not a snapshot that moved");
+        assert_tail(&target, Lane::Graph, &tail, true, tag);
         for dir in [bucket, target] {
             let _ = std::fs::remove_dir_all(dir);
         }
@@ -11043,6 +11185,48 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_local_tail_follows_its_context_only_while_the_snapshot_below_it_stays() {
+        for (case, lane, tail_seq, snapshot_moves, kept) in [
+            ("graph", Lane::Graph, Some(900), false, true),
+            ("passages", Lane::Passages, Some(900), false, true),
+            ("graph-moved", Lane::Graph, Some(900), true, false),
+            ("empty-moved", Lane::Graph, None, true, true),
+        ] {
+            let tag = format!("tail-under-a-move-{case}");
+            let mut writer = LiveWriter::shipping_schema_a(&tag).await;
+            writer.state.flush_dirty();
+            writer.ship().await;
+            let manifest = writer.manifest().await;
+            assert_eq!(shipped_log_len(&manifest, &lane.log()), Some(0));
+            let target = scratch(&format!("{tag}-target"));
+            let image = Lane::Graph.snapshot();
+            std::fs::copy(writer.dir.join(&image), target.join(&image)).unwrap();
+            let log = target.join(lane.log());
+            match tail_seq {
+                Some(seq) => drop(wal::append_batch(&log, seq, &[associate("tail")]).unwrap()),
+                None => std::fs::write(&log, b"").unwrap(),
+            }
+            let tail = std::fs::read(&log).unwrap();
+            let hydrator = reader_of(&writer, manifest, &target, LanePolicy::KeepAckedTail);
+            land_shared(&hydrator).await;
+            let state = boot_hydrating(&target, Arc::clone(&hydrator)).unwrap();
+            if snapshot_moves {
+                writer.record("新顔");
+                writer.state.flush_dirty();
+            }
+            writer.install_schema("B");
+            writer.ship().await;
+
+            land_all(&hydrator, &state);
+
+            assert_tail(&target, lane, &tail, kept, case);
+            let shipped = std::fs::read(writer.dir.join(&image)).unwrap();
+            assert_eq!(std::fs::read(target.join(&image)).unwrap(), shipped);
+            writer.clean_up(&target);
+        }
+    }
+
+    #[tokio::test]
     async fn a_pinned_context_that_moved_is_loaded_before_the_boot_returns() {
         let mut writer = LiveWriter::shipping_schema_a("moved-pinned").await;
         let pinned = writer
@@ -11235,6 +11419,7 @@ mod tests {
                 .unwrap_or_default()
                 .is_empty()
         );
+        assert!(!target.join(SET_ASIDE_LOGS).exists());
         writer.clean_up(&target);
     }
 }
