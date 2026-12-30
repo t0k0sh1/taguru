@@ -248,6 +248,14 @@ kubectl -n taguru apply -f kubernetes.yaml</code></pre>
       the writer (grants are minted there, and a replica refuses the grant endpoints like any
       other write).
     </p>
+    <p class="note">
+      <b>Upgrading from 0.13.1 or older: the pool first, the writer second.</b> An older replica
+      cannot read what a 0.14.0 writer ships: its reads fail and it refuses to restart until it is
+      upgraded too. A 0.14.0 replica reads an older writer's bucket. One <code>apply</code> does not
+      order the two; <a href="https://github.com/t0k0sh1/taguru/blob/main/deploy/kustomize/README.md#upgrading-a-writer-with-read-replicas">the
+      kustomize README</a> has the commands. The writer's bucket identity must also be able to
+      delete objects, because every flush replaces some.
+    </p>
   </section>
 
   <section id="sharding">

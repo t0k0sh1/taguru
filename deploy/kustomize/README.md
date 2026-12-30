@@ -19,6 +19,24 @@ kubectl -n taguru create secret generic taguru-keys \
 kubectl -n taguru apply -k deploy/kustomize/base   # or an overlay
 ```
 
+## Upgrading a writer with read replicas
+
+`overlays/replicas` applies the writer and the pool together, in no
+order. Going from 0.13.1 or older to 0.14.0 or newer, the pool must
+finish first: an older replica cannot read what a 0.14.0 writer ships,
+so its reads fail and it refuses to restart until it is upgraded too.
+
+```sh
+kubectl -n taguru set image deployment/taguru-replicas \
+  taguru=ghcr.io/t0k0sh1/taguru:0.14.0
+kubectl -n taguru rollout status deployment/taguru-replicas
+kubectl -n taguru apply -k deploy/kustomize/overlays/replicas
+```
+
+The writer's bucket identity must also be able to delete objects: from
+0.14.0 on, every flush replaces some, and without the permission the old
+ones pile up in the bucket.
+
 ## Why kustomize, not a Helm chart
 
 Recorded per issue #139, which asked for the packaging to be chosen
@@ -69,7 +87,7 @@ images:
     # Upgrading from 0.9.7? 0.10.0 refuses a data directory (or bucket)
     # 0.9.7 wrote: export and re-import first - ../README.md, "Upgrading
     # from 0.9.7".
-    newTag: "0.13.1"                # releases move the in-repo pin; you can too
+    newTag: "0.14.0"                # releases move the in-repo pin; you can too
     # digest: "sha256:…"           # from `cosign verify` — a digest pin is a
     #                              # guarantee where a tag pin is a convention
     #                              # (../README.md has the how and the why)

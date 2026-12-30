@@ -72,7 +72,7 @@ release](../SECURITY.md#verifying-a-release), which also checks the
 signature and reads the SBOM/provenance) and append it to the image
 line of any manifest here:
 
-    image: ghcr.io/t0k0sh1/taguru:0.13.1@sha256:e2a4123902fe5ee10c633d5122a596de92c5965e19a7e04f1e3f3bf9382456fb
+    image: ghcr.io/t0k0sh1/taguru:0.14.0@sha256:f9ed7fafc8ac5790905b80b235c72f37385944a94f06338437eabc328ebd8dd2
 
 The tag stays for humans; the digest is what the runtime resolves.
 With kustomize, the `images:` stanza takes `digest:` alongside

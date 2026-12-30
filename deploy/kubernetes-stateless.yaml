@@ -56,7 +56,7 @@ spec:
           # Upgrading from 0.9.7? 0.10.0 refuses a data directory (or bucket)
           # 0.9.7 wrote: export and re-import first - deploy/README.md,
           # "Upgrading from 0.9.7".
-          image: ghcr.io/t0k0sh1/taguru:0.13.1 # pin; `latest` moves
+          image: ghcr.io/t0k0sh1/taguru:0.14.0 # pin; `latest` moves
           ports:
             - containerPort: 8248
               name: http
@@ -64,7 +64,9 @@ spec:
             # Must carry TAGURU_REPLICATE_URL — truth lives there now —
             # with the pod granted that cloud's identity (IRSA /
             # Workload Identity); the client rides the default
-            # credential chain.
+            # credential chain. The identity must be able to delete
+            # objects too: every flush replaces some, and without the
+            # permission the old ones pile up in the bucket.
             - secretRef:
                 name: taguru-keys
           env:
