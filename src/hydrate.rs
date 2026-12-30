@@ -6963,8 +6963,7 @@ mod tests {
 
             let error = claimed_at_boot(&local_store(&recreated), &target, &tag, false)
                 .await
-                .err()
-                .expect("nobody has taken over from this writer");
+                .expect_err("nobody has taken over from this writer");
 
             for advice in [
                 "neither that claim nor a newer one",
