@@ -10,7 +10,9 @@ use taguru::deadline::{Deadline, DeadlineExceeded};
 
 use crate::groups::GroupWriteRefusal;
 use crate::metrics::ErrorKind;
-use crate::registry::{AppState, CreateGroupError, GroupView, RenameGroupError, UpdateGroupError};
+use crate::registry::{
+    AppState, CreateGroupError, DeleteError, GroupView, RenameGroupError, UpdateGroupError,
+};
 
 use super::aliases::MAX_CURSOR_BYTES;
 use super::contexts::RenameRequest;
@@ -778,6 +780,14 @@ pub async fn delete_group(
     };
     match removed {
         None => group_not_found(&id, started_at),
+        Some((_, Err(DeleteError::Unrecorded(io_error)))) => {
+            state.metrics().record_error(ErrorKind::Io);
+            error(
+                ErrorCode::Internal,
+                format!("group '{id}' not deleted: {io_error}"),
+                started_at,
+            )
+        }
         Some((name, outcome)) => {
             // Destructive, so it leaves a `taguru::audit` line like
             // delete_context — the member contexts themselves are
@@ -793,7 +803,7 @@ pub async fn delete_group(
             );
             match outcome {
                 Ok(()) => ok(true, started_at),
-                Err(io_error) => {
+                Err(DeleteError::Io(io_error) | DeleteError::Unrecorded(io_error)) => {
                     state.metrics().record_error(ErrorKind::Io);
                     error(
                         ErrorCode::Internal,

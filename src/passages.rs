@@ -688,6 +688,7 @@ pub(crate) struct PassageStore {
     /// the last snapshot — a big `context` near its natural trigger is
     /// never refused.
     max_log_bytes: u64,
+    unshipped_writes: Option<Arc<crate::ship::UnshippedWrites>>,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -868,10 +869,19 @@ impl PassageStore {
                 log_path,
                 legacy_path: legacy_path.to_path_buf(),
                 max_log_bytes: max_log_bytes as u64,
+                unshipped_writes: None,
             },
             torn,
             unchecked,
         ))
+    }
+
+    pub(crate) fn recording_in(
+        mut self,
+        unshipped_writes: &Arc<crate::ship::UnshippedWrites>,
+    ) -> Self {
+        self.unshipped_writes = Some(Arc::clone(unshipped_writes));
+        self
     }
 
     /// Merge-upserts a batch, log-first: fsync the ops, then apply —
@@ -1157,6 +1167,9 @@ impl PassageStore {
         writer: &MutexGuard<'_, ()>,
         ops: &[PassageOp],
     ) -> io::Result<AppliedCounts> {
+        if let Some(unshipped_writes) = &self.unshipped_writes {
+            unshipped_writes.record()?;
+        }
         let first_seq = self.inner.read().next_seq;
         let appended = wal::append_batch(&self.log_path, first_seq, ops)?;
         let mut counts = AppliedCounts::default();

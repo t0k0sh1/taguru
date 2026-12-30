@@ -182,9 +182,10 @@ use naming::{
 };
 pub(crate) use naming::{
     HEARTBEAT_MARKER, Manifest, ManifestFile, ManifestLane, PendingClaim, REPLICATION_RECORD,
-    RETIRED_MARKER, ReplicationRecord, TAKEOVER_GRACE, complete_key, family_stem, fence_key,
-    forget_landed_hydration, gen_root, lane_metric_labels, lane_stem, parent_snapshot_of,
-    read_replication_record, record_unshipped_write, segment_name, write_replication_record,
+    RETIRED_MARKER, ReplicationRecord, TAKEOVER_GRACE, UnshippedWrites, complete_key, family_stem,
+    fence_key, forget_landed_hydration, gen_root, lane_metric_labels, lane_stem,
+    parent_snapshot_of, read_replication_record, record_unshipped_write, segment_name,
+    write_replication_record,
 };
 pub(crate) use progress::{FileSig, ShipProgress};
 use progress::{LaneState, ShippedFile};

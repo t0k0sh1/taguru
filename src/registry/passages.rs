@@ -136,9 +136,7 @@ impl AppState {
             let outcome = match self.entry_passages(entry, &entry.id) {
                 Ok(store) => {
                     let sources: Vec<String> = passages.keys().cloned().collect();
-                    let stored = self
-                        .record_unshipped_write()
-                        .and_then(|()| store.store(passages));
+                    let stored = store.store(passages);
                     // The append is settled (durable or refused) and its
                     // bytes are on the store's books — the next admission
                     // reads them; the index folding below needs no gate.
@@ -409,12 +407,8 @@ impl AppState {
             }
             let outcome = match self.entry_passages(entry, &entry.id) {
                 Ok(store) => {
-                    let written = self
-                        .record_unshipped_write()
-                        .map_err(AnnotateError::Io)
-                        .and_then(|()| {
-                            store.annotate(source, paragraph, body, author, mint_annotation_id())
-                        })
+                    let written = store
+                        .annotate(source, paragraph, body, author, mint_annotation_id())
                         .map_err(AnnotationWriteError::Annotate);
                     drop(admission);
                     if written.is_ok() {
@@ -460,10 +454,9 @@ impl AppState {
         }
         self.budgeted_cache_use(id, |entry| {
             let _fence = entry.read_unless_deleted()?;
-            let added = self.entry_passages(entry, &entry.id).and_then(|store| {
-                self.record_unshipped_write()?;
-                store.merge_annotations(source, annotations)
-            });
+            let added = self
+                .entry_passages(entry, &entry.id)
+                .and_then(|store| store.merge_annotations(source, annotations));
             if let Ok(1..) = added {
                 entry.annotation_revision.fetch_add(1, Ordering::Relaxed);
                 entry.changes.lock().push(ChangeKind::AnnotationsChanged {
@@ -507,9 +500,7 @@ impl AppState {
                 Ok(store) => store,
                 Err(error) => return Some(Err(error)),
             };
-            let deleted = self
-                .record_unshipped_write()
-                .and_then(|()| store.unannotate(annotation_id));
+            let deleted = store.unannotate(annotation_id);
             if let Ok(Some(source)) = &deleted {
                 entry.annotation_revision.fetch_add(1, Ordering::Relaxed);
                 entry.changes.lock().push(ChangeKind::AnnotationsChanged {

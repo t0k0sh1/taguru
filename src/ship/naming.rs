@@ -236,6 +236,40 @@ pub(crate) fn write_replication_record(
     )
 }
 
+#[derive(Debug)]
+pub(crate) struct UnshippedWrites {
+    data_dir: PathBuf,
+    is_recorded: Mutex<bool>,
+}
+
+impl UnshippedWrites {
+    pub(crate) fn of_a_server_without_a_bucket(data_dir: &FsPath) -> Self {
+        Self {
+            data_dir: data_dir.to_path_buf(),
+            is_recorded: Mutex::new(false),
+        }
+    }
+
+    pub(crate) fn none_to_record(data_dir: &FsPath) -> Self {
+        Self {
+            data_dir: data_dir.to_path_buf(),
+            is_recorded: Mutex::new(true),
+        }
+    }
+
+    pub(crate) fn record(&self) -> io::Result<()> {
+        let mut is_recorded = self.is_recorded.lock();
+        if !*is_recorded {
+            record_unshipped_write(&self.data_dir).map_err(|error| {
+                let message = format!("could not update {REPLICATION_RECORD}: {error}");
+                io::Error::new(error.kind(), message)
+            })?;
+            *is_recorded = true;
+        }
+        Ok(())
+    }
+}
+
 pub(crate) fn record_unshipped_write(data_dir: &FsPath) -> io::Result<()> {
     match read_replication_record(data_dir) {
         Ok(Some(record)) => write_replication_record(data_dir, &record.written_without_a_bucket()),

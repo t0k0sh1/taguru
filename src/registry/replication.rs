@@ -8,18 +8,7 @@ impl AppState {
     }
 
     pub(super) fn record_unshipped_write(&self) -> io::Result<()> {
-        if self.0.ship_progress.is_some() || self.is_replica() {
-            return Ok(());
-        }
-        let mut is_recorded = self.0.unshipped_write_is_recorded.lock();
-        if !*is_recorded {
-            crate::ship::record_unshipped_write(&self.0.data_dir).map_err(|error| {
-                let record = crate::ship::REPLICATION_RECORD;
-                io::Error::new(error.kind(), format!("could not update {record}: {error}"))
-            })?;
-            *is_recorded = true;
-        }
-        Ok(())
+        self.0.unshipped_writes.record()
     }
 
     pub fn is_replica(&self) -> bool {
@@ -1124,7 +1113,12 @@ mod tests {
             fs::remove_file(&record).unwrap();
             fs::create_dir(&record).unwrap();
 
-            assert!(!write(&state, &state.id_of("sake")), "{what}");
+            let sake = state.id_of("sake");
+            assert!(!write(&state, &sake), "{what}");
+            assert!(state.context_id_exists(&sake), "{what}");
+            let members = state.group(GROUP).map(|group| group.name);
+            assert_eq!(members.as_deref(), Some("drinks"), "{what}");
+            assert!(dir.join(format!("{sake}.ctx")).exists(), "{what}");
 
             let _ = fs::remove_dir_all(dir);
         }
@@ -1154,6 +1148,11 @@ mod tests {
         state.rename_context(&sake, "sake").unwrap();
         describe(&state, "").unwrap();
         state.restore_annotations(&sake, "doc", &[]).unwrap();
+        let unknown = state.delete_annotation(&sake, "unknown").unwrap();
+        assert_eq!(unknown.unwrap(), None);
+        let body = "note".to_string();
+        let refused = state.annotate(&sake, "unknown", None, body, None);
+        refused.unwrap().unwrap_err();
         let nothing = state.add_associations(&sake, Vec::new(), deadline);
         nothing.unwrap().unwrap();
         let unchanged = state.restore_groups(&[restored_group("drinks")], deadline);

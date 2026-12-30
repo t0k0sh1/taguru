@@ -11,7 +11,7 @@ use crate::auth::KeyGrant;
 use crate::groups::{self, BeyondGrant, GroupRecord, GroupTable, GroupWriteRefusal, StoredGroup};
 
 use super::{
-    AppState, CreateGroupError, GroupRestoreOutcome, GroupView, RenameGroupError,
+    AppState, CreateGroupError, DeleteError, GroupRestoreOutcome, GroupView, RenameGroupError,
     RestoreGroupsError, UpdateGroupError,
 };
 
@@ -105,7 +105,7 @@ impl AppState {
     }
 
     #[cfg(test)]
-    pub fn delete_group(&self, id: &str) -> Option<(String, io::Result<()>)> {
+    pub fn delete_group(&self, id: &str) -> Option<(String, Result<(), DeleteError>)> {
         self.group_write().delete(id)
     }
 
@@ -559,11 +559,15 @@ impl GroupWrite<'_> {
     /// the next boot, and the error message says so.
     ///
     /// `None` when no `group` has `id`; otherwise the removed `group`'s
-    /// name (for the audit line) and whether its file went with it.
-    pub fn delete(mut self, id: &str) -> Option<(String, io::Result<()>)> {
+    /// name (for the audit line) and whether its file went with it, or
+    /// that nothing was removed ([`DeleteError::Unrecorded`]).
+    pub fn delete(mut self, id: &str) -> Option<(String, Result<(), DeleteError>)> {
         let groups = &mut *self.groups;
+        let standing = groups.get(id)?;
+        if let Err(error) = self.state.record_unshipped_write() {
+            return Some((standing.name.clone(), Err(DeleteError::Unrecorded(error))));
+        }
         let removed = groups.remove(id)?;
-        let recorded = self.state.record_unshipped_write();
         // Nesting must not outlive the child — the same sweep a
         // deleted context gets, on the child field, under the write
         // lock already held (best effort past the removal; boot
@@ -573,7 +577,7 @@ impl GroupWrite<'_> {
         });
         Some((
             removed.name,
-            recorded.and_then(|()| groups::remove_group_file(&self.state.0.data_dir, id)),
+            groups::remove_group_file(&self.state.0.data_dir, id).map_err(DeleteError::Io),
         ))
     }
 

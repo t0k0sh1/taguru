@@ -369,6 +369,10 @@ impl AppState {
     /// which refuses while the reservation stands — so no new family
     /// can appear under the tail of this one's removals.
     pub fn delete(&self, id: &str) -> Option<Result<(), DeleteError>> {
+        self.lookup_id(id)?;
+        if let Err(error) = self.record_unshipped_write() {
+            return Some(Err(DeleteError::Unrecorded(error)));
+        }
         let (entry, name, _reservation) = {
             let mut registry = self.0.registry.write();
             // The name hint is the index's own reverse scan: `inner`
@@ -403,7 +407,6 @@ impl AppState {
         // next start, and a surviving `.ctx` can never resurrect a
         // context the API reported gone. Written before the first
         // unlink; removed only after the last one succeeds.
-        let recorded = self.record_unshipped_write();
         let marker = deleted_marker_path(&self.0.data_dir, &stem);
         if let Err(error) = write_atomic(&marker, b"") {
             tracing::warn!(context = %name, %error, "deletion marker not persisted; a partial delete would not resume at boot");
@@ -417,11 +420,8 @@ impl AppState {
         // un-restorable until every family settles one way or the
         // other, so the deleted family cannot resurrect from either
         // generation.
-        let mut outcome = recorded.and(crate::hydrate::abandon_family(
-            self.0.hydrator.as_deref(),
-            &self.0.data_dir,
-            &stem,
-        ));
+        let mut outcome =
+            crate::hydrate::abandon_family(self.0.hydrator.as_deref(), &self.0.data_dir, &stem);
         // Membership must not outlive the member: drop the name from
         // every group now, before the unlink loop's disk time. Best
         // effort — the delete's own durability rides on the marker

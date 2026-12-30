@@ -173,8 +173,11 @@ pub(crate) async fn prepare_and_claim(
                 .await
                 .unwrap_or(!starts_from_nothing));
     if leaves_the_claim_to_the_shipper {
+        let names_another_bucket = !record.url.is_empty() && record.url != url;
         if never_served {
             record_serving_unclaimed(data_dir, url)?;
+        } else if names_another_bucket {
+            ship::record_unshipped_write(data_dir)?;
         }
         return Ok(prepared);
     }
@@ -7097,6 +7100,39 @@ mod tests {
         assert!(created.exists());
         for dir in [bucket, writer, target] {
             let _ = std::fs::remove_dir_all(dir);
+        }
+    }
+
+    #[tokio::test]
+    async fn writes_taken_while_another_bucket_did_not_answer_are_kept_until_a_take_over() {
+        for bid_was_cut_off in [false, true] {
+            let tag = format!("other-bucket-{bid_was_cut_off}");
+            let (bucket, writer) = shipped_bucket(&tag, true).await;
+            let target = scratch(&format!("{tag}-target"));
+            let hydrator = prepared(&bucket, &target, &tag).await.unwrap();
+            hydrator.ensure_context(CTX_A).unwrap();
+            std::fs::write(writer.join(format!("{CTX_B}.ctx")), b"late").unwrap();
+            ship_generation_2(&bucket, &writer, &tag).await;
+            if bid_was_cut_off {
+                cut_off_bid(3, &bucket, &target, &tag, true);
+            }
+            let (silent, blocker) = unreachable_store(&format!("{tag}-silent"));
+            claimed_at_boot(&silent, &target, "another-bucket", false)
+                .await
+                .expect("a directory of another bucket is its own truth");
+            let created = target.join("created-since.ctx");
+            std::fs::write(&created, b"local only").unwrap();
+
+            let refused = claimed_at_boot(&local_store(&bucket), &target, &tag, false)
+                .await
+                .expect_err("the bucket would replace the writes");
+
+            assert!(refused.to_string().contains("--take-over"), "{refused}");
+            assert!(created.exists());
+            std::fs::remove_file(blocker).unwrap();
+            for dir in [bucket, writer, target] {
+                let _ = std::fs::remove_dir_all(dir);
+            }
         }
     }
 

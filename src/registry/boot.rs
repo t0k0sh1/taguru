@@ -146,6 +146,10 @@ impl AppState {
                 "TAGURU_RETRIEVAL_CACHE_BYTES is set but too small to admit a realistic response; the exact-match cache will stay empty and, if TAGURU_SEMANTIC_CACHE_THRESHOLD is also set, the semantic tier will pay a provider call per request for claims that can only resolve stale"
             );
         }
+        let unshipped_writes = match (&options.ship_progress, &options.replica) {
+            (None, None) => crate::ship::UnshippedWrites::of_a_server_without_a_bucket(&data_dir),
+            _ => crate::ship::UnshippedWrites::none_to_record(&data_dir),
+        };
         let state = Self(Arc::new(StateInner {
             data_dir,
             _dir_lock: dir_lock,
@@ -184,7 +188,7 @@ impl AppState {
             ship_progress: options.ship_progress,
             hydrator: options.hydrator,
             replica: options.replica,
-            unshipped_write_is_recorded: Mutex::new(false),
+            unshipped_writes: Arc::new(unshipped_writes),
             pending_creates: Mutex::new(HashSet::new()),
             creates_settled: parking_lot::Condvar::new(),
             pending_deletes: Mutex::new(HashSet::new()),

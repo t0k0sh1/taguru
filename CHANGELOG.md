@@ -1170,8 +1170,10 @@ Entries that change an on-disk format or a response shape say so.
   one made by an offline command such as `taguru import`. `serve` then
   refuses to replace the data and asks to save it with `taguru export`
   before `--take-over`, also when the other writer is still running, and
-  `serve --replica` refuses the directory. Without `TAGURU_REPLICATE_URL`,
-  a change fails when the mark cannot be written. Nothing is asked for a
+  `serve --replica` refuses the directory. A directory that was served
+  for another bucket is marked at the start, until that bucket is claimed.
+  Without `TAGURU_REPLICATE_URL`, a change fails and changes nothing when
+  the mark cannot be written. Nothing is asked for a
   directory that was only read from, or when the bucket still holds
   exactly what the writer hydrated or shipped: its changes then ship as
   before. Embeddings, compaction, usage counters and OAuth logins do not
