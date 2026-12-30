@@ -1431,9 +1431,20 @@ mod tests {
         refresh_sake(&boot_sake(&other_dir, &provider)).unwrap();
         let stem = state.stem_of("sake").unwrap();
         fs::copy(pvectors_path(&other_dir, &stem), pvectors_path(&dir, &stem)).unwrap();
-        let entry = state.lookup_named("sake").unwrap();
-        *entry.passage_vectors.lock() = None;
+        state.replica_note_replaced_vectors(&stem);
+        state.replica_refresh(&stem);
 
+        provider.fail_after(0);
+        assert!(matches!(
+            search_sake(&state).lanes,
+            PassageSearchLanes::Ran {
+                vector: VectorLaneStatus::WidthChanged {
+                    stored: 4,
+                    current: 2
+                }
+            }
+        ));
+        provider.fail_after(usize::MAX);
         assert!(vector_lane_ran(&state));
         let _ = fs::remove_dir_all(dir);
         let _ = fs::remove_dir_all(other_dir);
@@ -1538,6 +1549,62 @@ mod tests {
         assert!(searched.unwrap().is_err());
         let entry = state.lookup_named("sake").unwrap();
         assert!(entry.passage_vectors.lock().is_none());
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_cached_query_answers_for_every_context_that_awaits_a_refresh_while_the_provider_is_down() {
+        let dir = scratch_dir("pvec-width-many-contexts");
+        let names: Vec<String> = (0..20).map(|at| format!("mill-{at}")).collect();
+        let provider = SwitchableEmbeddings::healthy("good");
+        {
+            let state = boot_sake(&dir, &provider);
+            for name in &names {
+                state.create(name, ContextMeta::default()).unwrap();
+                let id = state.id_of(name);
+                state
+                    .write_context(name, |context| {
+                        context.associate("りんご", "分類", "果物", 1.0).unwrap();
+                    })
+                    .map_err(|_| "write")
+                    .unwrap();
+                let text = BTreeMap::from([("doc".to_string(), "一番目の段落。".to_string())]);
+                state.store_passages(&id, plain(text)).unwrap().unwrap();
+                state
+                    .refresh_embeddings(&id, Deadline::unbounded())
+                    .unwrap()
+                    .unwrap();
+                state
+                    .refresh_passage_embeddings(&id, Deadline::unbounded())
+                    .unwrap()
+                    .unwrap();
+            }
+            state.flush_dirty();
+        }
+        provider.width.store(4, Ordering::Relaxed);
+        let state = boot_sake(&dir, &provider);
+        provider.fail_after(1);
+
+        for name in &names {
+            let id = state.id_of(name);
+            let found = state
+                .search_passages(&id, "一番目", 3, None, None, Deadline::unbounded())
+                .unwrap()
+                .unwrap();
+            assert!(matches!(
+                found.lanes,
+                PassageSearchLanes::Ran {
+                    vector: VectorLaneStatus::WidthChanged {
+                        stored: 2,
+                        current: 4
+                    }
+                }
+            ));
+            let resolved = state
+                .semantic_resolve(&id, "一番目", false, None, Deadline::unbounded())
+                .unwrap();
+            assert_eq!(resolved, Ok(Vec::new()));
+        }
         let _ = fs::remove_dir_all(dir);
     }
 }

@@ -74,17 +74,16 @@ impl AppState {
                     // local yet, only the meta is. `ensure_hot`'s own
                     // copy of ADR 0009 §5.2's check runs once a load
                     // actually needs the bytes.
-                    registry.insert(
-                        &name,
-                        Arc::new(Entry::cold_from_meta(
-                            stem.to_string(),
-                            name.clone(),
-                            meta_file,
-                            0,
-                            0,
-                            None,
-                        )),
+                    let entry = Entry::cold_from_meta(
+                        stem.to_string(),
+                        name.clone(),
+                        meta_file,
+                        0,
+                        0,
+                        None,
                     );
+                    entry.note_replaced_vectors();
+                    registry.insert(&name, Arc::new(entry));
                     None
                 }
             }
@@ -92,6 +91,12 @@ impl AppState {
         match raced {
             Some(entry) => Some(entry.inner.read().name.clone()),
             None => Some(name),
+        }
+    }
+
+    pub(crate) fn replica_note_replaced_vectors(&self, stem: &str) {
+        if let Some(entry) = self.lookup_id(stem) {
+            entry.note_replaced_vectors();
         }
     }
 

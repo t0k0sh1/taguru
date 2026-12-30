@@ -565,6 +565,7 @@ pub struct Entry {
     passage_vectors_load_failure: Mutex<Option<std::time::Instant>>,
     gloss_width_seen: SeenWidth,
     passage_width_seen: SeenWidth,
+    vectors_replaced_at: Mutex<Option<std::time::Instant>>,
     /// Set when a passage store/retract lands, cleared when a passage
     /// embedding refresh claims it — the auto-refresh ticker's signal
     /// (passage writes do not mark the GRAPH dirty, so the flush list
@@ -703,6 +704,20 @@ impl EntryInner {
 }
 
 impl Entry {
+    fn stored_gloss_width(&self, width: usize) -> StoredWidth {
+        self.gloss_width_seen
+            .stored(width, *self.vectors_replaced_at.lock())
+    }
+
+    fn stored_passage_width(&self, width: usize) -> StoredWidth {
+        self.passage_width_seen
+            .stored(width, *self.vectors_replaced_at.lock())
+    }
+
+    fn note_replaced_vectors(&self) {
+        *self.vectors_replaced_at.lock() = Some(std::time::Instant::now());
+    }
+
     #[allow(clippy::too_many_arguments)] // every cold-load/register call site, not an API
     fn new(
         id: String,
@@ -757,6 +772,7 @@ impl Entry {
             passage_vectors_load_failure: Mutex::new(None),
             gloss_width_seen: SeenWidth::default(),
             passage_width_seen: SeenWidth::default(),
+            vectors_replaced_at: Mutex::new(None),
             passages_embed_dirty: AtomicBool::new(false),
             passage_refresh: Mutex::new(()),
             rename: Mutex::new(()),
@@ -2945,26 +2961,30 @@ struct CueCache {
     last_embedding_started: Option<std::time::Instant>,
 }
 
-#[derive(Default)]
-struct SeenWidth(Mutex<Option<(usize, std::time::Instant)>>);
-
-impl SeenWidth {
-    fn since(&self, width: usize) -> std::time::Instant {
-        let mut seen = self.0.lock();
-        match *seen {
-            Some((seen_width, since)) if seen_width == width => since,
-            _ => {
-                let now = std::time::Instant::now();
-                *seen = Some((width, now));
-                now
-            }
-        }
-    }
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CueAge {
+    Current,
+    PossiblyOutdated,
+    Outdated,
 }
 
-struct StoredWidth<'a> {
+#[derive(Default)]
+struct SeenWidth(Mutex<Option<StoredWidth>>);
+
+#[derive(Clone, Copy)]
+struct StoredWidth {
     width: usize,
-    seen: &'a SeenWidth,
+    replaced_at: Option<std::time::Instant>,
+}
+
+impl SeenWidth {
+    fn stored(&self, width: usize, replaced_at: Option<std::time::Instant>) -> StoredWidth {
+        let mut seen = self.0.lock();
+        match *seen {
+            Some(stored) if stored.width == width => stored,
+            _ => *seen.insert(StoredWidth { width, replaced_at }),
+        }
+    }
 }
 
 impl CueCache {
@@ -3265,27 +3285,31 @@ impl AppState {
 
     /// The query side of every embedding lookup: process cache first,
     /// provider (as [`EmbedPurpose::Query`]) on a miss. A cached vector
-    /// that differs in width from the `stored` ones counts as a miss when
-    /// it is the older side: the stored width, or a refresh that saw the
-    /// provider answer another width, is newer than the last query
-    /// embedding. No lock is held across the provider call.
+    /// that differs in width from the `stored` ones is embedded again when
+    /// a refresh has seen the provider answer another width, or another
+    /// process has replaced the stored vectors, since the last query
+    /// embedding. If only the latter is known and the provider fails, the
+    /// cached vector still answers. No lock is held across the provider
+    /// call.
     fn cue_vector(
         &self,
         embedder: &dyn EmbeddingProvider,
         cue: &str,
-        stored: Option<StoredWidth<'_>>,
+        stored: Option<StoredWidth>,
         deadline: Deadline,
     ) -> Result<Arc<Vec<f32>>, String> {
-        let stored = stored.map(|stored| (stored.width, stored.seen.since(stored.width)));
         let (cached, last_embedding_started) = {
             let mut cache = self.0.cue_cache.lock();
             (cache.get(cue), cache.last_embedding_started)
         };
-        if let Some(vector) = cached
-            && stored.is_none_or(|(width, since)| {
-                width == vector.len()
-                    || !self.is_outdated_cue(vector.len(), last_embedding_started, since)
-            })
+        let age = match (&cached, stored) {
+            (Some(vector), Some(stored)) if stored.width != vector.len() => {
+                self.cue_age(vector.len(), last_embedding_started, stored)
+            }
+            _ => CueAge::Current,
+        };
+        if let Some(vector) = &cached
+            && age == CueAge::Current
         {
             // The one bit `taguru.embed` (the provider client span) has
             // no way to show, since it never opens on a cache hit: this
@@ -3293,7 +3317,7 @@ impl AppState {
             // (ADR 0008 §5). No cue text on the event — counts and
             // reasons only, per §8.
             tracing::info!(taguru.reason = "cue_cache_hit", "taguru.cache");
-            return Ok(vector);
+            return Ok(Arc::clone(vector));
         }
         let started = std::time::Instant::now();
         match self.timed_embed(embedder, &[cue], EmbedPurpose::Query, deadline) {
@@ -3325,25 +3349,32 @@ impl AppState {
             }
             Err(error) => {
                 self.0.metrics.record_embed_resolve(false);
-                Err(error)
+                cached
+                    .filter(|_| age == CueAge::PossiblyOutdated)
+                    .ok_or(error)
             }
         }
     }
 
-    fn is_outdated_cue(
+    fn cue_age(
         &self,
         cached_width: usize,
         last_embedding_started: Option<std::time::Instant>,
-        stored_since: std::time::Instant,
-    ) -> bool {
+        stored: StoredWidth,
+    ) -> CueAge {
         let refresh_saw_another_width = self
             .0
             .observed_embed_width
             .lock()
             .filter(|&(_, width)| width != cached_width)
             .map(|(observed_at, _)| observed_at);
-        last_embedding_started < Some(stored_since)
-            || last_embedding_started < refresh_saw_another_width
+        if last_embedding_started < refresh_saw_another_width {
+            CueAge::Outdated
+        } else if last_embedding_started < stored.replaced_at {
+            CueAge::PossiblyOutdated
+        } else {
+            CueAge::Current
+        }
     }
 
     /// The paragraph vector sidecar, loaded on first use and held until

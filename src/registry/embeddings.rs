@@ -12,7 +12,7 @@ use crate::hash::fnv1a;
 
 use super::{
     AccessError, AppState, EmbeddingsStatus, Entry, GlossLaneReport, GlossSidecarStatus,
-    PassageRefreshOutcome, PassageSidecarStatus, SEMANTIC_RESOLVE_LIMIT, StoredWidth,
+    PassageRefreshOutcome, PassageSidecarStatus, SEMANTIC_RESOLVE_LIMIT,
     dispatch_chunks_concurrently, pvectors_path, quarantined, vectors_path, vectors_unreadable,
 };
 
@@ -1122,10 +1122,7 @@ impl AppState {
         if table.is_empty() {
             return Some(Ok(Vec::new()));
         }
-        let stored_width = store.width().map(|width| StoredWidth {
-            width,
-            seen: &entry.gloss_width_seen,
-        });
+        let stored_width = store.width().map(|width| entry.stored_gloss_width(width));
         let cue_vector = match self.cue_vector(&*embedder, cue, stored_width, deadline) {
             Ok(vector) => vector,
             Err(error) => return Some(Err(error)),
@@ -1204,10 +1201,7 @@ impl AppState {
         if table.is_empty() {
             return Some(GlossLaneReport::EmptyTable);
         }
-        let stored_width = store.width().map(|width| StoredWidth {
-            width,
-            seen: &entry.gloss_width_seen,
-        });
+        let stored_width = store.width().map(|width| entry.stored_gloss_width(width));
         let cue_vector = match self.cue_vector(&*embedder, cue, stored_width, deadline) {
             Ok(vector) => vector,
             Err(error) => return Some(GlossLaneReport::QueryEmbeddingFailed(error)),

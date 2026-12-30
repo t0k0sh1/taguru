@@ -351,3 +351,121 @@ fn a_paraphrase_of_a_wording_used_before_a_width_change_is_served_from_the_seman
     let hits = metric(&server, "taguru_semantic_cache_total{outcome=\"hit\"}");
     assert_eq!(hits, 1);
 }
+
+#[test]
+fn a_cross_context_search_buys_one_query_embedding_while_every_context_awaits_a_refresh() {
+    let width = Arc::new(AtomicUsize::new(3));
+    let provider = spawn_width_embeddings(Arc::clone(&width));
+    let env = [
+        ("TAGURU_EMBED_URL", provider.as_str()),
+        ("TAGURU_EMBED_MODEL", "titan-v2"),
+        ("TAGURU_EMBED_PASSAGES", "1"),
+        ("TAGURU_SEMANTIC_CACHE_THRESHOLD", "0.9"),
+    ];
+    let server = Server::start_with_env("width-change-cross", &env);
+    let ids: Vec<String> = (0..8)
+        .map(|at| {
+            let id = server.create_context(&format!("mill-{at}"));
+            server.ok(
+                "POST",
+                &format!("/contexts/{id}/sources"),
+                Some(json!({"passages": {"docs/mill.md": "The mill produces fresh oysters."}})),
+            );
+            server.ok("POST", &format!("/contexts/{id}/embeddings/refresh"), None);
+            id
+        })
+        .collect();
+    let data_dir = server.stop_gracefully();
+    width.store(4, Ordering::Relaxed);
+    let server = Server::start_on_with_env("width-change-cross", data_dir, &env);
+    let bought = || {
+        metric(
+            &server,
+            "taguru_embedding_requests_total{operation=\"resolve\",outcome=\"ok\"}",
+        )
+    };
+
+    server.ok(
+        "POST",
+        &format!("/contexts/{}/sources/search", ids[0]),
+        Some(json!({"query": "oysters"})),
+    );
+    assert_eq!(bought(), 1);
+
+    let page = server.ok(
+        "POST",
+        "/sources/search",
+        Some(json!({"query": "oysters", "context_ids": ids})),
+    );
+    let searched = page["plan"]["contexts"].as_array().unwrap();
+    assert_eq!(searched.len(), ids.len(), "{page}");
+    for context in searched {
+        assert_eq!(context["lanes"]["vector"]["ran"], json!(false), "{page}");
+    }
+    assert_eq!(bought(), 1);
+}
+
+#[test]
+fn a_replica_reaches_the_vectors_its_writer_embedded_at_a_new_width() {
+    let width = Arc::new(AtomicUsize::new(3));
+    let provider = spawn_width_embeddings(Arc::clone(&width));
+    let bucket = common::scratch_dir("width-change-bucket");
+    std::fs::create_dir_all(&bucket).unwrap();
+    let bucket_url = format!("file://{}", bucket.display());
+    let env = [
+        ("TAGURU_EMBED_URL", provider.as_str()),
+        ("TAGURU_EMBED_MODEL", "titan-v2"),
+        ("TAGURU_EMBED_PASSAGES", "1"),
+        ("TAGURU_REPLICATE_URL", bucket_url.as_str()),
+        ("TAGURU_REPLICATE_INTERVAL_MS", "100"),
+    ];
+    let writer = Server::start_with_env("width-change-writer", &env);
+    let id = writer.create_context("mine");
+    writer.ok(
+        "POST",
+        &format!("/contexts/{id}/sources"),
+        Some(json!({"passages": {"docs/ore.md": "琥珀は樹脂の化石である。"}})),
+    );
+    let refresh = || writer.ok("POST", &format!("/contexts/{id}/embeddings/refresh"), None);
+    refresh();
+    let replica = Server::start_with_env(
+        "width-change-replica",
+        &[
+            &env[..],
+            &[
+                ("TAGURU_REPLICA", "1"),
+                ("TAGURU_WRITER_URL", "http://writer.internal:8248"),
+            ],
+        ]
+        .concat(),
+    );
+    let replica_finds_it = || {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
+        while std::time::Instant::now() < deadline {
+            let (status, page) = replica.call(
+                "POST",
+                &format!("/contexts/{id}/sources/search"),
+                Some(json!({"query": "こはくいろ"})),
+            );
+            if status == 200 && page["hits"][0]["source_id"] == json!("docs/ore.md") {
+                return true;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+        false
+    };
+    assert!(replica_finds_it());
+
+    width.store(4, Ordering::Relaxed);
+    refresh();
+    let sidecar = format!("{id}.pvectors.bin");
+    let written = std::fs::read(writer.data_dir.join(&sidecar)).unwrap();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
+    while std::fs::read(replica.data_dir.join(&sidecar)).ok().as_ref() != Some(&written) {
+        assert!(std::time::Instant::now() < deadline, "the replica lags");
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+
+    assert!(replica_finds_it());
+    let _ = std::fs::remove_dir_all(bucket);
+}

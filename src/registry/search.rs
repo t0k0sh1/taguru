@@ -7,7 +7,7 @@ use taguru::deadline::{Deadline, DeadlineExceeded};
 
 use super::{
     AppState, ContextMeta, Entry, FusedHit, LimitToReach, PassageExplainLookup, PassageSearch,
-    PassageSearchExplanation, PassageSearchHit, PassageSearchLanes, PassageVectorGate, StoredWidth,
+    PassageSearchExplanation, PassageSearchHit, PassageSearchLanes, PassageVectorGate,
     VectorLaneIdle, VectorLaneReport, VectorLaneStatus, bm25_path, passage_terms,
     spelled_passage_terms,
 };
@@ -797,10 +797,9 @@ impl AppState {
             return Ok(None);
         }
         let embedder = self.0.embedder.clone().expect("enabled implies a provider");
-        let stored_width = self.servable_passage_width(entry).map(|width| StoredWidth {
-            width,
-            seen: &entry.passage_width_seen,
-        });
+        let stored_width = self
+            .servable_passage_width(entry)
+            .map(|width| entry.stored_passage_width(width));
         self.cue_vector(&*embedder, query, stored_width, deadline)
             .map(Some)
     }

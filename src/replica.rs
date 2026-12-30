@@ -455,6 +455,9 @@ impl Tailer {
         // still owed (`ensure_context` on a settled stem is O(1), so
         // paying the debt late costs one meta re-read, not a
         // re-hydration).
+        for stem in &report.stale {
+            self.state.replica_note_replaced_vectors(stem);
+        }
         self.pending_refresh.extend(report.stale.iter().cloned());
         for stem in &report.vanished {
             if let Some(name) = self.state.replica_deregister(stem) {
