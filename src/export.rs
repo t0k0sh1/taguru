@@ -3057,10 +3057,14 @@ mod tests {
             )
             .unwrap();
             let parsed = ingest::parse_stream(reimport.as_bytes()).unwrap();
+            assert_eq!(note_views(&state, &id).len(), 1);
+            let blocked_snapshot = dir.join(format!("{id}.passages.bin"));
+            std::fs::create_dir(&blocked_snapshot).unwrap();
             assert!(
                 ingest::apply_batch(&state, &parsed.batches[0], Deadline::unbounded()).is_err(),
                 "the backstop refuses the passage store"
             );
+            std::fs::remove_dir(&blocked_snapshot).unwrap();
             assert_eq!(
                 note_views(&state, &id),
                 vec![("keep me".to_string(), None, false)]

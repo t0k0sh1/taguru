@@ -25,6 +25,7 @@ use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 // parking_lot, not std::sync: a panic while a lock is held must not
 // poison it and brick this context's passage reads and writes for the
@@ -601,6 +602,7 @@ const COMPACT_FLOOR_BYTES: u64 = 4 * 1024 * 1024;
 /// Compact when the pending log outgrows RATIO × the last snapshot
 /// (see the module doc for why a ratio, never a fixed threshold).
 const COMPACT_RATIO: u64 = 1;
+const BACKSTOP_COMPACTION_RETRY: Duration = Duration::from_secs(30);
 
 const SNAPSHOT_MAGIC: &[u8; 8] = b"TAGURUS7";
 const S6_SNAPSHOT_MAGIC: &[u8; 8] = b"TAGURUS6";
@@ -652,6 +654,7 @@ struct PassageStoreInner {
     /// test pins the latter against total stored bytes.
     compactions: u64,
     snapshot_bytes_written: u64,
+    backstop_compaction_failed_at: Option<Instant>,
 }
 
 impl PassageStoreInner {
@@ -857,6 +860,7 @@ impl PassageStore {
                     resident_bytes,
                     compactions: 0,
                     snapshot_bytes_written: 0,
+                    backstop_compaction_failed_at: None,
                 }),
                 snapshot_path,
                 log_path,
@@ -917,7 +921,7 @@ impl PassageStore {
             return Ok(StoreOutcome::default());
         }
         let writer = self.writer.lock();
-        self.refuse_growth_past_backstop()?;
+        self.make_room_below_backstop(&writer)?;
         let counts = self.append_and_apply_locked(&writer, &ops)?;
         Ok(StoreOutcome {
             stored: count,
@@ -971,7 +975,7 @@ impl PassageStore {
                 },
             )?
         };
-        self.refuse_growth_past_backstop()
+        self.make_room_below_backstop(&writer)
             .map_err(AnnotateError::Io)?;
         let annotation = Annotation {
             id,
@@ -1018,7 +1022,7 @@ impl PassageStore {
         if ops.is_empty() {
             return Ok(0);
         }
-        self.refuse_growth_past_backstop()?;
+        self.make_room_below_backstop(&writer)?;
         self.append_and_apply_locked(&writer, &ops)?;
         Ok(ops.len())
     }
@@ -1103,27 +1107,47 @@ impl PassageStore {
             .collect()
     }
 
-    /// The backstop ceiling on the pending log (see `max_log_bytes`):
-    /// refuse growth only when the log is past the operator ceiling AND
-    /// past 2× the last snapshot — the second condition keeps a big
-    /// context approaching its NATURAL ratio trigger from being
-    /// refused; both together mean compaction has demonstrably been
-    /// failing (each failure already warned). Retractions never call
-    /// this: they are how an operator shrinks the store. Callers hold
-    /// `writer`, so the check is exact.
-    fn refuse_growth_past_backstop(&self) -> io::Result<()> {
+    fn is_past_backstop(&self) -> bool {
         let inner = self.inner.read();
-        if self.max_log_bytes > 0
+        self.max_log_bytes > 0
             && inner.log_bytes >= self.max_log_bytes
             && inner.log_bytes >= 2 * inner.snapshot_bytes
-        {
-            return Err(io::Error::other(format!(
-                "the passage log is at {} bytes (cap {}) with compaction failing — \
-                 check disk space and the server log",
-                inner.log_bytes, self.max_log_bytes
-            )));
+    }
+
+    fn backstop_compaction_failed_recently(&self) -> bool {
+        self.inner
+            .read()
+            .backstop_compaction_failed_at
+            .is_some_and(|failed_at| failed_at.elapsed() < BACKSTOP_COMPACTION_RETRY)
+    }
+
+    fn make_room_below_backstop(&self, writer: &MutexGuard<'_, ()>) -> io::Result<()> {
+        if !self.is_past_backstop() {
+            return Ok(());
         }
-        Ok(())
+        if !self.backstop_compaction_failed_recently() {
+            self.compact_or_warn(writer);
+            if !self.is_past_backstop() {
+                return Ok(());
+            }
+            self.inner.write().backstop_compaction_failed_at = Some(Instant::now());
+        }
+        Err(io::Error::other(format!(
+            "the passage log is at {} bytes (cap {}) with compaction failing (retried at most \
+             every {}s) — check disk space and the server log",
+            self.pending_log_bytes(),
+            self.max_log_bytes,
+            BACKSTOP_COMPACTION_RETRY.as_secs()
+        )))
+    }
+
+    fn compact_or_warn(&self, writer: &MutexGuard<'_, ()>) {
+        if let Err(error) = self.compact_locked(writer) {
+            tracing::warn!(
+                "passage log at {} not compacted (will retry on a later write): {error}",
+                self.log_path.display()
+            );
+        }
     }
 
     fn append_and_apply_locked(
@@ -1189,12 +1213,7 @@ impl PassageStore {
             // housekeeping, and a failure must not turn a persisted
             // write into a client-facing error. A stuck compaction
             // shows up as unbounded log growth instead.
-            if let Err(error) = self.compact_locked(writer) {
-                tracing::warn!(
-                    "passage log at {} not compacted (will retry on a later write): {error}",
-                    self.log_path.display()
-                );
-            }
+            self.compact_or_warn(writer);
         }
         Ok(counts)
     }
@@ -1306,7 +1325,10 @@ impl PassageStore {
         inner.snapshot_bytes_written += bytes.len() as u64;
         if inner.next_seq == seen_seq {
             match wal::reset(&self.log_path) {
-                Ok(()) => inner.log_bytes = 0,
+                Ok(()) => {
+                    inner.log_bytes = 0;
+                    inner.backstop_compaction_failed_at = None;
+                }
                 Err(error) => {
                     // Harmless: the fresh watermark makes every logged
                     // record replay-inert; the log is just longer than
@@ -3218,30 +3240,133 @@ mod tests {
         );
     }
 
-    #[test]
-    fn the_log_backstop_refuses_stores_but_not_retracts_and_recovers_after_compaction() {
-        let dir = scratch_dir("backstop");
-        let store = open_capped(&dir, 1);
+    fn leave_an_uncompacted_log(dir: &Path) {
+        let store = open(dir);
         store
             .store(batch(&[("a", "本文A"), ("b", "本文B")]))
             .unwrap();
+        assert!(store.pending_log_bytes() > 0);
+    }
 
-        // Log is past the (absurdly low) cap with no snapshot at all —
-        // the "compaction stuck" shape. Growth is refused; shrinking
-        // and reading are not.
+    fn note(store: &PassageStore) -> Result<Annotation, AnnotateError> {
+        store.annotate("a", None, "note".to_string(), None, "n1".to_string())
+    }
+
+    #[test]
+    fn a_reload_over_the_log_backstop_takes_the_first_growing_write() {
+        type Write = fn(&PassageStore);
+        let growing_writes: [(&str, Write); 3] = [
+            ("store", |store| {
+                store.store(batch(&[("c", "本文C")])).unwrap();
+            }),
+            ("annotate", |store| {
+                note(store).unwrap();
+            }),
+            ("merge", |store| {
+                let restored = Annotation {
+                    id: "n1".to_string(),
+                    paragraph: None,
+                    body: "note".to_string(),
+                    text_sha256: "0".repeat(64),
+                    created_at: 1,
+                    author: None,
+                };
+                assert_eq!(store.merge_annotations("a", &[restored]).unwrap(), 1);
+            }),
+        ];
+        for (name, write) in growing_writes {
+            let dir = scratch_dir(&format!("backstop-reload-{name}"));
+            leave_an_uncompacted_log(&dir);
+
+            let store = open_capped(&dir, 1);
+            write(&store);
+            let sources = store.source_ids();
+            let annotations = store.annotations(None).len();
+            assert_eq!(sources.len() + annotations, 3, "{name}");
+            drop(store);
+
+            let store = open_capped(&dir, 1);
+            assert_eq!(store.source_ids(), sources, "{name}");
+            assert_eq!(store.annotations(None).len(), annotations, "{name}");
+            assert_eq!(text(&store, "a").as_deref(), Some("本文A"), "{name}");
+        }
+    }
+
+    fn refuse_a_write_while_compaction_fails(store: &PassageStore) {
+        crate::storage::fail_persistence_ops_after(0);
         let error = store.store(batch(&[("c", "本文C")])).unwrap_err();
+        assert!(!crate::storage::clear_persistence_fault());
         assert!(error.to_string().contains("cap 1"), "{error}");
+        assert_eq!(text(store, "c"), None);
+    }
+
+    fn age_the_failed_compaction(store: &PassageStore) {
+        let mut inner = store.inner.write();
+        let failed_at = inner.backstop_compaction_failed_at.unwrap();
+        inner.backstop_compaction_failed_at = failed_at.checked_sub(BACKSTOP_COMPACTION_RETRY);
+        assert!(inner.backstop_compaction_failed_at.is_some());
+    }
+
+    #[test]
+    fn the_log_backstop_refuses_growth_but_not_retracts_while_compaction_fails() {
+        let dir = scratch_dir("backstop");
+        leave_an_uncompacted_log(&dir);
+        let store = open_capped(&dir, 1);
+
+        refuse_a_write_while_compaction_fails(&store);
+        assert!(matches!(note(&store), Err(AnnotateError::Io(_))));
+        assert!(store.annotations(None).is_empty());
         assert!(
             store.retract("b").unwrap().passage,
             "retracts must stay allowed"
         );
         assert_eq!(text(&store, "a").as_deref(), Some("本文A"));
+    }
 
-        // A compaction that finally lands truncates the log; stores flow
-        // again (the snapshot also lifts the 2× condition).
-        store.compact().unwrap();
+    #[test]
+    fn a_failed_compaction_at_the_log_backstop_is_retried_after_an_interval() {
+        let dir = scratch_dir("backstop-retry");
+        leave_an_uncompacted_log(&dir);
+        let store = open_capped(&dir, 1);
+        refuse_a_write_while_compaction_fails(&store);
+
+        store.store(batch(&[("c", "本文C")])).unwrap_err();
+        assert_eq!(store.compaction_totals().0, 0);
+
+        age_the_failed_compaction(&store);
+        refuse_a_write_while_compaction_fails(&store);
+
+        age_the_failed_compaction(&store);
         store.store(batch(&[("c", "本文C")])).unwrap();
         assert_eq!(text(&store, "c").as_deref(), Some("本文C"));
+    }
+
+    #[test]
+    fn a_compaction_that_lands_ends_the_wait_of_an_earlier_failure() {
+        let dir = scratch_dir("backstop-wait-ends");
+        leave_an_uncompacted_log(&dir);
+        let store = open_capped(&dir, 1);
+        refuse_a_write_while_compaction_fails(&store);
+
+        store.compact().unwrap();
+        let grown = "本文".repeat(200);
+        store.store(batch(&[("c", &grown)])).unwrap();
+        assert!(store.is_past_backstop());
+        store.store(batch(&[("d", "本文D")])).unwrap();
+        assert_eq!(text(&store, "d").as_deref(), Some("本文D"));
+    }
+
+    #[test]
+    fn a_write_at_the_log_cap_compacts_first_and_one_below_it_does_not() {
+        for (cap_over_the_log, compactions) in [(0, 1), (1, 0)] {
+            let dir = scratch_dir(&format!("backstop-edge-{cap_over_the_log}"));
+            leave_an_uncompacted_log(&dir);
+            let log_bytes = open(&dir).pending_log_bytes() as usize;
+
+            let store = open_capped(&dir, log_bytes + cap_over_the_log);
+            store.store(batch(&[("c", "本文C")])).unwrap();
+            assert_eq!(store.compaction_totals().0, compactions);
+        }
     }
 
     #[test]
@@ -3263,6 +3388,7 @@ mod tests {
         store
             .store(batch(&[("a", "x")]))
             .expect("log_bytes (250) is under 2x snapshot_bytes (400); must not be refused");
+        assert_eq!(store.compaction_totals().0, 0);
     }
 
     #[test]
