@@ -129,11 +129,11 @@ pub(crate) fn spawn(
                     // more leaves this process, and both the metric
                     // and the audit line say so.
                     report_fenced(&state, Some(shipper.claim.generation), newer_generation);
-                    return;
+                    break;
                 }
                 Err(ShipError::ClaimLost { generation }) => {
                     report_claim_lost(&state, generation);
-                    return;
+                    break;
                 }
                 Err(ShipError::Io(error) | ShipError::Local(error)) => {
                     // Transient by assumption: the cursors did not
@@ -185,6 +185,13 @@ pub(crate) fn spawn(
             tokio::select! {
                 _ = tokio::time::sleep(interval) => {}
                 _ = stopped.changed() => {}
+            }
+        }
+        while !*stopped.borrow() {
+            shipper.refresh_lag().await;
+            tokio::select! {
+                _ = tokio::time::sleep(interval) => {}
+                _ = stopped.changed() => return,
             }
         }
     });

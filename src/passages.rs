@@ -1411,6 +1411,12 @@ impl PassageStore {
         self.inner.read().next_seq - 1
     }
 
+    /// [`Self::watermark`], or `None` when a write or a compaction still
+    /// holds the store at `deadline`.
+    pub(crate) fn watermark_unless_busy(&self, deadline: Instant) -> Option<u64> {
+        Some(self.inner.try_read_until(deadline)?.next_seq - 1)
+    }
+
     pub(crate) fn get(&self, source: &str) -> Option<Arc<PassageRecord>> {
         self.inner.read().sources.get(source).cloned()
     }
@@ -3593,6 +3599,18 @@ mod tests {
             store.compact_if_log_outgrew_snapshot(0).unwrap(),
             "log_bytes (snapshot_bytes + 1) must exceed the RATIO*snapshot_bytes threshold"
         );
+    }
+
+    #[test]
+    fn the_watermark_is_not_waited_for_while_the_store_is_busy() {
+        let dir = scratch_dir("watermark-busy");
+        let store = open(&dir);
+        store.store(batch(&[("a", "本文")])).unwrap();
+        assert_eq!(store.watermark_unless_busy(Instant::now()), Some(1));
+        let compacting = store.inner.write();
+        assert_eq!(store.watermark_unless_busy(Instant::now()), None);
+        drop(compacting);
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]

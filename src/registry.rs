@@ -157,6 +157,7 @@ pub(crate) use paths::{
     passages_wal_path, pvectors_path, schema_corrupt_path, schema_path, sources_path, vectors_path,
     wal_path,
 };
+pub(crate) use replication::Busy;
 pub(crate) use retrieval_cache::{CachedRetrieval, RetrievalKey};
 pub(crate) use semantic_cache::{SemanticFill, SemanticServe};
 pub(crate) use terms::{passage_terms, spelled_passage_terms};
@@ -615,6 +616,7 @@ pub struct Entry {
     /// `fetch_max` — store batches finish out of order, and a stale
     /// watermark read must never overwrite a newer one.
     passage_revision: AtomicU64,
+    evicted_passage_seq: AtomicU64,
     /// Advanced by every annotation write (#1208) and keyed into the
     /// passage-search cache, apart from [`Self::passage_revision`]: the
     /// log watermark would also publish a concurrent passage write whose
@@ -780,6 +782,7 @@ impl Entry {
             passages_load_failure: Mutex::new(None),
             passages_admission: Mutex::new(()),
             passage_revision: AtomicU64::new(revision.passages),
+            evicted_passage_seq: AtomicU64::new(0),
             annotation_revision: AtomicU64::new(0),
             disk: Mutex::new(ContextDiskUsage::default()),
             hydrated_family_counted: AtomicBool::new(false),

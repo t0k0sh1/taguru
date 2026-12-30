@@ -1,0 +1,444 @@
+use super::naming::{is_passage_log, lane_kind};
+use super::*;
+use crate::registry::Busy;
+use std::fs::File;
+use std::io::{Read, Seek, SeekFrom};
+
+const FIRST_LOOK_BACK: u64 = 64 * 1024;
+
+const LOCK_PATIENCE: Duration = Duration::from_millis(200);
+
+const LAG_REFRESH: Duration = Duration::from_secs(1);
+
+pub(super) struct LagMeter {
+    data_dir: PathBuf,
+    state: AppState,
+    hydration: Option<Arc<crate::hydrate::Hydrator>>,
+    landed: Option<Manifest>,
+    lanes: BTreeMap<String, LaneLag>,
+    before_cycle: Option<BeforeCycle>,
+    uploads_before_a_baseline: Option<BTreeSet<String>>,
+}
+
+#[derive(Clone)]
+struct LaneLag {
+    context: String,
+    created: Option<SystemTime>,
+    sig: FileSig,
+    last_record: Option<LastRecord>,
+    newest_seq: Option<u64>,
+    shipped_seq: Option<u64>,
+    pending_since: Option<Instant>,
+}
+
+struct BeforeCycle {
+    at: Instant,
+    lanes: BTreeMap<String, LaneLag>,
+}
+
+impl LaneLag {
+    fn is_of_same_file(&self, created: Option<SystemTime>, sig: FileSig) -> bool {
+        self.created == created && self.sig.is_same_file(sig)
+    }
+}
+
+enum Progress {
+    Uploaded { name: String, seq: u64 },
+    Landed(Manifest),
+    Published { name: String, seq: u64 },
+}
+
+/// The shipper's side of the [`LagMeter`]: hands over what was shipped
+/// without waiting for a measurement that is under way.
+#[derive(Clone)]
+pub(super) struct LagReporter {
+    meter: Arc<Mutex<LagMeter>>,
+    progress: Arc<Mutex<Vec<Progress>>>,
+}
+
+impl LagReporter {
+    pub(super) fn new(meter: LagMeter) -> Self {
+        Self {
+            meter: Arc::new(Mutex::new(meter)),
+            progress: Arc::default(),
+        }
+    }
+
+    pub(super) fn note_uploaded(&self, name: &str, seq: u64) {
+        let name = name.to_string();
+        self.progress.lock().push(Progress::Uploaded { name, seq });
+    }
+
+    pub(super) fn note_landed(&self, manifest: Manifest) {
+        self.progress.lock().push(Progress::Landed(manifest));
+    }
+
+    pub(super) fn note_published(&self, name: &str, seq: u64) {
+        let name = name.to_string();
+        self.progress.lock().push(Progress::Published { name, seq });
+    }
+
+    pub(super) async fn start_cycle(&self) {
+        self.off_the_runtime(LagMeter::start_cycle).await;
+    }
+
+    pub(super) async fn finish_cycle(&self, has_succeeded: bool) {
+        self.off_the_runtime(move |meter| meter.finish_cycle(has_succeeded))
+            .await;
+    }
+
+    pub(super) async fn refresh(&self) {
+        self.off_the_runtime(LagMeter::refresh).await;
+    }
+
+    pub(super) async fn keep_refreshing(&self) {
+        loop {
+            tokio::time::sleep(LAG_REFRESH).await;
+            self.refresh().await;
+        }
+    }
+
+    async fn off_the_runtime(&self, measure: impl FnOnce(&mut LagMeter) + Send + 'static) {
+        let Self { meter, progress } = self.clone();
+        let measured = tokio::task::spawn_blocking(move || {
+            let mut meter = meter.lock();
+            let progress = std::mem::take(&mut *progress.lock());
+            meter.follow(progress);
+            measure(&mut meter);
+        });
+        if let Err(error) = measured.await {
+            tracing::warn!(%error, "the replication lag could not be measured");
+        }
+    }
+}
+
+impl LagMeter {
+    pub(super) fn new(
+        data_dir: PathBuf,
+        state: AppState,
+        hydration: Option<Arc<crate::hydrate::Hydrator>>,
+    ) -> Self {
+        let uploads_before_a_baseline = hydration.is_none().then(BTreeSet::new);
+        Self {
+            data_dir,
+            state,
+            hydration,
+            landed: None,
+            lanes: BTreeMap::new(),
+            before_cycle: None,
+            uploads_before_a_baseline,
+        }
+    }
+
+    fn follow(&mut self, progress: Vec<Progress>) {
+        for step in progress {
+            match step {
+                Progress::Uploaded { name, seq } if self.landed.is_none() => {
+                    self.settle(&name, seq);
+                }
+                Progress::Uploaded { .. } => {}
+                Progress::Landed(manifest) => self.note_landed(manifest),
+                Progress::Published { name, seq } => self.settle(&name, seq),
+            }
+        }
+    }
+
+    fn note_landed(&mut self, manifest: Manifest) {
+        let is_first = self.landed.replace(manifest).is_none();
+        if is_first {
+            for lane in self.lanes.values_mut() {
+                lane.shipped_seq = None;
+            }
+        }
+    }
+
+    fn refresh(&mut self) {
+        let mut names: BTreeSet<String> = self.lanes.keys().cloned().collect();
+        names.extend(self.logs_on_disk().unwrap_or_default());
+        let deadline = Instant::now() + LOCK_PATIENCE;
+        for name in names {
+            match self.measure(&name, deadline) {
+                Ok(lane) => {
+                    self.lanes.insert(name.clone(), lane);
+                }
+                Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                    self.lanes.remove(&name);
+                    let metrics = self.state.metrics();
+                    metrics.forget_replication_lane(lane_stem(&name), lane_kind(&name));
+                }
+                Err(_) => {}
+            }
+            let uploads = self.uploads_before_a_baseline.as_ref();
+            let may_be_known = uploads.is_none_or(|uploads| uploads.contains(&name));
+            if let Some(lane) = self.lanes.get(&name).filter(|_| may_be_known) {
+                self.report(&name, lane);
+            }
+        }
+    }
+
+    fn start_cycle(&mut self) {
+        self.refresh();
+        self.before_cycle = Some(BeforeCycle {
+            at: Instant::now(),
+            lanes: self.lanes.clone(),
+        });
+    }
+
+    fn finish_cycle(&mut self, has_succeeded: bool) {
+        self.before_cycle = None;
+        if has_succeeded || self.landed.is_some() {
+            self.uploads_before_a_baseline = None;
+        }
+        self.refresh();
+    }
+
+    /// Everything acknowledged before a cycle read the first file is in
+    /// the bucket once the cycle has shipped the log and a manifest names
+    /// it: in the segments of the log, or in the snapshot that emptied
+    /// the log.
+    fn settle(&mut self, name: &str, uploaded_seq: u64) {
+        let (Some(before), Some(lane)) = (&self.before_cycle, self.lanes.get_mut(name)) else {
+            return;
+        };
+        let earlier = before.lanes.get(name);
+        if let Some(earlier) = earlier.filter(|it| it.is_of_same_file(lane.created, lane.sig)) {
+            let uploaded_seq = Some(uploaded_seq).filter(|&seq| seq > 0);
+            let acknowledged = self.state.newest_acknowledged_seq(
+                lane_stem(name),
+                is_passage_log(name),
+                uploaded_seq,
+                Instant::now(),
+            );
+            let uploaded_seq = uploaded_seq.and_then(|_| acknowledged.ok().flatten());
+            lane.shipped_seq = earlier.newest_seq.max(uploaded_seq);
+            lane.pending_since = lane.pending_since.map(|since| since.max(before.at));
+        }
+        if let Some(uploads) = &mut self.uploads_before_a_baseline {
+            uploads.insert(name.to_string());
+        }
+    }
+
+    fn logs_on_disk(&self) -> io::Result<Vec<String>> {
+        let mut logs = Vec::new();
+        for entry in std::fs::read_dir(&self.data_dir)? {
+            let name = entry?.file_name().into_string();
+            logs.extend(
+                name.into_iter()
+                    .filter(|it| classify(it) == EntryKind::LogLane),
+            );
+        }
+        Ok(logs)
+    }
+
+    fn report(&self, name: &str, lane: &LaneLag) {
+        let newest_seq = lane.newest_seq.unwrap_or(0);
+        let behind = newest_seq.saturating_sub(lane.shipped_seq.unwrap_or(0));
+        let age_secs = lane.pending_since.map_or(0, |it| it.elapsed().as_secs());
+        self.state.metrics().note_replication_lane(
+            lane_stem(name),
+            &lane.context,
+            lane_kind(name),
+            behind,
+            age_secs,
+        );
+    }
+
+    fn measure(&self, name: &str, deadline: Instant) -> io::Result<LaneLag> {
+        let path = self.data_dir.join(name);
+        let metadata = std::fs::metadata(&path)?;
+        let created = metadata.created().ok();
+        let sig = FileSig::of(&metadata);
+        let known = self.lanes.get(name);
+        let earlier = known.filter(|it| it.is_of_same_file(created, sig));
+        let unchanged = earlier.filter(|it| it.sig == sig);
+        let former = earlier.and_then(|it| it.last_record);
+        let (last_record, has_only_grown) = match unchanged {
+            Some(_) => (former, true),
+            None => {
+                let mut log = File::open(&path)?;
+                let has_only_grown = match former {
+                    Some(former) => former.is_still_in(&mut log)?,
+                    None => false,
+                };
+                (last_record_of(&mut log)?, has_only_grown)
+            }
+        };
+        let newest_in_log = last_record.map(|it| it.seq);
+        let newest_before = earlier.and_then(|it| it.newest_seq);
+        let acknowledged = self.state.newest_acknowledged_seq(
+            lane_stem(name),
+            is_passage_log(name),
+            newest_in_log,
+            deadline,
+        );
+        let newest_seq = match acknowledged {
+            Ok(newest) => newest.or(newest_before),
+            Err(Busy) => newest_before.or(newest_in_log),
+        };
+        let replaced_by_an_empty_log =
+            self.landed.is_some() && known.is_some() && earlier.is_none() && last_record.is_none();
+        let known_shipped = earlier.and_then(|it| it.shipped_seq);
+        let shipped_seq = match known_shipped.or(replaced_by_an_empty_log.then_some(0)) {
+            Some(shipped_seq) if has_only_grown => Some(shipped_seq),
+            known => self
+                .shipped_seq_of_records(name, &std::fs::read(&path)?, known, newest_seq)
+                .or_else(|| self.lacks_the_snapshot_of(name).then_some(0))
+                .or(newest_seq),
+        };
+        let still_pending = earlier.filter(|it| it.newest_seq > shipped_seq);
+        let pending_since = still_pending.and_then(|it| it.pending_since);
+        let context = self.state.name_unless_busy(lane_stem(name), deadline);
+        let context = context.or_else(|| Some(known?.context.clone()));
+        Ok(LaneLag {
+            context: context.unwrap_or_else(|| lane_stem(name).to_string()),
+            created,
+            sig,
+            last_record,
+            newest_seq,
+            shipped_seq,
+            pending_since: (newest_seq > shipped_seq)
+                .then(|| pending_since.unwrap_or_else(Instant::now)),
+        })
+    }
+
+    fn shipped_seq_of_records(
+        &self,
+        name: &str,
+        log: &[u8],
+        known: Option<u64>,
+        newest_seq: Option<u64>,
+    ) -> Option<u64> {
+        let before_the_log = oldest_seq(log).map(|oldest| oldest.saturating_sub(1));
+        if known.is_some_and(|known| before_the_log.is_none_or(|before| before >= known)) {
+            return known;
+        }
+        let lane = match &self.landed {
+            Some(landed) => landed.lanes.get(name).copied(),
+            None => self.hydration.as_ref().and_then(|it| it.shipped_lane(name)),
+        };
+        let shipped_seq = match lane.filter(|lane| lane.seq > 0) {
+            Some(lane) if lane.is_prefix_of(log) => Some(lane.seq),
+            Some(lane) => {
+                let is_of_a_deleted_log = newest_seq.is_some_and(|newest| newest < lane.seq);
+                let without_records = if is_of_a_deleted_log { 0 } else { lane.seq };
+                Some(before_the_log.map_or(without_records, |seq| seq.min(lane.seq)))
+            }
+            None => before_the_log,
+        };
+        shipped_seq.into_iter().chain(known).min()
+    }
+
+    fn lacks_the_snapshot_of(&self, name: &str) -> bool {
+        let snapshot = parent_snapshot_of(name).expect("lane names always carry a wal suffix");
+        let landed = self.landed.as_ref();
+        landed.is_some_and(|it| !it.files.contains_key(&snapshot))
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct LastRecord {
+    seq: u64,
+    start: u64,
+    len: u64,
+    crc: u32,
+}
+
+impl LastRecord {
+    fn is_still_in(self, log: &mut File) -> io::Result<bool> {
+        let line = read_range(log, self.start, self.len)?;
+        Ok(line.len() as u64 == self.len && crate::crc32c::crc32c(&line) == self.crc)
+    }
+}
+
+fn read_range(log: &mut File, start: u64, len: u64) -> io::Result<Vec<u8>> {
+    log.seek(SeekFrom::Start(start))?;
+    let mut bytes = Vec::new();
+    log.take(len).read_to_end(&mut bytes)?;
+    Ok(bytes)
+}
+
+fn seq_of_line(line: &[u8]) -> Option<u64> {
+    #[derive(serde::Deserialize)]
+    struct SeqOnly {
+        seq: u64,
+    }
+    let line = line.strip_suffix(b"\n")?;
+    let record: SeqOnly = serde_json::from_slice(line).ok()?;
+    Some(record.seq)
+}
+
+fn oldest_seq(log: &[u8]) -> Option<u64> {
+    log.split_inclusive(|&b| b == b'\n').find_map(seq_of_line)
+}
+
+fn last_record_of(log: &mut File) -> io::Result<Option<LastRecord>> {
+    let end = log.metadata()?.len();
+    let mut look_back = FIRST_LOOK_BACK;
+    loop {
+        let start = end.saturating_sub(look_back);
+        let bytes = read_range(log, start, end - start)?;
+        let mut line_end = start + bytes.len() as u64;
+        let mut lines = bytes.split_inclusive(|&b| b == b'\n');
+        if start > 0 {
+            lines.next();
+        }
+        for line in lines.rev() {
+            let len = line.len() as u64;
+            line_end -= len;
+            if let Some(seq) = seq_of_line(line) {
+                return Ok(Some(LastRecord {
+                    seq,
+                    start: line_end,
+                    len,
+                    crc: crate::crc32c::crc32c(line),
+                }));
+            }
+        }
+        if start == 0 {
+            return Ok(None);
+        }
+        look_back = look_back.saturating_mul(2);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_newest_seq_is_found_behind_torn_corrupt_and_long_lines() {
+        let path = std::env::temp_dir().join(format!("taguru-lag-tail-{}", std::process::id()));
+        let long = format!("{{\"seq\":7,\"text\":\"{}\"}}\n", "x".repeat(300_000));
+        let complete = format!("{{\"seq\":6}}\n{long}");
+        let corrupt = "corrupt\n".repeat(20_000);
+        for (log, newest) in [
+            (complete.clone(), Some(7)),
+            (format!("{complete}{{\"seq\":8"), Some(7)),
+            (format!("{complete}{{\"seq\":8}}"), Some(7)),
+            (format!("{complete}{corrupt}"), Some(7)),
+            (corrupt, None),
+            (String::new(), None),
+        ] {
+            std::fs::write(&path, log).unwrap();
+            let mut file = File::open(&path).unwrap();
+            let found = last_record_of(&mut file).unwrap();
+            assert_eq!(found.map(|it| it.seq), newest);
+            assert!(found.is_none_or(|it| it.is_still_in(&mut file).unwrap()));
+        }
+        std::fs::write(&path, &complete).unwrap();
+        let last = last_record_of(&mut File::open(&path).unwrap()).unwrap();
+        for (log, is_still_there) in [
+            (format!("{complete}{{\"seq\":8}}\n"), true),
+            (complete.replace('x', "y"), false),
+            ("{\"seq\":6}\n".to_string(), false),
+        ] {
+            std::fs::write(&path, log).unwrap();
+            let mut file = File::open(&path).unwrap();
+            assert_eq!(
+                last.unwrap().is_still_in(&mut file).unwrap(),
+                is_still_there
+            );
+        }
+        std::fs::remove_file(path).unwrap();
+    }
+}

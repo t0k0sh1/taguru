@@ -1,4 +1,33 @@
 use super::*;
+use std::time::Instant;
+
+enum LoggedSeq {
+    InMemory(u64),
+    LastKnown(u64),
+}
+
+/// The `context` was locked for as long as the caller could wait.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct Busy;
+
+impl Entry {
+    fn newest_graph_seq(&self, deadline: Instant) -> Result<LoggedSeq, Busy> {
+        let inner = self.inner.try_read_until(deadline).ok_or(Busy)?;
+        let seq = inner.last_logged_seq();
+        Ok(match inner.slot {
+            Slot::Hot(_) => LoggedSeq::InMemory(seq),
+            Slot::Cold | Slot::Deleted => LoggedSeq::LastKnown(seq),
+        })
+    }
+
+    fn newest_passage_seq(&self, deadline: Instant) -> Result<LoggedSeq, Busy> {
+        let store = self.passages.try_lock_until(deadline).ok_or(Busy)?.clone();
+        Ok(match store {
+            Some(store) => LoggedSeq::InMemory(store.watermark_unless_busy(deadline).ok_or(Busy)?),
+            None => LoggedSeq::LastKnown(self.evicted_passage_seq.load(Ordering::Relaxed)),
+        })
+    }
+}
 
 impl AppState {
     /// Under `serve --replica`: the write-refusal's payload, and the
@@ -13,6 +42,43 @@ impl AppState {
 
     pub fn is_replica(&self) -> bool {
         self.0.replica.is_some()
+    }
+
+    /// [`AppState::name_of_stem`] for a caller that must not wait past
+    /// `deadline` while the `context` is loaded or written.
+    pub(crate) fn name_unless_busy(&self, stem: &str, deadline: Instant) -> Option<String> {
+        let entry = self.lookup_id(stem)?;
+        let inner = entry.inner.try_read_until(deadline)?;
+        Some(inner.name.clone())
+    }
+
+    /// The seq of the last record a client got an acknowledgement for,
+    /// from the graph log or the passage log of `stem`. A log can end in
+    /// a record whose write failed and is about to be rolled back, and a
+    /// save empties it, so what `newest_in_log` says is only the answer
+    /// while the `context` is not in memory.
+    pub(crate) fn newest_acknowledged_seq(
+        &self,
+        stem: &str,
+        of_passages: bool,
+        newest_in_log: Option<u64>,
+        deadline: Instant,
+    ) -> Result<Option<u64>, Busy> {
+        let Some(entry) = self.lookup_id(stem) else {
+            return Ok(newest_in_log);
+        };
+        let known = if of_passages {
+            entry.newest_passage_seq(deadline)?
+        } else {
+            entry.newest_graph_seq(deadline)?
+        };
+        Ok(match (known, newest_in_log) {
+            (LoggedSeq::InMemory(seq), Some(in_log)) => Some(seq.min(in_log)),
+            (LoggedSeq::LastKnown(_), Some(in_log)) => Some(in_log),
+            (LoggedSeq::InMemory(seq) | LoggedSeq::LastKnown(seq), None) => {
+                Some(seq).filter(|&seq| seq > 0)
+            }
+        })
     }
 
     /// Replica tailer: registers a `context` a newer manifest introduced
@@ -417,6 +483,53 @@ mod tests {
             ),
         )
         .unwrap();
+    }
+
+    #[test]
+    fn the_newest_acknowledged_seq_outlives_the_log_and_the_eviction_that_emptied_it() {
+        let dir = scratch_dir("newest-acknowledged");
+        let state = AppState::boot(dir.clone(), usize::MAX, None).unwrap();
+        let id = state.create("sake", ContextMeta::default()).unwrap();
+        let now = Instant::now;
+        let try_ask =
+            |of_passages, in_log| state.newest_acknowledged_seq(&id, of_passages, in_log, now());
+        let ask = |of_passages, in_log| try_ask(of_passages, in_log).unwrap();
+        assert_eq!(ask(false, None), None);
+        assert_eq!(ask(true, None), None);
+        assert_eq!(ask(true, Some(7)), Some(7));
+
+        let ops = vec![assoc_op("a", "b", "c", 1.0, None)];
+        let written = state.add_associations(&id, ops, Deadline::unbounded());
+        written.unwrap().unwrap();
+        let passages = plain(BTreeMap::from([("note".to_string(), "text".to_string())]));
+        state.store_passages(&id, passages).unwrap().unwrap();
+        let annotated = state.annotate(&id, "note", None, "remark".to_string(), None);
+        assert!(annotated.unwrap().is_ok());
+        for (of_passages, newest) in [(false, 1), (true, 2)] {
+            assert_eq!(ask(of_passages, None), Some(newest));
+            assert_eq!(ask(of_passages, Some(9)), Some(newest));
+            assert_eq!(ask(of_passages, Some(1)), Some(1));
+        }
+
+        let entry = state.lookup_id(&id).unwrap();
+        assert!(state.evict_entry("sake", &entry));
+        let log = fs::metadata(passages_wal_path(&dir, &id)).unwrap();
+        assert_eq!(log.len(), 0);
+        assert_eq!(ask(false, None), Some(1));
+        assert_eq!(ask(true, None), Some(2));
+        assert_eq!(ask(true, Some(9)), Some(9));
+
+        assert_eq!(state.name_unless_busy(&id, now()).as_deref(), Some("sake"));
+        let being_written = entry.inner.write();
+        assert_eq!(state.name_unless_busy(&id, now()), None);
+        assert_eq!(try_ask(false, Some(1)), Err(Busy));
+        drop(being_written);
+        let being_loaded = entry.passages.lock();
+        assert_eq!(try_ask(true, Some(1)), Err(Busy));
+        drop(being_loaded);
+        let unknown = state.newest_acknowledged_seq("none", false, Some(3), now());
+        assert_eq!(unknown, Ok(Some(3)));
+        let _ = fs::remove_dir_all(dir);
     }
 
     /// The retrieval cache's guard against a replica lineage switch: a

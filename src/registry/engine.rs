@@ -1297,6 +1297,9 @@ impl AppState {
                 // instead of re-`stat`ing the files, and the entry lock
                 // keeps them from seeing the store gone but its sizes
                 // not yet recorded.
+                entry
+                    .evicted_passage_seq
+                    .store(store.watermark(), Ordering::Relaxed);
                 let bytes = store.disk_bytes();
                 inner.passages_wal_bytes = bytes.log;
                 entry.disk.lock().passages_bytes = bytes.snapshot;
