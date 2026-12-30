@@ -615,6 +615,7 @@ pub struct Entry {
     /// `fetch_max` — store batches finish out of order, and a stale
     /// watermark read must never overwrite a newer one.
     passage_revision: AtomicU64,
+    evicted_passage_seq: AtomicU64,
     /// Advanced by every annotation write (#1208) and keyed into the
     /// passage-search cache, apart from [`Self::passage_revision`]: the
     /// log watermark would also publish a concurrent passage write whose
@@ -780,6 +781,7 @@ impl Entry {
             passages_load_failure: Mutex::new(None),
             passages_admission: Mutex::new(()),
             passage_revision: AtomicU64::new(revision.passages),
+            evicted_passage_seq: AtomicU64::new(0),
             annotation_revision: AtomicU64::new(0),
             disk: Mutex::new(ContextDiskUsage::default()),
             hydrated_family_counted: AtomicBool::new(false),

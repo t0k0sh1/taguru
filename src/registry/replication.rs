@@ -18,7 +18,7 @@ impl Entry {
     fn newest_passage_seq(&self) -> Option<LoggedSeq> {
         Some(match self.passages.try_lock()?.as_ref() {
             Some(store) => LoggedSeq::InMemory(store.watermark()),
-            None => LoggedSeq::LastKnown(self.passage_revision.load(Ordering::Relaxed)),
+            None => LoggedSeq::LastKnown(self.evicted_passage_seq.load(Ordering::Relaxed)),
         })
     }
 }
@@ -468,6 +468,45 @@ mod tests {
             ),
         )
         .unwrap();
+    }
+
+    #[test]
+    fn the_newest_acknowledged_seq_outlives_the_log_and_the_eviction_that_emptied_it() {
+        let dir = scratch_dir("newest-acknowledged");
+        let state = AppState::boot(dir.clone(), usize::MAX, None).unwrap();
+        let id = state.create("sake", ContextMeta::default()).unwrap();
+        let ask = |of_passages, in_log| state.newest_acknowledged_seq(&id, of_passages, in_log);
+        assert_eq!(ask(false, None), None);
+        assert_eq!(ask(true, None), None);
+        assert_eq!(ask(true, Some(7)), Some(7));
+
+        let ops = vec![assoc_op("a", "b", "c", 1.0, None)];
+        let written = state.add_associations(&id, ops, Deadline::unbounded());
+        written.unwrap().unwrap();
+        let passages = plain(BTreeMap::from([("note".to_string(), "text".to_string())]));
+        state.store_passages(&id, passages).unwrap().unwrap();
+        let annotated = state.annotate(&id, "note", None, "remark".to_string(), None);
+        assert!(annotated.unwrap().is_ok());
+        for (of_passages, newest) in [(false, 1), (true, 2)] {
+            assert_eq!(ask(of_passages, None), Some(newest));
+            assert_eq!(ask(of_passages, Some(9)), Some(newest));
+            assert_eq!(ask(of_passages, Some(1)), Some(1));
+        }
+
+        let entry = state.lookup_id(&id).unwrap();
+        assert!(state.evict_entry("sake", &entry));
+        let log = fs::metadata(passages_wal_path(&dir, &id)).unwrap();
+        assert_eq!(log.len(), 0);
+        assert_eq!(ask(false, None), Some(1));
+        assert_eq!(ask(true, None), Some(2));
+        assert_eq!(ask(true, Some(9)), Some(9));
+
+        let being_written = entry.inner.write();
+        assert_eq!(ask(false, None), None);
+        assert_eq!(ask(false, Some(1)), Some(1));
+        drop(being_written);
+        assert_eq!(state.newest_acknowledged_seq("none", false, None), None);
+        let _ = fs::remove_dir_all(dir);
     }
 
     /// The retrieval cache's guard against a replica lineage switch: a

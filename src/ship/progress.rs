@@ -177,16 +177,6 @@ impl LaneState {
             last_seen_sig: None,
         }
     }
-
-    pub(super) fn extent(&self) -> ManifestLane {
-        ManifestLane {
-            series: self.series,
-            segments: self.next_seg,
-            len: self.shipped_offset,
-            crc: self.shipped_crc,
-            seq: self.shipped_seq,
-        }
-    }
 }
 
 #[cfg(test)]
