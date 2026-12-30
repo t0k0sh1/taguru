@@ -305,3 +305,49 @@ fn wordings_used_before_a_width_change_reach_the_vectors_after_the_refresh() {
     );
     assert_eq!(explained["semantic"]["cosine"], json!(1.0), "{explained}");
 }
+
+#[test]
+fn a_paraphrase_of_a_wording_used_before_a_width_change_is_served_from_the_semantic_cache() {
+    let width = Arc::new(AtomicUsize::new(3));
+    let provider = spawn_width_embeddings(Arc::clone(&width));
+    let server = Server::start_with_env(
+        "width-change-paraphrase",
+        &[
+            ("TAGURU_EMBED_URL", provider.as_str()),
+            ("TAGURU_EMBED_MODEL", "titan-v2"),
+            ("TAGURU_EMBED_PASSAGES", "1"),
+            ("TAGURU_SEMANTIC_CACHE_THRESHOLD", "0.9"),
+        ],
+    );
+    server.ok(
+        "POST",
+        "/contexts",
+        Some(json!({"name": "mill", "description": "d"})),
+    );
+    let context = format!("/contexts/{}", server.cx("mill"));
+    server.ok(
+        "POST",
+        &format!("{context}/sources"),
+        Some(json!({"passages": {"docs/mill.md": "The mill produces fresh oysters."}})),
+    );
+    let refresh = || {
+        server.ok("POST", &format!("{context}/embeddings/refresh"), None);
+    };
+    let search = |query: &str| {
+        server.ok(
+            "POST",
+            &format!("{context}/sources/search"),
+            Some(json!({ "query": query })),
+        );
+    };
+    refresh();
+    search("does the mill produce oysters");
+    width.store(4, Ordering::Relaxed);
+    refresh();
+    search("does the mill produce oysters");
+
+    search("are oysters produced by the mill");
+
+    let hits = metric(&server, "taguru_semantic_cache_total{outcome=\"hit\"}");
+    assert_eq!(hits, 1);
+}

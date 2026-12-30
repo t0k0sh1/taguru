@@ -563,6 +563,8 @@ pub struct Entry {
     /// `vectors_load_failure`'s mirror for `passage_vectors` — see that
     /// field's doc.
     passage_vectors_load_failure: Mutex<Option<std::time::Instant>>,
+    gloss_width_seen: SeenWidth,
+    passage_width_seen: SeenWidth,
     /// Set when a passage store/retract lands, cleared when a passage
     /// embedding refresh claims it — the auto-refresh ticker's signal
     /// (passage writes do not mark the GRAPH dirty, so the flush list
@@ -753,6 +755,8 @@ impl Entry {
             bm25_dirty: AtomicBool::new(false),
             passage_vectors: Mutex::new(None),
             passage_vectors_load_failure: Mutex::new(None),
+            gloss_width_seen: SeenWidth::default(),
+            passage_width_seen: SeenWidth::default(),
             passages_embed_dirty: AtomicBool::new(false),
             passage_refresh: Mutex::new(()),
             rename: Mutex::new(()),
@@ -2729,11 +2733,9 @@ struct StateInner {
     /// of the PROVIDER, not of any one `context`'s data. Lets a refresh
     /// skip its width probe (`embeddings.rs`) when a recent-enough
     /// observation already agrees with what is carried, instead of
-    /// paying a provider round trip on every no-op pass, and tells a
-    /// query whether its cached vector is outdated. See
+    /// paying a provider round trip on every no-op pass. See
     /// [`AppState::provider_width_recently_confirmed`].
     observed_embed_width: Mutex<Option<(std::time::Instant, usize)>>,
-    cue_width_rechecked: Mutex<Option<std::time::Instant>>,
     /// The exact-match retrieval cache (issue #150): an identical
     /// request against an identical corpus state answers from the
     /// stored response. Unlike `cue_cache`, validity is
@@ -2940,6 +2942,29 @@ struct CueCache {
     /// answer at all, so `insert` never sees a zero-length vector to
     /// begin with.
     width: Option<usize>,
+    last_embedding_started: Option<std::time::Instant>,
+}
+
+#[derive(Default)]
+struct SeenWidth(Mutex<Option<(usize, std::time::Instant)>>);
+
+impl SeenWidth {
+    fn since(&self, width: usize) -> std::time::Instant {
+        let mut seen = self.0.lock();
+        match *seen {
+            Some((seen_width, since)) if seen_width == width => since,
+            _ => {
+                let now = std::time::Instant::now();
+                *seen = Some((width, now));
+                now
+            }
+        }
+    }
+}
+
+struct StoredWidth<'a> {
+    width: usize,
+    seen: &'a SeenWidth,
 }
 
 impl CueCache {
@@ -3191,8 +3216,13 @@ impl AppState {
         match self.timed_embed(embedder, texts, EmbedPurpose::Index, deadline) {
             Ok(vectors) => {
                 self.0.metrics.record_embed_refresh(true);
+                // Every refresh embed call — probe included — lands
+                // here, so this is where the process-wide width
+                // observation `provider_width_recently_confirmed`
+                // reads gets refreshed, regardless of which context or
+                // table asked.
                 if let Some(width) = vectors.first().map(Vec::len) {
-                    self.observe_provider_width(width);
+                    *self.0.observed_embed_width.lock() = Some((std::time::Instant::now(), width));
                 }
                 Ok(vectors)
             }
@@ -3201,10 +3231,6 @@ impl AppState {
                 Err(error)
             }
         }
-    }
-
-    fn observe_provider_width(&self, width: usize) {
-        *self.0.observed_embed_width.lock() = Some((std::time::Instant::now(), width));
     }
 
     /// Whether a refresh may skip its own width probe: the provider's
@@ -3217,24 +3243,12 @@ impl AppState {
     /// an unconfirmed skip could hide a real width change, but an
     /// unconfirmed probe only ever costs one extra call.
     fn provider_width_recently_confirmed(&self, carried: usize) -> bool {
-        self.recently_observed_width() == Some(carried)
-    }
-
-    fn recently_observed_width(&self) -> Option<usize> {
         self.0
             .observed_embed_width
             .lock()
-            .filter(|(observed_at, _)| width_observation_fresh(observed_at))
-            .map(|(_, width)| width)
-    }
-
-    fn claim_cue_width_recheck(&self) -> bool {
-        let mut rechecked = self.0.cue_width_rechecked.lock();
-        if rechecked.as_ref().is_some_and(width_observation_fresh) {
-            return false;
-        }
-        *rechecked = Some(std::time::Instant::now());
-        true
+            .is_some_and(|(observed_at, width)| {
+                width == carried && width_observation_fresh(&observed_at)
+            })
     }
 
     /// Test-only: rewinds the remembered provider width observation so
@@ -3247,34 +3261,31 @@ impl AppState {
                 .checked_sub(by)
                 .expect("test ages within the Instant range");
         }
-        if let Some(rechecked_at) = &mut *self.0.cue_width_rechecked.lock() {
-            *rechecked_at = rechecked_at
-                .checked_sub(by)
-                .expect("test ages within the Instant range");
-        }
     }
 
     /// The query side of every embedding lookup: process cache first,
     /// provider (as [`EmbedPurpose::Query`]) on a miss. A cached vector
-    /// that differs from `stored_width` is embedded again when the
-    /// provider is known to answer another width by now, and once per
-    /// `WIDTH_OBSERVATION_TRUST` when its width is not known. No lock is
-    /// held across the provider call.
+    /// that differs in width from the `stored` ones counts as a miss when
+    /// it is the older side: the stored width, or a refresh that saw the
+    /// provider answer another width, is newer than the last query
+    /// embedding. No lock is held across the provider call.
     fn cue_vector(
         &self,
         embedder: &dyn EmbeddingProvider,
         cue: &str,
-        stored_width: Option<usize>,
+        stored: Option<StoredWidth<'_>>,
         deadline: Deadline,
     ) -> Result<Arc<Vec<f32>>, String> {
-        let cached = self.0.cue_cache.lock().get(cue);
-        let provider_width = self.recently_observed_width();
-        if let Some(vector) = &cached
-            && (stored_width.is_none_or(|width| width == vector.len())
-                || match provider_width {
-                    Some(width) => width == vector.len(),
-                    None => !self.claim_cue_width_recheck(),
-                })
+        let stored = stored.map(|stored| (stored.width, stored.seen.since(stored.width)));
+        let (cached, last_embedding_started) = {
+            let mut cache = self.0.cue_cache.lock();
+            (cache.get(cue), cache.last_embedding_started)
+        };
+        if let Some(vector) = cached
+            && stored.is_none_or(|(width, since)| {
+                width == vector.len()
+                    || !self.is_outdated_cue(vector.len(), last_embedding_started, since)
+            })
         {
             // The one bit `taguru.embed` (the provider client span) has
             // no way to show, since it never opens on a cache hit: this
@@ -3282,9 +3293,9 @@ impl AppState {
             // (ADR 0008 §5). No cue text on the event — counts and
             // reasons only, per §8.
             tracing::info!(taguru.reason = "cue_cache_hit", "taguru.cache");
-            return Ok(Arc::clone(vector));
+            return Ok(vector);
         }
-        let not_known_outdated = cached.filter(|_| provider_width.is_none());
+        let started = std::time::Instant::now();
         match self.timed_embed(embedder, &[cue], EmbedPurpose::Query, deadline) {
             Ok(mut vectors) => {
                 let vector = vectors.pop().unwrap_or_default();
@@ -3306,19 +3317,33 @@ impl AppState {
                     ));
                 }
                 self.0.metrics.record_embed_resolve(true);
-                self.observe_provider_width(vector.len());
                 let vector = Arc::new(vector);
-                self.0
-                    .cue_cache
-                    .lock()
-                    .insert(cue.to_string(), Arc::clone(&vector));
+                let mut cache = self.0.cue_cache.lock();
+                cache.insert(cue.to_string(), Arc::clone(&vector));
+                cache.last_embedding_started = Some(started);
                 Ok(vector)
             }
             Err(error) => {
                 self.0.metrics.record_embed_resolve(false);
-                not_known_outdated.ok_or(error)
+                Err(error)
             }
         }
+    }
+
+    fn is_outdated_cue(
+        &self,
+        cached_width: usize,
+        last_embedding_started: Option<std::time::Instant>,
+        stored_since: std::time::Instant,
+    ) -> bool {
+        let refresh_saw_another_width = self
+            .0
+            .observed_embed_width
+            .lock()
+            .filter(|&(_, width)| width != cached_width)
+            .map(|(observed_at, _)| observed_at);
+        last_embedding_started < Some(stored_since)
+            || last_embedding_started < refresh_saw_another_width
     }
 
     /// The paragraph vector sidecar, loaded on first use and held until

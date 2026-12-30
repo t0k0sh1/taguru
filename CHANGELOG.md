@@ -1113,9 +1113,8 @@ Entries that change an on-disk format or a response shape say so.
   resolve went without their semantic lane for that wording, and reported
   that the stored vectors await a refresh, although they were current,
   until another new query reached the provider or the server restarted.
-  A kept query vector that differs in width from the stored vectors is
-  now embedded again; while the stored vectors really await a refresh,
-  this costs at most one query embedding a minute (#1468).
+  A kept query vector is now embedded again when the stored vectors, or a
+  refresh, show that the width has changed since (#1468).
 
 ### Changed
 

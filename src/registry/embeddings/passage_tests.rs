@@ -1433,7 +1433,6 @@ mod tests {
         fs::copy(pvectors_path(&other_dir, &stem), pvectors_path(&dir, &stem)).unwrap();
         let entry = state.lookup_named("sake").unwrap();
         *entry.passage_vectors.lock() = None;
-        state.age_width_observation(crate::registry::WIDTH_OBSERVATION_TRUST);
 
         assert!(vector_lane_ran(&state));
         let _ = fs::remove_dir_all(dir);
@@ -1453,7 +1452,7 @@ mod tests {
     }
 
     #[test]
-    fn a_cached_query_is_bought_once_a_minute_while_the_vectors_await_a_refresh() {
+    fn a_cached_query_is_not_bought_again_while_the_vectors_await_a_refresh() {
         let dir = scratch_dir("pvec-width-awaiting-refresh");
         let provider = SwitchableEmbeddings::healthy("good");
         let state = boot_sake(&dir, &provider);
@@ -1462,21 +1461,19 @@ mod tests {
         refresh_sake(&state).unwrap();
         provider.width.store(4, Ordering::Relaxed);
         assert!(awaits_a_refresh(&state));
-        provider.take_inputs_sold();
+        assert_eq!(provider.take_inputs_sold(), 2);
 
-        for bought in [0, 1, 1] {
-            for _ in 0..3 {
-                assert!(awaits_a_refresh(&state));
-            }
-            assert_eq!(provider.take_inputs_sold(), bought);
-            state.age_width_observation(crate::registry::WIDTH_OBSERVATION_TRUST);
-        }
+        state.age_width_observation(crate::registry::WIDTH_OBSERVATION_TRUST);
+        let entry = state.lookup_named("sake").unwrap();
+        *entry.passage_vectors.lock() = None;
+        provider.fail_after(0);
+        assert!(awaits_a_refresh(&state));
         let _ = fs::remove_dir_all(dir);
     }
 
     #[test]
-    fn a_cached_query_answers_as_before_when_its_width_cannot_be_rechecked() {
-        let dir = scratch_dir("pvec-width-recheck-outage");
+    fn a_query_cached_during_a_width_change_that_was_undone_reaches_the_vectors_again() {
+        let dir = scratch_dir("pvec-width-undone");
         let provider = SwitchableEmbeddings::healthy("good");
         let state = boot_sake(&dir, &provider);
         state.create("sake", ContextMeta::default()).unwrap();
@@ -1484,17 +1481,10 @@ mod tests {
         refresh_sake(&state).unwrap();
         provider.width.store(4, Ordering::Relaxed);
         assert!(awaits_a_refresh(&state));
-        provider.take_inputs_sold();
-        state.age_width_observation(crate::registry::WIDTH_OBSERVATION_TRUST);
 
-        provider.fail_after(0);
-        assert!(awaits_a_refresh(&state));
-        provider.fail_after(usize::MAX);
-        assert!(awaits_a_refresh(&state));
-        assert_eq!(provider.take_inputs_sold(), 0);
-        state.age_width_observation(crate::registry::WIDTH_OBSERVATION_TRUST);
-        assert!(awaits_a_refresh(&state));
-        assert_eq!(provider.take_inputs_sold(), 1);
+        provider.width.store(2, Ordering::Relaxed);
+        assert_eq!(refresh_sake(&state).unwrap(), (0, 1));
+        assert!(vector_lane_ran(&state));
         let _ = fs::remove_dir_all(dir);
     }
 
