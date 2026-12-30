@@ -344,8 +344,9 @@ impl AppState {
     /// Truncates a `context`'s log once an image covering everything in
     /// it has published. Failure is harmless — the image's watermark
     /// already makes the logged records replay-inert — so it warns and
-    /// leaves the reset owed: later flushes try again until it lands,
-    /// whether or not the `context` is written to.
+    /// leaves the reset owed: later flushes try again, whether or not
+    /// the `context` is written to, for as long as the image on disk is
+    /// the one that covers the log.
     ///
     /// With replication on, the reset additionally waits (by skipping,
     /// never by blocking) until the shipper has read the records it is
@@ -359,7 +360,8 @@ impl AppState {
     /// The image's new size goes on the entry's books before the log's
     /// bytes come off them, all under the caller's entry lock, so a
     /// storage-quota check never finds the content in neither. When
-    /// that size cannot be read, the log stays for a later truncation.
+    /// that size cannot be read, the log stays until the next image is
+    /// saved.
     pub(super) fn truncate_wal(&self, name: &str, entry: &Entry, inner: &mut EntryInner) {
         inner.log_reset_owed = if self.reset_saved_log(name, entry, inner) {
             None
