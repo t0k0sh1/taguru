@@ -3,7 +3,7 @@
 //! primitives ([`newest_fence`], [`fence_holder`]) it claims and
 //! watches its generation against.
 
-use super::lag::{LAG_REFRESH, LagMeter, Landed, SettledLanes};
+use super::lag::{LAG_REFRESH, LagMeter, Landed};
 use super::*;
 use std::io::Read;
 
@@ -68,7 +68,6 @@ struct Cycle {
     retried: bool,
     refused_stem: Option<String>,
     lanes_read: BTreeSet<String>,
-    published: bool,
 }
 
 impl Cycle {
@@ -197,7 +196,6 @@ pub(crate) struct Shipper {
     manifest_landed: bool,
     refused: VecDeque<String>,
     lag: Arc<Mutex<LagMeter>>,
-    settled_lanes: SettledLanes,
     held_back: Vec<SchemaPair>,
     manifest_withheld_since: Option<Instant>,
     /// Stems known not to ship, unlike those that only wait for their
@@ -356,7 +354,6 @@ impl Shipper {
             manifest_landed: false,
             refused: VecDeque::new(),
             lag,
-            settled_lanes: SettledLanes::default(),
             held_back: Vec::new(),
             manifest_withheld_since: None,
             unshippable_since: BTreeMap::new(),
@@ -383,7 +380,7 @@ impl Shipper {
     /// the caller stops the loop.
     pub(crate) async fn cycle(&mut self) -> Result<bool, ShipError> {
         let scan = self.scan().map_err(|error| {
-            self.refresh_lag();
+            self.lag.lock().finish_cycle();
             self.state.metrics().record_replication_error();
             ShipError::Local(error)
         })?;
@@ -396,7 +393,7 @@ impl Shipper {
 
     pub(super) async fn ship_scan(&mut self, scan: Scan) -> Result<bool, ShipError> {
         let lag = Arc::clone(&self.lag);
-        let before = lag.lock().start_cycle();
+        lag.lock().start_cycle();
         let outcome = {
             let shipping = self.ship(scan);
             tokio::pin!(shipping);
@@ -408,9 +405,7 @@ impl Shipper {
                 }
             }
         };
-        let mut lag = lag.lock();
-        lag.settle(std::mem::take(&mut self.settled_lanes), &before);
-        lag.refresh();
+        lag.lock().finish_cycle();
         outcome
     }
 
@@ -481,7 +476,6 @@ impl Shipper {
             .run_cycle(scan, dirty, heartbeat_due, &mut cycle)
             .await
             .err();
-        self.settled_lanes = self.settled_by(&cycle);
         if let Some(error) = stopped {
             cycle.record_failure(error);
         }
@@ -625,16 +619,13 @@ impl Shipper {
         Ok(())
     }
 
-    fn settled_by(&self, cycle: &Cycle) -> SettledLanes {
+    fn settle_lag(&self, cycle: &Cycle) {
         let kept = cycle.stems_kept_as_published();
-        let read = self.lanes.iter().filter(|(name, _)| {
-            cycle.lanes_read.contains(*name) && !kept.contains(family_stem(name))
-        });
-        SettledLanes {
-            uploaded: read
-                .map(|(name, lane)| (name.clone(), lane.shipped_seq))
-                .collect(),
-            published: cycle.published,
+        let mut lag = self.lag.lock();
+        for (name, lane) in &self.lanes {
+            if cycle.lanes_read.contains(name) && !kept.contains(family_stem(name)) {
+                lag.settle(name, lane.shipped_seq);
+            }
         }
     }
 
@@ -646,7 +637,6 @@ impl Shipper {
     }
 
     async fn publish(&mut self, scan: &Scan, cycle: &mut Cycle) -> Result<(), ShipError> {
-        cycle.published = false;
         let manifest_withheld = cycle.held_back.iter().any(|pair| {
             self.files.contains_key(&pair.image) && !self.files.contains_key(&pair.sidecar)
         });
@@ -680,7 +670,7 @@ impl Shipper {
             return Ok(());
         }
         if self.baseline_complete && !self.manifest_dirty && self.names_all_unshippable() {
-            cycle.published = true;
+            self.settle_lag(cycle);
             return Ok(());
         }
         let kept_as_published = cycle.stems_kept_as_published();
@@ -721,7 +711,7 @@ impl Shipper {
             self.put_manifest(manifest).await?;
             cycle.shipped = true;
         }
-        cycle.published = true;
+        self.settle_lag(cycle);
         self.manifest_dirty = !nothing_kept || names_a_context;
         self.manifest_withheld_since = None;
         if !self.baseline_complete {
@@ -1347,6 +1337,7 @@ impl Shipper {
             shipped
         };
 
+        self.lag.lock().note_uploaded(name, lane.shipped_seq);
         self.lanes.insert(name.to_string(), lane);
         cycle.lanes_read.insert(name.to_string());
         Ok(shipped)

@@ -13,6 +13,8 @@ pub(super) struct LagMeter {
     hydration: Option<Arc<crate::hydrate::Hydrator>>,
     landed: Option<Landed>,
     lanes: BTreeMap<String, LaneLag>,
+    before_cycle: Option<BeforeCycle>,
+    uploads_of_first_cycle: Option<BTreeSet<String>>,
 }
 
 pub(super) struct Landed {
@@ -31,7 +33,7 @@ struct LaneLag {
     pending_since: Option<Instant>,
 }
 
-pub(super) struct BeforeCycle {
+struct BeforeCycle {
     at: Instant,
     lanes: BTreeMap<String, LaneLag>,
 }
@@ -54,6 +56,8 @@ impl LagMeter {
             hydration,
             landed: None,
             lanes: BTreeMap::new(),
+            before_cycle: None,
+            uploads_of_first_cycle: Some(BTreeSet::new()),
         }
     }
 
@@ -81,37 +85,50 @@ impl LagMeter {
                 }
                 Err(_) => {}
             }
-            if let Some(lane) = self.lanes.get(&name) {
+            let uploads = self.uploads_of_first_cycle.as_ref();
+            let may_be_known = uploads.is_none_or(|uploads| uploads.contains(&name));
+            if let Some(lane) = self.lanes.get(&name).filter(|_| may_be_known) {
                 self.report(&name, lane);
             }
         }
     }
 
-    pub(super) fn start_cycle(&mut self) -> BeforeCycle {
+    pub(super) fn start_cycle(&mut self) {
         self.refresh();
-        BeforeCycle {
+        self.before_cycle = Some(BeforeCycle {
             at: Instant::now(),
             lanes: self.lanes.clone(),
+        });
+    }
+
+    pub(super) fn finish_cycle(&mut self) {
+        self.before_cycle = None;
+        self.uploads_of_first_cycle = None;
+        self.refresh();
+    }
+
+    pub(super) fn note_uploaded(&mut self, name: &str, uploaded_seq: u64) {
+        if self.landed.is_none() {
+            self.settle(name, uploaded_seq);
         }
     }
 
     /// Everything acknowledged before a cycle read the first file is in
-    /// the bucket after it: in the segments of the log, or in the
-    /// snapshot that emptied the log.
-    pub(super) fn settle(&mut self, cycle: SettledLanes, before: &BeforeCycle) {
-        if self.landed.is_some() && !cycle.published {
+    /// the bucket once the cycle has shipped the log and a manifest names
+    /// it: in the segments of the log, or in the snapshot that emptied
+    /// the log.
+    pub(super) fn settle(&mut self, name: &str, uploaded_seq: u64) {
+        let (Some(before), Some(lane)) = (&self.before_cycle, self.lanes.get_mut(name)) else {
             return;
+        };
+        let earlier = before.lanes.get(name);
+        if let Some(earlier) = earlier.filter(|it| it.is_of_same_file(lane.created, lane.sig)) {
+            let uploaded_seq = Some(uploaded_seq).filter(|&seq| seq > 0);
+            lane.shipped_seq = earlier.newest_seq.max(uploaded_seq);
+            lane.pending_since = lane.pending_since.map(|since| since.max(before.at));
         }
-        for (name, uploaded_seq) in cycle.uploaded {
-            let Some(lane) = self.lanes.get_mut(&name) else {
-                continue;
-            };
-            let earlier = before.lanes.get(&name);
-            if let Some(earlier) = earlier.filter(|it| it.is_of_same_file(lane.created, lane.sig)) {
-                let uploaded_seq = Some(uploaded_seq).filter(|&seq| seq > 0);
-                lane.shipped_seq = earlier.newest_seq.max(uploaded_seq);
-                lane.pending_since = lane.pending_since.map(|since| since.max(before.at));
-            }
+        if let Some(uploads) = &mut self.uploads_of_first_cycle {
+            uploads.insert(name.to_string());
         }
     }
 
@@ -225,12 +242,6 @@ impl LagMeter {
             newest_seq.map(|seq| seq.saturating_sub(1))
         }
     }
-}
-
-#[derive(Default)]
-pub(super) struct SettledLanes {
-    pub(super) uploaded: BTreeMap<String, u64>,
-    pub(super) published: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

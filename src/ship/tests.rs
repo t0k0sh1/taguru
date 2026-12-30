@@ -1195,6 +1195,95 @@ async fn a_snapshot_the_bucket_lacks_shows_as_lag_when_nothing_was_measured_befo
 }
 
 #[tokio::test]
+async fn a_second_manifest_refused_in_a_cycle_does_not_undo_what_the_first_one_named() {
+    let dir = scratch_dir("second-manifest");
+    let state = state_for(&dir);
+    let store = FlakyStore::over(&Arc::new(InMemory::new()));
+    let refused = store.refused.clone();
+    let started = Arc::new(tokio::sync::Notify::new());
+    let release = Arc::new(tokio::sync::Notify::new());
+    let store = Arc::new(PausingStore {
+        inner: Arc::new(store),
+        pause_on: StorePath::from(
+            "gen-00000000000000000001/wal/ctx_a.wal.jsonl/0000000000-0000000001.jsonl",
+        ),
+        started: Arc::clone(&started),
+        release: Arc::clone(&release),
+    });
+    let progress = Arc::new(ShipProgress::new(crate::registry::DEFAULT_WAL_MAX_BYTES));
+    let mut shipper = claimed_dyn(store, &dir, &state, &progress).await;
+    let logs = ["ctx_a", "ctx_b"].map(|stem| dir.join(format!("{stem}.wal.jsonl")));
+    for log in &logs {
+        wal::append_batch(log, 1, &[associate("first")]).unwrap();
+    }
+    shipper.cycle().await.unwrap();
+    wal::append_batch(&logs[0], 2, &[associate("second")]).unwrap();
+    refused.set(&["/wal/ctx_a.wal"]);
+    release.notify_one();
+    shipper.cycle().await.unwrap_err();
+    started.notified().await;
+
+    refused.set(&[]);
+    wal::append_batch(&logs[1], 2, &[associate("second")]).unwrap();
+    let (cycle, ()) = tokio::join!(shipper.cycle(), async {
+        started.notified().await;
+        refused.set(&["/complete"]);
+        release.notify_one();
+    });
+    cycle.unwrap_err();
+    let metrics = state.metrics().render_prometheus(&state.gauge_snapshot());
+    for (stem, behind) in [("ctx_a", 1), ("ctx_b", 0)] {
+        let row = format!("{} {behind}\n", graph_lag(stem));
+        assert!(metrics.contains(&row), "{metrics}");
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn a_restart_reports_no_lag_for_logs_it_uploaded_or_did_not_reach_yet() {
+    let complete = complete_key(&gen_root(&StorePath::default(), 1));
+    let dir = scratch_dir("restart-lag");
+    let state = state_for(&dir);
+    let started = Arc::new(tokio::sync::Notify::new());
+    let release = Arc::new(tokio::sync::Notify::new());
+    for stem in ["ctx_a", "ctx_b"] {
+        let log = dir.join(format!("{stem}.wal.jsonl"));
+        wal::append_batch(&log, 1, &[associate("first")]).unwrap();
+    }
+    let first_upload =
+        StorePath::from("gen-00000000000000000001/wal/ctx_b.wal.jsonl/0000000000-0000000000.jsonl");
+    for (pause_on, uploaded) in [(first_upload, false), (complete, true)] {
+        let store = Arc::new(PausingStore {
+            inner: Arc::new(InMemory::new()),
+            pause_on,
+            started: Arc::clone(&started),
+            release: Arc::clone(&release),
+        });
+        let progress = Arc::new(ShipProgress::new(crate::registry::DEFAULT_WAL_MAX_BYTES));
+        std::fs::remove_file(dir.join(REPLICATION_RECORD)).unwrap_or_default();
+        let mut shipper = claimed_dyn(store, &dir, &state, &progress).await;
+        state.metrics().forget_replication_lane("ctx_a", "graph");
+        state.metrics().forget_replication_lane("ctx_b", "graph");
+        tokio::select! {
+            cycle = shipper.cycle() => panic!("the upload was not answered: {cycle:?}"),
+            () = async {
+                started.notified().await;
+                tokio::time::sleep(Duration::from_millis(1500)).await;
+            } => {}
+        }
+        let metrics = state.metrics().render_prometheus(&state.gauge_snapshot());
+        assert!(
+            metrics.contains(&format!("{} 0\n", graph_lag("ctx_a"))),
+            "{metrics}"
+        );
+        let b_is_shown = metrics.contains(&format!("{} 0\n", graph_lag("ctx_b")));
+        assert_eq!(b_is_shown, uploaded, "{metrics}");
+        assert_eq!(metrics.contains(&graph_lag("ctx_b")), uploaded, "{metrics}");
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
 async fn a_new_context_whose_log_was_emptied_before_it_shipped_shows_as_lag() {
     let mut writer = LiveWriter::with_one_shipped_record("new-emptied", "none").await;
     *writer.listings_fail.lock() = true;
