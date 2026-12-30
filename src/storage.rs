@@ -271,6 +271,38 @@ pub(crate) fn is_staging_extension(extension: &str) -> bool {
         })
 }
 
+pub(crate) fn is_lost_and_found(entry: &fs::DirEntry) -> io::Result<bool> {
+    Ok(entry.file_name() == "lost+found" && entry.file_type()?.is_dir())
+}
+
+pub(crate) fn holds_only(
+    entries: fs::ReadDir,
+    is_bookkeeping: impl Fn(&fs::DirEntry) -> io::Result<bool>,
+) -> io::Result<bool> {
+    let mut lost_and_found = None;
+    for entry in entries {
+        let entry = entry?;
+        if is_lost_and_found(&entry)? {
+            lost_and_found = Some(entry.path());
+        } else if !is_bookkeeping(&entry)? {
+            return Ok(false);
+        }
+    }
+    lost_and_found.map_or(Ok(true), |dir| is_empty_or_forbidden(&dir))
+}
+
+fn is_empty_or_forbidden(dir: &Path) -> io::Result<bool> {
+    let first = fs::read_dir(dir).and_then(|mut entries| entries.next().transpose());
+    match first {
+        Ok(first) => Ok(first.is_none()),
+        Err(error) if error.kind() == io::ErrorKind::PermissionDenied => Ok(true),
+        Err(error) => Err(io::Error::new(
+            error.kind(),
+            format!("listing {}: {error}", dir.display()),
+        )),
+    }
+}
+
 /// Bounded retries for [`stage_bytes`]'s `create_new` loop: enough to
 /// absorb a genuine cross-process name collision (astronomically
 /// unlikely already thanks to `staging_path`'s process-id'd nonce)
@@ -612,6 +644,17 @@ mod tests {
     fn fsync_parent_dir_resolves_a_single_component_relative_paths_empty_parent() {
         fsync_parent_dir(Path::new("taguru-test-fsync-parent-dir-need-not-exist"))
             .expect("an empty Path::parent() must resolve to the current directory, not ENOENT");
+    }
+
+    #[test]
+    fn a_directory_that_fails_to_list_for_another_reason_than_permission_is_an_error() {
+        let missing = std::env::temp_dir().join(format!(
+            "taguru-storage-unlisted-directory-{}",
+            std::process::id()
+        ));
+        let error = is_empty_or_forbidden(&missing).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::NotFound);
+        assert!(error.to_string().contains("taguru-storage-unlisted"));
     }
 
     /// A genuine (non-empty) parent that does not exist must surface

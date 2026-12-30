@@ -136,14 +136,16 @@ pub(crate) fn run(args: &[String]) -> i32 {
     // the corruption the fence exists to prevent bucket-side. A lone
     // `.taguru.lock` does not count as data — it is the empty leftover
     // of the lock just taken (an earlier restore that died before
-    // writing anything), and the lock file itself never ships. Reading
+    // writing anything), and the lock file itself never ships. The
+    // empty `lost+found` of a fresh ext4 volume is no data either. Reading
     // this AFTER the lock, not before, is what makes it safe: nothing
     // else can be concurrently writing into `out` while this decides
     // whether it is empty.
-    let occupied = match std::fs::read_dir(&out) {
-        Ok(entries) => entries
-            .filter_map(|entry| entry.ok())
-            .any(|entry| entry.file_name() != ".taguru.lock"),
+    let is_lock = |entry: &std::fs::DirEntry| Ok(entry.file_name() == ".taguru.lock");
+    let judged =
+        std::fs::read_dir(&out).and_then(|entries| crate::storage::holds_only(entries, is_lock));
+    let occupied = match judged {
+        Ok(holds_only_the_lock) => !holds_only_the_lock,
         Err(error) => {
             eprintln!("taguru: restore: cannot read {}: {error}", out.display());
             return 1;
@@ -220,9 +222,9 @@ pub(crate) fn run(args: &[String]) -> i32 {
             // Clean up so a retry does not need the operator to
             // manually empty the directory: the occupied check above
             // already refused to start unless `out` held nothing but
-            // our own `.taguru.lock`, so every OTHER entry here was
-            // created by THIS attempt — never a second history to
-            // preserve.
+            // our own `.taguru.lock` and an unused `lost+found`, so
+            // every OTHER entry here was created by THIS attempt —
+            // never a second history to preserve.
             if let Err(cleanup_error) = clean_partial_restore(&out) {
                 eprintln!(
                     "taguru: restore: additionally failed to clean up the partial \
@@ -240,12 +242,13 @@ pub(crate) fn run(args: &[String]) -> i32 {
 /// empty again instead of tripping the occupied-directory refusal on
 /// its own half-written state. Only ever called after `run`'s own
 /// occupied check has already confirmed `out` held nothing but
-/// `.taguru.lock` when this attempt started — that is what makes
-/// "remove everything except the lock" safe unconditionally here.
+/// `.taguru.lock` and an unused `lost+found` when this attempt started —
+/// that is what makes "remove everything except those two" safe
+/// unconditionally here.
 fn clean_partial_restore(out: &FsPath) -> io::Result<()> {
     for entry in std::fs::read_dir(out)? {
         let entry = entry?;
-        if entry.file_name() == ".taguru.lock" {
+        if entry.file_name() == ".taguru.lock" || crate::storage::is_lost_and_found(&entry)? {
             continue;
         }
         let path = entry.path();

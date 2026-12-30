@@ -158,6 +158,14 @@ Entries that change an on-disk format or a response shape say so.
   it served no `context` and no OAuth grants, and shipped that as the
   newest generation, which a later failover or `taguru restore` then got.
   A `--replica` refused to start on such a directory (#1406).
+- A server whose data directory is the root of a freshly formatted ext4
+  volume now takes its state from the bucket. The empty `lost+found`
+  directory of the volume counted as data, so the first start served no
+  `context` and shipped that as the newest generation, which a later
+  failover or `taguru restore` then got. A `--replica` refused to start on
+  such a volume, and `taguru restore --out` refused to restore into it.
+  An empty `lost+found`, or one the server may not read, no longer counts;
+  one with recovered files in it still does (#1461).
 - Stored vectors are no longer overwritten or bought again because a
   refresh failed or their file could not be read for a moment. A refresh
   under a new model name or vector width that bought nothing, for
