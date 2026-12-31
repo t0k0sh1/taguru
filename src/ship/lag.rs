@@ -169,7 +169,7 @@ impl LagMeter {
                 }
                 Progress::ReadFromBucket(_) => {}
                 Progress::BucketUnreadable => self.first_answer_due = None,
-                Progress::Landed(manifest) if self.has_landed => self.baseline = Some(manifest),
+                Progress::Landed(manifest) if self.has_landed => self.go_on_from(manifest),
                 Progress::Landed(manifest) => {
                     self.has_landed = true;
                     self.start_over_from(manifest);
@@ -184,7 +184,24 @@ impl LagMeter {
         self.first_answer_due = None;
         let mut lanes = std::mem::take(&mut self.lanes);
         for (name, lane) in &mut lanes {
-            if self.seq_in_baseline(name).is_some() {
+            lane.shipped_seq = match self.snapshot_in_baseline(name) {
+                Some(snapshot) if self.baseline_lane(name).is_none() => {
+                    let known = lane.shipped_seq;
+                    known.map(|known| known.min(snapshot.snapshot_seq.unwrap_or(known)))
+                }
+                _ => None,
+            };
+        }
+        self.lanes = lanes;
+    }
+
+    fn go_on_from(&mut self, landed: Manifest) {
+        let mut lanes = std::mem::take(&mut self.lanes);
+        let former = self.baseline.replace(landed);
+        for (name, lane) in &mut lanes {
+            let before = former.as_ref().and_then(|it| snapshot_in(it, name));
+            let now = self.snapshot_in_baseline(name);
+            if now.is_some() && now != before {
                 lane.shipped_seq = None;
             }
         }
@@ -372,12 +389,21 @@ impl LagMeter {
         if let Some(lane) = self.baseline_lane(name) {
             return Some(lane.seq);
         }
-        let snapshot = parent_snapshot_of(name).expect("lane names always carry a wal suffix");
-        match self.baseline.as_ref()?.files.get(&snapshot) {
-            Some(shipped) => shipped.snapshot_seq,
+        self.baseline.as_ref()?;
+        match self.snapshot_in_baseline(name) {
+            Some(snapshot) => snapshot.snapshot_seq,
             None => Some(0),
         }
     }
+
+    fn snapshot_in_baseline(&self, name: &str) -> Option<&ManifestFile> {
+        snapshot_in(self.baseline.as_ref()?, name)
+    }
+}
+
+fn snapshot_in<'a>(manifest: &'a Manifest, name: &str) -> Option<&'a ManifestFile> {
+    let snapshot = parent_snapshot_of(name).expect("lane names always carry a wal suffix");
+    manifest.files.get(&snapshot)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -556,6 +582,74 @@ mod tests {
             lag_of_sake(&meter.state, lane_stem(&name), "passages")[0],
             0
         );
+        let _ = std::fs::remove_dir_all(&meter.data_dir);
+    }
+
+    fn manifest_with_passage_snapshot(name: &str, upload: u64, seq: u64) -> Manifest {
+        let snapshot = ManifestFile {
+            upload: Some(upload),
+            snapshot_seq: Some(seq),
+            ..ManifestFile::default()
+        };
+        Manifest {
+            files: BTreeMap::from([(parent_snapshot_of(name).unwrap(), snapshot)]),
+            ..Manifest::default()
+        }
+    }
+
+    fn store_second_passage(meter: &LagMeter, name: &str) {
+        let passage = crate::passages::PassageSubmission::plain("text");
+        let passages = BTreeMap::from([("second".to_string(), passage)]);
+        let stored = meter.state.store_passages(lane_stem(name), passages);
+        stored.unwrap().unwrap();
+    }
+
+    #[test]
+    fn an_older_snapshot_carried_over_does_not_ship_the_records_of_a_context_created_again() {
+        let (mut meter, name, _) = meter_beside_a_shipped_log("carried-over");
+        store_second_passage(&meter, &name);
+        let carried_over = manifest_with_passage_snapshot(&name, 0, 2);
+        let as_stored = serde_json::to_vec(&carried_over).unwrap();
+        let former = serde_json::from_slice(&as_stored).unwrap();
+        meter.follow(vec![Progress::ReadFromBucket(former)]);
+        meter.refresh();
+        crate::wal::reset(&meter.data_dir.join(&name)).unwrap();
+
+        meter.follow(vec![Progress::Landed(carried_over)]);
+        meter.refresh();
+
+        assert_eq!(
+            lag_of_sake(&meter.state, lane_stem(&name), "passages")[0],
+            2
+        );
+        let _ = std::fs::remove_dir_all(&meter.data_dir);
+    }
+
+    #[test]
+    fn a_snapshot_that_lands_ships_a_log_that_was_first_seen_during_its_cycle() {
+        let (mut meter, name, _) = meter_beside_a_shipped_log("seen-in-cycle");
+        store_second_passage(&meter, &name);
+        let log = meter.data_dir.join(&name);
+        let hidden = log.with_extension("hidden");
+        crate::wal::reset(&log).unwrap();
+        std::fs::rename(&log, &hidden).unwrap();
+        let older = manifest_with_passage_snapshot(&name, 0, 0);
+        meter.follow(vec![Progress::Landed(older)]);
+        meter.start_cycle();
+        std::fs::rename(&hidden, &log).unwrap();
+        meter.refresh();
+        let lag = |meter: &LagMeter| lag_of_sake(&meter.state, lane_stem(&name), "passages")[0];
+        assert_eq!(lag(&meter), 2);
+
+        let newer = manifest_with_passage_snapshot(&name, 1, 2);
+        let published = Progress::Published {
+            name: name.clone(),
+            seq: 0,
+        };
+        meter.follow(vec![Progress::Landed(newer), published]);
+        meter.finish_cycle();
+
+        assert_eq!(lag(&meter), 0);
         let _ = std::fs::remove_dir_all(&meter.data_dir);
     }
 }
