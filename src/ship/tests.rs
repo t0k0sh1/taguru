@@ -313,9 +313,9 @@ fn contents(dir: &FsPath) -> DirContents {
         .collect()
 }
 
-async fn restored_contents(store: &Arc<InMemory>, tag: &str) -> DirContents {
+async fn restored_contents(store: &dyn ObjectStore, tag: &str) -> DirContents {
     let out = scratch_dir(tag);
-    restore_into(store.as_ref(), &StorePath::default(), &out)
+    restore_into(store, &StorePath::default(), &out)
         .await
         .unwrap_or_else(|error| panic!("{tag}: the newest generation must restore: {error}"));
     let restored = contents(&out);
@@ -1081,6 +1081,10 @@ impl LiveWriter {
         let root = StorePath::default();
         let is_read = self.shipper.lag.read_baseline(self.store.as_ref(), &root);
         assert!(is_read.await);
+    }
+
+    async fn restored(&self) -> DirContents {
+        restored_contents(&self.store, &format!("{}-out", self.id)).await
     }
 
     async fn cycle_paused_by(&mut self, meanwhile: impl Fn(&AppState, &str)) {
@@ -5712,4 +5716,60 @@ async fn records_saved_right_after_a_restart_show_as_lag_beyond_the_shipped_snap
     assert_eq!(lag_of_sake(&shipper.state, &id, "graph")[0], 2);
     assert_eq!(lag_of_sake(&shipper.state, &id, "passages")[0], 1);
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn a_context_created_again_between_the_uploads_of_a_cycle_ships_whole_or_not_at_all() {
+    let mut writer = LiveWriter::with_one_shipped_record("recreated-uploads", "none").await;
+    writer.store_passage("first");
+    writer.state.flush_dirty();
+    writer.associate();
+    let passage_log = format!("{}.passages.wal.jsonl", writer.id);
+    let segments = lane_prefix(&gen_root(&StorePath::default(), 2), &passage_log);
+    writer.started = Arc::default();
+    writer.release = Arc::default();
+    writer.store = Arc::new(PausingStore {
+        inner: Arc::clone(&writer.store),
+        pause_on: segments.join(segment_name(0, 1)),
+        started: Arc::clone(&writer.started),
+        release: Arc::clone(&writer.release),
+    });
+    writer.restart().await;
+    writer.shipper.cycle().await.unwrap();
+    let before = writer.restored().await;
+    assert_eq!(before, contents(&writer.dir));
+
+    writer.store_passage("second");
+    writer
+        .cycle_paused_by(|state, id| {
+            state.delete(id).unwrap().unwrap();
+            let created = state.create_if_absent(id, "sake", Default::default());
+            assert!(created.unwrap());
+            associate_someone(state, id);
+        })
+        .await;
+    assert_eq!(writer.restored().await, before);
+
+    writer.shipper.cycle().await.unwrap();
+    assert_eq!(writer.restored().await, contents(&writer.dir));
+}
+
+#[tokio::test]
+async fn a_context_being_created_again_does_not_share_a_manifest_with_the_deleted_one() {
+    let mut writer = LiveWriter::with_one_shipped_record("half-recreated", "none").await;
+    writer.id = writer.state.create("deleted", Default::default()).unwrap();
+    writer.restart().await;
+    writer.shipper.cycle().await.unwrap();
+    let before = writer.restored().await;
+
+    let [image, sidecar] = [".ctx", ".meta.json"].map(|suffix| writer.log(suffix));
+    let old_sidecar = std::fs::read_to_string(&sidecar).unwrap();
+    std::fs::write(&sidecar, format!("{old_sidecar}\n")).unwrap();
+    let scan = writer.shipper.scan().unwrap();
+    writer.state.delete(&writer.id).unwrap().unwrap();
+    std::fs::write(&sidecar, old_sidecar.replace("deleted", "reborn")).unwrap();
+    std::fs::write(&image, b"image of the new context").unwrap();
+    writer.shipper.ship_scan(scan).await.unwrap();
+
+    assert_eq!(writer.restored().await, before);
 }

@@ -633,7 +633,16 @@ impl Shipper {
         Ok(())
     }
 
+    fn hold_deleted_or_created_since(&self, scan: &Scan, cycle: &mut Cycle) {
+        for (stem, scanned) in &scan.incarnations {
+            if self.state.registered_incarnation(stem) != *scanned {
+                cycle.held_stems.insert(stem.clone());
+            }
+        }
+    }
+
     async fn publish(&mut self, scan: &Scan, cycle: &mut Cycle) -> Result<(), ShipError> {
+        self.hold_deleted_or_created_since(scan, cycle);
         let manifest_withheld = cycle.held_back.iter().any(|pair| {
             self.files.contains_key(&pair.image) && !self.files.contains_key(&pair.sidecar)
         });
@@ -965,6 +974,9 @@ impl Shipper {
                 // skip it rather than guess an object key for it.
                 continue;
             };
+            let stem = family_stem(&name);
+            let incarnation = scan.incarnations.entry(stem.to_string());
+            incarnation.or_insert_with(|| self.state.registered_incarnation(stem));
             let sig = match entry.metadata() {
                 Ok(metadata) if metadata.is_file() => Some(FileSig::of(&metadata)),
                 Ok(_) => continue,
@@ -1479,6 +1491,7 @@ pub(super) struct Scan {
     pub(super) changed: Vec<String>,
     vanished: Vec<String>,
     lanes: Vec<String>,
+    incarnations: BTreeMap<String, Option<Incarnation>>,
 }
 
 /// The newest fence: its generation and when it was claimed, by the

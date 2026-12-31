@@ -63,8 +63,11 @@ impl AppState {
     }
 
     pub(crate) fn incarnation_of(&self, stem: &str) -> Incarnation {
-        let entry = self.lookup_id(stem);
-        entry.map_or_else(Incarnation::default, |it| it.incarnation)
+        self.registered_incarnation(stem).unwrap_or_default()
+    }
+
+    pub(crate) fn registered_incarnation(&self, stem: &str) -> Option<Incarnation> {
+        self.lookup_id(stem).map(|entry| entry.incarnation)
     }
 
     /// The seq of the last record a client got an acknowledgement for,
