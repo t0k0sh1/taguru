@@ -5290,3 +5290,24 @@ async fn a_withheld_manifest_does_not_count_as_a_replication_success() {
     assert!(!never_succeeded());
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[tokio::test]
+async fn records_saved_right_after_an_empty_context_shipped_all_count_as_lag() {
+    let mut writer = LiveWriter::with_one_shipped_record("empty-then-saved", "none").await;
+    writer.id = writer.state.create("sake", Default::default()).unwrap();
+    std::fs::write(writer.log(".passages.bin"), b"snapshot").unwrap();
+    let log = writer.log(".passages.wal.jsonl");
+    std::fs::write(&log, b"").unwrap();
+    writer.shipper.cycle().await.unwrap();
+    std::fs::remove_file(writer.log(".passages.bin")).unwrap();
+
+    *writer.listings_fail.lock() = true;
+    for source in ["first", "second"] {
+        writer.store_passage(source);
+    }
+    wal::reset(&log).unwrap();
+    writer.store_passage("third");
+    writer.shipper.refresh_lag().await;
+
+    assert_eq!(writer.lag("passages")[0], 3);
+}

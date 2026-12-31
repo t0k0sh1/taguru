@@ -239,15 +239,13 @@ impl LagMeter {
         };
         let earlier = before.lanes.get(name);
         if let Some(earlier) = earlier.filter(|it| it.is_of_same_file(lane.created, lane.sig)) {
-            let uploaded_seq = Some(uploaded_seq).filter(|&seq| seq > 0);
             let acknowledged = self.state.newest_acknowledged_seq(
                 lane_stem(name),
                 is_passage_log(name),
-                uploaded_seq,
+                Some(uploaded_seq),
                 Instant::now(),
             );
-            let uploaded_seq = uploaded_seq.and_then(|_| acknowledged.ok().flatten());
-            lane.shipped_seq = earlier.newest_seq.max(uploaded_seq);
+            lane.shipped_seq = earlier.newest_seq.max(acknowledged.ok().flatten());
             lane.pending_since = lane.pending_since.map(|since| since.max(before.at));
         }
     }
