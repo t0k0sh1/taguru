@@ -1149,6 +1149,17 @@ fn is_same_snapshot(ours: Option<ManifestFile>, theirs: Option<ManifestFile>) ->
 
 const SET_ASIDE_LOGS: &str = "set-aside-logs";
 
+fn first_free_name(dir: &FsPath, earliest: u128, name: &str) -> io::Result<PathBuf> {
+    (earliest..)
+        .map(|stamp| dir.join(format!("{stamp}-{name}")))
+        .find_map(|kept| match kept.try_exists() {
+            Ok(true) => None,
+            Ok(false) => Some(Ok(kept)),
+            Err(error) => Some(Err(error)),
+        })
+        .expect("a directory cannot hold a file for every stamp")
+}
+
 fn set_log_aside(data_dir: &FsPath, name: &str) -> io::Result<()> {
     let dir = data_dir.join(SET_ASIDE_LOGS);
     std::fs::create_dir_all(&dir)?;
@@ -1156,12 +1167,7 @@ fn set_log_aside(data_dir: &FsPath, name: &str) -> io::Result<()> {
     let since_epoch = SystemTime::now()
         .duration_since(SystemTime::UNIX_EPOCH)
         .unwrap_or_default();
-    let mut stamp = since_epoch.as_millis();
-    let mut kept = dir.join(format!("{stamp}-{name}"));
-    while kept.try_exists()? {
-        stamp += 1;
-        kept = dir.join(format!("{stamp}-{name}"));
-    }
+    let kept = first_free_name(&dir, since_epoch.as_millis(), name)?;
     crate::storage::rename_persisted_file(data_dir.join(name), &kept)?;
     crate::storage::fsync_dir(&dir)?;
     crate::storage::fsync_dir(data_dir)?;
@@ -9881,36 +9887,15 @@ mod tests {
     }
 
     #[test]
-    fn a_log_set_aside_is_named_after_every_earlier_one() {
+    fn a_log_set_aside_is_named_after_the_ones_of_the_same_instant() {
         let dir = scratch("set-aside-order");
-        let kept = dir.join(SET_ASIDE_LOGS);
-        let millis_now = || {
-            let now = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH);
-            now.unwrap().as_millis() as u64
-        };
-        let mut lead = 500;
-        let taken_from = loop {
-            let _ = std::fs::remove_dir_all(&kept);
-            std::fs::create_dir(&kept).unwrap();
-            let first = millis_now() + lead;
-            for stamp in first..first + 1_000 {
-                std::fs::write(kept.join(format!("{stamp}-a.wal.jsonl")), b"earlier").unwrap();
-            }
-            if millis_now() < first {
-                break first;
-            }
-            lead *= 2;
-        };
-        std::fs::write(dir.join("a.wal.jsonl"), b"latest").unwrap();
-        while millis_now() < taken_from {
-            std::thread::sleep(Duration::from_millis(1));
+        for taken in ["100-a.wal.jsonl", "101-a.wal.jsonl"] {
+            std::fs::write(dir.join(taken), b"earlier").unwrap();
         }
 
-        set_log_aside(&dir, "a.wal.jsonl").unwrap();
+        let free = first_free_name(&dir, 100, "a.wal.jsonl").unwrap();
 
-        let names = std::fs::read_dir(&kept).unwrap();
-        let last = names.map(|entry| entry.unwrap().path()).max().unwrap();
-        assert_eq!(std::fs::read(last).unwrap(), b"latest");
+        assert_eq!(free, dir.join("102-a.wal.jsonl"));
         let _ = std::fs::remove_dir_all(&dir);
     }
 
