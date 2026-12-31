@@ -3252,8 +3252,7 @@ mod tests {
             ManifestFile {
                 len: 42,
                 crc: 7,
-                sha256: None,
-                upload: None,
+                ..ManifestFile::default()
             },
         );
         // A file this context's family does NOT own must not leak in —
@@ -3264,8 +3263,7 @@ mod tests {
             ManifestFile {
                 len: 1,
                 crc: 1,
-                sha256: None,
-                upload: None,
+                ..ManifestFile::default()
             },
         );
 
@@ -3275,8 +3273,7 @@ mod tests {
             Some(&ManifestFile {
                 len: 42,
                 crc: 7,
-                sha256: None,
-                upload: None
+                ..ManifestFile::default()
             })
         );
         assert_eq!(
@@ -3304,8 +3301,7 @@ mod tests {
             ManifestFile {
                 len: 1,
                 crc: 1,
-                sha256: None,
-                upload: None,
+                ..ManifestFile::default()
             },
         );
 
@@ -3363,8 +3359,7 @@ mod tests {
             ManifestFile {
                 len: 1,
                 crc: 1,
-                sha256: None,
-                upload: None,
+                ..ManifestFile::default()
             },
         );
 
@@ -3418,8 +3413,7 @@ mod tests {
             ManifestFile {
                 len: 1,
                 crc: 1,
-                sha256: None,
-                upload: None,
+                ..ManifestFile::default()
             },
         );
         manifest.files.insert(
@@ -3427,8 +3421,7 @@ mod tests {
             ManifestFile {
                 len: 1,
                 crc: 1,
-                sha256: None,
-                upload: None,
+                ..ManifestFile::default()
             },
         );
         // The shared hydration pass normally lands every sidecar meta

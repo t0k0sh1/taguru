@@ -4,6 +4,7 @@
 //! watches its generation against.
 
 use super::lag::{LagMeter, LagReporter};
+use super::naming::seq_in_snapshot;
 use super::*;
 use std::io::Read;
 
@@ -1102,6 +1103,7 @@ impl Shipper {
     ) -> Result<ManifestFile, ShipError> {
         let content = ManifestFile {
             upload: Some(self.uploads),
+            snapshot_seq: seq_in_snapshot(name, &bytes),
             ..ManifestFile::of(&bytes)
         };
         self.uploads += 1;

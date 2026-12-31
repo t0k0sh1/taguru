@@ -1049,12 +1049,7 @@ impl LiveWriter {
     }
 
     fn store_passage(&self, source: &str) {
-        let passage = crate::passages::PassageSubmission::plain("text");
-        let passages = BTreeMap::from([(source.to_string(), passage)]);
-        self.state
-            .store_passages(&self.id, passages)
-            .unwrap()
-            .unwrap();
+        store_a_passage(&self.state, &self.id, source);
     }
 
     fn log(&self, suffix: &str) -> PathBuf {
@@ -5610,4 +5605,79 @@ async fn a_context_the_store_keeps_refusing_does_not_restart_its_wait() {
     writer.cycle_with(usize::MAX).await.unwrap_err();
 
     assert_eq!(count_objects(&writer.bucket, "/complete").await, 2);
+}
+
+#[tokio::test]
+async fn records_of_a_new_context_saved_before_its_log_was_measured_show_as_lag() {
+    for (measured_after_the_first, written_after_the_save, behind) in
+        [(false, 1, 3), (false, 0, 2), (true, 1, 3)]
+    {
+        let mut writer = LiveWriter::with_one_shipped_record("saved-unmeasured", "none").await;
+        writer.id = writer.state.create("sake", Default::default()).unwrap();
+        writer.shipper.cycle().await.unwrap();
+
+        *writer.listings_fail.lock() = true;
+        writer.associate();
+        if measured_after_the_first {
+            writer.shipper.refresh_lag().await;
+        }
+        writer.associate();
+        writer.state.flush_dirty();
+        for _ in 0..written_after_the_save {
+            writer.associate();
+        }
+        writer.shipper.refresh_lag().await;
+        assert_eq!(writer.lag("graph")[0], behind);
+
+        *writer.listings_fail.lock() = false;
+        writer.shipper.cycle().await.unwrap();
+        assert_eq!(writer.lag("graph"), [0, 0]);
+    }
+}
+
+fn store_a_passage(state: &AppState, id: &str, source: &str) {
+    let passage = crate::passages::PassageSubmission::plain("text");
+    let passages = BTreeMap::from([(source.to_string(), passage)]);
+    state.store_passages(id, passages).unwrap().unwrap();
+}
+
+fn save_both_lanes(state: &AppState, id: &str) {
+    let compacted = state.compact_context(id, taguru::deadline::Deadline::unbounded());
+    assert!(compacted.unwrap().passages_compacted);
+    state.flush_dirty();
+}
+
+#[tokio::test]
+async fn records_saved_right_after_a_restart_show_as_lag_beyond_the_shipped_snapshot() {
+    let dir = scratch_dir("saved-after-restart");
+    let id = {
+        let state = state_for(&dir);
+        let id = state.create("sake", Default::default()).unwrap();
+        for source in ["first", "second", "third"] {
+            associate_someone(&state, &id);
+            store_a_passage(&state, &id, source);
+        }
+        save_both_lanes(&state, &id);
+        id
+    };
+    let store = FlakyStore::over(&Arc::new(InMemory::new()));
+    let listings_fail = Arc::clone(&store.listings_fail);
+    let mut shipper = shipper_of(&dir, store).await;
+    shipper.cycle().await.unwrap();
+
+    *listings_fail.lock() = true;
+    for _ in 0..2 {
+        associate_someone(&shipper.state, &id);
+    }
+    store_a_passage(&shipper.state, &id, "fourth");
+    save_both_lanes(&shipper.state, &id);
+    for log in [".wal.jsonl", ".passages.wal.jsonl"] {
+        let log = std::fs::metadata(dir.join(format!("{id}{log}"))).unwrap();
+        assert_eq!(log.len(), 0);
+    }
+    shipper.refresh_lag().await;
+
+    assert_eq!(lag_of_sake(&shipper.state, &id, "graph")[0], 2);
+    assert_eq!(lag_of_sake(&shipper.state, &id, "passages")[0], 1);
+    let _ = std::fs::remove_dir_all(&dir);
 }

@@ -1651,6 +1651,30 @@ pub(crate) fn snapshot_watermark(bytes: &[u8]) -> Option<u64> {
     snapshot_from_bytes(bytes).map(|(_, _, watermark)| watermark)
 }
 
+pub(crate) fn watermark_in_header(snapshot: &[u8]) -> Option<u64> {
+    let (magic, rest) = snapshot.split_at_checked(8)?;
+    blocks_after(magic)?;
+    read_u64(rest, &mut 0)
+}
+
+fn blocks_after(magic: &[u8]) -> Option<(bool, bool, bool, bool, bool)> {
+    if magic == SNAPSHOT_MAGIC || magic == S6_SNAPSHOT_MAGIC {
+        Some((true, true, true, true, true))
+    } else if magic == S5_SNAPSHOT_MAGIC {
+        Some((true, true, true, false, true))
+    } else if magic == S4_SNAPSHOT_MAGIC {
+        Some((true, true, false, false, true))
+    } else if magic == S3_SNAPSHOT_MAGIC {
+        Some((true, true, false, false, false))
+    } else if magic == S2_SNAPSHOT_MAGIC {
+        Some((true, false, false, false, false))
+    } else if magic == LEGACY_SNAPSHOT_MAGIC {
+        Some((false, false, false, false, false))
+    } else {
+        None
+    }
+}
+
 #[allow(clippy::type_complexity)]
 fn snapshot_from_bytes(
     bytes: &[u8],
@@ -1669,21 +1693,7 @@ fn snapshot_from_bytes(
     // reads all seven.
     let annotations_on_disk = magic == SNAPSHOT_MAGIC;
     let (questions_on_disk, sections_on_disk, meta_on_disk, locators_on_disk, checksummed) =
-        if magic == SNAPSHOT_MAGIC || magic == S6_SNAPSHOT_MAGIC {
-            (true, true, true, true, true)
-        } else if magic == S5_SNAPSHOT_MAGIC {
-            (true, true, true, false, true)
-        } else if magic == S4_SNAPSHOT_MAGIC {
-            (true, true, false, false, true)
-        } else if magic == S3_SNAPSHOT_MAGIC {
-            (true, true, false, false, false)
-        } else if magic == S2_SNAPSHOT_MAGIC {
-            (true, false, false, false, false)
-        } else if magic == LEGACY_SNAPSHOT_MAGIC {
-            (false, false, false, false, false)
-        } else {
-            return None;
-        };
+        blocks_after(magic)?;
     // Verify before trusting anything past the magic: pre-checksum
     // generations can only be parsed, the current one is proven the
     // bytes that were written.
@@ -2951,6 +2961,9 @@ mod tests {
         let bytes = snapshot_to_bytes(&sources, &BTreeMap::new(), 7);
         let (parsed, _, watermark) = snapshot_from_bytes(&bytes).unwrap();
         assert_eq!(watermark, 7);
+        assert_eq!(watermark_in_header(&bytes[..16]), Some(7));
+        assert_eq!(watermark_in_header(&bytes[..15]), None);
+        assert_eq!(watermark_in_header(b"unknown magic and more"), None);
         assert_eq!(parsed["a"].text.as_ref(), "text");
         assert_eq!(parsed["a"].questions, vec![(0, "何のtext?".to_string())]);
 

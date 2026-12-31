@@ -184,7 +184,7 @@ impl LagMeter {
         self.first_answer_due = None;
         let mut lanes = std::mem::take(&mut self.lanes);
         for (name, lane) in &mut lanes {
-            if self.baseline_lane(name).is_some() || self.lacks_the_snapshot_of(name) {
+            if self.seq_in_baseline(name).is_some() {
                 lane.shipped_seq = None;
             }
         }
@@ -345,15 +345,16 @@ impl LagMeter {
         if known.is_some_and(|known| before_the_log.is_none_or(|before| before >= known)) {
             return known;
         }
-        let shipped_seq = match self.baseline_lane(name) {
-            Some(lane) if lane.is_prefix_of(log) => Some(lane.seq),
-            Some(lane) => {
+        let lane = self.baseline_lane(name);
+        let has_all_of_the_lane = lane.is_some_and(|lane| lane.is_prefix_of(log));
+        let shipped_seq = match self.seq_in_baseline(name) {
+            Some(seq) if has_all_of_the_lane => Some(seq),
+            Some(seq) => {
                 let is_of_a_deleted_log =
-                    self.has_landed && newest_seq.is_some_and(|newest| newest < lane.seq);
-                let without_records = if is_of_a_deleted_log { 0 } else { lane.seq };
-                Some(before_the_log.map_or(without_records, |seq| seq.min(lane.seq)))
+                    self.has_landed && newest_seq.is_some_and(|newest| newest < seq);
+                let without_records = if is_of_a_deleted_log { 0 } else { seq };
+                Some(before_the_log.map_or(without_records, |before| before.min(seq)))
             }
-            None if self.lacks_the_snapshot_of(name) => Some(0),
             None => before_the_log,
         };
         shipped_seq.into_iter().chain(known).min()
@@ -367,10 +368,15 @@ impl LagMeter {
         lane.filter(|lane| lane.seq > 0)
     }
 
-    fn lacks_the_snapshot_of(&self, name: &str) -> bool {
+    fn seq_in_baseline(&self, name: &str) -> Option<u64> {
+        if let Some(lane) = self.baseline_lane(name) {
+            return Some(lane.seq);
+        }
         let snapshot = parent_snapshot_of(name).expect("lane names always carry a wal suffix");
-        let baseline = self.baseline.as_ref();
-        baseline.is_some_and(|it| !it.files.contains_key(&snapshot))
+        match self.baseline.as_ref()?.files.get(&snapshot) {
+            Some(shipped) => shipped.snapshot_seq,
+            None => Some(0),
+        }
     }
 }
 
