@@ -28,7 +28,12 @@ Before you upgrade:
   release ships, and a 0.13.1 replica that is already running fails
   reads until it is upgraded. This release reads the older ones. One
   `kubectl apply` of `deploy/kustomize/overlays/replicas` does not keep
-  this order; see `deploy/kustomize/README.md`. The writer's credentials
+  this order; follow [the upgrade steps on
+  main](https://github.com/t0k0sh1/taguru/tree/main/deploy/kustomize#upgrading-a-writer-with-read-replicas).
+  **Do not apply the manifests under `deploy/` from the `v0.14.0` tag as
+  they are**: they still pin the 0.13.1 image, so they do not upgrade
+  anything and put an upgraded replica back on 0.13.1. Take them from
+  `main`, or set the image to 0.14.0 yourself. The writer's credentials
   now need delete permission after every flush.
 - **Some starts are now refused** instead of dropping data or serving
   without authentication: on a directory with writes the bucket lacks
