@@ -706,7 +706,10 @@ impl Shipper {
         let kept_as_published = cycle.stems_kept_as_published();
         let nothing_kept = kept_as_published.is_empty();
         let mut to_carry_over = kept_as_published.clone();
-        to_carry_over.retain(|stem| !cycle.replaced_stems.contains(*stem));
+        to_carry_over.retain(|stem| {
+            !cycle.replaced_stems.contains(*stem)
+                || self.state.registration_of(stem) == Registration::BeingDeleted
+        });
         let published = match &self.manifest {
             Some(manifest) => manifest.clone(),
             None if to_carry_over.is_empty() => Manifest::default(),

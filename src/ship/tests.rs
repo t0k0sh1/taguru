@@ -5871,6 +5871,20 @@ async fn a_context_created_again_waits_for_its_schema_without_the_sidecar_of_the
 }
 
 #[tokio::test]
+async fn the_first_manifest_waits_for_a_deletion_under_way() {
+    let mut writer = LiveWriter::with_one_shipped_record("deletion-first-cycle", "none").await;
+    let before = writer.restored().await;
+    writer.restart().await;
+    let deletion = DeletionUnderWay::of(&writer);
+    writer.shipper.cycle().await.unwrap();
+    assert_eq!(writer.restored().await, before);
+
+    deletion.finish();
+    writer.shipper.cycle().await.unwrap();
+    assert_eq!(writer.restored().await, contents(&writer.dir));
+}
+
+#[tokio::test]
 async fn a_context_deleted_during_the_first_cycle_does_not_delay_the_first_manifest() {
     let mut writer = LiveWriter::with_one_shipped_record("deleted-first-cycle", "none").await;
     let deleted = writer.state.create("deleted", Default::default()).unwrap();
