@@ -414,7 +414,7 @@ fn last_record_of(log: &mut File) -> io::Result<Option<LastRecord>> {
     loop {
         let start = end.saturating_sub(look_back);
         let bytes = read_range(log, start, end - start)?;
-        let mut line_end = start + bytes.len() as u64;
+        let mut line_end = end;
         let mut lines = bytes.split_inclusive(|&b| b == b'\n');
         if start > 0 {
             lines.next();
@@ -441,6 +441,7 @@ fn last_record_of(log: &mut File) -> io::Result<Option<LastRecord>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::ship::tests::lag_of_sake;
 
     #[test]
     fn the_newest_seq_is_found_behind_torn_corrupt_and_long_lines() {
@@ -448,11 +449,17 @@ mod tests {
         let long = format!("{{\"seq\":7,\"text\":\"{}\"}}\n", "x".repeat(300_000));
         let complete = format!("{{\"seq\":6}}\n{long}");
         let corrupt = "corrupt\n".repeat(20_000);
+        let cut_inside = "{\"seq\":9}\n";
+        let after_the_cut = "\n".repeat(FIRST_LOOK_BACK as usize - cut_inside.len());
         for (log, newest) in [
             (complete.clone(), Some(7)),
             (format!("{complete}{{\"seq\":8"), Some(7)),
             (format!("{complete}{{\"seq\":8}}"), Some(7)),
             (format!("{complete}{corrupt}"), Some(7)),
+            (
+                format!("{complete}corrupt{cut_inside}{after_the_cut}"),
+                Some(7),
+            ),
             (corrupt, None),
             (String::new(), None),
         ] {
@@ -477,5 +484,70 @@ mod tests {
             );
         }
         std::fs::remove_file(path).unwrap();
+    }
+
+    fn meter_beside_a_shipped_log(tag: &str) -> (LagMeter, String, Manifest) {
+        let dir = std::env::temp_dir().join(format!("taguru-lag-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let state = AppState::boot(dir.clone(), usize::MAX, None).unwrap();
+        let id = state.create("sake", Default::default()).unwrap();
+        let passage = crate::passages::PassageSubmission::plain("text");
+        let passages = BTreeMap::from([("source".to_string(), passage)]);
+        state.store_passages(&id, passages).unwrap().unwrap();
+        let name = format!("{id}.passages.wal.jsonl");
+        let log = std::fs::read(dir.join(&name)).unwrap();
+        let lane = ManifestLane {
+            series: 0,
+            segments: 1,
+            len: log.len() as u64,
+            crc: crate::crc32c::crc32c(&log),
+            seq: 1,
+        };
+        let manifest = Manifest {
+            lanes: BTreeMap::from([(name.clone(), lane)]),
+            ..Manifest::default()
+        };
+        (LagMeter::new(dir, state, None), name, manifest)
+    }
+
+    #[test]
+    fn an_upload_that_was_rolled_back_here_does_not_unship_the_records_before_it() {
+        let (mut meter, name, manifest) = meter_beside_a_shipped_log("rolled-back");
+        meter.follow(vec![Progress::Landed(manifest.clone())]);
+        meter.refresh();
+        assert_eq!(
+            lag_of_sake(&meter.state, lane_stem(&name), "passages")[0],
+            0
+        );
+        let mut with_the_refused = manifest;
+        let lane = with_the_refused.lanes.get_mut(&name).unwrap();
+        (lane.len, lane.crc, lane.seq) = (lane.len * 2, !lane.crc, 2);
+
+        meter.follow(vec![Progress::Landed(with_the_refused)]);
+        let mut log = std::fs::read(meter.data_dir.join(&name)).unwrap();
+        log.push(b'\n');
+        std::fs::write(meter.data_dir.join(&name), log).unwrap();
+        meter.refresh();
+
+        assert_eq!(
+            lag_of_sake(&meter.state, lane_stem(&name), "passages")[0],
+            0
+        );
+        let _ = std::fs::remove_dir_all(&meter.data_dir);
+    }
+
+    #[test]
+    fn a_log_emptied_before_it_was_first_measured_holds_what_the_manifest_names() {
+        let (mut meter, name, manifest) = meter_beside_a_shipped_log("emptied-first");
+        crate::wal::reset(&meter.data_dir.join(&name)).unwrap();
+        meter.follow(vec![Progress::Landed(manifest)]);
+
+        meter.refresh();
+
+        assert_eq!(
+            lag_of_sake(&meter.state, lane_stem(&name), "passages")[0],
+            0
+        );
+        let _ = std::fs::remove_dir_all(&meter.data_dir);
     }
 }

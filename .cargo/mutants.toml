@@ -185,4 +185,37 @@ exclude_re = [
     # expectation has relevance >= 1, so past that point IDCG >= 1/log2(2)
     # = 1 and `idcg == 0.0` never holds — `>` and `>=` always agree.
     "replace > with >= in score_recall",
+    # `FIRST_LOOK_BACK`: `last_record_of` doubles the distance until it
+    # finds a record or reaches the start, so its first value changes how
+    # many reads it takes, never which record it returns.
+    "ship/lag\\.rs:8:33: replace \\* with \\+",
+    # `last_record_of`: `start` is never past `end`, and a read of
+    # `end + start` bytes from `start` stops at the end of the file, where
+    # `end - start` stops too.
+    "replace - with \\+ in last_record_of",
+    # `LagMeter::refresh`'s deadline only bounds the wait for a busy lock.
+    # Telling 200 ms from none needs a lock released inside that window,
+    # which a loaded machine does not guarantee.
+    "replace \\+ with - in LagMeter::refresh",
+    # `forget_landed_hydration`: writing `hydration_landed: false` over a
+    # record that already says so leaves the same record.
+    "replace match guard record\\.hydration_landed with true in forget_landed_hydration",
+    # `Shipper::claim`: the one reader of `claim_is_lost` checks
+    # `record.url == url` itself, and `with_won_bid` looks up the same
+    # claim object for every record.
+    "replace match guard record\\.url == url with true in Shipper::claim",
+    # `Shipper::release_shipped_logs`: a noted sequence of 0 reads the
+    # same as no entry in `ShipProgress::allows_reset`.
+    "replace > with >= in Shipper::release_shipped_logs",
+    # `Shipper::names_all_unshippable` only saves work: without the early
+    # return, `publish` builds the manifest that already landed and does
+    # not upload it again.
+    "replace Shipper::names_all_unshippable -> bool with false",
+    # `Shipper::scan`: reached only when a file is deleted between the
+    # directory listing and its stat. The mutant then holds its context
+    # back for one cycle, as for any file that vanishes after the scan.
+    "replace match guard vanished_mid_cycle\\(&error\\) with false in Shipper::scan",
+    # `Shipper::ship_schema_pair`: `retire` of a name that never shipped
+    # only marks the manifest dirty, and an equal manifest is not uploaded.
+    "replace match guard recorded_sig\\.is_some\\(\\) with true in Shipper::ship_schema_pair",
 ]

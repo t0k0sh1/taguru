@@ -612,8 +612,10 @@ async fn a_rejected_upload_leaves_nothing_to_delete() {
     };
     let mut shipper = shipper_of(&dir, store).await;
     std::fs::write(dir.join("ctx_a.ctx"), b"image-v1").unwrap();
+    shipper.last_heartbeat = Some(Instant::now());
     *revoked.lock() = true;
-    shipper.cycle().await.unwrap_err();
+    let error = shipper.cycle().await.unwrap_err();
+    assert!(error.to_string().contains("ctx_a.ctx"), "{error}");
     assert_eq!(*fail_deletes.lock(), usize::MAX);
     let _ = std::fs::remove_dir_all(&dir);
 }
@@ -983,7 +985,7 @@ fn associate_someone(state: &AppState, id: &str) {
     assert!(matches!(written, Ok(Ok(1))));
 }
 
-fn lag_of_sake(state: &AppState, id: &str, lane: &str) -> [u64; 2] {
+pub(super) fn lag_of_sake(state: &AppState, id: &str, lane: &str) -> [u64; 2] {
     let metrics = state.metrics().render_prometheus(&state.gauge_snapshot());
     ["records", "seconds"].map(|unit| {
         let row = format!(
@@ -2331,7 +2333,14 @@ async fn a_damaged_context_no_generation_holds_is_left_out_and_named() {
     restarted(&mut writer).await;
     writer.shipper.pair_patience = Duration::ZERO;
     let logs = capture_logs(tracing::Level::WARN);
+    let secs_now = || {
+        let now = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH);
+        now.unwrap().as_secs()
+    };
+    let started = secs_now();
     writer.cycle_with(usize::MAX).await.unwrap_err();
+    let since = manifest_of(&writer.bucket, 2).await.held_back["ctx_c"];
+    assert!((started..=secs_now()).contains(&since));
     let logged = logs.text();
     let left_out = logged
         .lines()
@@ -5292,6 +5301,278 @@ async fn a_withheld_manifest_does_not_count_as_a_replication_success() {
 }
 
 #[tokio::test]
+async fn only_a_context_the_store_refuses_is_named_while_the_rest_ships() {
+    for (refused, named) in [("ctx_a.ctx", &["ctx_a"][..]), ("0.group", &[])] {
+        let tag = format!("refused-while-running-{refused}");
+        let mut writer = RationedWriter::with_two_shipped_contexts(&tag).await;
+        std::fs::write(writer.dir.join(refused), b"image-v2").unwrap();
+        writer.refused.set(&[refused]);
+        for image in [b"image-v2", b"image-v3", b"image-v4"] {
+            std::fs::write(writer.dir.join("ctx_b.ctx"), image).unwrap();
+            writer.cycle_with(usize::MAX).await.unwrap_err();
+        }
+
+        let manifest = manifest_of(&writer.bucket, 1).await;
+
+        assert_eq!(
+            manifest.files["ctx_b.ctx"].crc,
+            crate::crc32c::crc32c(b"image-v4")
+        );
+        assert_eq!(manifest.held_back.keys().collect::<Vec<_>>(), named);
+    }
+}
+
+#[tokio::test]
+async fn a_change_of_the_sidecar_alone_leaves_the_shipped_schema_in_place() {
+    let mut writer = SchemaWriter::with_schema_v1_shipped("sidecar-alone").await;
+    let bucket = Arc::clone(&writer.inner.bucket);
+    let old_sidecar = shipped_key(&bucket, SIDECAR).await;
+    let old_schema = shipped_key(&bucket, SCHEMA).await;
+    let mut sidecar = sidecar_recording(Some(b"schema-v1"));
+    sidecar.push(b'\n');
+    writer.write(SIDECAR, &sidecar);
+    writer.assert_ships_everything().await;
+
+    assert_ne!(shipped_key(&bucket, SIDECAR).await, old_sidecar);
+    assert_eq!(shipped_key(&bucket, SCHEMA).await, old_schema);
+}
+
+fn bid_of_an_earlier_boot(url: &str) -> PendingClaim {
+    PendingClaim {
+        url: url.to_string(),
+        id: "earlier".to_string(),
+        first_bid: 1,
+        before_serving: true,
+    }
+}
+
+#[tokio::test]
+async fn a_claim_repeats_the_bid_it_may_have_landed_before_only_for_the_same_bucket() {
+    for (url, repeats) in [("mem://test", true), ("mem://a-different-bucket", false)] {
+        let dir = scratch_dir("repeated-bid");
+        let record = ReplicationRecord {
+            pending_claim: Some(bid_of_an_earlier_boot(url)),
+            ..ReplicationRecord::of_no_bucket()
+        };
+        write_replication_record(&dir, &record).unwrap();
+
+        let shipper = bid(Arc::new(InMemory::new()), &dir, &state_for(&dir)).await;
+
+        assert_eq!(shipper.unwrap().claim.id == "earlier", repeats, "{url}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[tokio::test]
+async fn a_failed_claim_of_a_running_server_records_that_it_serves_unclaimed() {
+    let dir = scratch_dir("serving-bid");
+    let url = "mem://test";
+    let record = ReplicationRecord {
+        url: url.to_string(),
+        pending_claim: Some(bid_of_an_earlier_boot(url)),
+        ..ReplicationRecord::of_no_bucket()
+    };
+    write_replication_record(&dir, &record).unwrap();
+    let store = FlakyStore::over(&Arc::new(InMemory::new()));
+    store.refused.set(&["fence/"]);
+
+    let claimed = bid(Arc::new(store), &dir, &state_for(&dir)).await;
+
+    assert!(claimed.is_err());
+    let record = read_replication_record(&dir).unwrap().unwrap();
+    assert!(record.has_served_unclaimed(url));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn a_directory_serving_unclaimed_keeps_its_bid_for_the_bucket_or_starts_past_what_it_knows() {
+    let url = "mem://test";
+    let bid_for = |url| Some(bid_of_an_earlier_boot(url));
+    for (pending_claim, claimed_generation, hydrated_from, kept, first_bid) in [
+        (bid_for(url), Some(3), None, true, 1),
+        (bid_for("mem://other"), Some(3), Some(5), false, 6),
+        (None, Some(7), Some(5), false, 8),
+        (None, None, None, false, 0),
+    ] {
+        let record = ReplicationRecord {
+            url: url.to_string(),
+            claimed_generation,
+            hydrated_from,
+            pending_claim,
+            ..ReplicationRecord::of_no_bucket()
+        };
+
+        let bid = record.serving_unclaimed(url).pending_claim.unwrap();
+
+        assert_eq!(bid.id == "earlier", kept);
+        assert_eq!((bid.url.as_str(), bid.first_bid), (url, first_bid));
+        assert!(!bid.before_serving);
+    }
+}
+
+#[test]
+fn a_held_back_context_is_named_with_whether_the_bucket_has_any_of_it() {
+    let manifest = Manifest {
+        files: BTreeMap::from([("ctx_a.ctx".to_string(), ManifestFile::of(b"older"))]),
+        held_back: BTreeMap::from([("ctx_a".to_string(), 7), ("ctx_b".to_string(), 8)]),
+        ..Manifest::default()
+    };
+    let logs = capture_logs(tracing::Level::WARN);
+
+    manifest.warn_of_held_back_contexts();
+
+    let logged = logs.text();
+    for (stem, left_out) in [("ctx_a", "left_out=false"), ("ctx_b", "left_out=true")] {
+        let line = logged.lines().find(|line| line.contains(stem));
+        assert!(line.is_some_and(|line| line.contains(left_out)), "{logged}");
+    }
+}
+
+#[test]
+fn run_refuses_a_repeated_option_before_touching_out_and_takes_a_single_one() {
+    let dir = scratch_dir("run-repeated-options");
+    let config = dir.join("empty.env");
+    std::fs::write(&config, b"").unwrap();
+    let config = config.display().to_string();
+    let (first, second) = (dir.join("first"), dir.join("second"));
+    let [out, other_out] = [&first, &second].map(|path| path.display().to_string());
+    for (args, starts) in [
+        (vec!["--out", &out, "--out", &other_out], false),
+        (
+            vec!["--out", &out, "--config", &config, "--config", &config],
+            false,
+        ),
+        (vec!["--out", &out, "--config", &config], true),
+    ] {
+        let args: Vec<_> = args
+            .into_iter()
+            .chain(["not a url"])
+            .map(str::to_string)
+            .collect();
+        assert_eq!(run(&args), 2, "{args:?}");
+        assert_eq!(first.exists() || second.exists(), starts, "{args:?}");
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn a_manifest_names_only_files_directly_in_the_directory() {
+    let bucket = InMemory::new();
+    let root = gen_root(&StorePath::default(), 1);
+    for (name, is_safe) in [
+        ("ctx_a.ctx", true),
+        ("nested/ctx_a.ctx", false),
+        ("..", false),
+        ("", false),
+    ] {
+        let manifest = Manifest {
+            files: BTreeMap::from([(name.to_string(), ManifestFile::of(b"image"))]),
+            ..Manifest::default()
+        };
+        let bytes = serde_json::to_vec(&manifest).unwrap();
+        bucket
+            .put(&complete_key(&root), bytes.into())
+            .await
+            .unwrap();
+
+        assert_eq!(
+            read_manifest(&bucket, &root).await.is_ok(),
+            is_safe,
+            "{name:?}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn restore_counts_files_and_refuses_a_segment_replaced_by_one_of_the_same_length() {
+    let writer = RationedWriter::with_two_shipped_contexts("replaced-segment").await;
+    let out = scratch_dir("replaced-segment-out");
+    let report = restore_into(writer.bucket.as_ref(), &StorePath::default(), &out).await;
+    assert_eq!(report.unwrap().files, 2);
+
+    let log = writer.dir.join("ctx_a.wal.jsonl");
+    let shipped = std::fs::read(&log).unwrap();
+    wal::reset(&log).unwrap();
+    wal::append_batch(&log, 1, &[associate("other")]).unwrap();
+    let replacement = std::fs::read(&log).unwrap();
+    assert_eq!(replacement.len(), shipped.len());
+    assert_ne!(replacement, shipped);
+    let segment = lane_prefix(&gen_root(&StorePath::default(), 1), "ctx_a.wal.jsonl")
+        .join(segment_name(0, 0));
+    writer
+        .bucket
+        .put(&segment, replacement.into())
+        .await
+        .unwrap();
+
+    let refused = restore_into(writer.bucket.as_ref(), &StorePath::default(), &out).await;
+
+    let error = refused.unwrap_err();
+    assert_eq!(error.kind(), io::ErrorKind::InvalidData, "{error}");
+    let _ = std::fs::remove_dir_all(&out);
+}
+
+#[tokio::test]
+async fn a_search_below_a_generation_leaves_that_generation_out() {
+    let mut writer = RationedWriter::with_two_shipped_contexts("search-below").await;
+    restarted(&mut writer).await;
+    writer.shipper.cycle().await.unwrap();
+    let (bucket, root) = (writer.bucket.as_ref(), StorePath::default());
+    for (bound, newest) in [(3, 2), (2, 1)] {
+        let found = newest_complete_generation_below(bucket, &root, bound).await;
+        assert_eq!(found.unwrap(), newest);
+    }
+}
+
+#[tokio::test]
+async fn a_log_that_can_no_longer_be_read_keeps_its_last_known_lag() {
+    let mut writer = RationedWriter::with_two_shipped_contexts("unreadable-lag").await;
+    let log = writer.dir.join("ctx_b.wal.jsonl");
+    wal::append_batch(&log, 2, &[associate("second")]).unwrap();
+    *writer.listings_fail.lock() = true;
+    writer.shipper.cycle().await.unwrap_err();
+    for stem in ["ctx_a", "ctx_b"] {
+        replace_with_directory(&writer.dir.join(format!("{stem}.wal.jsonl")));
+    }
+    tokio::time::sleep(Duration::from_millis(1100)).await;
+
+    writer.shipper.refresh_lag().await;
+
+    assert_eq!(writer.metric(&graph_lag("ctx_a")), 0);
+    assert_eq!(writer.metric(&graph_lag_seconds("ctx_a")), 0);
+    assert_eq!(writer.metric(&graph_lag("ctx_b")), 1);
+    assert!(writer.metric(&graph_lag_seconds("ctx_b")) >= 1);
+}
+
+#[tokio::test]
+async fn a_record_written_after_the_cycle_began_but_uploaded_by_it_is_no_lag() {
+    let heartbeat = gen_root(&StorePath::default(), 1).join(HEARTBEAT_MARKER);
+    let mut writer = LiveWriter::with_one_shipped_record("uploaded-late", heartbeat.as_ref()).await;
+    writer.started.notified().await;
+    writer.shipper.last_heartbeat = None;
+    writer.cycle_paused_by(associate_someone).await;
+    assert_eq!(writer.lag("graph"), [0, 0]);
+}
+
+#[tokio::test]
+async fn a_record_written_at_the_end_of_a_slow_cycle_starts_its_own_age() {
+    let complete = complete_key(&gen_root(&StorePath::default(), 1));
+    let mut writer = LiveWriter::with_one_shipped_record("late-record", complete.as_ref()).await;
+    writer.started.notified().await;
+    writer.associate();
+    let (state, id) = (writer.state.clone(), writer.id.clone());
+    let (started, release) = (Arc::clone(&writer.started), Arc::clone(&writer.release));
+    let (cycle, ()) = tokio::join!(writer.shipper.cycle(), async {
+        started.notified().await;
+        tokio::time::sleep(Duration::from_millis(1300)).await;
+        associate_someone(&state, &id);
+        release.notify_one();
+    });
+    cycle.unwrap();
+    assert_eq!(writer.lag("graph"), [1, 0]);
+}
+
+#[tokio::test]
 async fn records_saved_right_after_an_empty_context_shipped_all_count_as_lag() {
     let mut writer = LiveWriter::with_one_shipped_record("empty-then-saved", "none").await;
     writer.id = writer.state.create("sake", Default::default()).unwrap();
@@ -5310,4 +5591,22 @@ async fn records_saved_right_after_an_empty_context_shipped_all_count_as_lag() {
     writer.shipper.refresh_lag().await;
 
     assert_eq!(writer.lag("passages")[0], 3);
+}
+
+#[tokio::test]
+async fn a_context_the_store_keeps_refusing_does_not_restart_its_wait() {
+    let mut writer = RationedWriter::with_two_shipped_contexts("refused-wait").await;
+    std::fs::write(writer.dir.join("ctx_a.sources.json"), b"{}").unwrap();
+    writer.refused.set(&["ctx_a.sources.json"]);
+    restarted(&mut writer).await;
+    let patience = Duration::from_secs(1);
+    writer.shipper.pair_patience = patience;
+    for _ in 0..2 {
+        writer.cycle_with(usize::MAX).await.unwrap_err();
+    }
+    tokio::time::sleep(patience).await;
+
+    writer.cycle_with(usize::MAX).await.unwrap_err();
+
+    assert_eq!(count_objects(&writer.bucket, "/complete").await, 2);
 }
