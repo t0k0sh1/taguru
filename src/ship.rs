@@ -155,7 +155,7 @@ use object_store::{ObjectStore, ObjectStoreExt, PutMode, PutOptions, PutPayload}
 // the process (the same reasoning as the registry — see Cargo.toml).
 use parking_lot::Mutex;
 
-use crate::registry::{AppState, Incarnation};
+use crate::registry::{AppState, Incarnation, Registration};
 
 #[path = "ship/config.rs"]
 mod config;

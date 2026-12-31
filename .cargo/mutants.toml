@@ -217,5 +217,5 @@ exclude_re = [
     "replace match guard vanished_mid_cycle\\(&error\\) with false in Shipper::scan",
     # `Shipper::ship_schema_pair`: `retire` of a name that never shipped
     # only marks the manifest dirty, and an equal manifest is not uploaded.
-    "replace match guard recorded_sig\\.is_some\\(\\) with true in Shipper::ship_schema_pair",
+    "replace match guard self\\.files\\.contains_key\\(name\\) with true in Shipper::ship_schema_pair",
 ]

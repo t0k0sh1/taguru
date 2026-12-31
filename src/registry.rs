@@ -157,7 +157,7 @@ pub(crate) use paths::{
     passages_wal_path, pvectors_path, schema_corrupt_path, schema_path, sources_path, vectors_path,
     wal_path,
 };
-pub(crate) use replication::{Busy, Incarnation};
+pub(crate) use replication::{Busy, Incarnation, Registration};
 pub(crate) use retrieval_cache::{CachedRetrieval, RetrievalKey};
 pub(crate) use semantic_cache::{SemanticFill, SemanticServe};
 pub(crate) use terms::{passage_terms, spelled_passage_terms};
