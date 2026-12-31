@@ -7,6 +7,16 @@ Entries that change an on-disk format or a response shape say so.
 
 ## [Unreleased]
 
+### Fixed
+
+- `taguru_replication_lag_records` no longer leaves out records that were
+  saved into a context's snapshot before the lag of its log was first
+  measured, once the running writer has shipped an older snapshot of that
+  context (#1516). During a bucket outage the metric could stay too low,
+  down to 0, while acknowledged records existed only on the writer's disk.
+  The same holds for a context that is deleted and created again under the
+  same id while the server runs. Shipping itself was not affected.
+
 ## [0.14.0] - 2026-12-31
 
 A minor release of fixes, most of them against lost or stuck data. With

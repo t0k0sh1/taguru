@@ -27,6 +27,7 @@ pub(super) struct LagMeter {
 #[derive(Clone)]
 struct LaneLag {
     context: String,
+    incarnation: Incarnation,
     created: Option<SystemTime>,
     sig: FileSig,
     last_record: Option<LastRecord>,
@@ -41,8 +42,13 @@ struct BeforeCycle {
 }
 
 impl LaneLag {
-    fn is_of_same_file(&self, created: Option<SystemTime>, sig: FileSig) -> bool {
-        self.created == created && self.sig.is_same_file(sig)
+    fn is_of_same_log(
+        &self,
+        incarnation: Incarnation,
+        created: Option<SystemTime>,
+        sig: FileSig,
+    ) -> bool {
+        self.incarnation == incarnation && self.created == created && self.sig.is_same_file(sig)
     }
 }
 
@@ -169,7 +175,7 @@ impl LagMeter {
                 }
                 Progress::ReadFromBucket(_) => {}
                 Progress::BucketUnreadable => self.first_answer_due = None,
-                Progress::Landed(manifest) if self.has_landed => self.baseline = Some(manifest),
+                Progress::Landed(manifest) if self.has_landed => self.go_on_from(manifest),
                 Progress::Landed(manifest) => {
                     self.has_landed = true;
                     self.start_over_from(manifest);
@@ -184,7 +190,20 @@ impl LagMeter {
         self.first_answer_due = None;
         let mut lanes = std::mem::take(&mut self.lanes);
         for (name, lane) in &mut lanes {
-            if self.baseline_lane(name).is_some() || self.lacks_the_snapshot_of(name) {
+            if self.seq_in_baseline(name, lane.incarnation).is_some() {
+                lane.shipped_seq = None;
+            }
+        }
+        self.lanes = lanes;
+    }
+
+    fn go_on_from(&mut self, landed: Manifest) {
+        let mut lanes = std::mem::take(&mut self.lanes);
+        let former = self.baseline.replace(landed);
+        for (name, lane) in &mut lanes {
+            let before = former.as_ref().and_then(|it| snapshot_in(it, name));
+            let now = self.snapshot_in_baseline(name);
+            if now.is_some() && now != before {
                 lane.shipped_seq = None;
             }
         }
@@ -238,7 +257,9 @@ impl LagMeter {
             return;
         };
         let earlier = before.lanes.get(name);
-        if let Some(earlier) = earlier.filter(|it| it.is_of_same_file(lane.created, lane.sig)) {
+        if let Some(earlier) =
+            earlier.filter(|it| it.is_of_same_log(lane.incarnation, lane.created, lane.sig))
+        {
             let uploaded_seq = Some(uploaded_seq).filter(|&seq| seq > 0);
             let acknowledged = self.state.newest_acknowledged_seq(
                 lane_stem(name),
@@ -279,11 +300,12 @@ impl LagMeter {
 
     fn measure(&self, name: &str, deadline: Instant) -> io::Result<LaneLag> {
         let path = self.data_dir.join(name);
+        let incarnation = self.state.incarnation_of(lane_stem(name));
         let metadata = std::fs::metadata(&path)?;
         let created = metadata.created().ok();
         let sig = FileSig::of(&metadata);
         let known = self.lanes.get(name);
-        let earlier = known.filter(|it| it.is_of_same_file(created, sig));
+        let earlier = known.filter(|it| it.is_of_same_log(incarnation, created, sig));
         let unchanged = earlier.filter(|it| it.sig == sig);
         let former = earlier.and_then(|it| it.last_record);
         let (last_record, has_only_grown) = match unchanged {
@@ -305,18 +327,24 @@ impl LagMeter {
             newest_in_log,
             deadline,
         );
+        let newest_acknowledged = acknowledged.as_ref().ok().copied().flatten();
         let newest_seq = match acknowledged {
             Ok(newest) => newest.or(newest_before),
             Err(Busy) => newest_before.or(newest_in_log),
         };
-        let replaced_by_an_empty_log =
-            self.has_landed && known.is_some() && earlier.is_none() && last_record.is_none();
-        let known_shipped = earlier.and_then(|it| it.shipped_seq);
-        let shipped_seq = match known_shipped.or(replaced_by_an_empty_log.then_some(0)) {
+        let shipped_seq = match earlier.and_then(|it| it.shipped_seq) {
             Some(shipped_seq) if has_only_grown => Some(shipped_seq),
             known => self
-                .shipped_seq_of_records(name, &std::fs::read(&path)?, known, newest_seq)
+                .shipped_seq_of_records(name, incarnation, &std::fs::read(&path)?, known)
                 .or(newest_seq),
+        };
+        let is_of_a_deleted_log = self.has_landed
+            && last_record.is_none()
+            && newest_acknowledged.is_some_and(|newest| Some(newest) < shipped_seq);
+        let shipped_seq = if is_of_a_deleted_log {
+            Some(0)
+        } else {
+            shipped_seq
         };
         let still_pending = earlier.filter(|it| it.newest_seq > shipped_seq);
         let pending_since = still_pending.and_then(|it| it.pending_since);
@@ -324,6 +352,7 @@ impl LagMeter {
         let context = context.or_else(|| Some(known?.context.clone()));
         Ok(LaneLag {
             context: context.unwrap_or_else(|| lane_stem(name).to_string()),
+            incarnation,
             created,
             sig,
             last_record,
@@ -337,23 +366,19 @@ impl LagMeter {
     fn shipped_seq_of_records(
         &self,
         name: &str,
+        incarnation: Incarnation,
         log: &[u8],
         known: Option<u64>,
-        newest_seq: Option<u64>,
     ) -> Option<u64> {
         let before_the_log = oldest_seq(log).map(|oldest| oldest.saturating_sub(1));
         if known.is_some_and(|known| before_the_log.is_none_or(|before| before >= known)) {
             return known;
         }
-        let shipped_seq = match self.baseline_lane(name) {
-            Some(lane) if lane.is_prefix_of(log) => Some(lane.seq),
-            Some(lane) => {
-                let is_of_a_deleted_log =
-                    self.has_landed && newest_seq.is_some_and(|newest| newest < lane.seq);
-                let without_records = if is_of_a_deleted_log { 0 } else { lane.seq };
-                Some(before_the_log.map_or(without_records, |seq| seq.min(lane.seq)))
-            }
-            None if self.lacks_the_snapshot_of(name) => Some(0),
+        let lane = self.baseline_lane(name);
+        let has_all_of_the_lane = lane.is_some_and(|lane| lane.is_prefix_of(log));
+        let shipped_seq = match self.seq_in_baseline(name, incarnation) {
+            _ if has_all_of_the_lane => lane.map(|lane| lane.seq),
+            Some(seq) => Some(before_the_log.map_or(seq, |before| before.min(seq))),
             None => before_the_log,
         };
         shipped_seq.into_iter().chain(known).min()
@@ -367,11 +392,26 @@ impl LagMeter {
         lane.filter(|lane| lane.seq > 0)
     }
 
-    fn lacks_the_snapshot_of(&self, name: &str) -> bool {
-        let snapshot = parent_snapshot_of(name).expect("lane names always carry a wal suffix");
-        let baseline = self.baseline.as_ref();
-        baseline.is_some_and(|it| !it.files.contains_key(&snapshot))
+    fn seq_in_baseline(&self, name: &str, incarnation: Incarnation) -> Option<u64> {
+        if let Some(lane) = self.baseline_lane(name) {
+            let is_of_this_log = lane.incarnation == incarnation;
+            return Some(if is_of_this_log { lane.seq } else { 0 });
+        }
+        self.baseline.as_ref()?;
+        match self.snapshot_in_baseline(name) {
+            Some(snapshot) if snapshot.incarnation == incarnation => snapshot.snapshot_seq,
+            _ => Some(0),
+        }
     }
+
+    fn snapshot_in_baseline(&self, name: &str) -> Option<&ManifestFile> {
+        snapshot_in(self.baseline.as_ref()?, name)
+    }
+}
+
+fn snapshot_in<'a>(manifest: &'a Manifest, name: &str) -> Option<&'a ManifestFile> {
+    let snapshot = parent_snapshot_of(name).expect("lane names always carry a wal suffix");
+    manifest.files.get(&snapshot)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -504,6 +544,7 @@ mod tests {
             len: log.len() as u64,
             crc: crate::crc32c::crc32c(&log),
             seq: 1,
+            incarnation: state.incarnation_of(&id),
         };
         let manifest = Manifest {
             lanes: BTreeMap::from([(name.clone(), lane)]),
@@ -550,6 +591,105 @@ mod tests {
             lag_of_sake(&meter.state, lane_stem(&name), "passages")[0],
             0
         );
+        let _ = std::fs::remove_dir_all(&meter.data_dir);
+    }
+
+    fn manifest_with_passage_snapshot(name: &str, incarnation: Incarnation, seq: u64) -> Manifest {
+        let snapshot = ManifestFile {
+            snapshot_seq: Some(seq),
+            incarnation,
+            ..ManifestFile::default()
+        };
+        Manifest {
+            files: BTreeMap::from([(parent_snapshot_of(name).unwrap(), snapshot)]),
+            ..Manifest::default()
+        }
+    }
+
+    fn store_second_passage(meter: &LagMeter, name: &str) {
+        let passage = crate::passages::PassageSubmission::plain("text");
+        let passages = BTreeMap::from([("second".to_string(), passage)]);
+        let stored = meter.state.store_passages(lane_stem(name), passages);
+        stored.unwrap().unwrap();
+    }
+
+    #[test]
+    fn an_older_snapshot_carried_over_does_not_ship_the_records_of_a_context_created_again() {
+        for (is_measured_before_the_log_is_emptied, seq_carried_over) in
+            [(true, 2), (false, 2), (false, 5)]
+        {
+            let (mut meter, name, _) = meter_beside_a_shipped_log("carried-over");
+            store_second_passage(&meter, &name);
+            let carried_over =
+                manifest_with_passage_snapshot(&name, Incarnation::default(), seq_carried_over);
+            let as_stored = serde_json::to_vec(&carried_over).unwrap();
+            let former = serde_json::from_slice(&as_stored).unwrap();
+            meter.follow(vec![Progress::ReadFromBucket(former)]);
+            if is_measured_before_the_log_is_emptied {
+                meter.refresh();
+            }
+            crate::wal::reset(&meter.data_dir.join(&name)).unwrap();
+            meter.refresh();
+
+            meter.follow(vec![Progress::Landed(carried_over)]);
+            meter.refresh();
+
+            assert_eq!(
+                lag_of_sake(&meter.state, lane_stem(&name), "passages")[0],
+                2
+            );
+            let _ = std::fs::remove_dir_all(&meter.data_dir);
+        }
+    }
+
+    #[test]
+    fn a_carried_snapshot_newer_than_all_a_restarted_context_holds_ships_none_of_it() {
+        let (meter, name, _) = meter_beside_a_shipped_log("carried-over-restart");
+        store_second_passage(&meter, &name);
+        let dir = meter.data_dir.clone();
+        drop(meter);
+        let state = AppState::boot(dir.clone(), usize::MAX, None).unwrap();
+        let mut meter = LagMeter::new(dir, state, None);
+        store_second_passage(&meter, &name);
+        crate::wal::reset(&meter.data_dir.join(&name)).unwrap();
+
+        let carried_over = manifest_with_passage_snapshot(&name, Incarnation::default(), 5);
+        meter.follow(vec![Progress::Landed(carried_over)]);
+        meter.refresh();
+
+        assert_eq!(
+            lag_of_sake(&meter.state, lane_stem(&name), "passages")[0],
+            3
+        );
+        let _ = std::fs::remove_dir_all(&meter.data_dir);
+    }
+
+    #[test]
+    fn a_snapshot_that_lands_ships_a_log_that_was_first_seen_during_its_cycle() {
+        let (mut meter, name, _) = meter_beside_a_shipped_log("seen-in-cycle");
+        store_second_passage(&meter, &name);
+        let log = meter.data_dir.join(&name);
+        let hidden = log.with_extension("hidden");
+        crate::wal::reset(&log).unwrap();
+        std::fs::rename(&log, &hidden).unwrap();
+        let incarnation = meter.state.incarnation_of(lane_stem(&name));
+        let older = manifest_with_passage_snapshot(&name, incarnation, 0);
+        meter.follow(vec![Progress::Landed(older)]);
+        meter.start_cycle();
+        std::fs::rename(&hidden, &log).unwrap();
+        meter.refresh();
+        let lag = |meter: &LagMeter| lag_of_sake(&meter.state, lane_stem(&name), "passages")[0];
+        assert_eq!(lag(&meter), 2);
+
+        let newer = manifest_with_passage_snapshot(&name, incarnation, 2);
+        let published = Progress::Published {
+            name: name.clone(),
+            seq: 0,
+        };
+        meter.follow(vec![Progress::Landed(newer), published]);
+        meter.finish_cycle();
+
+        assert_eq!(lag(&meter), 0);
         let _ = std::fs::remove_dir_all(&meter.data_dir);
     }
 }

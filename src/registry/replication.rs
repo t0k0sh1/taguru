@@ -6,6 +6,16 @@ enum LoggedSeq {
     LastKnown(u64),
 }
 
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Incarnation(u64);
+
+impl Incarnation {
+    pub(super) fn created_now() -> Self {
+        static CREATED: AtomicU64 = AtomicU64::new(0);
+        Self(CREATED.fetch_add(1, Ordering::Relaxed) + 1)
+    }
+}
+
 /// The `context` was locked for as long as the caller could wait.
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) struct Busy;
@@ -50,6 +60,11 @@ impl AppState {
         let entry = self.lookup_id(stem)?;
         let inner = entry.inner.try_read_until(deadline)?;
         Some(inner.name.clone())
+    }
+
+    pub(crate) fn incarnation_of(&self, stem: &str) -> Incarnation {
+        let entry = self.lookup_id(stem);
+        entry.map_or_else(Incarnation::default, |it| it.incarnation)
     }
 
     /// The seq of the last record a client got an acknowledgement for,

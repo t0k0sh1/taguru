@@ -77,6 +77,17 @@ impl Context {
         image
     }
 
+    /// The durability watermark in the header of `image` (see
+    /// [`Context::applied_seq`]), without loading or verifying the rest:
+    /// an image that is corrupt after its header still answers.
+    pub fn applied_seq_of_image(image: &[u8]) -> Result<u64, CorruptImage> {
+        let mut reader = Reader {
+            bytes: image,
+            pos: 0,
+        };
+        read_header(&mut reader).map(|(_, applied_seq)| applied_seq)
+    }
+
     /// Header and sections in the current record shapes, stamped with
     /// `version` — everything but the checksum footer. [`Context::to_bytes`]
     /// seals it; the test-only v5 writer emits it bare, because v5 IS the
@@ -209,16 +220,7 @@ impl Context {
             bytes: image,
             pos: 0,
         };
-        if reader.take(IMAGE_MAGIC.len())? != IMAGE_MAGIC {
-            return Err(CorruptImage("image does not start with the context magic"));
-        }
-        let version = reader.read_u32()?;
-        // A RANGE check: every version from 1 through current loads.
-        // (The old two-value check would have started rejecting v2
-        // images the moment a third version existed.)
-        if !(1..=IMAGE_VERSION).contains(&version) {
-            return Err(CorruptImage("image format version is not supported"));
-        }
+        let (version, applied_seq) = read_header(&mut reader)?;
         // The checksum footer comes off — and gets verified — before
         // anything else is trusted: structural validation proves the
         // image consistent, only the checksum proves it the bytes that
@@ -238,13 +240,6 @@ impl Context {
             }
             reader.bytes = body;
         }
-        reader.take(4)?; // header padding
-        // Version 3 adds the durability watermark; older images carry
-        // none, and 0 is exactly right for them — no WAL can predate
-        // the feature, so "replay everything above 0" is a no-op or
-        // correct.
-        let applied_seq = if version >= 3 { reader.read_u64()? } else { 0 };
-
         // Version 5 splits cumulative `weight` into a `(count, sum)`
         // pair; older images carry the pre-split shape. `count` is
         // synthesized as each edge's attribution chain length (floored
@@ -1116,6 +1111,19 @@ impl Record for AttributionLocatorRecord {
     }
 }
 
+fn read_header(reader: &mut Reader) -> Result<(u32, u64), CorruptImage> {
+    if reader.take(IMAGE_MAGIC.len())? != IMAGE_MAGIC {
+        return Err(CorruptImage("image does not start with the context magic"));
+    }
+    let version = reader.read_u32()?;
+    if !(1..=IMAGE_VERSION).contains(&version) {
+        return Err(CorruptImage("image format version is not supported"));
+    }
+    let _padding = reader.take(4)?;
+    let applied_seq = if version >= 3 { reader.read_u64()? } else { 0 };
+    Ok((version, applied_seq))
+}
+
 /// Cursor over an image's bytes; every read is bounds-checked so a
 /// truncated or hostile image fails with [`CorruptImage`], never a panic.
 struct Reader<'a> {
@@ -1250,6 +1258,18 @@ mod tests {
         let mut corrupt = with_alias.to_bytes();
         corrupt[212..216].copy_from_slice(&u32::MAX.to_le_bytes());
         assert!(Context::from_bytes(&resealed(corrupt)).is_err());
+    }
+
+    #[test]
+    fn the_applied_seq_is_read_from_the_header_alone() {
+        let mut context = Context::default();
+        context.associate("私", "好き", "りんご", 1.0).unwrap();
+        context.set_applied_seq(42);
+        let image = context.to_bytes();
+        let header = &image[..IMAGE_HEADER_SIZE];
+        assert_eq!(Context::applied_seq_of_image(header).unwrap(), 42);
+        assert!(Context::applied_seq_of_image(&header[1..]).is_err());
+        assert!(Context::applied_seq_of_image(b"").is_err());
     }
 
     #[test]

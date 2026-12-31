@@ -4,6 +4,7 @@
 //! watches its generation against.
 
 use super::lag::{LagMeter, LagReporter};
+use super::naming::seq_in_snapshot;
 use super::*;
 use std::io::Read;
 
@@ -93,6 +94,7 @@ impl Cycle {
 struct LocalFile {
     sig: FileSig,
     bytes: Vec<u8>,
+    incarnation: Incarnation,
 }
 
 #[derive(Default, Clone)]
@@ -787,6 +789,7 @@ impl Shipper {
                         len: lane.shipped_offset,
                         crc: lane.shipped_crc,
                         seq: lane.shipped_seq,
+                        incarnation: lane.incarnation,
                     };
                     (name.clone(), shipped)
                 }),
@@ -879,7 +882,9 @@ impl Shipper {
                 Err(error) if is_rebuildable(name) && is_not_whole(&error) => continue,
                 Err(error) => return Err(error.into()),
             };
-            let content = self.upload_content(name, bytes).await?;
+            let content = self
+                .upload_content(name, bytes, Incarnation::default())
+                .await?;
             // Deleted once no manifest names it any more.
             let key = self.published_key(name, content);
             self.owed_deletes.push_back(OwedDelete::File(key));
@@ -1002,9 +1007,20 @@ impl Shipper {
         let local = self
             .read_published(name)
             .map_err(|error| ShipError::Local(error).about(name))?;
+        self.wait_if_created_again(name, local.incarnation)?;
         let shipped = self.upload_published(name, local).await?;
         self.record_published(name, shipped);
         Ok(true)
+    }
+
+    fn wait_if_created_again(&self, name: &str, read: Incarnation) -> Result<(), ShipError> {
+        if self.state.incarnation_of(family_stem(name)) == read {
+            return Ok(());
+        }
+        Err(ShipError::Local(io::Error::new(
+            io::ErrorKind::NotFound,
+            format!("{name}: its context was deleted or created while the file was read"),
+        )))
     }
 
     async fn ship_schema_pair(&mut self, pair: &SchemaPair) -> Result<bool, ShipError> {
@@ -1071,11 +1087,16 @@ impl Shipper {
     }
 
     fn read_published(&self, name: &str) -> io::Result<LocalFile> {
+        let incarnation = self.state.incarnation_of(family_stem(name));
         let mut file = std::fs::File::open(self.data_dir.join(name))?;
         let sig = FileSig::of(&file.metadata()?);
         let mut bytes = Vec::new();
         file.read_to_end(&mut bytes)?;
-        Ok(LocalFile { sig, bytes })
+        Ok(LocalFile {
+            sig,
+            bytes,
+            incarnation,
+        })
     }
 
     fn read_published_if_present(&self, name: &str) -> io::Result<Option<LocalFile>> {
@@ -1089,9 +1110,12 @@ impl Shipper {
     async fn upload_published(
         &mut self,
         name: &str,
-        LocalFile { sig, bytes }: LocalFile,
+        local: LocalFile,
     ) -> Result<ShippedFile, ShipError> {
-        let content = self.upload_content(name, bytes).await?;
+        let sig = local.sig;
+        let content = self
+            .upload_content(name, local.bytes, local.incarnation)
+            .await?;
         Ok(ShippedFile { sig, content })
     }
 
@@ -1099,9 +1123,12 @@ impl Shipper {
         &mut self,
         name: &str,
         bytes: Vec<u8>,
+        incarnation: Incarnation,
     ) -> Result<ManifestFile, ShipError> {
         let content = ManifestFile {
             upload: Some(self.uploads),
+            snapshot_seq: seq_in_snapshot(name, &bytes),
+            incarnation,
             ..ManifestFile::of(&bytes)
         };
         self.uploads += 1;
@@ -1232,6 +1259,7 @@ impl Shipper {
     /// since the name encodes the position.
     async fn ship_lane(&mut self, name: &str, cycle: &mut Cycle) -> Result<bool, ShipError> {
         let path = self.data_dir.join(name);
+        let incarnation = self.state.incarnation_of(lane_stem(name));
         let stat = match std::fs::metadata(&path) {
             Ok(metadata) => metadata,
             Err(error) => return Err(ShipError::Local(error)),
@@ -1266,6 +1294,7 @@ impl Shipper {
                 Ok(bytes) => bytes,
                 Err(error) => return Err(ShipError::Local(error)),
             };
+            self.wait_if_created_again(name, incarnation)?;
 
             // Is the shipped prefix still literally the file's prefix?
             let prefix_intact = bytes.len() as u64 >= lane.shipped_offset
@@ -1324,6 +1353,7 @@ impl Shipper {
             };
 
             lane.last_seen_sig = Some(sig);
+            lane.incarnation = incarnation;
             shipped
         };
 
