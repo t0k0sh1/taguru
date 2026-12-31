@@ -78,7 +78,8 @@ jobs:
         env:
           BASE_SHA: ${{ github.event.pull_request.base.sha }}
           HEAD_SHA: ${{ github.event.pull_request.head.sha }}
-        run: git diff "$BASE_SHA...$HEAD_SHA" > pr.diff
+        # cargo-mutants cannot parse the escapes git puts in a quoted path.
+        run: git -c core.quotePath=false diff "$BASE_SHA...$HEAD_SHA" -- '*.rs' > pr.diff
       # --list parses sources without building, so the budget decision
       # costs seconds whatever the diff size.
       - name: Count mutants in the diff
