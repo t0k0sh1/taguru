@@ -1007,9 +1007,20 @@ impl Shipper {
         let local = self
             .read_published(name)
             .map_err(|error| ShipError::Local(error).about(name))?;
+        self.wait_if_created_again(name, local.incarnation)?;
         let shipped = self.upload_published(name, local).await?;
         self.record_published(name, shipped);
         Ok(true)
+    }
+
+    fn wait_if_created_again(&self, name: &str, read: Incarnation) -> Result<(), ShipError> {
+        if self.state.incarnation_of(family_stem(name)) == read {
+            return Ok(());
+        }
+        Err(ShipError::Local(io::Error::new(
+            io::ErrorKind::NotFound,
+            format!("{name}: its context was deleted or created while the file was read"),
+        )))
     }
 
     async fn ship_schema_pair(&mut self, pair: &SchemaPair) -> Result<bool, ShipError> {
@@ -1283,6 +1294,7 @@ impl Shipper {
                 Ok(bytes) => bytes,
                 Err(error) => return Err(ShipError::Local(error)),
             };
+            self.wait_if_created_again(name, incarnation)?;
 
             // Is the shipped prefix still literally the file's prefix?
             let prefix_intact = bytes.len() as u64 >= lane.shipped_offset

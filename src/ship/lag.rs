@@ -327,6 +327,7 @@ impl LagMeter {
             newest_in_log,
             deadline,
         );
+        let newest_acknowledged = acknowledged.as_ref().ok().copied().flatten();
         let newest_seq = match acknowledged {
             Ok(newest) => newest.or(newest_before),
             Err(Busy) => newest_before.or(newest_in_log),
@@ -336,6 +337,14 @@ impl LagMeter {
             known => self
                 .shipped_seq_of_records(name, incarnation, &std::fs::read(&path)?, known)
                 .or(newest_seq),
+        };
+        let is_of_a_deleted_log = self.has_landed
+            && last_record.is_none()
+            && newest_acknowledged.is_some_and(|newest| Some(newest) < shipped_seq);
+        let shipped_seq = if is_of_a_deleted_log {
+            Some(0)
+        } else {
+            shipped_seq
         };
         let still_pending = earlier.filter(|it| it.newest_seq > shipped_seq);
         let pending_since = still_pending.and_then(|it| it.pending_since);
@@ -631,6 +640,28 @@ mod tests {
             );
             let _ = std::fs::remove_dir_all(&meter.data_dir);
         }
+    }
+
+    #[test]
+    fn a_carried_snapshot_newer_than_all_a_restarted_context_holds_ships_none_of_it() {
+        let (meter, name, _) = meter_beside_a_shipped_log("carried-over-restart");
+        store_second_passage(&meter, &name);
+        let dir = meter.data_dir.clone();
+        drop(meter);
+        let state = AppState::boot(dir.clone(), usize::MAX, None).unwrap();
+        let mut meter = LagMeter::new(dir, state, None);
+        store_second_passage(&meter, &name);
+        crate::wal::reset(&meter.data_dir.join(&name)).unwrap();
+
+        let carried_over = manifest_with_passage_snapshot(&name, Incarnation::default(), 5);
+        meter.follow(vec![Progress::Landed(carried_over)]);
+        meter.refresh();
+
+        assert_eq!(
+            lag_of_sake(&meter.state, lane_stem(&name), "passages")[0],
+            3
+        );
+        let _ = std::fs::remove_dir_all(&meter.data_dir);
     }
 
     #[test]

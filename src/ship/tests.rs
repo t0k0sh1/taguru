@@ -1062,7 +1062,7 @@ impl LiveWriter {
 
     async fn restart(&mut self) {
         let progress = Arc::new(ShipProgress::new(crate::registry::DEFAULT_WAL_MAX_BYTES));
-        let elsewhere = scratch_dir("restarting");
+        let elsewhere = self.dir.with_extension("restarting");
         self.state = state_for(&elsewhere);
         let unused = Arc::new(InMemory::new());
         self.shipper = claimed_dyn(unused, &elsewhere, &self.state, &progress).await;
