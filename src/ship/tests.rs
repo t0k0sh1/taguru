@@ -5756,20 +5756,82 @@ async fn a_context_created_again_between_the_uploads_of_a_cycle_ships_whole_or_n
 
 #[tokio::test]
 async fn a_context_being_created_again_does_not_share_a_manifest_with_the_deleted_one() {
-    let mut writer = LiveWriter::with_one_shipped_record("half-recreated", "none").await;
-    writer.id = writer.state.create("deleted", Default::default()).unwrap();
-    writer.restart().await;
-    writer.shipper.cycle().await.unwrap();
-    let before = writer.restored().await;
+    for scanned_during_the_deletion in [false, true] {
+        let mut writer = LiveWriter::with_one_shipped_record("half-recreated", "none").await;
+        writer.id = writer.state.create("deleted", Default::default()).unwrap();
+        writer.restart().await;
+        writer.shipper.cycle().await.unwrap();
+        let before = writer.restored().await;
 
-    let [image, sidecar] = [".ctx", ".meta.json"].map(|suffix| writer.log(suffix));
-    let old_sidecar = std::fs::read_to_string(&sidecar).unwrap();
-    std::fs::write(&sidecar, format!("{old_sidecar}\n")).unwrap();
-    let scan = writer.shipper.scan().unwrap();
+        let [image, sidecar] = [".ctx", ".meta.json"].map(|suffix| writer.log(suffix));
+        let old_sidecar = std::fs::read_to_string(&sidecar).unwrap();
+        std::fs::write(&sidecar, format!("{old_sidecar}\n")).unwrap();
+        let (state, id) = (writer.state.clone(), writer.id.clone());
+        let delete = move || state.delete(&id).unwrap().unwrap();
+        let scan = if scanned_during_the_deletion {
+            let (scan, deletion) = writer
+                .state
+                .write_context("deleted", |_| {
+                    let deletion = std::thread::spawn(delete);
+                    let deadline = Instant::now() + Duration::from_secs(20);
+                    while writer.state.context_id_exists(&writer.id) {
+                        assert!(Instant::now() < deadline, "the deletion starts");
+                        std::thread::yield_now();
+                    }
+                    (writer.shipper.scan().unwrap(), deletion)
+                })
+                .unwrap();
+            deletion.join().unwrap();
+            scan
+        } else {
+            let scan = writer.shipper.scan().unwrap();
+            delete();
+            scan
+        };
+        std::fs::write(&sidecar, old_sidecar.replace("deleted", "reborn")).unwrap();
+        std::fs::write(&image, b"image of the new context").unwrap();
+        writer.shipper.ship_scan(scan).await.unwrap();
+
+        assert_eq!(writer.restored().await, before);
+    }
+}
+
+#[tokio::test]
+async fn a_context_created_again_waits_for_its_schema_without_the_sidecar_of_the_deleted_one() {
+    let mut writer = LiveWriter::with_one_shipped_record("recreated-schema", "none").await;
+    let before = writer.restored().await;
     writer.state.delete(&writer.id).unwrap().unwrap();
-    std::fs::write(&sidecar, old_sidecar.replace("deleted", "reborn")).unwrap();
-    std::fs::write(&image, b"image of the new context").unwrap();
+    let created = writer
+        .state
+        .create_if_absent(&writer.id, "reborn", Default::default());
+    assert!(created.unwrap());
+    writer.associate();
+    writer.state.flush_dirty();
+    let schema = br#"{"half":"written"}"#;
+    let sidecar = writer.log(".meta.json");
+    let mut meta: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&sidecar).unwrap()).unwrap();
+    meta["schema_digest"] = crate::sha256::sha256_hex(schema).into();
+    std::fs::write(&sidecar, meta.to_string()).unwrap();
+    writer.shipper.cycle().await.unwrap();
+    assert_eq!(writer.restored().await, before);
+
+    std::fs::write(writer.log(".schema.json"), schema).unwrap();
+    writer.shipper.cycle().await.unwrap();
+    assert_eq!(writer.restored().await, contents(&writer.dir));
+}
+
+#[tokio::test]
+async fn a_context_deleted_during_the_first_cycle_does_not_delay_the_first_manifest() {
+    let mut writer = LiveWriter::with_one_shipped_record("deleted-first-cycle", "none").await;
+    let deleted = writer.state.create("deleted", Default::default()).unwrap();
+    writer.shipper.cycle().await.unwrap();
+    writer.restart().await;
+    let scan = writer.shipper.scan().unwrap();
+    writer.state.delete(&deleted).unwrap().unwrap();
     writer.shipper.ship_scan(scan).await.unwrap();
 
-    assert_eq!(writer.restored().await, before);
+    let complete = complete_key(&gen_root(&StorePath::default(), 2));
+    writer.store.head(&complete).await.unwrap();
+    assert_eq!(writer.restored().await, contents(&writer.dir));
 }

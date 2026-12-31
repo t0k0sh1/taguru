@@ -62,6 +62,7 @@ struct Cycle {
     shipped: bool,
     untried: VecDeque<Vec<Unit>>,
     held_stems: BTreeSet<String>,
+    replaced_stems: BTreeSet<String>,
     held_back: Vec<SchemaPair>,
     failure: Option<ShipError>,
     store_answered: bool,
@@ -85,7 +86,8 @@ impl Cycle {
     }
 
     fn stems_kept_as_published(&self) -> BTreeSet<&str> {
-        let held = self.held_stems.iter().map(String::as_str);
+        let held = self.held_stems.iter().chain(&self.replaced_stems);
+        let held = held.map(String::as_str);
         let untried = self.untried.iter().flatten();
         held.chain(untried.filter_map(Unit::context_stem)).collect()
     }
@@ -487,7 +489,9 @@ impl Shipper {
                 ))))
             });
         }
-        let everything_shipped = cycle.held_stems.is_empty() && cycle.held_back.is_empty();
+        let everything_shipped = cycle.held_stems.is_empty()
+            && cycle.replaced_stems.is_empty()
+            && cycle.held_back.is_empty();
         if cycle.shipped && everything_shipped {
             self.state.metrics().record_replication_success();
         }
@@ -633,16 +637,33 @@ impl Shipper {
         Ok(())
     }
 
-    fn hold_deleted_or_created_since(&self, scan: &Scan, cycle: &mut Cycle) {
-        for (stem, scanned) in &scan.incarnations {
-            if self.state.registered_incarnation(stem) != *scanned {
-                cycle.held_stems.insert(stem.clone());
-            }
-        }
+    fn hold_replaced_contexts(&self, scan: &Scan, cycle: &mut Cycle) {
+        let changed_since_the_scan = scan
+            .registrations
+            .iter()
+            .filter(|(stem, scanned)| self.state.registration_of(stem) != **scanned)
+            .map(|(stem, _)| stem.as_str());
+        let files = self.files.iter();
+        let files = files.map(|(name, file)| (family_stem(name), file.content.incarnation));
+        let lanes = self.lanes.iter();
+        let lanes = lanes.map(|(name, lane)| (family_stem(name), lane.incarnation));
+        let shipped_from_another = files
+            .chain(lanes)
+            .filter(|(stem, shipped)| self.state.incarnation_of(stem) != *shipped)
+            .map(|(stem, _)| stem);
+        let replaced = changed_since_the_scan.chain(shipped_from_another);
+        cycle.replaced_stems.extend(replaced.map(str::to_string));
+    }
+
+    fn has_shipped(&self, name: &str, sig: FileSig) -> bool {
+        self.files.get(name).is_some_and(|file| {
+            file.sig == sig
+                && file.content.incarnation == self.state.incarnation_of(family_stem(name))
+        })
     }
 
     async fn publish(&mut self, scan: &Scan, cycle: &mut Cycle) -> Result<(), ShipError> {
-        self.hold_deleted_or_created_since(scan, cycle);
+        self.hold_replaced_contexts(scan, cycle);
         let manifest_withheld = cycle.held_back.iter().any(|pair| {
             self.files.contains_key(&pair.image) && !self.files.contains_key(&pair.sidecar)
         });
@@ -681,11 +702,13 @@ impl Shipper {
         }
         let kept_as_published = cycle.stems_kept_as_published();
         let nothing_kept = kept_as_published.is_empty();
+        let mut to_carry_over = kept_as_published.clone();
+        to_carry_over.retain(|stem| !cycle.replaced_stems.contains(*stem));
         let published = match &self.manifest {
             Some(manifest) => manifest.clone(),
-            None if nothing_kept => Manifest::default(),
+            None if to_carry_over.is_empty() => Manifest::default(),
             None => {
-                let waited_for_each = kept_as_published.iter().all(|stem| {
+                let waited_for_each = to_carry_over.iter().all(|stem| {
                     let since = self.unshippable_since.get(*stem);
                     since.is_some_and(|since| since.elapsed() >= self.pair_patience)
                 });
@@ -693,11 +716,11 @@ impl Shipper {
                 if awaits_a_retry || (!waited_for_each && !self.is_stopping()) {
                     return Ok(());
                 }
-                let carried = self.carry_over(&kept_as_published).await;
+                let carried = self.carry_over(&to_carry_over).await;
                 if carried.is_err() {
                     self.unshippable_since.clear();
                 } else {
-                    for stem in &kept_as_published {
+                    for stem in &to_carry_over {
                         let since = self.unshippable_since.entry(stem.to_string());
                         since.or_insert_with(Instant::now);
                     }
@@ -975,8 +998,8 @@ impl Shipper {
                 continue;
             };
             let stem = family_stem(&name);
-            let incarnation = scan.incarnations.entry(stem.to_string());
-            incarnation.or_insert_with(|| self.state.registered_incarnation(stem));
+            let registration = scan.registrations.entry(stem.to_string());
+            registration.or_insert_with(|| self.state.registration_of(stem));
             let sig = match entry.metadata() {
                 Ok(metadata) if metadata.is_file() => Some(FileSig::of(&metadata)),
                 Ok(_) => continue,
@@ -993,8 +1016,7 @@ impl Shipper {
                 }
                 EntryKind::Published => {
                     seen.insert(name.clone());
-                    let shipped_sig = self.files.get(&name).map(|file| file.sig);
-                    if sig.is_none() || shipped_sig != sig {
+                    if !sig.is_some_and(|sig| self.has_shipped(&name, sig)) {
                         scan.changed.push(name);
                     }
                 }
@@ -1065,10 +1087,9 @@ impl Shipper {
         let mut uploaded = Vec::new();
         let mut vanished = Vec::new();
         for (name, local) in [(&pair.sidecar, sidecar), (&pair.schema, schema)] {
-            let recorded_sig = self.files.get(name).map(|file| file.sig);
             match local {
-                None if recorded_sig.is_some() => vanished.push(name),
-                Some(local) if recorded_sig != Some(local.sig) => {
+                None if self.files.contains_key(name) => vanished.push(name),
+                Some(local) if !self.has_shipped(name, local.sig) => {
                     match self.upload_published(name, local).await {
                         Ok(shipped) => uploaded.push((name, shipped)),
                         Err(error) => {
@@ -1277,11 +1298,11 @@ impl Shipper {
             Err(error) => return Err(ShipError::Local(error)),
         };
         let sig = FileSig::of(&stat);
-        let mut lane = self
-            .lanes
-            .get(name)
-            .cloned()
-            .unwrap_or_else(|| LaneState::fresh(self.series_after_every_owed_one()));
+        let mut lane = self.lanes.get(name).cloned().unwrap_or_else(|| LaneState {
+            incarnation,
+            ..LaneState::fresh(self.series_after_every_owed_one())
+        });
+        let is_of_this_context = lane.incarnation == incarnation;
 
         // An unchanged signature means the last full read already saw
         // everything this file currently has — no bytes to append, no
@@ -1299,7 +1320,7 @@ impl Shipper {
         // ships to (APFS, ext4) carries sub-second mtimes, and the very
         // next append (any length change) forces a fresh signature
         // regardless.
-        let shipped = if lane.last_seen_sig == Some(sig) {
+        let shipped = if is_of_this_context && lane.last_seen_sig == Some(sig) {
             false
         } else {
             let bytes = match std::fs::read(&path) {
@@ -1309,7 +1330,8 @@ impl Shipper {
             self.wait_if_created_again(name, incarnation)?;
 
             // Is the shipped prefix still literally the file's prefix?
-            let prefix_intact = bytes.len() as u64 >= lane.shipped_offset
+            let prefix_intact = is_of_this_context
+                && bytes.len() as u64 >= lane.shipped_offset
                 && crate::crc32c::crc32c(&bytes[..lane.shipped_offset as usize])
                     == lane.shipped_crc;
 
@@ -1382,15 +1404,14 @@ impl Shipper {
         if family_landed_after_the_scan {
             return Ok(false);
         }
-        let shipped_sig = self.files.get(&parent).map(|file| file.sig);
         match std::fs::metadata(self.data_dir.join(&parent)) {
             Ok(metadata) => {
-                if shipped_sig != Some(FileSig::of(&metadata)) {
+                if !self.has_shipped(&parent, FileSig::of(&metadata)) {
                     self.ship_published(&parent).await?;
                 }
             }
             Err(error) if vanished_mid_cycle(&error) => {
-                if shipped_sig.is_some() {
+                if self.files.contains_key(&parent) {
                     let context_was_recreated = self.data_dir.join(&image).exists();
                     if !context_was_recreated {
                         return Err(ShipError::Local(error));
@@ -1491,7 +1512,7 @@ pub(super) struct Scan {
     pub(super) changed: Vec<String>,
     vanished: Vec<String>,
     lanes: Vec<String>,
-    incarnations: BTreeMap<String, Option<Incarnation>>,
+    registrations: BTreeMap<String, Registration>,
 }
 
 /// The newest fence: its generation and when it was claimed, by the

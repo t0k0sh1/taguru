@@ -16,6 +16,13 @@ impl Incarnation {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Registration {
+    Registered(Incarnation),
+    BeingDeleted,
+    Unregistered,
+}
+
 /// The `context` was locked for as long as the caller could wait.
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) struct Busy;
@@ -63,11 +70,19 @@ impl AppState {
     }
 
     pub(crate) fn incarnation_of(&self, stem: &str) -> Incarnation {
-        self.registered_incarnation(stem).unwrap_or_default()
+        match self.registration_of(stem) {
+            Registration::Registered(incarnation) => incarnation,
+            Registration::BeingDeleted | Registration::Unregistered => Incarnation::default(),
+        }
     }
 
-    pub(crate) fn registered_incarnation(&self, stem: &str) -> Option<Incarnation> {
-        self.lookup_id(stem).map(|entry| entry.incarnation)
+    pub(crate) fn registration_of(&self, stem: &str) -> Registration {
+        let registry = self.0.registry.read();
+        match registry.get_id(stem) {
+            Some(entry) => Registration::Registered(entry.incarnation),
+            None if self.0.pending_deletes.lock().contains(stem) => Registration::BeingDeleted,
+            None => Registration::Unregistered,
+        }
     }
 
     /// The seq of the last record a client got an acknowledgement for,
