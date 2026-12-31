@@ -5754,6 +5754,67 @@ async fn a_context_created_again_between_the_uploads_of_a_cycle_ships_whole_or_n
     assert_eq!(writer.restored().await, contents(&writer.dir));
 }
 
+struct DeletionUnderWay {
+    proceed: std::sync::mpsc::Sender<()>,
+    reader: std::thread::JoinHandle<()>,
+    deletion: std::thread::JoinHandle<()>,
+}
+
+impl DeletionUnderWay {
+    fn of(writer: &LiveWriter) -> Self {
+        let (proceed, may_proceed) = std::sync::mpsc::channel();
+        let (reading, is_reading) = std::sync::mpsc::channel();
+        let (state, id) = (writer.state.clone(), writer.id.clone());
+        let name = state.name_of_stem(&id);
+        let reader = std::thread::spawn(move || {
+            let read = state.write_context(&name, |_| {
+                reading.send(()).unwrap();
+                may_proceed.recv().unwrap();
+            });
+            read.unwrap();
+        });
+        is_reading.recv().unwrap();
+        let state = writer.state.clone();
+        let deletion = std::thread::spawn(move || state.delete(&id).unwrap().unwrap());
+        let deadline = Instant::now() + Duration::from_secs(20);
+        while writer.state.context_id_exists(&writer.id) {
+            assert!(Instant::now() < deadline, "the deletion starts");
+            std::thread::yield_now();
+        }
+        Self {
+            proceed,
+            reader,
+            deletion,
+        }
+    }
+
+    fn finish(self) {
+        self.proceed.send(()).unwrap();
+        self.reader.join().unwrap();
+        self.deletion.join().unwrap();
+    }
+}
+
+#[tokio::test]
+async fn a_cycle_uploads_nothing_of_a_context_whose_deletion_is_under_way() {
+    let mut writer = LiveWriter::with_one_shipped_record("deletion-under-way", "none").await;
+    let before = writer.restored().await;
+    let objects = async |store: &dyn ObjectStore| {
+        let listed = store.list(None).map(|object| object.unwrap().location);
+        listed.collect::<BTreeSet<_>>().await
+    };
+    let shipped = objects(&writer.store).await;
+
+    let deletion = DeletionUnderWay::of(&writer);
+    writer.shipper.cycle().await.unwrap();
+    assert_eq!(objects(&writer.store).await, shipped);
+    assert_eq!(writer.restored().await, before);
+
+    deletion.finish();
+    writer.shipper.cycle().await.unwrap();
+    assert_eq!(writer.restored().await, contents(&writer.dir));
+}
+
 #[tokio::test]
 async fn a_context_being_created_again_does_not_share_a_manifest_with_the_deleted_one() {
     for scanned_during_the_deletion in [false, true] {
@@ -5766,26 +5827,14 @@ async fn a_context_being_created_again_does_not_share_a_manifest_with_the_delete
         let [image, sidecar] = [".ctx", ".meta.json"].map(|suffix| writer.log(suffix));
         let old_sidecar = std::fs::read_to_string(&sidecar).unwrap();
         std::fs::write(&sidecar, format!("{old_sidecar}\n")).unwrap();
-        let (state, id) = (writer.state.clone(), writer.id.clone());
-        let delete = move || state.delete(&id).unwrap().unwrap();
         let scan = if scanned_during_the_deletion {
-            let (scan, deletion) = writer
-                .state
-                .write_context("deleted", |_| {
-                    let deletion = std::thread::spawn(delete);
-                    let deadline = Instant::now() + Duration::from_secs(20);
-                    while writer.state.context_id_exists(&writer.id) {
-                        assert!(Instant::now() < deadline, "the deletion starts");
-                        std::thread::yield_now();
-                    }
-                    (writer.shipper.scan().unwrap(), deletion)
-                })
-                .unwrap();
-            deletion.join().unwrap();
+            let deletion = DeletionUnderWay::of(&writer);
+            let scan = writer.shipper.scan().unwrap();
+            deletion.finish();
             scan
         } else {
             let scan = writer.shipper.scan().unwrap();
-            delete();
+            writer.state.delete(&writer.id).unwrap().unwrap();
             scan
         };
         std::fs::write(&sidecar, old_sidecar.replace("deleted", "reborn")).unwrap();

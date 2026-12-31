@@ -638,10 +638,13 @@ impl Shipper {
     }
 
     fn hold_replaced_contexts(&self, scan: &Scan, cycle: &mut Cycle) {
-        let changed_since_the_scan = scan
+        let deleted_or_created = scan
             .registrations
             .iter()
-            .filter(|(stem, scanned)| self.state.registration_of(stem) != **scanned)
+            .filter(|(stem, scanned)| {
+                **scanned == Registration::BeingDeleted
+                    || self.state.registration_of(stem) != **scanned
+            })
             .map(|(stem, _)| stem.as_str());
         let files = self.files.iter();
         let files = files.map(|(name, file)| (family_stem(name), file.content.incarnation));
@@ -651,7 +654,7 @@ impl Shipper {
             .chain(lanes)
             .filter(|(stem, shipped)| self.state.incarnation_of(stem) != *shipped)
             .map(|(stem, _)| stem);
-        let replaced = changed_since_the_scan.chain(shipped_from_another);
+        let replaced = deleted_or_created.chain(shipped_from_another);
         cycle.replaced_stems.extend(replaced.map(str::to_string));
     }
 
@@ -999,7 +1002,11 @@ impl Shipper {
             };
             let stem = family_stem(&name);
             let registration = scan.registrations.entry(stem.to_string());
-            registration.or_insert_with(|| self.state.registration_of(stem));
+            let registration = registration.or_insert_with(|| self.state.registration_of(stem));
+            if *registration == Registration::BeingDeleted {
+                seen.insert(name);
+                continue;
+            }
             let sig = match entry.metadata() {
                 Ok(metadata) if metadata.is_file() => Some(FileSig::of(&metadata)),
                 Ok(_) => continue,

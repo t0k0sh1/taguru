@@ -20,9 +20,9 @@ Entries that change an on-disk format or a response shape say so.
   same id while the server runs no longer shares a manifest with the
   deleted one (#1519). When both happened around a shipping cycle, a
   restore or a replica could replay graph records or passages of the
-  deleted context into the new one, until a later cycle succeeded. Only an import that names the id and derived ids use an id
-  again. The bucket now keeps the state it last held of such a context
-  until the next cycle.
+  deleted context into the new one, until a later cycle succeeded. Only
+  an import that names the id and derived ids use an id again. The bucket
+  now keeps the state it last held of such a context until the next cycle.
 
 ## [0.14.0] - 2026-12-31
 
