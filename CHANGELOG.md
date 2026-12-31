@@ -7,12 +7,6 @@ Entries that change an on-disk format or a response shape say so.
 
 ## [Unreleased]
 
-### Fixed
-
-- The replication lag no longer leaves out records that were saved into a
-  context's snapshot right after the context had shipped without any
-  (#1511).
-
 ## [0.14.0] - 2026-12-31
 
 A minor release of fixes, most of them against lost or stuck data. With

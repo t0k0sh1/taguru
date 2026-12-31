@@ -5573,24 +5573,25 @@ async fn a_record_written_at_the_end_of_a_slow_cycle_starts_its_own_age() {
 }
 
 #[tokio::test]
-async fn records_saved_right_after_an_empty_context_shipped_all_count_as_lag() {
-    let mut writer = LiveWriter::with_one_shipped_record("empty-then-saved", "none").await;
-    writer.id = writer.state.create("sake", Default::default()).unwrap();
-    std::fs::write(writer.log(".passages.bin"), b"snapshot").unwrap();
-    let log = writer.log(".passages.wal.jsonl");
-    std::fs::write(&log, b"").unwrap();
-    writer.shipper.cycle().await.unwrap();
-    std::fs::remove_file(writer.log(".passages.bin")).unwrap();
+async fn records_shipped_in_a_snapshot_before_their_context_was_loaded_are_no_lag() {
+    let dir = scratch_dir("shipped-cold");
+    let id = {
+        let state = state_for(&dir);
+        let id = state.create("sake", Default::default()).unwrap();
+        for _ in 0..5 {
+            associate_someone(&state, &id);
+        }
+        state.flush_dirty();
+        id
+    };
+    let mut shipper = shipper_of(&dir, FlakyStore::over(&Arc::new(InMemory::new()))).await;
+    shipper.cycle().await.unwrap();
 
-    *writer.listings_fail.lock() = true;
-    for source in ["first", "second"] {
-        writer.store_passage(source);
-    }
-    wal::reset(&log).unwrap();
-    writer.store_passage("third");
-    writer.shipper.refresh_lag().await;
+    associate_someone(&shipper.state, &id);
+    shipper.refresh_lag().await;
 
-    assert_eq!(writer.lag("passages")[0], 3);
+    assert_eq!(lag_of_sake(&shipper.state, &id, "graph")[0], 1);
+    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[tokio::test]
