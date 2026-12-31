@@ -186,7 +186,8 @@ impl LagMeter {
         for (name, lane) in &mut lanes {
             lane.shipped_seq = match self.snapshot_in_baseline(name) {
                 Some(snapshot) if self.baseline_lane(name).is_none() => {
-                    let known = lane.shipped_seq;
+                    let is_of_a_deleted_log = lane.newest_seq < snapshot.snapshot_seq;
+                    let known = lane.shipped_seq.filter(|_| !is_of_a_deleted_log);
                     known.map(|known| known.min(snapshot.snapshot_seq.unwrap_or(known)))
                 }
                 _ => None,
@@ -606,23 +607,28 @@ mod tests {
 
     #[test]
     fn an_older_snapshot_carried_over_does_not_ship_the_records_of_a_context_created_again() {
-        let (mut meter, name, _) = meter_beside_a_shipped_log("carried-over");
-        store_second_passage(&meter, &name);
-        let carried_over = manifest_with_passage_snapshot(&name, 0, 2);
-        let as_stored = serde_json::to_vec(&carried_over).unwrap();
-        let former = serde_json::from_slice(&as_stored).unwrap();
-        meter.follow(vec![Progress::ReadFromBucket(former)]);
-        meter.refresh();
-        crate::wal::reset(&meter.data_dir.join(&name)).unwrap();
+        for (is_measured_before_the_save, seq_carried_over) in [(true, 2), (false, 5)] {
+            let (mut meter, name, _) = meter_beside_a_shipped_log("carried-over");
+            store_second_passage(&meter, &name);
+            let carried_over = manifest_with_passage_snapshot(&name, 0, seq_carried_over);
+            let as_stored = serde_json::to_vec(&carried_over).unwrap();
+            let former = serde_json::from_slice(&as_stored).unwrap();
+            meter.follow(vec![Progress::ReadFromBucket(former)]);
+            if is_measured_before_the_save {
+                meter.refresh();
+            }
+            crate::wal::reset(&meter.data_dir.join(&name)).unwrap();
+            meter.refresh();
 
-        meter.follow(vec![Progress::Landed(carried_over)]);
-        meter.refresh();
+            meter.follow(vec![Progress::Landed(carried_over)]);
+            meter.refresh();
 
-        assert_eq!(
-            lag_of_sake(&meter.state, lane_stem(&name), "passages")[0],
-            2
-        );
-        let _ = std::fs::remove_dir_all(&meter.data_dir);
+            assert_eq!(
+                lag_of_sake(&meter.state, lane_stem(&name), "passages")[0],
+                2
+            );
+            let _ = std::fs::remove_dir_all(&meter.data_dir);
+        }
     }
 
     #[test]
