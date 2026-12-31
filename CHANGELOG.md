@@ -14,7 +14,8 @@ Entries that change an on-disk format or a response shape say so.
   measured, once the running writer has shipped an older snapshot of that
   context (#1516). During a bucket outage the metric could stay too low,
   down to 0, while acknowledged records existed only on the writer's disk.
-  Shipping itself was not affected.
+  The same holds for a context that is deleted and created again under the
+  same id while the server runs. Shipping itself was not affected.
 
 ## [0.14.0] - 2026-12-31
 

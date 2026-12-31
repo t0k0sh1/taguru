@@ -157,7 +157,7 @@ pub(crate) use paths::{
     passages_wal_path, pvectors_path, schema_corrupt_path, schema_path, sources_path, vectors_path,
     wal_path,
 };
-pub(crate) use replication::Busy;
+pub(crate) use replication::{Busy, Incarnation};
 pub(crate) use retrieval_cache::{CachedRetrieval, RetrievalKey};
 pub(crate) use semantic_cache::{SemanticFill, SemanticServe};
 pub(crate) use terms::{passage_terms, spelled_passage_terms};
@@ -480,6 +480,7 @@ pub struct Entry {
     /// the entry's whole life — the one identity a rename never
     /// touches — so path derivation needs no lock.
     id: String,
+    incarnation: Incarnation,
     inner: RwLock<EntryInner>,
     /// Set on every write; cleared by a flush the moment it CLAIMS the
     /// entry — under `inner`, before the image is staged, not after it
@@ -722,6 +723,7 @@ impl Entry {
     #[allow(clippy::too_many_arguments)] // every cold-load/register call site, not an API
     fn new(
         id: String,
+        incarnation: Incarnation,
         name: String,
         meta: ContextMeta,
         stats: ContextStats,
@@ -735,6 +737,7 @@ impl Entry {
     ) -> Self {
         Self {
             id,
+            incarnation,
             inner: RwLock::new(EntryInner {
                 name,
                 meta,
@@ -825,6 +828,7 @@ impl Entry {
         } = meta_file;
         Self::new(
             id,
+            Incarnation::default(),
             name,
             meta,
             stats,

@@ -164,6 +164,7 @@ pub(super) struct LaneState {
     /// skip re-reading the file and re-hashing the whole shipped
     /// prefix.
     pub(super) last_seen_sig: Option<FileSig>,
+    pub(super) incarnation: Incarnation,
 }
 
 impl LaneState {
@@ -175,6 +176,7 @@ impl LaneState {
             shipped_crc: 0,
             shipped_seq: 0,
             last_seen_sig: None,
+            incarnation: Incarnation::default(),
         }
     }
 }

@@ -137,6 +137,7 @@ impl AppState {
             name,
             Arc::new(Entry::new(
                 id.to_string(),
+                Incarnation::created_now(),
                 name.to_string(),
                 meta,
                 stats,

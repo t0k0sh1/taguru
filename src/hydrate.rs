@@ -8998,6 +8998,7 @@ mod tests {
                     len: 0,
                     crc: 0,
                     seq: 0,
+                    incarnation: Default::default(),
                 },
             )]),
             held_back: BTreeMap::new(),
@@ -9244,6 +9245,7 @@ mod tests {
                         len: 0,
                         crc: 0,
                         seq: 0,
+                        incarnation: Default::default(),
                     };
                     manifest.lanes.insert(gone.clone(), lane);
                 } else {

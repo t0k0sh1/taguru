@@ -1062,8 +1062,19 @@ impl LiveWriter {
 
     async fn restart(&mut self) {
         let progress = Arc::new(ShipProgress::new(crate::registry::DEFAULT_WAL_MAX_BYTES));
+        let elsewhere = scratch_dir("restarting");
+        self.state = state_for(&elsewhere);
+        let unused = Arc::new(InMemory::new());
+        self.shipper = claimed_dyn(unused, &elsewhere, &self.state, &progress).await;
+
+        self.state = state_for(&self.dir);
         let store = Arc::clone(&self.store);
         self.shipper = claimed_dyn(store, &self.dir, &self.state, &progress).await;
+        let _ = std::fs::remove_dir_all(&elsewhere);
+    }
+
+    fn save(&self) {
+        save_both_lanes(&self.state, &self.id);
     }
 
     async fn read_baseline(&self) {
@@ -1270,8 +1281,7 @@ async fn passages_compacted_before_the_first_manifest_show_as_lag_however_often_
     let mut writer = LiveWriter::with_one_shipped_record("reread-baseline", "none").await;
     let log = writer.log(".passages.wal.jsonl");
     writer.store_passage("first");
-    std::fs::write(writer.log(".passages.bin"), b"snapshot").unwrap();
-    wal::reset(&log).unwrap();
+    writer.save();
     writer.shipper.cycle().await.unwrap();
 
     writer.restart().await;
@@ -1300,8 +1310,11 @@ async fn a_newer_writer_that_went_on_with_a_log_holds_what_was_flushed_here() {
     let manifest = serde_json::to_vec(&manifest).unwrap();
     writer.store.put(&complete, manifest.into()).await.unwrap();
 
-    wal::reset(&writer.log(GRAPH_LOG)).unwrap();
+    writer.state.flush_dirty();
     writer.restart().await;
+    let deadline = taguru::deadline::Deadline::unbounded();
+    writer.state.compact_context(&writer.id, deadline).unwrap();
+    wal::reset(&writer.log(GRAPH_LOG)).unwrap();
     writer.read_baseline().await;
     assert_eq!(writer.lag("graph")[0], 0);
 }
@@ -1394,21 +1407,31 @@ async fn a_writer_whose_claim_is_gone_before_its_first_manifest_still_shows_its_
 
 #[tokio::test]
 async fn an_emptied_log_does_not_inherit_what_a_deleted_one_had_shipped() {
-    let mut writer = LiveWriter::with_one_shipped_record("inherited-lag", "none").await;
-    let log = writer.log(".passages.wal.jsonl");
-    let late = ["first", "second", "third"].map(associate);
-    wal::append_batch(&log, 1, &late).unwrap();
-    std::fs::write(writer.log(".passages.bin"), b"snapshot").unwrap();
-    writer.shipper.cycle().await.unwrap();
+    for anew in [&["first"][..], &["first", "second", "third"]] {
+        let mut writer = LiveWriter::with_one_shipped_record("inherited-lag", "none").await;
+        for source in ["first", "second", "third"] {
+            writer.store_passage(source);
+        }
+        writer.save();
+        writer.shipper.cycle().await.unwrap();
 
-    *writer.listings_fail.lock() = true;
-    std::fs::remove_file(&log).unwrap();
-    writer.shipper.cycle().await.unwrap_err();
-    std::fs::remove_file(writer.log(".passages.bin")).unwrap();
-    writer.store_passage("anew");
-    wal::reset(&log).unwrap();
-    writer.shipper.cycle().await.unwrap_err();
-    assert_eq!(writer.lag("passages")[0], 1);
+        *writer.listings_fail.lock() = true;
+        writer.state.delete(&writer.id).unwrap().unwrap();
+        let created = writer
+            .state
+            .create_if_absent(&writer.id, "sake", Default::default());
+        assert!(created.unwrap());
+        for source in anew {
+            writer.store_passage(source);
+        }
+        writer.save();
+        writer.shipper.cycle().await.unwrap_err();
+        assert_eq!(writer.lag("passages")[0], anew.len() as u64);
+
+        *writer.listings_fail.lock() = false;
+        writer.shipper.cycle().await.unwrap();
+        assert_eq!(writer.lag("passages")[0], 0);
+    }
 }
 
 #[tokio::test]
@@ -4694,7 +4717,15 @@ async fn a_context_no_complete_generation_holds_while_hydration_is_undrained_sho
 #[tokio::test]
 async fn a_log_replaced_from_the_bucket_during_hydration_is_no_lag() {
     let (store, dir, shipper) = shipper_with_undrained_hydration("replaced-lag").await;
-    let id = shipper.state.create("sake", Default::default()).unwrap();
+    let origin = scratch_dir("replaced-lag-origin");
+    let id = state_for(&origin)
+        .create("sake", Default::default())
+        .unwrap();
+    for suffix in ["ctx", "meta.json"] {
+        let name = format!("{id}.{suffix}");
+        std::fs::copy(origin.join(&name), dir.join(&name)).unwrap();
+    }
+    shipper.state.replica_register(&id).unwrap();
     let mut hydrated = manifest_of(&store, 1).await;
     let image = hydrated.files["ctx_h.ctx"];
     hydrated.files.insert(format!("{id}.ctx"), image);
@@ -4712,6 +4743,7 @@ async fn a_log_replaced_from_the_bucket_during_hydration_is_no_lag() {
     std::fs::write(&log, b"").unwrap();
     shipper.refresh_lag().await;
     assert_eq!(lag_of_sake(&shipper.state, &id, "graph")[0], 0);
+    let _ = std::fs::remove_dir_all(&origin);
     let _ = std::fs::remove_dir_all(&dir);
 }
 

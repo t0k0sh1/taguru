@@ -373,6 +373,8 @@ pub(crate) struct ManifestFile {
     pub(crate) upload: Option<u64>,
     #[serde(skip)]
     pub(crate) snapshot_seq: Option<u64>,
+    #[serde(skip)]
+    pub(crate) incarnation: Incarnation,
 }
 
 const CRC_OF_ANY_BYTES_ENDING_IN_THEIR_OWN_CRC: u32 = 0x4867_4BC7;
@@ -385,6 +387,7 @@ impl ManifestFile {
             sha256: Some(ContentDigest(crate::sha256::sha256(bytes))),
             upload: None,
             snapshot_seq: None,
+            incarnation: Incarnation::default(),
         }
     }
 
@@ -452,6 +455,8 @@ pub(crate) struct ManifestLane {
     pub(crate) crc: u32,
     /// Highest record seq shipped in the series.
     pub(crate) seq: u64,
+    #[serde(skip)]
+    pub(crate) incarnation: Incarnation,
 }
 
 impl ManifestLane {
