@@ -9887,6 +9887,30 @@ mod tests {
     }
 
     #[test]
+    fn a_log_set_aside_is_named_after_the_millisecond_it_was_moved_in() {
+        let dir = scratch("set-aside-stamp");
+        std::fs::write(dir.join("a.wal.jsonl"), b"log").unwrap();
+        let millis_now = || {
+            let now = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH);
+            now.unwrap().as_millis()
+        };
+
+        let before = millis_now();
+        set_log_aside(&dir, "a.wal.jsonl").unwrap();
+        let after = millis_now();
+
+        let mut kept = std::fs::read_dir(dir.join(SET_ASIDE_LOGS)).unwrap();
+        let name = kept.next().unwrap().unwrap().file_name();
+        let stamp = name.to_str().unwrap().strip_suffix("-a.wal.jsonl");
+        let stamp: u128 = stamp.unwrap().parse().unwrap();
+        assert!(
+            (before..=after).contains(&stamp),
+            "{before} {stamp} {after}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn a_log_set_aside_is_named_after_the_ones_of_the_same_instant() {
         let dir = scratch("set-aside-order");
         for taken in ["100-a.wal.jsonl", "101-a.wal.jsonl"] {
