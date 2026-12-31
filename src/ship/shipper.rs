@@ -706,17 +706,17 @@ impl Shipper {
         let kept_as_published = cycle.stems_kept_as_published();
         let nothing_kept = kept_as_published.is_empty();
         let mut to_carry_over = kept_as_published.clone();
-        to_carry_over.retain(|stem| {
-            !cycle.replaced_stems.contains(*stem)
-                || self.state.registration_of(stem) == Registration::BeingDeleted
-        });
+        let being_deleted =
+            |stem: &str| self.state.registration_of(stem) == Registration::BeingDeleted;
+        to_carry_over.retain(|stem| !cycle.replaced_stems.contains(*stem) || being_deleted(stem));
         let published = match &self.manifest {
             Some(manifest) => manifest.clone(),
             None if to_carry_over.is_empty() => Manifest::default(),
             None => {
                 let waited_for_each = to_carry_over.iter().all(|stem| {
                     let since = self.unshippable_since.get(*stem);
-                    since.is_some_and(|since| since.elapsed() >= self.pair_patience)
+                    being_deleted(stem)
+                        || since.is_some_and(|since| since.elapsed() >= self.pair_patience)
                 });
                 let awaits_a_retry = !cycle.untried.is_empty() && !cycle.retried;
                 if awaits_a_retry || (!waited_for_each && !self.is_stopping()) {

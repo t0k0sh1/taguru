@@ -5871,12 +5871,14 @@ async fn a_context_created_again_waits_for_its_schema_without_the_sidecar_of_the
 }
 
 #[tokio::test]
-async fn the_first_manifest_waits_for_a_deletion_under_way() {
+async fn the_first_manifest_keeps_the_older_state_of_a_context_whose_deletion_is_under_way() {
     let mut writer = LiveWriter::with_one_shipped_record("deletion-first-cycle", "none").await;
     let before = writer.restored().await;
     writer.restart().await;
     let deletion = DeletionUnderWay::of(&writer);
     writer.shipper.cycle().await.unwrap();
+    let complete = complete_key(&gen_root(&StorePath::default(), 2));
+    writer.store.head(&complete).await.unwrap();
     assert_eq!(writer.restored().await, before);
 
     deletion.finish();
