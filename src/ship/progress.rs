@@ -223,4 +223,21 @@ mod tests {
             "at the cap must proceed"
         );
     }
+
+    #[test]
+    fn a_file_stays_the_same_while_it_grows_but_not_when_another_takes_its_name() {
+        let dir = std::env::temp_dir().join(format!("taguru-same-file-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let [path, other] = ["log", "other"].map(|name| dir.join(name));
+        let sig = || FileSig::of(&std::fs::metadata(&path).unwrap());
+        std::fs::write(&path, b"one").unwrap();
+        let first = sig();
+        std::fs::write(&path, b"one and more").unwrap();
+        assert!(first.is_same_file(sig()));
+
+        std::fs::write(&other, b"one").unwrap();
+        std::fs::rename(&other, &path).unwrap();
+        assert!(!first.is_same_file(sig()));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }
