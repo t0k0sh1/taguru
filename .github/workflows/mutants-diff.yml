@@ -10,10 +10,8 @@
 #   - budgeted: `--list` counts the diff's mutants for free before
 #     anything builds; an over-budget diff is a reported skip (that
 #     ground belongs to a module sweep), never a timed-out runner
-#   - non-blocking: missed mutants and timeouts are the job's yield,
-#     reported in the run summary — only infrastructure failures
-#     (baseline breakage, internal errors) turn the job red. Gating
-#     is a later decision, after this has a flakiness record (#436).
+#   - judged last: missed mutants and timeouts turn the job red only
+#     after the summary, the comment and the artifact carry them
 #
 # Reviewer surfacing (the reviewer-time half of the Google model):
 # missed mutants annotate their diff lines in the Files-changed tab
@@ -23,16 +21,10 @@
 name: Mutants diff
 
 on:
+  # No paths filter: a required check that a filter keeps from starting
+  # never reports, and the PR waits for it for ever. A diff that mutates
+  # nothing exits at the free --list step instead.
   pull_request:
-    # The paths filter skips runner spin-up for doc-only PRs; diffs
-    # that pass it but mutate nothing (Cargo.toml-only, test-only
-    # changes) exit at the free --list step instead — the case that
-    # turned the retired job red.
-    paths:
-      - "**.rs"
-      - "Cargo.toml"
-      - "Cargo.lock"
-      - ".github/workflows/mutants-diff.yml"
 
 # A newer push to the same PR supersedes the running check.
 concurrency:
@@ -86,7 +78,8 @@ jobs:
         env:
           BASE_SHA: ${{ github.event.pull_request.base.sha }}
           HEAD_SHA: ${{ github.event.pull_request.head.sha }}
-        run: git diff "$BASE_SHA...$HEAD_SHA" > pr.diff
+        # cargo-mutants cannot parse the escapes git puts in a quoted path.
+        run: git -c core.quotePath=false diff "$BASE_SHA...$HEAD_SHA" -- '*.rs' > pr.diff
       # --list parses sources without building, so the budget decision
       # costs seconds whatever the diff size.
       - name: Count mutants in the diff
@@ -112,11 +105,12 @@ jobs:
             echo "$count mutants in this diff (budget: $MUTANT_BUDGET)"
           fi
       - name: Test mutants in changed code
+        id: test
         if: steps.budget.outputs.run == 'true'
         run: |
-          # Exit 2 (missed found) and 3 (timeouts found) are the
-          # check's normal yield, reported below — never a red job.
-          # Anything else (baseline failure, internal error) is real.
+          # Exit 2 (missed found) and 3 (timeouts found) are reported
+          # first and fail the job in its last step. Anything else
+          # (baseline failure, internal error) fails here.
           #
           # --jobs 3 (#518): public-repo ubuntu-latest is 4 vCPU, and
           # one tree leaves cores idle — mutant builds tail into a
@@ -132,7 +126,8 @@ jobs:
           code=$?
           set -e
           case "$code" in
-            0|2|3) ;;
+            0) ;;
+            2|3) echo "findings=true" >> "$GITHUB_OUTPUT" ;;
             *) echo "cargo mutants failed with exit code $code" >&2; exit "$code" ;;
           esac
       - name: Report results
@@ -148,6 +143,12 @@ jobs:
               echo '#### Missed — add a test or `#[mutants::skip]` with a reason'
               echo '```'
               cat mutants.out/missed.txt
+              echo '```'
+            fi
+            if [ -s mutants.out/timeout.txt ]; then
+              echo '#### Timed out'
+              echo '```'
+              cat mutants.out/timeout.txt
               echo '```'
             fi
           } >> "$GITHUB_STEP_SUMMARY"
@@ -170,13 +171,13 @@ jobs:
       # up to date, including flipping to all-caught when a later
       # push fixes the misses. Timed-out mutants count as findings
       # beside the missed ones, so "all caught" never covers a hang.
-      # A push that takes the diff over the budget rewrites an existing
-      # comment to say so: its earlier verdict is about code that push
-      # replaced, and nothing tested the new one. Same-repo PRs only —
+      # A push that takes the diff over the budget, or leaves it without
+      # mutants, rewrites an existing comment to say so: its earlier
+      # verdict is about code that push replaced. Same-repo PRs only —
       # a fork PR's token is read-only and the step would just fail.
       - name: Upsert sticky PR comment
         if: always() &&
-          (steps.budget.outputs.run == 'true' || steps.budget.outputs.over == 'true') &&
+          steps.budget.outputs.count != '' &&
           github.event.pull_request.head.repo.full_name == github.repository
         env:
           GH_TOKEN: ${{ github.token }}
@@ -202,6 +203,10 @@ jobs:
               echo ""
               echo "The latest push was not mutation-tested. An earlier result"
               echo "on this pull request no longer describes its code."
+            elif [ "$COUNT" -eq 0 ]; then
+              echo "### Mutants diff: nothing to test"
+              echo ""
+              echo "The latest push leaves no mutants in this diff."
             elif [ "$((missed + timeouts))" -eq 0 ]; then
               echo "### Mutants diff: all $COUNT mutants caught ✅"
               echo ""
@@ -247,3 +252,8 @@ jobs:
             mutants.out/outcomes.json
           if-no-files-found: warn
           retention-days: 14
+      - name: Fail on missed or timed-out mutants
+        if: steps.test.outputs.findings == 'true'
+        run: |
+          echo "::error::mutants were missed or timed out; see the run summary"
+          exit 1
