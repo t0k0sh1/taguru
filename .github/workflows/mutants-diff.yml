@@ -145,6 +145,12 @@ jobs:
               cat mutants.out/missed.txt
               echo '```'
             fi
+            if [ -s mutants.out/timeout.txt ]; then
+              echo '#### Timed out'
+              echo '```'
+              cat mutants.out/timeout.txt
+              echo '```'
+            fi
           } >> "$GITHUB_STEP_SUMMARY"
           # Inline annotations on the Files-changed tab. GitHub caps
           # the warnings it displays per step (~10), so the first 10
@@ -165,13 +171,13 @@ jobs:
       # up to date, including flipping to all-caught when a later
       # push fixes the misses. Timed-out mutants count as findings
       # beside the missed ones, so "all caught" never covers a hang.
-      # A push that takes the diff over the budget rewrites an existing
-      # comment to say so: its earlier verdict is about code that push
-      # replaced, and nothing tested the new one. Same-repo PRs only —
+      # A push that takes the diff over the budget, or leaves it without
+      # mutants, rewrites an existing comment to say so: its earlier
+      # verdict is about code that push replaced. Same-repo PRs only —
       # a fork PR's token is read-only and the step would just fail.
       - name: Upsert sticky PR comment
         if: always() &&
-          (steps.budget.outputs.run == 'true' || steps.budget.outputs.over == 'true') &&
+          steps.budget.outputs.count != '' &&
           github.event.pull_request.head.repo.full_name == github.repository
         env:
           GH_TOKEN: ${{ github.token }}
@@ -197,6 +203,10 @@ jobs:
               echo ""
               echo "The latest push was not mutation-tested. An earlier result"
               echo "on this pull request no longer describes its code."
+            elif [ "$COUNT" -eq 0 ]; then
+              echo "### Mutants diff: nothing to test"
+              echo ""
+              echo "The latest push leaves no mutants in this diff."
             elif [ "$((missed + timeouts))" -eq 0 ]; then
               echo "### Mutants diff: all $COUNT mutants caught ✅"
               echo ""

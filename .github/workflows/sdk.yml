@@ -393,8 +393,8 @@ jobs:
   # The one SDK check to require for a merge, so that a changed version
   # matrix cannot leave a required name that never reports. `if: always()`
   # because a job skipped for a failed `needs` counts as passed.
-  # `python-fresh` is not in it: an upstream release can fail that job
-  # on an unrelated PR.
+  # `python-fresh` is not in it: an upstream release or a new advisory
+  # can fail that job on an unrelated PR.
   sdk-gate:
     needs: [build-server, python, python-mutation, typescript]
     if: always()
