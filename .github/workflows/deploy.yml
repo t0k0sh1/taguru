@@ -1,4 +1,4 @@
-# The deploy packaging's gate (issue #139): on any change under
+# The deploy packaging's gate (issue #139): for any change under
 # deploy/, every kustomize configuration must render, validate against
 # the Kubernetes schemas, keep its manifest copies byte-identical to
 # the reference files, and keep the base render-equivalent to
@@ -12,10 +12,10 @@ on:
     paths:
       - "deploy/**"
       - ".github/workflows/deploy.yml"
+  # No paths filter: a required check that a filter keeps from starting
+  # never reports, and the PR waits for it for ever. The `scope` step
+  # skips the work instead.
   pull_request:
-    paths:
-      - "deploy/**"
-      - ".github/workflows/deploy.yml"
 
 permissions:
   contents: read
@@ -27,11 +27,25 @@ jobs:
     steps:
       - uses: actions/checkout@v7
         with:
+          fetch-depth: 2
           persist-credentials: false
+      # On a pull request HEAD is the merge commit, so HEAD^1 is the base.
+      - name: Check whether the deploy files changed
+        id: scope
+        env:
+          EVENT: ${{ github.event_name }}
+        run: |
+          if [ "$EVENT" = "pull_request" ] &&
+            git diff --quiet HEAD^1 HEAD -- deploy .github/workflows/deploy.yml; then
+            echo "run=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "run=true" >> "$GITHUB_OUTPUT"
+          fi
       # kubectl (with its embedded kustomize) is preinstalled on the
       # runner; kubeconform is not — pinned by version AND checksum, so
       # a moved release tag cannot slip different bytes into the gate.
       - name: Install kubeconform
+        if: steps.scope.outputs.run == 'true'
         run: |
           curl -sSL -o kubeconform.tar.gz \
             https://github.com/yannh/kubeconform/releases/download/v0.7.0/kubeconform-linux-amd64.tar.gz
@@ -40,4 +54,5 @@ jobs:
           tar -xzf kubeconform.tar.gz -C "$HOME/.local/bin" kubeconform
           echo "$HOME/.local/bin" >> "$GITHUB_PATH"
       - name: Verify packaging
+        if: steps.scope.outputs.run == 'true'
         run: deploy/kustomize/verify.sh

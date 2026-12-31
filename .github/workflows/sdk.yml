@@ -389,3 +389,21 @@ jobs:
         working-directory: examples/langchain
         env:
           TAGURU_TEST_BIN: ${{ github.workspace }}/bin/taguru
+
+  # The one SDK check to require for a merge, so that a changed version
+  # matrix cannot leave a required name that never reports. `if: always()`
+  # because a job skipped for a failed `needs` counts as passed.
+  # `python-fresh` stays out: it follows new upstream releases and
+  # advisories, which must not hold up an unrelated PR.
+  sdk-gate:
+    needs: [build-server, python, python-mutation, typescript]
+    if: always()
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Every required SDK job succeeded
+        env:
+          RESULTS: ${{ toJSON(needs) }}
+        run: |
+          jq -r 'to_entries[] | "\(.key): \(.value.result)"' <<< "$RESULTS"
+          jq -e 'all(.[]; .result == "success")' <<< "$RESULTS" > /dev/null

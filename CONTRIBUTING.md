@@ -28,8 +28,8 @@ dropping out of CI.
 Two mutation-testing gates also watch changes: per-PR,
 [.github/workflows/mutants-diff.yml](.github/workflows/mutants-diff.yml)
 counts the mutants your diff generates and (within its budget) runs
-them, reporting missed mutants as a sticky PR comment — non-blocking,
-but treat a missed mutant as a missing test, not noise. Bigger ground
+them, reporting missed mutants as a sticky PR comment. A missed or
+timed-out mutant fails the check: add the missing test. Bigger ground
 is covered by dispatched module sweeps
 ([.github/workflows/mutants-sweep.yml](.github/workflows/mutants-sweep.yml)).
 Running the same diff-scoped check locally before pushing turns the
