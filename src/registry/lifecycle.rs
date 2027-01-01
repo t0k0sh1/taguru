@@ -900,7 +900,7 @@ impl AppState {
                     Err(error) => Err(error.kind()),
                 };
                 inner.config_revision += 1;
-                inner.schema_digest = Some(digest);
+                inner.schema_digest = Some(digest.clone());
                 // Revision-then-content (ADR 0009 §5.2): this write
                 // lands BEFORE the schema file's own `write_atomic`
                 // below, both under this entry's write lock, so a
@@ -926,49 +926,13 @@ impl AppState {
                         Err(PutSchemaError::Io(error))
                     }
                     Ok(()) => match schema::write_schema_bytes(&self.0.data_dir, &stem, &bytes) {
-                        Ok(()) => {
-                            let document = installed.document().clone();
-                            inner.schema = Some(Arc::new(installed));
-                            inner.invalidate_cache_identity();
-                            // The change feed's config-side entrance
-                            // (#422): only a PUT that actually changed
-                            // the document reaches here — the idempotent
-                            // early return above never feeds an event.
-                            entry
-                                .changes
-                                .lock()
-                                .push(crate::registry::ChangeKind::SchemaUpdated {
-                                    mode: document.mode.as_str().to_string(),
-                                });
-                            Ok(document)
-                        }
+                        Ok(()) => Ok(install_schema(&entry, inner, installed)),
                         Err(error) => {
                             inner.config_revision -= 1;
                             inner.schema_digest = previous_digest.clone();
-                            // Best-effort restore of the sidecar to the
-                            // pre-PUT digest; if this ALSO fails while
-                            // the schema file is still the previous one,
-                            // the next boot's digest check (§5.2) refuses
-                            // rather than silently serving the
-                            // mismatch — the same fail-closed posture
-                            // `load_schema` already enforces, not a new
-                            // mechanism this call adds.
-                            let sidecar_restored = restored_or_warn(
-                                &stem,
-                                "sidecar",
-                                write_meta(
-                                    &self.0.data_dir,
-                                    &stem,
-                                    &inner.name,
-                                    &inner.meta,
-                                    &inner.stats,
-                                    &entry.usage.snapshot(),
-                                    entry.sidecar_revision(inner, self.0.wal_enabled),
-                                    previous_digest.as_deref(),
-                                ),
-                            );
-                            if sidecar_restored && crate::storage::is_published_unsynced(&error) {
-                                restored_or_warn(
+                            let published = crate::storage::is_published_unsynced(&error);
+                            let previous_file_stands = !published
+                                || restored_or_warn(
                                     &stem,
                                     "schema file",
                                     match &previous_bytes {
@@ -981,6 +945,41 @@ impl AppState {
                                         Err(unreadable) => Err(io::Error::from(*unreadable)),
                                     },
                                 );
+                            // Best-effort restore of the sidecar to the
+                            // pre-PUT digest; if this ALSO fails and the
+                            // new schema file is not in place either, the
+                            // next boot's digest check (§5.2) refuses
+                            // rather than silently serving the
+                            // mismatch — the same fail-closed posture
+                            // `load_schema` already enforces, not a new
+                            // mechanism this call adds.
+                            let previous_sidecar_stands = previous_file_stands
+                                && restored_or_warn(
+                                    &stem,
+                                    "sidecar",
+                                    write_meta(
+                                        &self.0.data_dir,
+                                        &stem,
+                                        &inner.name,
+                                        &inner.meta,
+                                        &inner.stats,
+                                        &entry.usage.snapshot(),
+                                        entry.sidecar_revision(inner, self.0.wal_enabled),
+                                        previous_digest.as_deref(),
+                                    ),
+                                );
+                            let new_file_stands = published
+                                && !previous_sidecar_stands
+                                && (!previous_file_stands
+                                    || restored_or_warn(
+                                        &stem,
+                                        "schema file",
+                                        schema::write_schema_bytes(&self.0.data_dir, &stem, &bytes),
+                                    ));
+                            if new_file_stands {
+                                inner.config_revision += 1;
+                                inner.schema_digest = Some(digest);
+                                install_schema(&entry, inner, installed);
                             }
                             Err(PutSchemaError::Io(error))
                         }
@@ -991,6 +990,27 @@ impl AppState {
         self.enforce_budget(&entry.id);
         Some(outcome)
     }
+}
+
+fn install_schema(
+    entry: &Entry,
+    inner: &mut EntryInner,
+    installed: schema::InstalledSchema,
+) -> schema::SchemaDocument {
+    let document = installed.document().clone();
+    inner.schema = Some(Arc::new(installed));
+    inner.invalidate_cache_identity();
+    // The change feed's config-side entrance
+    // (#422): only a PUT that actually changed
+    // the document reaches here — the idempotent
+    // early return above never feeds an event.
+    entry
+        .changes
+        .lock()
+        .push(crate::registry::ChangeKind::SchemaUpdated {
+            mode: document.mode.as_str().to_string(),
+        });
+    document
 }
 
 fn restored_or_warn(id: &str, file: &'static str, restored: io::Result<()>) -> bool {
@@ -2764,39 +2784,113 @@ mod tests {
     }
 
     #[test]
-    fn a_schema_put_whose_sidecar_cannot_be_put_back_leaves_a_directory_that_boots() {
+    fn a_schema_put_whose_restore_fails_leaves_a_directory_that_boots_to_what_was_served() {
         use crate::storage::{clear_publish_sync_fault, fail_publish_syncs_after};
-        let dir = scratch_dir("put-schema-sidecar-restore-fails");
+        for replaces_a_schema in [false, true] {
+            let mut exhausted = false;
+            for failure in 4..16 {
+                let dir = scratch_dir(&format!(
+                    "put-schema-restore-fault-{replaces_a_schema}-{failure}"
+                ));
+                let state = AppState::boot(dir.clone(), usize::MAX, None).unwrap();
+                state.create("sake", ContextMeta::default()).unwrap();
+                let id = state.id_of("sake");
+                if replaces_a_schema {
+                    let standing = schema::install(lenient_schema_document()).unwrap();
+                    state.put_schema(&id, standing).unwrap().unwrap();
+                }
+
+                let installed = schema::install(valid_schema_document()).unwrap();
+                fail_publish_syncs_after(1);
+                fail_persistence_ops_after(failure);
+                let outcome = state.put_schema(&id, installed).unwrap();
+                assert!(
+                    !clear_publish_sync_fault(),
+                    "the schema file's sync must fail"
+                );
+                let past_end = clear_persistence_fault();
+                let step = format!(
+                    "restore failure {failure}, replacing a schema: {replaces_a_schema}: \
+                     {outcome:?}"
+                );
+                assert!(matches!(outcome, Err(PutSchemaError::Io(_))), "{step}");
+
+                state
+                    .update_meta(&id, Some("junmai".to_string()), None, None, None)
+                    .unwrap()
+                    .unwrap();
+                let live = state.directory_entry("sake").unwrap();
+                assert_eq!(
+                    state
+                        .schema_of(&id)
+                        .unwrap()
+                        .unwrap()
+                        .map(|schema| schema.document().mode.as_str()),
+                    live.schema_mode.as_deref(),
+                    "{step}"
+                );
+                drop(state);
+
+                let state = AppState::boot(dir.clone(), usize::MAX, None).unwrap();
+                let rebooted = state.directory_entry("sake").unwrap();
+                assert_eq!(rebooted.schema_mode, live.schema_mode, "{step}");
+                assert_eq!(rebooted.revision.config, live.revision.config, "{step}");
+                drop(state);
+                let _ = fs::remove_dir_all(&dir);
+
+                if past_end {
+                    exhausted = true;
+                    break;
+                }
+            }
+            assert!(exhausted, "the restore exceeded the sweep bound");
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_schema_put_that_cannot_put_an_unreadable_schema_file_back_keeps_the_new_one() {
+        use crate::storage::{clear_publish_sync_fault, fail_publish_syncs_after};
+        use std::os::unix::fs::PermissionsExt;
+        let dir = scratch_dir("put-schema-unreadable-file-unsynced");
         {
             let state = AppState::boot(dir.clone(), usize::MAX, None).unwrap();
             state.create("sake", ContextMeta::default()).unwrap();
             let id = state.id_of("sake");
             let standing = schema::install(lenient_schema_document()).unwrap();
             state.put_schema(&id, standing).unwrap().unwrap();
+            let schema_file = schema_path(&dir, &state.stem_of("sake").unwrap());
+            fs::set_permissions(&schema_file, fs::Permissions::from_mode(0o000)).unwrap();
+            if fs::read(&schema_file).is_ok() {
+                let _ = fs::remove_dir_all(&dir);
+                return;
+            }
 
             let installed = schema::install(valid_schema_document()).unwrap();
             fail_publish_syncs_after(1);
-            fail_persistence_ops_after(4);
             let outcome = state.put_schema(&id, installed).unwrap();
             assert!(
                 !clear_publish_sync_fault(),
                 "the schema file's sync must fail"
             );
-            assert!(
-                !clear_persistence_fault(),
-                "the sidecar's restore must fail"
-            );
             assert!(matches!(outcome, Err(PutSchemaError::Io(_))), "{outcome:?}");
+            assert_eq!(
+                state
+                    .directory_entry("sake")
+                    .unwrap()
+                    .schema_mode
+                    .as_deref(),
+                Some("strict")
+            );
         }
         let state = AppState::boot(dir.clone(), usize::MAX, None).unwrap();
-        let rebooted = state.directory_entry("sake").unwrap();
         assert_eq!(
             state
-                .schema_of(&state.id_of("sake"))
+                .directory_entry("sake")
                 .unwrap()
-                .unwrap()
-                .map(|schema| schema.document().mode.as_str()),
-            rebooted.schema_mode.as_deref()
+                .schema_mode
+                .as_deref(),
+            Some("strict")
         );
         let _ = fs::remove_dir_all(&dir);
     }
