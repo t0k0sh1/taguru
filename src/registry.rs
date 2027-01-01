@@ -752,7 +752,6 @@ impl Entry {
                 // the published value starts equal to the live one.
                 published_graph_revision: revision.graph,
                 publish_unsynced: false,
-                schema_file_unsynced: false,
                 config_revision: revision.config,
                 cache_identity: next_cache_identity(),
                 wal_bytes,
@@ -1059,7 +1058,6 @@ struct EntryInner {
     /// refuses writes: one validated against the compacted graph could
     /// replay against the old image to a different result.
     publish_unsynced: bool,
-    schema_file_unsynced: bool,
     /// [`ContextRevision::config`]'s live value: metadata updates and
     /// embedding-refresh publications. Under the entry lock like its
     /// siblings so `update_meta` can bump-and-persist atomically (and

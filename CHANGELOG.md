@@ -55,13 +55,15 @@ Entries that change an on-disk format or a response shape say so.
   for it differed, so the next start refused the data directory; after a
   rename or a metadata update the next start served the value whose write
   had been reported as failed. The previous file is now put back. When
-  that fails as well, a schema PUT goes forward instead: if the sidecar
-  cannot be put back, the schema file is written and the PUT succeeds; if
-  the schema file cannot be put back, the new schema stays in effect
-  although the PUT answered with an error, and the same PUT sent again
-  syncs the directory before it succeeds. A sidecar that a rename or a
-  metadata update could not put back is written again with the next save
-  of the context or when the server stops.
+  that fails as well, a schema PUT goes forward instead and succeeds once
+  both new files are written and the directory is synced; only when that
+  sync fails too does the new schema stay in effect behind an error, which
+  the server logs. A sidecar that a rename or a metadata update could not
+  put back is written again when the server stops. A PUT of the schema
+  already installed, and a rename to the name a context already has, now
+  write the sidecar again and sync the directory before they succeed, so
+  that sending the same request again after such an error repairs the
+  disk.
 
 ## [0.14.0] - 2026-12-31
 

@@ -486,8 +486,7 @@ impl AppState {
         // interleaving that would otherwise leave a stale index row.
         let _serialized = entry.rename.lock();
         let from = match self.rename_entry(&entry, to)? {
-            // A self-rename: the sidecar was not rewritten and the
-            // index has nothing to move.
+            // A self-rename: the index has nothing to move.
             None => return Ok(()),
             Some(previous) => previous,
         };
@@ -510,7 +509,7 @@ impl AppState {
     /// fails — so memory and the sidecar can only disagree over a
     /// crash, never over a reported error. Hands the previous name
     /// back (the index move and the group rewrite need it), or `None`
-    /// for a self-rename, which touches nothing. The current name is
+    /// for a self-rename, which only writes the sidecar again. The current name is
     /// read under the same entry lock as the swap, so "self-rename"
     /// is judged against the name the sidecar actually holds.
     fn rename_entry(&self, entry: &Entry, to: &str) -> Result<Option<String>, RenameContextError> {
@@ -521,6 +520,8 @@ impl AppState {
         };
         let inner = &mut *guard;
         if inner.name == to {
+            self.write_sidecar(entry, inner)
+                .map_err(RenameContextError::Io)?;
             return Ok(None);
         }
         self.record_unshipped_write()
@@ -531,7 +532,16 @@ impl AppState {
         // caches keyed by name stop matching on their own, and the
         // group fingerprint stays the same (it hashes each member's
         // id and these counters, never its name).
-        if let Err(error) = write_meta(
+        if let Err(error) = self.write_sidecar(entry, inner) {
+            inner.name = previous;
+            self.restore_published_sidecar(entry, inner, &error);
+            return Err(RenameContextError::Io(error));
+        }
+        Ok(Some(previous))
+    }
+
+    fn write_sidecar(&self, entry: &Entry, inner: &EntryInner) -> io::Result<()> {
+        write_meta(
             &self.0.data_dir,
             &entry.id,
             &inner.name,
@@ -540,12 +550,15 @@ impl AppState {
             &entry.usage.snapshot(),
             entry.sidecar_revision(inner, self.0.wal_enabled),
             inner.schema_digest.as_deref(),
-        ) {
-            inner.name = previous;
-            self.restore_published_sidecar(entry, inner, &error);
-            return Err(RenameContextError::Io(error));
+        )
+    }
+
+    fn restore_sidecar(&self, entry: &Entry, inner: &EntryInner) -> bool {
+        let restored = self.write_sidecar(entry, inner);
+        if restored.is_err() {
+            entry.usage_dirty.store(true, Ordering::Relaxed);
         }
-        Ok(Some(previous))
+        restored_or_warn(&entry.id, "sidecar", restored)
     }
 
     fn restore_published_sidecar(
@@ -554,25 +567,7 @@ impl AppState {
         inner: &EntryInner,
         failure: &io::Error,
     ) -> bool {
-        let previous_sidecar_stands = !crate::storage::is_published_unsynced(failure)
-            || restored_or_warn(
-                &entry.id,
-                "sidecar",
-                write_meta(
-                    &self.0.data_dir,
-                    &entry.id,
-                    &inner.name,
-                    &inner.meta,
-                    &inner.stats,
-                    &entry.usage.snapshot(),
-                    entry.sidecar_revision(inner, self.0.wal_enabled),
-                    inner.schema_digest.as_deref(),
-                ),
-            );
-        if !previous_sidecar_stands {
-            entry.usage_dirty.store(true, Ordering::Relaxed);
-        }
-        previous_sidecar_stands
+        !crate::storage::is_published_unsynced(failure) || self.restore_sidecar(entry, inner)
     }
 }
 
@@ -648,18 +643,7 @@ impl AppState {
                 false => Ok(()),
             };
             let result = recorded
-                .and_then(|()| {
-                    write_meta(
-                        &self.0.data_dir,
-                        &entry.id,
-                        &inner.name,
-                        &inner.meta,
-                        &inner.stats,
-                        &entry.usage.snapshot(),
-                        entry.sidecar_revision(inner, self.0.wal_enabled),
-                        inner.schema_digest.as_deref(),
-                    )
-                })
+                .and_then(|()| self.write_sidecar(&entry, inner))
                 .map(|()| inner.meta.clone());
             if let Err(error) = &result {
                 if changed {
@@ -894,138 +878,111 @@ impl AppState {
             // no-op PATCH — so a retried or duplicate `PUT` of the same
             // document never churns the retrieval cache.
             if inner.schema.is_some() && inner.schema_digest.as_deref() == Some(digest.as_str()) {
-                let synced = match inner.schema_file_unsynced {
-                    true => {
-                        crate::storage::resync_published(&schema_path(&self.0.data_dir, &entry.id))
-                    }
-                    false => Ok(()),
-                };
-                inner.schema_file_unsynced = synced.is_err();
-                synced
+                self.write_sidecar(&entry, inner)
                     .map(|()| installed.document().clone())
                     .map_err(PutSchemaError::Io)
             } else if let Err(error) = self.record_unshipped_write() {
                 Err(PutSchemaError::Io(error))
             } else {
-                let stem = entry.id.clone();
-                let previous_digest = inner.schema_digest.clone();
-                let schema_file = schema_path(&self.0.data_dir, &stem);
-                let previous_bytes = match fs::read(&schema_file) {
-                    Ok(previous_bytes) => Ok(Some(previous_bytes)),
-                    Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
-                    Err(error) => Err(error.kind()),
-                };
-                inner.config_revision += 1;
-                inner.schema_digest = Some(digest.clone());
-                // Revision-then-content (ADR 0009 §5.2): this write
-                // lands BEFORE the schema file's own `write_atomic`
-                // below, both under this entry's write lock, so a
-                // crash between the two always fails toward extra
-                // invalidation (revision advanced, content unchanged)
-                // rather than a served mismatch (content changed,
-                // revision stale).
-                let meta_result = write_meta(
-                    &self.0.data_dir,
-                    &stem,
-                    &inner.name,
-                    &inner.meta,
-                    &inner.stats,
-                    &entry.usage.snapshot(),
-                    entry.sidecar_revision(inner, self.0.wal_enabled),
-                    inner.schema_digest.as_deref(),
-                );
-                let sidecar_holds_the_new_digest = match &meta_result {
-                    Ok(()) => true,
-                    Err(error) => {
-                        inner.config_revision -= 1;
-                        inner.schema_digest = previous_digest.clone();
-                        let previous_sidecar_stands =
-                            self.restore_published_sidecar(&entry, inner, error);
-                        if !previous_sidecar_stands {
-                            inner.config_revision += 1;
-                            inner.schema_digest = Some(digest.clone());
-                        }
-                        !previous_sidecar_stands
-                    }
-                };
-                match meta_result {
-                    Err(error) if !sidecar_holds_the_new_digest => Err(PutSchemaError::Io(error)),
-                    Ok(()) | Err(_) => {
-                        match schema::write_schema_bytes(&self.0.data_dir, &stem, &bytes) {
-                            Ok(()) => {
-                                inner.schema_file_unsynced = false;
-                                Ok(install_schema(&entry, inner, installed))
-                            }
-                            Err(error) => {
-                                inner.config_revision -= 1;
-                                inner.schema_digest = previous_digest.clone();
-                                let published = crate::storage::is_published_unsynced(&error);
-                                let previous_file_stands = !published
-                                    || restored_or_warn(
-                                        &stem,
-                                        "schema file",
-                                        match &previous_bytes {
-                                            Ok(Some(previous_bytes)) => schema::write_schema_bytes(
-                                                &self.0.data_dir,
-                                                &stem,
-                                                previous_bytes,
-                                            ),
-                                            Ok(None) => remove_persisted_file(&schema_file),
-                                            Err(unreadable) => Err(io::Error::from(*unreadable)),
-                                        },
-                                    );
-                                // Best-effort restore of the sidecar to the
-                                // pre-PUT digest; if this ALSO fails and the
-                                // new schema file is not in place either, the
-                                // next boot's digest check (§5.2) refuses
-                                // rather than silently serving the
-                                // mismatch — the same fail-closed posture
-                                // `load_schema` already enforces, not a new
-                                // mechanism this call adds.
-                                let previous_sidecar_stands = previous_file_stands
-                                    && restored_or_warn(
-                                        &stem,
-                                        "sidecar",
-                                        write_meta(
-                                            &self.0.data_dir,
-                                            &stem,
-                                            &inner.name,
-                                            &inner.meta,
-                                            &inner.stats,
-                                            &entry.usage.snapshot(),
-                                            entry.sidecar_revision(inner, self.0.wal_enabled),
-                                            previous_digest.as_deref(),
-                                        ),
-                                    );
-                                let new_file_stands = published
-                                    && !previous_sidecar_stands
-                                    && (!previous_file_stands
-                                        || restored_or_warn(
-                                            &stem,
-                                            "schema file",
-                                            schema::write_schema_bytes(
-                                                &self.0.data_dir,
-                                                &stem,
-                                                &bytes,
-                                            ),
-                                        ));
-                                if new_file_stands {
-                                    inner.config_revision += 1;
-                                    inner.schema_digest = Some(digest);
-                                    inner.schema_file_unsynced = true;
-                                    install_schema(&entry, inner, installed);
-                                } else if !previous_sidecar_stands {
-                                    entry.usage_dirty.store(true, Ordering::Relaxed);
-                                }
-                                Err(PutSchemaError::Io(error))
-                            }
-                        }
-                    }
-                }
+                self.replace_schema(&entry, inner, installed, &bytes, digest)
             }
         };
         self.enforce_budget(&entry.id);
         Some(outcome)
+    }
+
+    fn replace_schema(
+        &self,
+        entry: &Entry,
+        inner: &mut EntryInner,
+        installed: schema::InstalledSchema,
+        bytes: &[u8],
+        digest: String,
+    ) -> Result<schema::SchemaDocument, PutSchemaError> {
+        let dir = &self.0.data_dir;
+        let previous_digest = inner.schema_digest.clone();
+        let schema_file = schema_path(dir, &entry.id);
+        let previous_bytes = match fs::read(&schema_file) {
+            Ok(previous_bytes) => Ok(Some(previous_bytes)),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+            Err(error) => Err(error.kind()),
+        };
+        inner.config_revision += 1;
+        inner.schema_digest = Some(digest.clone());
+        // Revision-then-content (ADR 0009 §5.2): this write
+        // lands BEFORE the schema file's own `write_atomic`
+        // below, both under this entry's write lock, so a
+        // crash between the two always fails toward extra
+        // invalidation (revision advanced, content unchanged)
+        // rather than a served mismatch (content changed,
+        // revision stale).
+        if let Err(error) = self.write_sidecar(entry, inner) {
+            inner.config_revision -= 1;
+            inner.schema_digest = previous_digest.clone();
+            if self.restore_published_sidecar(entry, inner, &error) {
+                return Err(PutSchemaError::Io(error));
+            }
+            inner.config_revision += 1;
+            inner.schema_digest = Some(digest.clone());
+        }
+        let error = match schema::write_schema_bytes(dir, &entry.id, bytes) {
+            Ok(()) => return Ok(install_schema(entry, inner, installed)),
+            Err(error) => error,
+        };
+        inner.config_revision -= 1;
+        inner.schema_digest = previous_digest;
+        let published = crate::storage::is_published_unsynced(&error);
+        let previous_file_stands = !published
+            || restored_or_warn(
+                &entry.id,
+                "schema file",
+                match &previous_bytes {
+                    Ok(Some(previous_bytes)) => {
+                        schema::write_schema_bytes(dir, &entry.id, previous_bytes)
+                    }
+                    Ok(None) => remove_persisted_file(&schema_file),
+                    Err(unreadable) => Err(io::Error::from(*unreadable)),
+                },
+            );
+        // Best-effort restore of the sidecar to the
+        // pre-PUT digest; if this ALSO fails and the
+        // new schema file is not in place either, the
+        // next boot's digest check (§5.2) refuses
+        // rather than silently serving the
+        // mismatch — the same fail-closed posture
+        // `load_schema` already enforces, not a new
+        // mechanism this call adds.
+        let previous_sidecar_stands = previous_file_stands && self.restore_sidecar(entry, inner);
+        if previous_sidecar_stands || !published {
+            return Err(PutSchemaError::Io(error));
+        }
+        let new_file_kept = match previous_file_stands {
+            true => schema::write_schema_bytes(dir, &entry.id, bytes),
+            false => crate::storage::resync_published(&schema_file),
+        };
+        match new_file_kept {
+            Err(rewrite)
+                if previous_file_stands && !crate::storage::is_published_unsynced(&rewrite) =>
+            {
+                restored_or_warn(&entry.id, "schema file", Err(rewrite));
+                Err(PutSchemaError::Io(error))
+            }
+            new_file_kept => {
+                inner.config_revision += 1;
+                inner.schema_digest = Some(digest);
+                let document = install_schema(entry, inner, installed);
+                new_file_kept.map(|()| document).map_err(|unsynced| {
+                    entry.usage_dirty.store(true, Ordering::Relaxed);
+                    tracing::warn!(
+                        context = %entry.id, sync_error = %unsynced,
+                        "schema installed although its PUT answers with an error: the \
+                         previous schema file and its digest could not both be put \
+                         back, and the directory fsync failed again"
+                    );
+                    PutSchemaError::Io(error)
+                })
+            }
+        }
     }
 }
 
@@ -2850,7 +2807,17 @@ mod tests {
                     "restore failure {failure}, replacing a schema: {replaces_a_schema}: \
                      {outcome:?}"
                 );
-                assert!(matches!(outcome, Err(PutSchemaError::Io(_))), "{step}");
+                if outcome.is_ok() {
+                    assert_eq!(
+                        state
+                            .directory_entry("sake")
+                            .unwrap()
+                            .schema_mode
+                            .as_deref(),
+                        Some("strict"),
+                        "{step}"
+                    );
+                }
 
                 state
                     .update_meta(&id, Some("junmai".to_string()), None, None, None)
@@ -2886,7 +2853,9 @@ mod tests {
 
     #[test]
     fn a_schema_put_sent_again_after_its_file_stayed_unsynced_syncs_before_it_succeeds() {
-        use crate::storage::{clear_publish_sync_fault, fail_publish_syncs_after};
+        use crate::storage::{
+            clear_publish_sync_fault, fail_publish_syncs, fail_publish_syncs_after,
+        };
         let mut kept_the_new_schema = false;
         for failure in 0..16 {
             let dir = scratch_dir(&format!("put-schema-unsynced-noop-{failure}"));
@@ -2899,20 +2868,20 @@ mod tests {
                     .unwrap()
             };
 
-            fail_publish_syncs_after(1);
+            fail_publish_syncs(1, 2);
             fail_persistence_ops_after(failure);
             let refused = put();
-            let unsynced = !clear_publish_sync_fault();
+            clear_publish_sync_fault();
             let past_end = clear_persistence_fault();
             let kept = state.directory_entry("sake").unwrap();
-            if unsynced && refused.is_err() && kept.schema_mode.is_some() {
+            if refused.is_err() && kept.schema_mode.is_some() {
                 kept_the_new_schema = true;
 
                 fail_publish_syncs_after(0);
                 let unsynced_again = put();
                 assert!(
                     !clear_publish_sync_fault(),
-                    "failure {failure}: a PUT of the kept schema must sync its file's directory"
+                    "failure {failure}: a PUT of the kept schema must sync the directory"
                 );
                 assert!(
                     matches!(unsynced_again, Err(PutSchemaError::Io(_))),
@@ -2920,18 +2889,20 @@ mod tests {
                 );
 
                 put().unwrap();
-                fail_publish_syncs_after(0);
-                put().unwrap();
-                assert!(
-                    clear_publish_sync_fault(),
-                    "failure {failure}: once synced, a repeated PUT writes and syncs nothing"
-                );
                 assert_eq!(
                     state.directory_entry("sake").unwrap().revision.config,
                     kept.revision.config,
                     "failure {failure}"
                 );
             }
+            drop(state);
+
+            let state = AppState::boot(dir.clone(), usize::MAX, None).unwrap();
+            assert_eq!(
+                state.directory_entry("sake").unwrap().schema_mode,
+                kept.schema_mode,
+                "failure {failure}"
+            );
             drop(state);
             let _ = fs::remove_dir_all(&dir);
             if past_end {
@@ -2940,63 +2911,82 @@ mod tests {
         }
         assert!(
             kept_the_new_schema,
-            "no step of the restore left the new schema in effect"
+            "no step of the restore left the new schema in effect with an error"
         );
     }
 
     #[test]
-    fn a_published_sidecar_that_cannot_be_put_back_does_not_outlive_the_next_sidecar_sweep() {
+    fn a_published_sidecar_that_cannot_be_put_back_is_written_again_by_the_stop_or_the_same_value()
+    {
         use crate::storage::{clear_publish_sync_fault, fail_publish_syncs_after};
         type Change = fn(&AppState, &str) -> bool;
-        let changes: [(&str, Change); 2] = [
-            ("rename", |state, id| {
-                state.rename_context(id, "shochu").is_ok()
-            }),
-            ("update", |state, id| {
-                state
-                    .update_meta(id, Some("junmai".to_string()), None, None, None)
-                    .unwrap()
-                    .is_ok()
-            }),
+        type Heal = fn(&AppState, &str);
+        let changes: [(&str, Change, Heal); 2] = [
+            (
+                "rename",
+                |state, id| state.rename_context(id, "shochu").is_ok(),
+                |state, id| state.rename_context(id, &state.name_of_stem(id)).unwrap(),
+            ),
+            (
+                "update",
+                |state, id| {
+                    state
+                        .update_meta(id, Some("junmai".to_string()), None, None, None)
+                        .unwrap()
+                        .is_ok()
+                },
+                |state, id| {
+                    state
+                        .update_meta(id, None, None, None, None)
+                        .unwrap()
+                        .map(|_| ())
+                        .unwrap()
+                },
+            ),
         ];
-        for (kind, change) in changes {
-            let mut disk_kept_the_refused_value = false;
-            for failure in 0..16 {
-                let dir = scratch_dir(&format!("sidecar-restore-fails-{kind}-{failure}"));
-                let state = AppState::boot(dir.clone(), usize::MAX, None).unwrap();
-                state.create("sake", ContextMeta::default()).unwrap();
-                let id = state.id_of("sake");
+        for (kind, change, send_the_served_value) in changes {
+            for heals_at_the_stop in [true, false] {
+                let mut disk_kept_the_refused_value = false;
+                for failure in 0..16 {
+                    let dir = scratch_dir(&format!(
+                        "sidecar-restore-fails-{kind}-{heals_at_the_stop}-{failure}"
+                    ));
+                    let state = AppState::boot(dir.clone(), usize::MAX, None).unwrap();
+                    state.create("sake", ContextMeta::default()).unwrap();
+                    let id = state.id_of("sake");
 
-                fail_publish_syncs_after(0);
-                fail_persistence_ops_after(failure);
-                let changed = change(&state, &id);
-                clear_publish_sync_fault();
-                let past_end = clear_persistence_fault();
-                let live = state.directory_entry(&state.name_of_stem(&id)).unwrap();
-                let on_disk = read_meta_file(&dir, &id);
-                disk_kept_the_refused_value |= !changed
-                    && (on_disk.name.as_deref() != Some(live.name.as_str())
-                        || on_disk.meta.description != live.description);
-                state.persist_usage();
-                drop(state);
+                    fail_publish_syncs_after(0);
+                    fail_persistence_ops_after(failure);
+                    let changed = change(&state, &id);
+                    clear_publish_sync_fault();
+                    let past_end = clear_persistence_fault();
+                    let live = state.directory_entry(&state.name_of_stem(&id)).unwrap();
+                    let on_disk = read_meta_file(&dir, &id);
+                    disk_kept_the_refused_value |= !changed
+                        && (on_disk.name.as_deref() != Some(live.name.as_str())
+                            || on_disk.meta.description != live.description);
+                    match heals_at_the_stop {
+                        true => state.persist_usage(),
+                        false => send_the_served_value(&state, &id),
+                    }
+                    drop(state);
 
-                let state = AppState::boot(dir.clone(), usize::MAX, None).unwrap();
-                let rebooted = state.directory_entry(&state.name_of_stem(&id)).unwrap();
-                assert_eq!(rebooted.name, live.name, "{kind} failure {failure}");
-                assert_eq!(
-                    rebooted.description, live.description,
-                    "{kind} failure {failure}"
-                );
-                drop(state);
-                let _ = fs::remove_dir_all(&dir);
-                if past_end {
-                    break;
+                    let step = format!("{kind} failure {failure}, stop: {heals_at_the_stop}");
+                    let state = AppState::boot(dir.clone(), usize::MAX, None).unwrap();
+                    let rebooted = state.directory_entry(&state.name_of_stem(&id)).unwrap();
+                    assert_eq!(rebooted.name, live.name, "{step}");
+                    assert_eq!(rebooted.description, live.description, "{step}");
+                    drop(state);
+                    let _ = fs::remove_dir_all(&dir);
+                    if past_end {
+                        break;
+                    }
                 }
+                assert!(
+                    disk_kept_the_refused_value,
+                    "{kind}: no step left the refused value on disk"
+                );
             }
-            assert!(
-                disk_kept_the_refused_value,
-                "{kind}: no step left the refused value on disk"
-            );
         }
     }
 
@@ -3047,7 +3037,7 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn a_schema_put_that_cannot_put_an_unreadable_schema_file_back_keeps_the_new_one() {
+    fn a_schema_put_that_cannot_put_an_unreadable_schema_file_back_syncs_and_keeps_the_new_one() {
         use crate::storage::{clear_publish_sync_fault, fail_publish_syncs_after};
         use std::os::unix::fs::PermissionsExt;
         let dir = scratch_dir("put-schema-unreadable-file-unsynced");
@@ -3071,7 +3061,7 @@ mod tests {
                 !clear_publish_sync_fault(),
                 "the schema file's sync must fail"
             );
-            assert!(matches!(outcome, Err(PutSchemaError::Io(_))), "{outcome:?}");
+            assert!(outcome.is_ok(), "{outcome:?}");
             assert_eq!(
                 state
                     .directory_entry("sake")
