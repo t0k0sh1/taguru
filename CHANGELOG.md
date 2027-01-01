@@ -47,6 +47,15 @@ Entries that change an on-disk format or a response shape say so.
   server logs a warning. This also holds for a server that is stopped
   while it still hydrates and took no writes. A restart on the same
   directory is not affected, and ships what is missing.
+- A failed fsync of the data directory right after a schema PUT, a context
+  rename or a context metadata update wrote its file no longer leaves the
+  running server and the disk disagreeing (#1319). After such a schema PUT
+  the schema file and the digest recorded for it could differ, so the
+  context failed to load once evicted and the next start refused the data
+  directory. The fsync is now retried once, and the call succeeds when the
+  retry does. When the retry fails too, the call still answers with an
+  error, but the new schema, name or metadata is the one in effect, as it
+  is on disk; the rename's error says which name stands.
 
 ## [0.14.0] - 2026-12-31
 
