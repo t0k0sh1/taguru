@@ -8206,6 +8206,28 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_start_creates_a_data_directory_that_does_not_exist() {
+        let tag = "start-creates-directory";
+        let (bucket, writer) = shipped_bucket(tag, true).await;
+        let store = local_store(&bucket);
+        let parent = scratch(&format!("{tag}-parent"));
+
+        let (hydrator, _lock) = replica_at_boot(&store, &parent.join("replica"), tag)
+            .await
+            .unwrap();
+        assert_eq!(hydrator.context_stems(), [CTX_A]);
+
+        let (hydrator, claimed) = claimed_at_boot(&store, &parent.join("writer"), tag, false)
+            .await
+            .unwrap();
+        assert_eq!(hydrator.unwrap().context_stems(), [CTX_A]);
+        assert_eq!(claimed, Some(2));
+        for dir in [bucket, writer, parent] {
+            let _ = std::fs::remove_dir_all(dir);
+        }
+    }
+
+    #[tokio::test]
     async fn a_claim_made_while_serving_never_displaces_what_another_writer_shipped() {
         for shipped_during_the_claim in [false, true] {
             let tag = format!("displaced-late-{shipped_during_the_claim}");
