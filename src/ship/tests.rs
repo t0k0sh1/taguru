@@ -6091,7 +6091,7 @@ async fn a_shipped_context_whose_deletion_is_under_way_shows_no_lag() {
 }
 
 #[tokio::test]
-async fn records_in_a_first_manifest_whose_answer_was_lost_are_no_lag_once_it_is_read_back() {
+async fn records_in_a_first_manifest_whose_answer_was_lost_show_as_lag_until_the_next_one_lands() {
     let dir = scratch_dir("lost-answer-lag");
     let bucket = Arc::new(InMemory::new());
     let store = FlakyStore::over(&bucket);
@@ -6109,6 +6109,9 @@ async fn records_in_a_first_manifest_whose_answer_was_lost_are_no_lag_once_it_is
     assert_eq!(count_objects(&bucket, "/complete").await, 1);
     let root = StorePath::default();
     assert!(shipper.lag.read_baseline(bucket.as_ref(), &root).await);
+    assert_eq!(lag_of_sake(&shipper.state, &id, "graph")[0], 1);
+
+    shipper.cycle().await.unwrap();
 
     assert_eq!(lag_of_sake(&shipper.state, &id, "graph")[0], 0);
     let _ = std::fs::remove_dir_all(&dir);

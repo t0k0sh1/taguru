@@ -375,9 +375,7 @@ impl LagMeter {
             return known;
         }
         let lane = self.baseline_lane(name);
-        let is_of_an_older_context =
-            |lane: &ManifestLane| self.has_landed && incarnation.is_created_after(lane.incarnation);
-        let lane = lane.filter(|lane| !is_of_an_older_context(lane));
+        let lane = lane.filter(|lane| !incarnation.is_created_after(lane.incarnation));
         let has_all_of_the_lane = lane.is_some_and(|lane| lane.is_prefix_of(log));
         let shipped_seq = match self.seq_in_baseline(name, incarnation) {
             _ if has_all_of_the_lane => lane.map(|lane| lane.seq),
@@ -605,6 +603,22 @@ mod tests {
         let (mut meter, name, _) = meter_beside_a_shipped_log("emptied-unread");
         crate::wal::reset(&meter.data_dir.join(&name)).unwrap();
         meter.follow(vec![Progress::BucketUnreadable]);
+
+        meter.refresh();
+
+        assert_eq!(
+            lag_of_sake(&meter.state, lane_stem(&name), "passages")[0],
+            1
+        );
+        let _ = std::fs::remove_dir_all(&meter.data_dir);
+    }
+
+    #[test]
+    fn a_lane_read_from_the_bucket_is_not_of_a_context_created_since_the_start() {
+        let (mut meter, name, manifest) = meter_beside_a_shipped_log("read-lane");
+        let as_stored = serde_json::to_vec(&manifest).unwrap();
+        let read = Progress::ReadFromBucket(serde_json::from_slice(&as_stored).unwrap());
+        meter.follow(vec![read]);
 
         meter.refresh();
 
