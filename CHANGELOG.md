@@ -23,6 +23,12 @@ Entries that change an on-disk format or a response shape say so.
   deleted context into the new one, until a later cycle succeeded. Only
   an import that names the id and derived ids use an id again. The bucket
   now keeps the state it last held of such a context until the next cycle.
+- `serve --replica` takes the lock on its data directory before it changes
+  anything in it (#1322). Started on a directory that another taguru process
+  was using, it wrote `.taguru.replication` and replaced or removed files
+  there from the bucket, and was refused only afterwards. It is now refused
+  first and leaves the directory as it is. A writer already took the lock
+  first.
 
 ## [0.14.0] - 2026-12-31
 

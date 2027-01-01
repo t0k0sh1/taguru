@@ -146,12 +146,7 @@ pub(crate) async fn prepare_and_claim(
     data_dir: &FsPath,
     take_over: bool,
 ) -> io::Result<Prepared> {
-    if !data_dir.try_exists()? {
-        std::fs::create_dir_all(data_dir)?;
-        crate::storage::fsync_parent_dir(data_dir)?;
-    }
-    let dir_lock = crate::storage::lock_data_dir(data_dir)?;
-    remove_leftover_staging_files(data_dir)?;
+    let dir_lock = lock_for_a_start(data_dir)?;
     let former = ship::read_replication_record(data_dir)?;
     let hydrator = prepare(store, root, url, data_dir, take_over).await?;
     let mut prepared = Prepared {
@@ -1233,6 +1228,17 @@ fn clear_hydrating_durably(data_dir: &FsPath, stem: &str) -> io::Result<()> {
     crate::storage::fsync_parent_dir(&marker)
 }
 
+pub(crate) async fn lock_and_prepare_replica(
+    store: &Arc<dyn ObjectStore>,
+    root: &StorePath,
+    url: &str,
+    data_dir: &FsPath,
+) -> io::Result<(Arc<Hydrator>, std::fs::File)> {
+    let dir_lock = lock_for_a_start(data_dir)?;
+    let hydrator = prepare_replica(store, root, url, data_dir).await?;
+    Ok((hydrator, dir_lock))
+}
+
 /// The replica's boot decision — [`prepare`]'s sibling with the writer
 /// posture stripped out: a replica never claims a generation, never
 /// heartbeats, never deposes anyone (so the takeover guard does not
@@ -1399,7 +1405,6 @@ pub(crate) async fn prepare_replica(
             );
             std::fs::create_dir_all(data_dir)?;
             crate::storage::fsync_parent_dir(data_dir)?;
-            remove_leftover_staging_files_unless_in_use(data_dir)?;
             ship::write_replication_record(
                 data_dir,
                 &ship::ReplicationRecord {
@@ -1444,7 +1449,6 @@ pub(crate) async fn prepare_replica(
     // tail cannot leak through a half-converted directory.
     std::fs::create_dir_all(data_dir)?;
     crate::storage::fsync_parent_dir(data_dir)?;
-    remove_leftover_staging_files_unless_in_use(data_dir)?;
     ship::write_replication_record(
         data_dir,
         &ship::ReplicationRecord {
@@ -1608,11 +1612,14 @@ fn remove_leftover_staging_files(data_dir: &FsPath) -> io::Result<()> {
     Ok(())
 }
 
-fn remove_leftover_staging_files_unless_in_use(data_dir: &FsPath) -> io::Result<()> {
-    match crate::storage::lock_data_dir(data_dir) {
-        Ok(_held) => remove_leftover_staging_files(data_dir),
-        Err(_) => Ok(()),
+fn lock_for_a_start(data_dir: &FsPath) -> io::Result<std::fs::File> {
+    if !data_dir.try_exists()? {
+        std::fs::create_dir_all(data_dir)?;
+        crate::storage::fsync_parent_dir(data_dir)?;
     }
+    let dir_lock = crate::storage::lock_data_dir(data_dir)?;
+    remove_leftover_staging_files(data_dir)?;
+    Ok(dir_lock)
 }
 
 fn is_staging_file(entry: &std::fs::DirEntry) -> io::Result<bool> {
@@ -4587,9 +4594,7 @@ mod tests {
 
             let replica = scratch(&format!("{tag}-replica"));
             occupy_the_next_staging_names(&replica);
-            let hydrator = prepare_replica(&store, &StorePath::default(), &url_of(tag), &replica)
-                .await
-                .unwrap();
+            let (hydrator, _lock) = replica_at_boot(&store, &replica, tag).await.unwrap();
             assert_eq!(hydrator.context_stems(), contexts);
             for dir in [writer, replica] {
                 let _ = std::fs::remove_dir_all(dir);
@@ -4608,18 +4613,13 @@ mod tests {
         let staged = target.join(".taguru.tmp1-1");
         std::fs::write(&staged, b"").unwrap();
         let store = local_store(&virgin);
-        let start = async || {
-            prepare_replica(&store, &StorePath::default(), &url_of(tag), &target)
-                .await
-                .unwrap()
-        };
 
         let running = crate::storage::lock_data_dir(&target).unwrap();
-        start().await;
+        replica_at_boot(&store, &target, tag).await.unwrap_err();
         assert!(staged.exists());
 
         drop(running);
-        start().await;
+        replica_at_boot(&store, &target, tag).await.unwrap();
         assert!(!staged.exists());
         for dir in [virgin, target] {
             let _ = std::fs::remove_dir_all(dir);
@@ -6359,6 +6359,14 @@ mod tests {
         let prepared = prepare_and_claim(store, &root, &url_of(tag), target, take_over).await?;
         let claimed = prepared.claimed.map(|claim| claim.generation);
         Ok((prepared.hydrator, claimed))
+    }
+
+    async fn replica_at_boot(
+        store: &Arc<dyn ObjectStore>,
+        target: &FsPath,
+        tag: &str,
+    ) -> io::Result<(Arc<Hydrator>, std::fs::File)> {
+        lock_and_prepare_replica(store, &StorePath::default(), &url_of(tag), target).await
     }
 
     async fn claimed_while_serving(
@@ -8167,6 +8175,31 @@ mod tests {
         assert_eq!(newest_fence_in(&bucket), 1);
         assert_eq!(std::fs::read_dir(&target).unwrap().count(), 1);
         drop(lock);
+        for dir in [bucket, writer, target] {
+            let _ = std::fs::remove_dir_all(dir);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_replica_start_changes_nothing_in_a_directory_in_use() {
+        let tag = "replica-locked";
+        let (bucket, writer) = shipped_bucket(tag, true).await;
+        let target = scratch(&format!("{tag}-target"));
+        let lock = crate::storage::lock_data_dir(&target).unwrap();
+
+        let refused = replica_at_boot(&local_store(&bucket), &target, tag).await;
+
+        let refusal = refused.unwrap_err().to_string();
+        assert!(
+            refusal.contains("held by another taguru process"),
+            "{refusal}"
+        );
+        assert_eq!(std::fs::read_dir(&target).unwrap().count(), 1);
+        drop(lock);
+        let (hydrator, _lock) = replica_at_boot(&local_store(&bucket), &target, tag)
+            .await
+            .unwrap();
+        assert_eq!(hydrator.context_stems(), [CTX_A]);
         for dir in [bucket, writer, target] {
             let _ = std::fs::remove_dir_all(dir);
         }

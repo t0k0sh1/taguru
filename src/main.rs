@@ -422,8 +422,10 @@ async fn serve(
     }
     let (hydrator, claimed, retire_on_failure, dir_lock) = match &replicate {
         Some((replicate, store, root)) if replica_mode => {
-            match hydrate::prepare_replica(store, root, &replicate.url, &config.data_dir).await {
-                Ok(hydrator) => (Some(hydrator), None, None, None),
+            match hydrate::lock_and_prepare_replica(store, root, &replicate.url, &config.data_dir)
+                .await
+            {
+                Ok((hydrator, dir_lock)) => (Some(hydrator), None, None, Some(dir_lock)),
                 Err(error) => {
                     tracing::error!(%error, "refusing to start");
                     std::process::exit(1);
