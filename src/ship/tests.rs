@@ -6029,3 +6029,69 @@ async fn a_context_created_again_is_not_released_by_what_the_deleted_one_shipped
     assert_eq!(writer.restored().await, contents(&writer.dir));
     assert!(is_released_up_to(&writer, 1));
 }
+
+#[tokio::test]
+async fn a_context_created_again_shows_records_equal_to_what_the_deleted_one_shipped_as_lag() {
+    let writer = LiveWriter::with_one_shipped_record("recreated-same-records", "none").await;
+    *writer.listings_fail.lock() = true;
+    writer.state.delete(&writer.id).unwrap().unwrap();
+    let created = writer
+        .state
+        .create_if_absent(&writer.id, "sake", Default::default());
+    assert!(created.unwrap());
+    writer.associate();
+
+    writer.shipper.refresh_lag().await;
+
+    assert_eq!(writer.lag("graph")[0], 1);
+}
+
+#[tokio::test]
+async fn a_new_context_saved_before_any_manifest_was_read_shows_as_lag() {
+    let (_store, dir, shipper) = shipper_with_undrained_hydration("saved-unread").await;
+    let id = shipper.state.create("sake", Default::default()).unwrap();
+    for source in ["first", "second"] {
+        store_a_passage(&shipper.state, &id, source);
+    }
+    save_both_lanes(&shipper.state, &id);
+
+    shipper.refresh_lag().await;
+
+    assert_eq!(lag_of_sake(&shipper.state, &id, "passages")[0], 2);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn a_shipped_context_whose_deletion_is_under_way_shows_no_lag() {
+    let writer = LiveWriter::with_one_shipped_record("deleting-shipped", "none").await;
+    let deletion = DeletionUnderWay::of(&writer);
+
+    writer.shipper.refresh_lag().await;
+
+    assert_eq!(writer.lag("graph"), [0, 0]);
+    deletion.finish();
+}
+
+#[tokio::test]
+async fn records_in_a_first_manifest_whose_answer_was_lost_are_no_lag_once_it_is_read_back() {
+    let dir = scratch_dir("lost-answer-lag");
+    let bucket = Arc::new(InMemory::new());
+    let store = FlakyStore::over(&bucket);
+    let (refused, puts_land_but_fail) = (store.refused.clone(), store.puts_land_but_fail.clone());
+    let mut shipper = shipper_of(&dir, store).await;
+    let id = shipper.state.create("sake", Default::default()).unwrap();
+    associate_someone(&shipper.state, &id);
+    refused.set(&["/complete"]);
+    shipper.cycle().await.unwrap_err();
+
+    refused.set(&[]);
+    shipper.last_heartbeat = Some(Instant::now());
+    *puts_land_but_fail.lock() = 1;
+    shipper.cycle().await.unwrap_err();
+    assert_eq!(count_objects(&bucket, "/complete").await, 1);
+    let root = StorePath::default();
+    assert!(shipper.lag.read_baseline(bucket.as_ref(), &root).await);
+
+    assert_eq!(lag_of_sake(&shipper.state, &id, "graph")[0], 0);
+    let _ = std::fs::remove_dir_all(&dir);
+}

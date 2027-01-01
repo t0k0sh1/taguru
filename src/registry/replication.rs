@@ -14,6 +14,10 @@ impl Incarnation {
         static CREATED: AtomicU64 = AtomicU64::new(0);
         Self(CREATED.fetch_add(1, Ordering::Relaxed) + 1)
     }
+
+    pub(crate) fn is_created_after(self, other: Self) -> bool {
+        self.0 > other.0
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

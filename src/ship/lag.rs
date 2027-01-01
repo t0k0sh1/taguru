@@ -375,6 +375,9 @@ impl LagMeter {
             return known;
         }
         let lane = self.baseline_lane(name);
+        let is_of_an_older_context =
+            |lane: &ManifestLane| self.has_landed && incarnation.is_created_after(lane.incarnation);
+        let lane = lane.filter(|lane| !is_of_an_older_context(lane));
         let has_all_of_the_lane = lane.is_some_and(|lane| lane.is_prefix_of(log));
         let shipped_seq = match self.seq_in_baseline(name, incarnation) {
             _ if has_all_of_the_lane => lane.map(|lane| lane.seq),
@@ -397,7 +400,10 @@ impl LagMeter {
             let is_of_this_log = lane.incarnation == incarnation;
             return Some(if is_of_this_log { lane.seq } else { 0 });
         }
-        self.baseline.as_ref()?;
+        if self.baseline.is_none() {
+            let has_shipped_nothing = incarnation.is_created_after(Incarnation::default());
+            return has_shipped_nothing.then_some(0);
+        }
         match self.snapshot_in_baseline(name) {
             Some(snapshot) if snapshot.incarnation == incarnation => snapshot.snapshot_seq,
             _ => Some(0),
@@ -590,6 +596,21 @@ mod tests {
         assert_eq!(
             lag_of_sake(&meter.state, lane_stem(&name), "passages")[0],
             0
+        );
+        let _ = std::fs::remove_dir_all(&meter.data_dir);
+    }
+
+    #[test]
+    fn a_new_log_emptied_before_it_was_first_measured_holds_nothing_while_no_manifest_is_read() {
+        let (mut meter, name, _) = meter_beside_a_shipped_log("emptied-unread");
+        crate::wal::reset(&meter.data_dir.join(&name)).unwrap();
+        meter.follow(vec![Progress::BucketUnreadable]);
+
+        meter.refresh();
+
+        assert_eq!(
+            lag_of_sake(&meter.state, lane_stem(&name), "passages")[0],
+            1
         );
         let _ = std::fs::remove_dir_all(&meter.data_dir);
     }
