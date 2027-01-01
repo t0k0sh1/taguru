@@ -36,6 +36,17 @@ Entries that change an on-disk format or a response shape say so.
   the bucket could then catch up only through the whole snapshot. The log
   now waits until its own records are in the bucket, up to the usual
   64 MiB, or half of `TAGURU_WAL_MAX_BYTES` when that is smaller.
+- With replication, a graceful stop no longer marks its generation as
+  cleanly stopped when the last shipping cycle failed or kept a change
+  back, or when the generation has no manifest yet because hydration from
+  the bucket had not finished (#1323). The mark let a writer started
+  elsewhere against the bucket begin without `--take-over` and serve
+  without the acknowledged writes that never shipped. Such a start is now
+  refused as after a crash, until 300 seconds have passed since the
+  stopped server's last heartbeat reached the bucket, and the stopping
+  server logs a warning. This also holds for a server that is stopped
+  while it still hydrates and took no writes. A restart on the same
+  directory is not affected, and ships what is missing.
 
 ## [0.14.0] - 2026-12-31
 

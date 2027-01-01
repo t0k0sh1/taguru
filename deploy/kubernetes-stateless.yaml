@@ -18,7 +18,9 @@
 #     where the PVC variant's WAL replay would have kept it. State the
 #     trade honestly before choosing this file.
 #   - TAGURU_TAKEOVER=1 baked in: every fresh pod starts empty, so
-#     after a CRASH (no clean shutdown, heartbeat still fresh) the
+#     after a CRASH (no clean shutdown, heartbeat still fresh), or a
+#     stop that could not mark the generation retired (a bucket
+#     outage, a pod stopped while it still hydrates), the
 #     replacement must depose its predecessor's generation to serve at
 #     all — without this it would refuse for the 300s takeover grace.
 #     The guard this disables is only the politeness layer; epoch

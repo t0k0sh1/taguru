@@ -104,7 +104,7 @@
 //! {prefix}/fence/{N:020}                       one immutable claim per generation
 //! {prefix}/gen-{N:020}/complete                the manifest; restore requires it
 //! {prefix}/gen-{N:020}/heartbeat               refreshed every minute while the writer lives
-//! {prefix}/gen-{N:020}/retired                 written by a graceful stop
+//! {prefix}/gen-{N:020}/retired                 written by a graceful stop whose last cycle shipped
 //! {prefix}/gen-{N:020}/files/{filename}/{upload:010}   published files, one object per upload
 //! {prefix}/gen-{N:020}/wal/{filename}/{series:010}-{seg:010}.jsonl
 //! ```

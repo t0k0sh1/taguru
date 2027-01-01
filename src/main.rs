@@ -822,7 +822,7 @@ async fn serve(
     // stop.
     if let Some(shipper) = shipper {
         shipper.shutdown().await;
-        info!("replication drained on shutdown");
+        info!("replication stopped on shutdown");
     }
     // The tailer stops between polls (or mid-apply, at the next stem
     // boundary): nothing to drain — a replica's disk state is exactly

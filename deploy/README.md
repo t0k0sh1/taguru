@@ -92,7 +92,8 @@ received (the dead writer's un-shipped tail) is the honestly-stated
 RPO. Without replicas, availability is restore time — rehearse
 whichever is the plan. Starting a writer against a bucket IS the
 takeover act: while the previous writer looks alive (no clean stop, a
-heartbeat within the last 300s), the boot demands `--take-over` /
+heartbeat within the last 300s; a stop that did not mark its
+generation retired is not a clean one), the boot demands `--take-over` /
 `TAGURU_TAKEOVER=1` before it deposes them. A data
 directory that claimed the bucket before and never hydrated from it
 also needs it once another writer has claimed, even if that writer
