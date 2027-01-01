@@ -74,10 +74,13 @@ impl ShipProgress {
         }
     }
 
-    /// Records that everything up to `seq` in `log` is durably in the
-    /// bucket. Called by the shipper only, and not while the log's
-    /// `context` is held back from the manifest: a restore would lack
-    /// those records, so the local log must keep them.
+    /// Records that everything up to `seq` in `log` is uploaded to the
+    /// bucket. Called by the shipper only, before it is known whether
+    /// a manifest that names those records lands, and not for a log
+    /// whose `context` the cycle keeps as published. Until such a
+    /// manifest lands, a restore lacks the records. A log emptied in
+    /// that time loses none, because the saved image holds them, but
+    /// the bucket then catches up through the whole snapshot (#1521).
     pub(crate) fn note_shipped(&self, log: &FsPath, incarnation: Incarnation, seq: u64) {
         let shipped = ShippedUpTo { incarnation, seq };
         self.lanes.lock().insert(log.to_path_buf(), shipped);
