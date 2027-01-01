@@ -4524,6 +4524,24 @@ async fn a_shutdown_that_keeps_a_changed_sidecar_back_leaves_the_generation_unre
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+#[tokio::test]
+async fn a_shutdown_that_finds_nothing_left_of_a_file_kept_back_earlier_retires_the_generation() {
+    let dir = scratch_dir("shutdown-kept-back-gone");
+    let bucket = Arc::new(InMemory::new());
+    let mut shipper = shipper_of(&dir, FlakyStore::over(&bucket)).await;
+    std::fs::write(dir.join(IMAGE), b"image-v1").unwrap();
+    shipper.cycle().await.unwrap();
+    std::fs::write(dir.join("ctx_b.ctx"), b"image-v1").unwrap();
+    let scan = shipper.scan().unwrap();
+    std::fs::remove_file(dir.join("ctx_b.ctx")).unwrap();
+    shipper.ship_scan(scan).await.unwrap();
+
+    stopped_at_once(shipper).await;
+
+    assert_eq!(count_objects(&bucket, RETIRED_MARKER).await, 1);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 fn losing_the_next_answer(bucket: &Arc<InMemory>) -> Arc<dyn ObjectStore> {
     Arc::new(FlakyStore {
         puts_land_but_fail: Arc::new(Mutex::new(1)),

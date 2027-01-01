@@ -429,6 +429,7 @@ impl Shipper {
             .last_heartbeat
             .is_none_or(|at| at.elapsed() >= HEARTBEAT_INTERVAL);
         if !dirty && !heartbeat_due {
+            self.last_cycle_shipped_everything = true;
             return Ok(false);
         }
         // The fence check gates UPLOADS, not local reads: an idle

@@ -184,7 +184,8 @@ kubectl -n taguru apply -f kubernetes.yaml</code></pre>
       real.</b> A crashed pod's un-shipped tail (seconds at the default cadence) lived only
       in its emptyDir; the PVC variant's WAL replay would have recovered it, this one loses
       it. And because every fresh pod starts empty, the manifest bakes in
-      <code>TAGURU_TAKEOVER=1</code>: after a crash the replacement must depose its
+      <code>TAGURU_TAKEOVER=1</code>: after a crash, or a stop that could not mark the
+      generation retired, the replacement must depose its
       predecessor's generation — still fresh by heartbeat, never cleanly retired — or it
       would refuse to start for the 300-second takeover grace. That acknowledgment is the
       politeness layer only; <a href="architecture.html">epoch fencing</a> remains the
