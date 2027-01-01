@@ -813,6 +813,24 @@ async fn a_log_that_cannot_ship_shows_as_an_error_and_as_lag() {
 }
 
 #[tokio::test]
+async fn a_log_is_released_once_its_records_are_uploaded_before_a_manifest_names_them() {
+    let mut writer = RationedWriter::with_two_shipped_contexts("released-unnamed").await;
+    let log = writer.dir.join("ctx_a.wal.jsonl");
+    let is_released = |writer: &RationedWriter| {
+        let progress = &writer.progress;
+        progress.allows_reset(&log, Incarnation::default(), 2, 0)
+    };
+    writer.append_to_a(2);
+    assert!(!is_released(&writer));
+    let named_before = writer.restored().await;
+
+    writer.refused.set(&["/complete"]);
+    writer.cycle_with(usize::MAX).await.unwrap_err();
+    assert_eq!(writer.restored().await, named_before);
+    assert!(is_released(&writer));
+}
+
+#[tokio::test]
 async fn a_log_shipped_behind_an_unreadable_file_still_shows_as_lag() {
     let mut writer = RationedWriter::with_two_shipped_contexts("held-lag").await;
     let log = writer.dir.join("ctx_a.wal.jsonl");
