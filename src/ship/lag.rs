@@ -18,6 +18,7 @@ pub(super) struct LagMeter {
     state: AppState,
     hydration: Option<Arc<crate::hydrate::Hydrator>>,
     baseline: Option<Manifest>,
+    sent: Option<Manifest>,
     has_landed: bool,
     first_answer_due: Option<Instant>,
     lanes: BTreeMap<String, LaneLag>,
@@ -55,6 +56,7 @@ impl LaneLag {
 enum Progress {
     ReadFromBucket(Manifest),
     BucketUnreadable,
+    Sent(Manifest),
     Landed(Manifest),
     Published { name: String, seq: u64 },
 }
@@ -89,6 +91,10 @@ impl LagReporter {
         });
         self.refresh().await;
         is_read
+    }
+
+    pub(super) fn note_sent(&self, manifest: Manifest) {
+        self.progress.lock().push(Progress::Sent(manifest));
     }
 
     pub(super) fn note_landed(&self, manifest: Manifest) {
@@ -160,6 +166,7 @@ impl LagMeter {
             state,
             hydration,
             baseline: None,
+            sent: None,
             has_landed: false,
             first_answer_due: awaits_an_answer.then(|| Instant::now() + FIRST_ANSWER_PATIENCE),
             lanes: BTreeMap::new(),
@@ -170,14 +177,19 @@ impl LagMeter {
     fn follow(&mut self, progress: Vec<Progress>) {
         for step in progress {
             match step {
-                Progress::ReadFromBucket(manifest) if !self.has_landed => {
-                    self.start_over_from(manifest);
+                Progress::ReadFromBucket(read) if !self.has_landed => {
+                    let sent = self.sent.take_if(|sent| sent.digest() == read.digest());
+                    self.has_landed = sent.is_some();
+                    self.start_over_from(sent.unwrap_or(read));
                 }
                 Progress::ReadFromBucket(_) => {}
                 Progress::BucketUnreadable => self.first_answer_due = None,
+                Progress::Sent(manifest) if !self.has_landed => self.sent = Some(manifest),
+                Progress::Sent(_) => {}
                 Progress::Landed(manifest) if self.has_landed => self.go_on_from(manifest),
                 Progress::Landed(manifest) => {
                     self.has_landed = true;
+                    self.sent = None;
                     self.start_over_from(manifest);
                 }
                 Progress::Published { name, seq } => self.settle(&name, seq),
@@ -611,6 +623,25 @@ mod tests {
             1
         );
         let _ = std::fs::remove_dir_all(&meter.data_dir);
+    }
+
+    #[test]
+    fn a_manifest_read_from_the_bucket_has_landed_only_when_this_writer_sent_it() {
+        for (is_sent_by_this_writer, behind) in [(true, 0), (false, 1)] {
+            let (mut meter, name, manifest) = meter_beside_a_shipped_log("read-back");
+            let as_stored = serde_json::to_vec(&manifest).unwrap();
+            let read = Progress::ReadFromBucket(serde_json::from_slice(&as_stored).unwrap());
+            let sent = is_sent_by_this_writer.then_some(Progress::Sent(manifest));
+            meter.follow(sent.into_iter().chain([read]).collect());
+
+            meter.refresh();
+
+            assert_eq!(
+                lag_of_sake(&meter.state, lane_stem(&name), "passages")[0],
+                behind
+            );
+            let _ = std::fs::remove_dir_all(&meter.data_dir);
+        }
     }
 
     fn manifest_with_passage_snapshot(name: &str, incarnation: Incarnation, seq: u64) -> Manifest {

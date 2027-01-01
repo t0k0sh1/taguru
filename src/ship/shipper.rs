@@ -982,6 +982,9 @@ impl Shipper {
         self.manifest_landed = false;
         self.manifest_dirty = true;
         self.refuse_if_claim_lost().await?;
+        if let Some(manifest) = self.manifest.clone() {
+            self.lag.note_sent(manifest);
+        }
         self.put(&generation_root.join(COMPLETE_MARKER), bytes)
             .await?;
         self.manifest_landed = true;
