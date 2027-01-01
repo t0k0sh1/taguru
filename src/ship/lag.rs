@@ -18,7 +18,6 @@ pub(super) struct LagMeter {
     state: AppState,
     hydration: Option<Arc<crate::hydrate::Hydrator>>,
     baseline: Option<Manifest>,
-    lanes_sent: BTreeMap<String, Vec<ManifestLane>>,
     has_landed: bool,
     first_answer_due: Option<Instant>,
     lanes: BTreeMap<String, LaneLag>,
@@ -56,7 +55,6 @@ impl LaneLag {
 enum Progress {
     ReadFromBucket(Manifest),
     BucketUnreadable,
-    Sent(Manifest),
     Landed(Manifest),
     Published { name: String, seq: u64 },
 }
@@ -91,10 +89,6 @@ impl LagReporter {
         });
         self.refresh().await;
         is_read
-    }
-
-    pub(super) fn note_sent(&self, manifest: Manifest) {
-        self.progress.lock().push(Progress::Sent(manifest));
     }
 
     pub(super) fn note_landed(&self, manifest: Manifest) {
@@ -166,7 +160,6 @@ impl LagMeter {
             state,
             hydration,
             baseline: None,
-            lanes_sent: BTreeMap::new(),
             has_landed: false,
             first_answer_due: awaits_an_answer.then(|| Instant::now() + FIRST_ANSWER_PATIENCE),
             lanes: BTreeMap::new(),
@@ -177,43 +170,19 @@ impl LagMeter {
     fn follow(&mut self, progress: Vec<Progress>) {
         for step in progress {
             match step {
-                Progress::ReadFromBucket(read) if !self.has_landed => {
-                    let read = self.with_the_incarnations_of_the_lanes_sent(read);
-                    self.start_over_from(read);
+                Progress::ReadFromBucket(manifest) if !self.has_landed => {
+                    self.start_over_from(manifest);
                 }
                 Progress::ReadFromBucket(_) => {}
                 Progress::BucketUnreadable => self.first_answer_due = None,
-                Progress::Sent(manifest) if !self.has_landed => self.remember_lanes_of(manifest),
-                Progress::Sent(_) => {}
                 Progress::Landed(manifest) if self.has_landed => self.go_on_from(manifest),
                 Progress::Landed(manifest) => {
                     self.has_landed = true;
-                    self.lanes_sent.clear();
                     self.start_over_from(manifest);
                 }
                 Progress::Published { name, seq } => self.settle(&name, seq),
             }
         }
-    }
-
-    fn remember_lanes_of(&mut self, sent: Manifest) {
-        for (name, lane) in sent.lanes {
-            let lanes = self.lanes_sent.entry(name).or_default();
-            if !lanes.contains(&lane) {
-                lanes.push(lane);
-            }
-        }
-    }
-
-    fn with_the_incarnations_of_the_lanes_sent(&self, mut read: Manifest) -> Manifest {
-        for (name, lane) in &mut read.lanes {
-            let extent = |it: &ManifestLane| (it.len, it.crc, it.seq);
-            let mut sent = self.lanes_sent.get(name).into_iter().flatten();
-            if let Some(sent) = sent.rfind(|sent| extent(sent) == extent(lane)) {
-                lane.incarnation = sent.incarnation;
-            }
-        }
-        read
     }
 
     fn start_over_from(&mut self, baseline: Manifest) {
@@ -406,7 +375,9 @@ impl LagMeter {
             return known;
         }
         let lane = self.baseline_lane(name);
-        let lane = lane.filter(|lane| !incarnation.is_created_after(lane.incarnation));
+        let is_of_an_older_context =
+            |lane: &ManifestLane| self.has_landed && incarnation.is_created_after(lane.incarnation);
+        let lane = lane.filter(|lane| !is_of_an_older_context(lane));
         let has_all_of_the_lane = lane.is_some_and(|lane| lane.is_prefix_of(log));
         let shipped_seq = match self.seq_in_baseline(name, incarnation) {
             _ if has_all_of_the_lane => lane.map(|lane| lane.seq),
@@ -642,32 +613,6 @@ mod tests {
             1
         );
         let _ = std::fs::remove_dir_all(&meter.data_dir);
-    }
-
-    #[test]
-    fn a_lane_read_from_the_bucket_is_of_a_context_created_here_only_when_this_writer_sent_it() {
-        for (manifests_sent, behind) in [(0, 1), (1, 0), (2, 0)] {
-            let (mut meter, name, manifest) = meter_beside_a_shipped_log("read-back");
-            let mut later = manifest.clone();
-            let lane = later.lanes.get_mut(&name).unwrap();
-            (lane.len, lane.crc, lane.seq) = (lane.len * 2, !lane.crc, 2);
-            let of_a_newer_writer = Manifest {
-                generation: manifest.generation + 1,
-                ..manifest.clone()
-            };
-            let as_stored = serde_json::to_vec(&of_a_newer_writer).unwrap();
-            let read = Progress::ReadFromBucket(serde_json::from_slice(&as_stored).unwrap());
-            let sent = [manifest, later].into_iter().map(Progress::Sent);
-            meter.follow(sent.take(manifests_sent).chain([read]).collect());
-
-            meter.refresh();
-
-            assert_eq!(
-                lag_of_sake(&meter.state, lane_stem(&name), "passages")[0],
-                behind
-            );
-            let _ = std::fs::remove_dir_all(&meter.data_dir);
-        }
     }
 
     fn manifest_with_passage_snapshot(name: &str, incarnation: Incarnation, seq: u64) -> Manifest {
