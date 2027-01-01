@@ -1255,7 +1255,9 @@ pub enum PutSchemaError {
     Load(String),
     /// A sidecar or schema-file write failed. The in-memory state has
     /// already been rolled back (best-effort for the schema file's own
-    /// write — see [`AppState::put_schema`]'s doc).
+    /// write — see [`AppState::put_schema`]'s doc), except when the new
+    /// schema file could neither be replaced by the previous one nor
+    /// synced: the schema is then installed, and a warning says so.
     Io(io::Error),
 }
 
