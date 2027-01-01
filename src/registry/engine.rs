@@ -430,6 +430,7 @@ impl AppState {
         self.0.ship_progress.as_ref().is_some_and(|progress| {
             !progress.allows_reset(
                 &wal_path(&self.0.data_dir, &entry.id),
+                entry.incarnation,
                 watermark,
                 inner.wal_bytes,
             )
@@ -5008,7 +5009,7 @@ mod tests {
         assert!(!is_loaded(), "nothing has shipped: a load would be wasted");
 
         let wal = wal_path(&dir, &id);
-        ship_progress.note_shipped(&wal, 1);
+        ship_progress.note_shipped(&wal, state.incarnation_of(&id), 1);
         let touched_before = last_touch();
         assert!(state.storage_quota_refusal(&id).is_some());
         assert!(is_loaded());
@@ -5023,7 +5024,7 @@ mod tests {
             "a deferred reset must save nothing"
         );
 
-        ship_progress.note_shipped(&wal, u64::MAX);
+        ship_progress.note_shipped(&wal, state.incarnation_of(&id), u64::MAX);
         dirty_write(&state, &id, "佐藤");
         assert!(image() != image_before);
         assert!(file_len(wal) < ceiling);
@@ -5045,9 +5046,9 @@ mod tests {
         fs::write(&wal, shorter_log).unwrap();
 
         let (state, ship_progress) = boot_shipping_with_storage_ceiling(&dir, ceiling);
-        ship_progress.note_shipped(&wal, watermark - 2);
+        ship_progress.note_shipped(&wal, state.incarnation_of(&id), watermark - 2);
         assert!(state.storage_quota_refusal(&id).is_some());
-        ship_progress.note_shipped(&wal, watermark - 1);
+        ship_progress.note_shipped(&wal, state.incarnation_of(&id), watermark - 1);
         dirty_write(&state, &id, "鈴木");
         assert!(file_len(wal) < ceiling);
         assert_eq!(objects(&state, &id), ["佐藤", "鈴木", "高瀬", "高瀬"]);
@@ -6065,7 +6066,7 @@ mod tests {
         let image = fs::read(image_path(&dir, &id)).unwrap();
         let entry = state.lookup_id(&id).unwrap();
 
-        ship_progress.note_shipped(&wal, 1);
+        ship_progress.note_shipped(&wal, state.incarnation_of(&id), 1);
         assert_eq!(state.flush_dirty(), Vec::<String>::new());
         assert_eq!(
             fs::read(&wal).unwrap(),
@@ -6073,12 +6074,30 @@ mod tests {
             "the bucket lacks the last record"
         );
 
-        ship_progress.note_shipped(&wal, 2);
+        ship_progress.note_shipped(&wal, state.incarnation_of(&id), 2);
         assert_eq!(state.flush_dirty(), Vec::<String>::new());
         assert_eq!(file_len(wal), 0);
         assert_eq!(entry.inner.read().wal_bytes, 0);
         assert_eq!(fs::read(image_path(&dir, &id)).unwrap(), image);
         assert_eq!(objects_after_a_restart(&dir, state, &id), ["佐藤", "高瀬"]);
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_save_keeps_the_log_of_a_context_created_again_after_the_deleted_one_shipped() {
+        let (dir, state, ship_progress, id) =
+            leave_a_reset_waiting_for_the_shipper("owed-reset-recreated");
+        let wal = wal_path(&dir, &id);
+        ship_progress.note_shipped(&wal, state.incarnation_of(&id), 2);
+        state.delete(&id).unwrap().unwrap();
+        let created = state.create_if_absent(&id, "sake", ContextMeta::default());
+        assert!(created.unwrap());
+        dirty_write(&state, &id, "鈴木");
+        let log = fs::read(&wal).unwrap();
+
+        assert_eq!(state.flush_dirty(), ["sake"]);
+
+        assert_eq!(fs::read(&wal).unwrap(), log);
         let _ = fs::remove_dir_all(dir);
     }
 
@@ -6090,7 +6109,7 @@ mod tests {
         let entry = state.lookup_id(&id).unwrap();
         assert!(state.evict_entry("sake", &entry));
 
-        ship_progress.note_shipped(&wal, 2);
+        ship_progress.note_shipped(&wal, state.incarnation_of(&id), 2);
         state.flush_dirty();
 
         assert_eq!(file_len(wal), 0);
@@ -6121,7 +6140,7 @@ mod tests {
         assert!(logged_but_not_applied.is_err());
         let log = fs::read(&wal).unwrap();
 
-        ship_progress.note_shipped(&wal, u64::MAX);
+        ship_progress.note_shipped(&wal, state.incarnation_of(&id), u64::MAX);
         state.flush_dirty();
 
         assert_eq!(fs::read(&wal).unwrap(), log);
@@ -6140,7 +6159,7 @@ mod tests {
         assert!(state.evict_entry("sake", &state.lookup_id(&id).unwrap()));
         assert_eq!(objects(&state, &id), ["佐藤", "高瀬"]);
 
-        ship_progress.note_shipped(&wal, 2);
+        ship_progress.note_shipped(&wal, state.incarnation_of(&id), 2);
         state.flush_dirty();
 
         assert_eq!(file_len(wal), 0);
@@ -6162,7 +6181,7 @@ mod tests {
                 assert_eq!(objects(&state, &id), ["佐藤", "鈴木", "高瀬"]);
             }
 
-            ship_progress.note_shipped(&wal, u64::MAX);
+            ship_progress.note_shipped(&wal, state.incarnation_of(&id), u64::MAX);
             state.flush_dirty();
 
             assert_eq!(
@@ -6186,7 +6205,7 @@ mod tests {
         assert!(state.read_context(&id, |_| ()).is_err());
         fs::rename(&hidden, &image).unwrap();
 
-        ship_progress.note_shipped(&wal, 2);
+        ship_progress.note_shipped(&wal, state.incarnation_of(&id), 2);
         state.flush_dirty();
         assert!(file_len(wal.clone()) > 0);
 
@@ -6216,7 +6235,7 @@ mod tests {
         assert!(matches!(acknowledged, Ok(1)));
         wal::append_batch(&wal, 3, &batch[..1]).unwrap();
 
-        ship_progress.note_shipped(&wal, u64::MAX);
+        ship_progress.note_shipped(&wal, state.incarnation_of(&id), u64::MAX);
         state.flush_dirty();
 
         unblock_image(&dir, &id);
@@ -6242,7 +6261,7 @@ mod tests {
         dirty_write(&state, &id, "鈴木");
         let log = fs::read(&wal).unwrap();
 
-        ship_progress.note_shipped(&wal, u64::MAX);
+        ship_progress.note_shipped(&wal, state.incarnation_of(&id), u64::MAX);
         state.settle_owed_log_reset("sake", &deleted);
 
         assert_eq!(fs::read(&wal).unwrap(), log);
@@ -6254,7 +6273,7 @@ mod tests {
         let (dir, state, ship_progress, id) =
             leave_a_reset_waiting_for_the_shipper("owed-reset-failed");
         let wal = wal_path(&dir, &id);
-        ship_progress.note_shipped(&wal, 2);
+        ship_progress.note_shipped(&wal, state.incarnation_of(&id), 2);
 
         crate::storage::fail_persistence_ops_after(0);
         state.flush_dirty();

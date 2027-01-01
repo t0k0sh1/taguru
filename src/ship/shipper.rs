@@ -173,7 +173,7 @@ pub(crate) struct Shipper {
     maybe_named: NamedObjects,
     owed_deletes: VecDeque<OwedDelete>,
     pub(super) last_failed_delete: Option<Instant>,
-    progress: Arc<ShipProgress>,
+    pub(super) progress: Arc<ShipProgress>,
     pub(super) state: AppState,
     /// Present when this boot hydrated lazily from the bucket: the
     /// manifest (`complete`) must not be written while `contexts` are
@@ -764,8 +764,9 @@ impl Shipper {
         let kept_as_published = cycle.stems_kept_as_published();
         for (name, lane) in &self.lanes {
             if lane.shipped_seq > 0 && !kept_as_published.contains(family_stem(name)) {
+                let log = self.data_dir.join(name);
                 self.progress
-                    .note_shipped(&self.data_dir.join(name), lane.shipped_seq);
+                    .note_shipped(&log, lane.incarnation, lane.shipped_seq);
             }
         }
     }

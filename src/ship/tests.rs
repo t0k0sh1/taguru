@@ -823,7 +823,11 @@ async fn a_log_shipped_behind_an_unreadable_file_still_shows_as_lag() {
     replace_with_directory(&sources);
     writer.shipper.ship_scan(scan).await.unwrap_err();
     assert_eq!(writer.metric(&graph_lag("ctx_a")), 1);
-    assert!(!writer.progress.allows_reset(&log, 2, 0));
+    assert!(
+        !writer
+            .progress
+            .allows_reset(&log, Incarnation::default(), 2, 0)
+    );
 
     wal::reset(&log).unwrap();
     for _ in 0..2 {
@@ -839,7 +843,11 @@ async fn a_log_shipped_behind_an_unreadable_file_still_shows_as_lag() {
 
     wal::append_batch(&log, 3, &[associate("third")]).unwrap();
     writer.cycle_with(usize::MAX).await.unwrap();
-    assert!(writer.progress.allows_reset(&log, 3, 0));
+    assert!(
+        writer
+            .progress
+            .allows_reset(&log, Incarnation::default(), 3, 0)
+    );
 }
 
 fn graph_lag_seconds(stem: &str) -> String {
@@ -3572,19 +3580,19 @@ fn allows_reset_defers_until_shipped_and_caps_the_deferral() {
     let log = FsPath::new("/data/x.wal.jsonl");
 
     // Nothing shipped yet: defer (the shipper will get there).
-    assert!(!progress.allows_reset(log, 5, 1024));
+    assert!(!progress.allows_reset(log, Incarnation::default(), 5, 1024));
     // Shipped past the watermark: reset freely.
-    progress.note_shipped(log, 5);
-    assert!(progress.allows_reset(log, 5, 1024));
-    assert!(!progress.allows_reset(log, 9, 1024));
+    progress.note_shipped(log, Incarnation::default(), 5);
+    assert!(progress.allows_reset(log, Incarnation::default(), 5, 1024));
+    assert!(!progress.allows_reset(log, Incarnation::default(), 9, 1024));
     // Past the deferral budget the reset proceeds regardless — a
     // dead bucket must never walk the log into its cap.
-    assert!(progress.allows_reset(log, 9, DEFAULT_DEFER_CAP_BYTES));
+    assert!(progress.allows_reset(log, Incarnation::default(), 9, DEFAULT_DEFER_CAP_BYTES));
     // A forgotten lane defers again from scratch.
     progress.forget(log);
-    assert!(!progress.allows_reset(log, 1, 0));
+    assert!(!progress.allows_reset(log, Incarnation::default(), 1, 0));
     // A zero watermark has nothing to lose.
-    assert!(progress.allows_reset(log, 0, 0));
+    assert!(progress.allows_reset(log, Incarnation::default(), 0, 0));
 }
 
 #[tokio::test]
@@ -5899,4 +5907,36 @@ async fn a_context_deleted_during_the_first_cycle_does_not_delay_the_first_manif
     let complete = complete_key(&gen_root(&StorePath::default(), 2));
     writer.store.head(&complete).await.unwrap();
     assert_eq!(writer.restored().await, contents(&writer.dir));
+}
+
+#[tokio::test]
+async fn a_context_created_again_is_not_released_by_what_the_deleted_one_shipped() {
+    let mut writer = LiveWriter::with_one_shipped_record("recreated-position", "none").await;
+    writer.associate();
+    writer.associate();
+    writer.shipper.cycle().await.unwrap();
+    let is_released_up_to = |writer: &LiveWriter, seq| {
+        let incarnation = writer.state.incarnation_of(&writer.id);
+        let progress = &writer.shipper.progress;
+        progress.allows_reset(&writer.log(GRAPH_LOG), incarnation, seq, 0)
+    };
+    assert!(is_released_up_to(&writer, 3));
+
+    writer.state.delete(&writer.id).unwrap().unwrap();
+    let created = writer
+        .state
+        .create_if_absent(&writer.id, "sake", Default::default());
+    assert!(created.unwrap());
+    writer.associate();
+    assert!(!is_released_up_to(&writer, 1));
+
+    writer.refused.set(&["wal.jsonl"]);
+    writer.shipper.cycle().await.unwrap_err();
+    assert!(!is_released_up_to(&writer, 1));
+
+    writer.refused.set(&[]);
+    writer.shipper.cycle().await.unwrap();
+    writer.shipper.cycle().await.unwrap();
+    assert_eq!(writer.restored().await, contents(&writer.dir));
+    assert!(is_released_up_to(&writer, 1));
 }

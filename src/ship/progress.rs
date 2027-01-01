@@ -26,7 +26,7 @@ use super::*;
 /// flusher once per reset decision. No write ever waits on it.
 pub(crate) struct ShipProgress {
     /// Log path → highest seq shipped from it.
-    lanes: Mutex<BTreeMap<PathBuf, u64>>,
+    lanes: Mutex<BTreeMap<PathBuf, ShippedUpTo>>,
     /// Past this many bytes of un-shipped log, resets proceed anyway:
     /// a dead bucket must degrade REPLICATION (to snapshot-grade RPO,
     /// via the series-restart path), never the local server — an
@@ -34,6 +34,11 @@ pub(crate) struct ShipProgress {
     /// into the WAL cap and start refusing writes, putting shipping
     /// back on the write path through the side door.
     defer_cap_bytes: u64,
+}
+
+struct ShippedUpTo {
+    incarnation: Incarnation,
+    seq: u64,
 }
 
 /// Deferral budget before a housekeeping reset stops waiting for the
@@ -73,8 +78,9 @@ impl ShipProgress {
     /// bucket. Called by the shipper only, and not while the log's
     /// `context` is held back from the manifest: a restore would lack
     /// those records, so the local log must keep them.
-    pub(crate) fn note_shipped(&self, log: &FsPath, seq: u64) {
-        self.lanes.lock().insert(log.to_path_buf(), seq);
+    pub(crate) fn note_shipped(&self, log: &FsPath, incarnation: Incarnation, seq: u64) {
+        let shipped = ShippedUpTo { incarnation, seq };
+        self.lanes.lock().insert(log.to_path_buf(), shipped);
     }
 
     /// Forgets a lane whose local file vanished (`context` deleted); a
@@ -89,7 +95,13 @@ impl ShipProgress {
     /// record at or below `watermark` — may proceed without opening a
     /// gap in the shipped stream. `log_bytes` is the file's current
     /// size, for the deferral budget.
-    pub(crate) fn allows_reset(&self, log: &FsPath, watermark: u64, log_bytes: u64) -> bool {
+    pub(crate) fn allows_reset(
+        &self,
+        log: &FsPath,
+        incarnation: Incarnation,
+        watermark: u64,
+        log_bytes: u64,
+    ) -> bool {
         if log_bytes >= self.defer_cap_bytes {
             return true;
         }
@@ -102,7 +114,8 @@ impl ShipProgress {
         // absent entry = shipped nothing = defer until the first
         // segment lands or the budget runs out.
         let lanes = self.lanes.lock();
-        lanes.get(log).copied().unwrap_or(0) >= watermark
+        let shipped = lanes.get(log).filter(|it| it.incarnation == incarnation);
+        shipped.map_or(0, |it| it.seq) >= watermark
     }
 }
 
@@ -217,11 +230,11 @@ mod tests {
         // division and the `>=` boundary both land where computed.
         let log = FsPath::new("/data/x.wal.jsonl");
         assert!(
-            !progress.allows_reset(log, 1, 5 * 1024 * 1024 - 1),
+            !progress.allows_reset(log, Incarnation::default(), 1, 5 * 1024 * 1024 - 1),
             "one byte under the cap must still defer"
         );
         assert!(
-            progress.allows_reset(log, 1, 5 * 1024 * 1024),
+            progress.allows_reset(log, Incarnation::default(), 1, 5 * 1024 * 1024),
             "at the cap must proceed"
         );
     }

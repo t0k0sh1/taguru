@@ -29,6 +29,13 @@ Entries that change an on-disk format or a response shape say so.
   there from the bucket, and was refused only afterwards. It is now refused
   first and leaves the directory as it is. A writer already took the lock
   first.
+- With replication, a save no longer empties the local graph log of a
+  context that was deleted and created again under the same id while the
+  server runs, on the strength of what the deleted context had shipped
+  (#1522). No record was lost, because the saved snapshot held them, but
+  the bucket could then catch up only through the whole snapshot. The log
+  now waits until its own records are in the bucket, up to the usual
+  64 MiB, or half of `TAGURU_WAL_MAX_BYTES` when that is smaller.
 
 ## [0.14.0] - 2026-12-31
 
