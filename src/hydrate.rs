@@ -147,6 +147,7 @@ pub(crate) async fn prepare_and_claim(
     take_over: bool,
 ) -> io::Result<Prepared> {
     let dir_lock = lock_for_a_start(data_dir)?;
+    remove_leftover_staging_files(data_dir)?;
     let former = ship::read_replication_record(data_dir)?;
     let hydrator = prepare(store, root, url, data_dir, take_over).await?;
     let mut prepared = Prepared {
@@ -1405,6 +1406,7 @@ pub(crate) async fn prepare_replica(
             );
             std::fs::create_dir_all(data_dir)?;
             crate::storage::fsync_parent_dir(data_dir)?;
+            remove_leftover_staging_files(data_dir)?;
             ship::write_replication_record(
                 data_dir,
                 &ship::ReplicationRecord {
@@ -1449,6 +1451,7 @@ pub(crate) async fn prepare_replica(
     // tail cannot leak through a half-converted directory.
     std::fs::create_dir_all(data_dir)?;
     crate::storage::fsync_parent_dir(data_dir)?;
+    remove_leftover_staging_files(data_dir)?;
     ship::write_replication_record(
         data_dir,
         &ship::ReplicationRecord {
@@ -1617,9 +1620,7 @@ fn lock_for_a_start(data_dir: &FsPath) -> io::Result<std::fs::File> {
         std::fs::create_dir_all(data_dir)?;
         crate::storage::fsync_parent_dir(data_dir)?;
     }
-    let dir_lock = crate::storage::lock_data_dir(data_dir)?;
-    remove_leftover_staging_files(data_dir)?;
-    Ok(dir_lock)
+    crate::storage::lock_data_dir(data_dir)
 }
 
 fn is_staging_file(entry: &std::fs::DirEntry) -> io::Result<bool> {
@@ -8200,6 +8201,25 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(hydrator.context_stems(), [CTX_A]);
+        for dir in [bucket, writer, target] {
+            let _ = std::fs::remove_dir_all(dir);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_refused_replica_start_removes_nothing_from_the_directory() {
+        let tag = "replica-refused-keeps-files";
+        let (bucket, writer) = shipped_bucket(tag, true).await;
+        let target = scratch(&format!("{tag}-target"));
+        let staged = target.join(".taguru.tmp1-1");
+        std::fs::write(&staged, b"").unwrap();
+        std::fs::write(target.join("foreign.ctx"), b"not a cache").unwrap();
+
+        replica_at_boot(&local_store(&bucket), &target, tag)
+            .await
+            .unwrap_err();
+
+        assert!(staged.exists());
         for dir in [bucket, writer, target] {
             let _ = std::fs::remove_dir_all(dir);
         }
