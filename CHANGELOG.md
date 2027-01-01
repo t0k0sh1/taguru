@@ -42,10 +42,11 @@ Entries that change an on-disk format or a response shape say so.
   the bucket had not finished (#1323). The mark let a writer started
   elsewhere against the bucket begin without `--take-over` and serve
   without the acknowledged writes that never shipped. Such a start is now
-  refused for the 300-second takeover grace, as after a crash, and the
-  stopping server logs a warning. This also holds for a server that is
-  stopped while it still hydrates and took no writes. A restart on the
-  same directory is not affected.
+  refused as after a crash, until 300 seconds have passed since the
+  stopped server's last heartbeat reached the bucket, and the stopping
+  server logs a warning. This also holds for a server that is stopped
+  while it still hydrates and took no writes. A restart on the same
+  directory is not affected, and ships what is missing.
 
 ## [0.14.0] - 2026-12-31
 

@@ -236,9 +236,11 @@ pub(super) async fn ship_until_stopped(
                     takeover_grace_secs = TAKEOVER_GRACE.as_secs(),
                     "the replication generation was not marked retired: its last cycle failed \
                      or left something unshipped, or the generation has no manifest yet, so the \
-                     bucket may lack writes this server acknowledged; until the takeover grace \
-                     has passed, a writer started elsewhere against this bucket refuses to \
-                     start without --take-over"
+                     bucket may lack writes this server acknowledged; restart this server on \
+                     the same data directory to ship them. A writer started elsewhere against \
+                     this bucket would serve without them, and it is refused without \
+                     --take-over only while this generation's last heartbeat is younger than \
+                     the takeover grace"
                 );
             }
             return;
