@@ -20,7 +20,9 @@ Entries that change an on-disk format or a response shape say so.
   (#1523), both while the bucket cannot be read or shipping does not work.
   One is a context deleted and created again under the same id whose log
   begins with the very records the deleted one had shipped, as when the
-  same import runs again. The other is a context created since the start
+  same import runs again. This holds once the running writer has
+  published a manifest; before that the metric can still read 0 for such
+  a context. The other is a context created since the start
   whose log was emptied into its snapshot before the lag was first
   measured, while no manifest of the bucket had been read yet. Shipping
   itself was not affected.
