@@ -76,7 +76,8 @@ impl LagReporter {
     }
 
     /// Takes what a restore would yield now as shipped, until a manifest
-    /// of this writer lands. Returns whether the bucket could be read.
+    /// of this writer lands, except for a context created since the
+    /// start. Returns whether the bucket could be read.
     pub(super) async fn read_baseline(&self, store: &dyn ObjectStore, root: &StorePath) -> bool {
         let baseline = newest_complete_manifest(store, root).await;
         let is_read = baseline.is_ok();

@@ -23,11 +23,11 @@ Entries that change an on-disk format or a response shape say so.
   same import runs again. The other is a context created since the start
   whose log was emptied into its snapshot before the lag was first
   measured, while no manifest of the bucket had been read yet. Shipping
-  itself was not affected. In return the metric can read too high for a
-  short time: when the answer to the first manifest of a running writer
-  is lost although the manifest reached the bucket, the records of
-  contexts created since the start show as lag until the next manifest
-  lands.
+  itself was not affected. In return the metric can read too high: when
+  the answer to the first manifest of a running writer is lost although
+  the manifest reached the bucket, the records of contexts created since
+  the start show as lag until the next manifest lands. A writer that is
+  fenced or loses its claim before that shows them until it stops.
 - With replication, a context that is deleted and created again under the
   same id while the server runs no longer shares a manifest with the
   deleted one (#1519). When both happened around a shipping cycle, a
