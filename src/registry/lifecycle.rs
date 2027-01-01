@@ -2565,6 +2565,44 @@ mod tests {
     }
 
     #[test]
+    fn a_schema_put_failing_at_any_persistence_step_leaves_a_directory_that_boots() {
+        let mut exhausted = false;
+        for failure in 0..16 {
+            let dir = scratch_dir(&format!("put-schema-fault-{failure}"));
+            let state = AppState::boot(dir.clone(), usize::MAX, None).unwrap();
+            state.create("sake", ContextMeta::default()).unwrap();
+
+            let installed = schema::install(valid_schema_document()).unwrap();
+            fail_persistence_ops_after(failure);
+            let outcome = state.put_schema(&state.id_of("sake"), installed).unwrap();
+            let past_end = clear_persistence_fault();
+            let live = state.directory_entry("sake").unwrap().schema_mode;
+            assert_eq!(
+                live.is_some(),
+                outcome.is_ok(),
+                "failure at persistence step {failure}: {outcome:?}"
+            );
+            drop(state);
+
+            let state = AppState::boot(dir.clone(), usize::MAX, None).unwrap();
+            assert_eq!(
+                state.directory_entry("sake").unwrap().schema_mode,
+                live,
+                "failure at persistence step {failure}: the restart must serve what \
+                 the server served"
+            );
+            drop(state);
+            let _ = fs::remove_dir_all(&dir);
+
+            if past_end {
+                exhausted = true;
+                break;
+            }
+        }
+        assert!(exhausted, "schema PUT exceeded the sweep bound");
+    }
+
+    #[test]
     fn a_schema_put_whose_schema_file_published_before_its_fsync_failed_installs_the_schema() {
         use crate::storage::{clear_publish_sync_fault, fail_publish_syncs};
         let dir = scratch_dir("put-schema-file-unsynced");
