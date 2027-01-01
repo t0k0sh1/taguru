@@ -4492,22 +4492,18 @@ async fn stopped_at_once(shipper: Shipper) {
 }
 
 #[tokio::test]
-async fn a_shutdown_before_the_generation_has_a_manifest_retires_it_only_without_writes() {
-    for wrote in [true, false] {
-        let (store, dir, shipper) = shipper_with_undrained_hydration("shutdown-undrained").await;
-        if wrote {
-            wal::append_batch(&dir.join("ctx_a.wal.jsonl"), 1, &[associate("a")]).unwrap();
-        }
-        let generation = gen_root(&StorePath::default(), shipper.claim.generation);
+async fn a_shutdown_before_the_generation_has_a_manifest_leaves_it_unretired() {
+    let (store, dir, shipper) = shipper_with_undrained_hydration("shutdown-undrained").await;
+    wal::append_batch(&dir.join("ctx_a.wal.jsonl"), 1, &[associate("a")]).unwrap();
+    let generation = gen_root(&StorePath::default(), shipper.claim.generation);
 
-        stopped_at_once(shipper).await;
+    stopped_at_once(shipper).await;
 
-        let count = async |part: &str| count_objects(&store, &format!("{generation}/{part}")).await;
-        assert_eq!(count("wal/ctx_a.wal.jsonl/").await, usize::from(wrote));
-        assert_eq!(count(COMPLETE_MARKER).await, 0);
-        assert_eq!(count(RETIRED_MARKER).await, usize::from(!wrote), "{wrote}");
-        let _ = std::fs::remove_dir_all(&dir);
-    }
+    let count = async |part: &str| count_objects(&store, &format!("{generation}/{part}")).await;
+    assert_eq!(count("wal/ctx_a.wal.jsonl/").await, 1);
+    assert_eq!(count(COMPLETE_MARKER).await, 0);
+    assert_eq!(count(RETIRED_MARKER).await, 0);
+    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[tokio::test]

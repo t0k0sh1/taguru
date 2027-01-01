@@ -38,13 +38,14 @@ Entries that change an on-disk format or a response shape say so.
   64 MiB, or half of `TAGURU_WAL_MAX_BYTES` when that is smaller.
 - With replication, a graceful stop no longer marks its generation as
   cleanly stopped when the last shipping cycle failed or kept a change
-  back, or when the generation shipped writes but has no manifest yet
-  because hydration from the bucket had not finished (#1323). The mark let
-  a writer started elsewhere against the bucket begin without
-  `--take-over` and serve without the acknowledged writes that never
-  shipped. Such a start is now refused for the 300-second takeover grace,
-  as after a crash, and the stopping server logs a warning. A restart on
-  the same directory is not affected.
+  back, or when the generation has no manifest yet because hydration from
+  the bucket had not finished (#1323). The mark let a writer started
+  elsewhere against the bucket begin without `--take-over` and serve
+  without the acknowledged writes that never shipped. Such a start is now
+  refused for the 300-second takeover grace, as after a crash, and the
+  stopping server logs a warning. This also holds for a server that is
+  stopped while it still hydrates and took no writes. A restart on the
+  same directory is not affected.
 
 ## [0.14.0] - 2026-12-31
 

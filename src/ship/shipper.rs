@@ -1452,9 +1452,8 @@ impl Shipper {
         }
     }
 
-    pub(super) fn left_nothing_for_a_successor_to_miss(&self) -> bool {
-        let shipped_nothing = self.files.is_empty() && self.lanes.is_empty();
-        self.last_cycle_shipped_everything && (self.baseline_complete || shipped_nothing)
+    pub(super) fn manifest_names_all_the_last_cycle_found(&self) -> bool {
+        self.baseline_complete && self.last_cycle_shipped_everything
     }
 
     /// Marks this generation cleanly stopped (`gen-{N}/retired`): the
