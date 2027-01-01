@@ -4485,20 +4485,46 @@ async fn a_shutdown_whose_last_cycle_failed_leaves_the_generation_unretired() {
     assert_ne!(writer.restored().await, contents(&writer.dir));
 }
 
-#[tokio::test]
-async fn a_shutdown_before_the_generation_has_a_manifest_leaves_it_unretired() {
-    let (store, dir, shipper) = shipper_with_undrained_hydration("shutdown-undrained").await;
-    wal::append_batch(&dir.join("ctx_a.wal.jsonl"), 1, &[associate("a")]).unwrap();
-    let generation = gen_root(&StorePath::default(), shipper.claim.generation);
+async fn stopped_at_once(shipper: Shipper) {
     let state = shipper.state.clone();
     let (_stop, mut stopped) = tokio::sync::watch::channel(true);
-
     handle::ship_until_stopped(shipper, &state, Duration::ZERO, &mut stopped).await;
+}
 
-    let count = async |part: &str| count_objects(&store, &format!("{generation}/{part}")).await;
-    assert_eq!(count("wal/ctx_a.wal.jsonl/").await, 1);
-    assert_eq!(count(COMPLETE_MARKER).await, 0);
-    assert_eq!(count(RETIRED_MARKER).await, 0);
+#[tokio::test]
+async fn a_shutdown_before_the_generation_has_a_manifest_retires_it_only_without_writes() {
+    for wrote in [true, false] {
+        let (store, dir, shipper) = shipper_with_undrained_hydration("shutdown-undrained").await;
+        if wrote {
+            wal::append_batch(&dir.join("ctx_a.wal.jsonl"), 1, &[associate("a")]).unwrap();
+        }
+        let generation = gen_root(&StorePath::default(), shipper.claim.generation);
+
+        stopped_at_once(shipper).await;
+
+        let count = async |part: &str| count_objects(&store, &format!("{generation}/{part}")).await;
+        assert_eq!(count("wal/ctx_a.wal.jsonl/").await, usize::from(wrote));
+        assert_eq!(count(COMPLETE_MARKER).await, 0);
+        assert_eq!(count(RETIRED_MARKER).await, usize::from(!wrote), "{wrote}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[tokio::test]
+async fn a_shutdown_that_keeps_a_changed_sidecar_back_leaves_the_generation_unretired() {
+    let dir = scratch_dir("shutdown-held-back");
+    let bucket = Arc::new(InMemory::new());
+    let mut shipper = shipper_of(&dir, FlakyStore::over(&bucket)).await;
+    std::fs::write(dir.join(IMAGE), b"image-v1").unwrap();
+    std::fs::write(dir.join(SIDECAR), sidecar_recording(Some(b"schema-v1"))).unwrap();
+    std::fs::write(dir.join(SCHEMA), b"schema-v1").unwrap();
+    shipper.cycle().await.unwrap();
+    let shipped = objects(&bucket).await;
+
+    std::fs::write(dir.join(SIDECAR), sidecar_recording(Some(b"schema-v2"))).unwrap();
+    stopped_at_once(shipper).await;
+
+    assert_eq!(objects(&bucket).await, shipped);
     let _ = std::fs::remove_dir_all(&dir);
 }
 

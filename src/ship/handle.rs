@@ -168,7 +168,7 @@ pub(super) async fn ship_until_stopped(
             shipper.pair_patience = Duration::ZERO;
         }
         let drained = match shipper.cycle().await {
-            Ok(_) => shipper.has_published_manifest(),
+            Ok(_) => shipper.left_nothing_for_a_successor_to_miss(),
             Err(ShipError::Fenced { newer_generation }) => {
                 // Fail-stop, permanently: the successor owns the
                 // bucket. The serve path is untouched — it keeps
@@ -234,10 +234,11 @@ pub(super) async fn ship_until_stopped(
                 tracing::warn!(
                     generation = shipper.claim.generation,
                     takeover_grace_secs = TAKEOVER_GRACE.as_secs(),
-                    "the replication generation was not marked retired: its last cycle failed, \
-                     or the generation has no manifest yet, so the bucket may lack writes this \
-                     server acknowledged; until the takeover grace has passed, a writer started \
-                     elsewhere against this bucket refuses to start without --take-over"
+                    "the replication generation was not marked retired: its last cycle failed \
+                     or left something unshipped, or the generation has no manifest yet, so the \
+                     bucket may lack writes this server acknowledged; until the takeover grace \
+                     has passed, a writer started elsewhere against this bucket refuses to \
+                     start without --take-over"
                 );
             }
             return;

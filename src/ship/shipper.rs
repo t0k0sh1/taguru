@@ -184,6 +184,7 @@ pub(crate) struct Shipper {
     /// from, which really does hold everything.
     hydration: Option<Arc<crate::hydrate::Hydrator>>,
     baseline_complete: bool,
+    last_cycle_shipped_everything: bool,
     pub(super) last_heartbeat: Option<Instant>,
     /// Set the instant `self.files`/`self.lanes` changes underneath
     /// the manifest (`complete`) — a file/lane ships, or a name
@@ -352,6 +353,7 @@ impl Shipper {
             state,
             hydration,
             baseline_complete: false,
+            last_cycle_shipped_everything: false,
             last_heartbeat: None,
             manifest_dirty: false,
             manifest: None,
@@ -472,6 +474,7 @@ impl Shipper {
         heartbeat_due: bool,
     ) -> Result<bool, ShipError> {
         let mut cycle = Cycle::default();
+        self.last_cycle_shipped_everything = false;
         let stopped = self
             .run_cycle(scan, dirty, heartbeat_due, &mut cycle)
             .await
@@ -492,6 +495,7 @@ impl Shipper {
         let everything_shipped = cycle.held_stems.is_empty()
             && cycle.replaced_stems.is_empty()
             && cycle.held_back.is_empty();
+        self.last_cycle_shipped_everything = everything_shipped;
         if cycle.shipped && everything_shipped {
             self.state.metrics().record_replication_success();
         }
@@ -1448,8 +1452,9 @@ impl Shipper {
         }
     }
 
-    pub(super) fn has_published_manifest(&self) -> bool {
-        self.baseline_complete
+    pub(super) fn left_nothing_for_a_successor_to_miss(&self) -> bool {
+        let shipped_nothing = self.files.is_empty() && self.lanes.is_empty();
+        self.last_cycle_shipped_everything && (self.baseline_complete || shipped_nothing)
     }
 
     /// Marks this generation cleanly stopped (`gen-{N}/retired`): the
