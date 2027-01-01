@@ -1913,6 +1913,42 @@ mod tests {
     }
 
     #[test]
+    fn from_bytes_rejects_an_edge_chain_that_disagrees_with_its_owner() {
+        type Tamper = fn(&mut Context);
+        let cases: [(&str, Tamper); 5] = [
+            ("overruns its stored count", |context| {
+                context.edges[1].next_outgoing = 0;
+            }),
+            ("link is out of range", |context| {
+                context.edges[0].next_outgoing = 99;
+            }),
+            ("contains another record's edge", |context| {
+                let apple = context.edges[0].object as usize;
+                context.concepts[apple].first_incoming = 1;
+                context.concepts[apple].last_incoming = 1;
+            }),
+            ("is shorter than its stored count", |context| {
+                context.edges[0].next_outgoing = NIL;
+            }),
+            ("does not end at its stored tail", |context| {
+                let owner = context.edges[0].subject as usize;
+                context.concepts[owner].last_outgoing = 0;
+            }),
+        ];
+        for (reason, tamper) in cases {
+            let mut context = Context::default();
+            for object in ["りんご", "みかん"] {
+                context
+                    .associate_from("私", "好き", object, 1.0, "文書1", None)
+                    .unwrap();
+            }
+            tamper(&mut context);
+            let error = Context::from_bytes(&context.to_bytes()).unwrap_err();
+            assert!(error.to_string().contains(reason), "{reason}: {error}");
+        }
+    }
+
+    #[test]
     fn the_checksum_catches_silent_corruption_and_legacy_images_skip_it() {
         let mut context = Context::default();
         context.associate("i", "likes", "apple", 1.0).unwrap();
