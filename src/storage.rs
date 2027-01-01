@@ -425,13 +425,6 @@ pub(crate) fn resync_published(path: &Path) -> io::Result<()> {
     }
 }
 
-pub(crate) fn retry_publish_sync(outcome: io::Result<()>, path: &Path) -> io::Result<()> {
-    match outcome {
-        Err(error) if is_published_unsynced(&error) => resync_published(path).map_err(|_| error),
-        outcome => outcome,
-    }
-}
-
 /// The marker [`commit_staged`] wraps a post-rename fsync failure in.
 /// Carried inside the `io::Error` (same kind, the fsync error as its
 /// source) rather than as a new return type so the many callers that

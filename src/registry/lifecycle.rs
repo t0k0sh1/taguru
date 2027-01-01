@@ -485,11 +485,11 @@ impl AppState {
         // Held across both halves below — see `Entry::rename` for the
         // interleaving that would otherwise leave a stale index row.
         let _serialized = entry.rename.lock();
-        let (from, sidecar_published) = match self.rename_entry(&entry, to)? {
+        let from = match self.rename_entry(&entry, to)? {
             // A self-rename: the sidecar was not rewritten and the
             // index has nothing to move.
             None => return Ok(()),
-            Some(renamed) => renamed,
+            Some(previous) => previous,
         };
         hit_rename_halves_checkpoint();
         {
@@ -501,25 +501,19 @@ impl AppState {
                 registry.reindex(id, &from, to);
             }
         }
-        sidecar_published.map_err(RenameContextError::Io)
+        Ok(())
     }
 
     /// The entry half of [`AppState::rename_context`]: swaps
     /// `EntryInner::name` and persists the sidecar under the entry's
     /// unchanged id, rolling the in-memory name back if the write
-    /// published nothing — so memory and the sidecar can only disagree
-    /// over a crash, never over a reported error. Hands the previous
-    /// name back (the index move and the group rewrite need it) with
-    /// the write's result, an error only when the sidecar was published
-    /// ([`crate::storage::is_published_unsynced`]), or `None`
+    /// fails — so memory and the sidecar can only disagree over a
+    /// crash, never over a reported error. Hands the previous name
+    /// back (the index move and the group rewrite need it), or `None`
     /// for a self-rename, which touches nothing. The current name is
     /// read under the same entry lock as the swap, so "self-rename"
     /// is judged against the name the sidecar actually holds.
-    fn rename_entry(
-        &self,
-        entry: &Entry,
-        to: &str,
-    ) -> Result<Option<(String, io::Result<()>)>, RenameContextError> {
+    fn rename_entry(&self, entry: &Entry, to: &str) -> Result<Option<String>, RenameContextError> {
         let Some(mut guard) = entry.lock_unless_deleted() else {
             // A delete won the race after the resolve above; to its
             // caller the name is simply gone.
@@ -537,7 +531,30 @@ impl AppState {
         // caches keyed by name stop matching on their own, and the
         // group fingerprint stays the same (it hashes each member's
         // id and these counters, never its name).
-        let sidecar_published = crate::storage::retry_publish_sync(
+        if let Err(error) = write_meta(
+            &self.0.data_dir,
+            &entry.id,
+            &inner.name,
+            &inner.meta,
+            &inner.stats,
+            &entry.usage.snapshot(),
+            entry.sidecar_revision(inner, self.0.wal_enabled),
+            inner.schema_digest.as_deref(),
+        ) {
+            inner.name = previous;
+            self.restore_published_sidecar(entry, inner, &error);
+            return Err(RenameContextError::Io(error));
+        }
+        Ok(Some(previous))
+    }
+
+    fn restore_published_sidecar(&self, entry: &Entry, inner: &EntryInner, failure: &io::Error) {
+        if !crate::storage::is_published_unsynced(failure) {
+            return;
+        }
+        warn_unless_restored(
+            &entry.id,
+            "sidecar",
             write_meta(
                 &self.0.data_dir,
                 &entry.id,
@@ -548,15 +565,7 @@ impl AppState {
                 entry.sidecar_revision(inner, self.0.wal_enabled),
                 inner.schema_digest.as_deref(),
             ),
-            &meta_path(&self.0.data_dir, &entry.id),
         );
-        match sidecar_published {
-            Err(error) if !crate::storage::is_published_unsynced(&error) => {
-                inner.name = previous;
-                Err(RenameContextError::Io(error))
-            }
-            sidecar_published => Ok(Some((previous, sidecar_published))),
-        }
     }
 }
 
@@ -620,9 +629,8 @@ impl AppState {
             self.recount_entry(inner);
             // Bump-and-persist atomically: the config revision rides
             // the same sidecar write as the change it tracks, and both
-            // roll back together below when that write published
-            // nothing — so a served bump always means the sidecar holds
-            // the new meta. A PATCH that changed nothing
+            // roll back together below — so a served bump always means
+            // the new meta is durable. A PATCH that changed nothing
             // bumps nothing: idempotent updates must not churn caches.
             let changed = inner.meta != previous;
             if changed {
@@ -634,30 +642,25 @@ impl AppState {
             };
             let result = recorded
                 .and_then(|()| {
-                    crate::storage::retry_publish_sync(
-                        write_meta(
-                            &self.0.data_dir,
-                            &entry.id,
-                            &inner.name,
-                            &inner.meta,
-                            &inner.stats,
-                            &entry.usage.snapshot(),
-                            entry.sidecar_revision(inner, self.0.wal_enabled),
-                            inner.schema_digest.as_deref(),
-                        ),
-                        &meta_path(&self.0.data_dir, &entry.id),
+                    write_meta(
+                        &self.0.data_dir,
+                        &entry.id,
+                        &inner.name,
+                        &inner.meta,
+                        &inner.stats,
+                        &entry.usage.snapshot(),
+                        entry.sidecar_revision(inner, self.0.wal_enabled),
+                        inner.schema_digest.as_deref(),
                     )
                 })
                 .map(|()| inner.meta.clone());
-            if result
-                .as_ref()
-                .is_err_and(|error| !crate::storage::is_published_unsynced(error))
-            {
+            if let Err(error) = &result {
                 if changed {
                     inner.config_revision -= 1;
                 }
                 rollback_meta(inner, previous);
                 self.recount_entry(inner);
+                self.restore_published_sidecar(&entry, inner, error);
             }
             result
         };
@@ -890,6 +893,12 @@ impl AppState {
             } else {
                 let stem = entry.id.clone();
                 let previous_digest = inner.schema_digest.clone();
+                let schema_file = schema_path(&self.0.data_dir, &stem);
+                let previous_bytes = match fs::read(&schema_file) {
+                    Ok(previous_bytes) => Some(previous_bytes),
+                    Err(error) if error.kind() == io::ErrorKind::NotFound => None,
+                    Err(error) => return Some(Err(PutSchemaError::Io(error))),
+                };
                 inner.config_revision += 1;
                 inner.schema_digest = Some(digest);
                 // Revision-then-content (ADR 0009 §5.2): this write
@@ -910,18 +919,46 @@ impl AppState {
                     inner.schema_digest.as_deref(),
                 );
                 match meta_result {
-                    Err(error) if !crate::storage::is_published_unsynced(&error) => {
+                    Err(error) => {
                         inner.config_revision -= 1;
                         inner.schema_digest = previous_digest;
+                        self.restore_published_sidecar(&entry, inner, &error);
                         Err(PutSchemaError::Io(error))
                     }
-                    Ok(()) | Err(_) => match crate::storage::retry_publish_sync(
-                        schema::write_schema_bytes(&self.0.data_dir, &stem, &bytes),
-                        &schema_path(&self.0.data_dir, &stem),
-                    ) {
-                        Err(error) if !crate::storage::is_published_unsynced(&error) => {
+                    Ok(()) => match schema::write_schema_bytes(&self.0.data_dir, &stem, &bytes) {
+                        Ok(()) => {
+                            let document = installed.document().clone();
+                            inner.schema = Some(Arc::new(installed));
+                            inner.invalidate_cache_identity();
+                            // The change feed's config-side entrance
+                            // (#422): only a PUT that actually changed
+                            // the document reaches here — the idempotent
+                            // early return above never feeds an event.
+                            entry
+                                .changes
+                                .lock()
+                                .push(crate::registry::ChangeKind::SchemaUpdated {
+                                    mode: document.mode.as_str().to_string(),
+                                });
+                            Ok(document)
+                        }
+                        Err(error) => {
                             inner.config_revision -= 1;
                             inner.schema_digest = previous_digest.clone();
+                            if crate::storage::is_published_unsynced(&error) {
+                                warn_unless_restored(
+                                    &stem,
+                                    "schema file",
+                                    match &previous_bytes {
+                                        Some(previous_bytes) => schema::write_schema_bytes(
+                                            &self.0.data_dir,
+                                            &stem,
+                                            previous_bytes,
+                                        ),
+                                        None => remove_persisted_file(&schema_file),
+                                    },
+                                );
+                            }
                             // Best-effort restore of the sidecar to the
                             // pre-PUT digest; if this ALSO fails, the
                             // next boot's digest check (§5.2) refuses
@@ -941,30 +978,24 @@ impl AppState {
                             );
                             Err(PutSchemaError::Io(error))
                         }
-                        schema_file_published => {
-                            let document = installed.document().clone();
-                            inner.schema = Some(Arc::new(installed));
-                            inner.invalidate_cache_identity();
-                            // The change feed's config-side entrance
-                            // (#422): only a PUT that actually changed
-                            // the document reaches here — the idempotent
-                            // early return above never feeds an event.
-                            entry
-                                .changes
-                                .lock()
-                                .push(crate::registry::ChangeKind::SchemaUpdated {
-                                    mode: document.mode.as_str().to_string(),
-                                });
-                            schema_file_published
-                                .map(|()| document)
-                                .map_err(PutSchemaError::Io)
-                        }
                     },
                 }
             }
         };
         self.enforce_budget(&entry.id);
         Some(outcome)
+    }
+}
+
+fn warn_unless_restored(id: &str, file: &'static str, restored: io::Result<()>) {
+    if let Err(error) = restored
+        && !crate::storage::is_published_unsynced(&error)
+    {
+        tracing::warn!(
+            context = %id, restore_error = %error,
+            "{file} not restored after its write failed: the disk may hold a value \
+             the server does not serve until the next successful write of it"
+        );
     }
 }
 
@@ -2564,215 +2595,206 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
     }
 
-    #[test]
-    fn a_schema_put_failing_at_any_persistence_step_leaves_a_directory_that_boots() {
-        let mut exhausted = false;
-        for failure in 0..16 {
-            let dir = scratch_dir(&format!("put-schema-fault-{failure}"));
-            let state = AppState::boot(dir.clone(), usize::MAX, None).unwrap();
-            state.create("sake", ContextMeta::default()).unwrap();
-
-            let installed = schema::install(valid_schema_document()).unwrap();
-            fail_persistence_ops_after(failure);
-            let outcome = state.put_schema(&state.id_of("sake"), installed).unwrap();
-            let past_end = clear_persistence_fault();
-            let live = state.directory_entry("sake").unwrap().schema_mode;
-            assert_eq!(
-                live.is_some(),
-                outcome.is_ok(),
-                "failure at persistence step {failure}: {outcome:?}"
-            );
-            drop(state);
-
-            let state = AppState::boot(dir.clone(), usize::MAX, None).unwrap();
-            assert_eq!(
-                state.directory_entry("sake").unwrap().schema_mode,
-                live,
-                "failure at persistence step {failure}: the restart must serve what \
-                 the server served"
-            );
-            drop(state);
-            let _ = fs::remove_dir_all(&dir);
-
-            if past_end {
-                exhausted = true;
-                break;
-            }
+    fn lenient_schema_document() -> schema::SchemaDocument {
+        schema::SchemaDocument {
+            mode: schema::SchemaMode::Warn,
+            ..valid_schema_document()
         }
-        assert!(exhausted, "schema PUT exceeded the sweep bound");
     }
 
     #[test]
-    fn a_schema_put_whose_schema_file_published_before_its_fsync_failed_installs_the_schema() {
-        use crate::storage::{clear_publish_sync_fault, fail_publish_syncs};
-        let dir = scratch_dir("put-schema-file-unsynced");
-        {
-            let state = AppState::boot(dir.clone(), usize::MAX, None).unwrap();
-            state.create("sake", ContextMeta::default()).unwrap();
-            let before_revision = state.directory_entry("sake").unwrap().revision.config;
+    fn a_schema_put_failing_at_any_step_leaves_a_directory_that_boots_to_what_was_served() {
+        use crate::storage::{clear_publish_sync_fault, fail_publish_syncs_after};
+        type Arm = fn(u32);
+        type Clear = fn() -> bool;
+        let faults: [(&str, Arm, Clear); 2] = [
+            ("op", fail_persistence_ops_after, clear_persistence_fault),
+            ("sync", fail_publish_syncs_after, clear_publish_sync_fault),
+        ];
+        for (kind, arm, clear) in faults {
+            for replaces_a_schema in [false, true] {
+                let mut exhausted = false;
+                for failure in 0..16 {
+                    let dir = scratch_dir(&format!(
+                        "put-schema-fault-{kind}-{replaces_a_schema}-{failure}"
+                    ));
+                    let state = AppState::boot(dir.clone(), usize::MAX, None).unwrap();
+                    state.create("sake", ContextMeta::default()).unwrap();
+                    let id = state.id_of("sake");
+                    if replaces_a_schema {
+                        let standing = schema::install(lenient_schema_document()).unwrap();
+                        state.put_schema(&id, standing).unwrap().unwrap();
+                    }
+                    let before = state.directory_entry("sake").unwrap();
 
-            let installed = schema::install(valid_schema_document()).unwrap();
-            fail_publish_syncs(1, 2);
-            let outcome = state.put_schema(&state.id_of("sake"), installed).unwrap();
-            assert!(
-                !clear_publish_sync_fault(),
-                "the schema file's sync and its retry must fail"
-            );
-            assert!(matches!(outcome, Err(PutSchemaError::Io(_))), "{outcome:?}");
+                    let installed = schema::install(valid_schema_document()).unwrap();
+                    arm(failure);
+                    let outcome = state.put_schema(&id, installed).unwrap();
+                    let past_end = clear();
+                    let live = state.directory_entry("sake").unwrap();
+                    let step = format!(
+                        "{kind} failure {failure}, replacing a schema: {replaces_a_schema}: \
+                         {outcome:?}"
+                    );
+                    match &outcome {
+                        Ok(_) => assert_eq!(live.schema_mode.as_deref(), Some("strict"), "{step}"),
+                        Err(_) => {
+                            assert_eq!(live.schema_mode, before.schema_mode, "{step}");
+                            assert_eq!(live.revision.config, before.revision.config, "{step}");
+                        }
+                    }
+                    drop(state);
 
-            let stem = state.stem_of("sake").unwrap();
-            let bytes = fs::read(schema_path(&dir, &stem)).unwrap();
-            assert_eq!(
-                read_meta_file(&dir, &stem).schema_digest.as_deref(),
-                Some(crate::sha256::sha256_hex(&bytes).as_str()),
-                "the sidecar must record the digest of the schema file that is there"
-            );
-            let entry = state.directory_entry("sake").unwrap();
-            assert_eq!(entry.schema_mode.as_deref(), Some("strict"));
-            assert_eq!(entry.revision.config, before_revision + 1);
+                    let state = AppState::boot(dir.clone(), usize::MAX, None).unwrap();
+                    let rebooted = state.directory_entry("sake").unwrap();
+                    assert_eq!(rebooted.schema_mode, live.schema_mode, "{step}");
+                    assert_eq!(rebooted.revision.config, live.revision.config, "{step}");
+                    assert_eq!(
+                        state
+                            .schema_of(&id)
+                            .unwrap()
+                            .unwrap()
+                            .map(|schema| schema.document().mode.as_str()),
+                        live.schema_mode.as_deref(),
+                        "{step}"
+                    );
+                    drop(state);
+                    let _ = fs::remove_dir_all(&dir);
 
-            let retried = schema::install(valid_schema_document()).unwrap();
-            state
-                .put_schema(&state.id_of("sake"), retried)
-                .unwrap()
-                .unwrap();
-            assert_eq!(
-                state.directory_entry("sake").unwrap().revision.config,
-                before_revision + 1,
-                "the retry finds the document installed and bumps nothing"
-            );
+                    if past_end {
+                        assert!(outcome.is_ok(), "{step}");
+                        exhausted = true;
+                        break;
+                    }
+                }
+                assert!(exhausted, "schema PUT exceeded the sweep bound");
+            }
         }
+    }
+
+    #[test]
+    fn a_schema_put_refused_by_a_failed_directory_fsync_succeeds_when_sent_again() {
+        use crate::storage::{clear_publish_sync_fault, fail_publish_syncs_after};
+        let dir = scratch_dir("put-schema-unsynced-retry");
         let state = AppState::boot(dir.clone(), usize::MAX, None).unwrap();
+        state.create("sake", ContextMeta::default()).unwrap();
+        let id = state.id_of("sake");
+        let stem = state.stem_of("sake").unwrap();
+        let before_revision = state.directory_entry("sake").unwrap().revision.config;
+
+        let installed = schema::install(valid_schema_document()).unwrap();
+        fail_publish_syncs_after(1);
+        let outcome = state.put_schema(&id, installed).unwrap();
+        assert!(
+            !clear_publish_sync_fault(),
+            "the schema file's sync must fail"
+        );
+        assert!(matches!(outcome, Err(PutSchemaError::Io(_))), "{outcome:?}");
+        assert!(
+            !schema_path(&dir, &stem).exists(),
+            "the schema file of a refused PUT must not stay"
+        );
+        assert_eq!(read_meta_file(&dir, &stem).schema_digest, None);
+
+        let retried = schema::install(valid_schema_document()).unwrap();
+        state.put_schema(&id, retried).unwrap().unwrap();
+        let bytes = fs::read(schema_path(&dir, &stem)).unwrap();
         assert_eq!(
-            state
-                .schema_of(&state.id_of("sake"))
-                .unwrap()
-                .unwrap()
-                .unwrap()
-                .document()
-                .mode,
-            schema::SchemaMode::Strict
+            read_meta_file(&dir, &stem).schema_digest.as_deref(),
+            Some(crate::sha256::sha256_hex(&bytes).as_str())
+        );
+        assert_eq!(
+            state.directory_entry("sake").unwrap().revision.config,
+            before_revision + 1
         );
         let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
-    fn a_schema_put_whose_sidecar_published_before_its_fsync_failed_still_writes_the_schema_file() {
-        use crate::storage::{clear_publish_sync_fault, fail_publish_syncs_after};
-        let dir = scratch_dir("put-schema-sidecar-unsynced");
+    fn a_schema_put_over_a_directory_that_never_syncs_keeps_the_standing_schema_bytes() {
+        use crate::storage::{clear_publish_sync_fault, fail_publish_syncs};
+        let dir = scratch_dir("put-schema-never-syncs");
         {
             let state = AppState::boot(dir.clone(), usize::MAX, None).unwrap();
             state.create("sake", ContextMeta::default()).unwrap();
+            let id = state.id_of("sake");
+            let stem = state.stem_of("sake").unwrap();
+            let standing = schema::install(lenient_schema_document()).unwrap();
+            state.put_schema(&id, standing).unwrap().unwrap();
+            let standing_bytes = fs::read(schema_path(&dir, &stem)).unwrap();
+            let standing_sidecar = read_meta_file(&dir, &stem);
 
             let installed = schema::install(valid_schema_document()).unwrap();
-            fail_publish_syncs_after(0);
-            let outcome = state.put_schema(&state.id_of("sake"), installed).unwrap();
-            assert!(!clear_publish_sync_fault(), "the sidecar's sync must fail");
-            assert!(
-                outcome.is_ok(),
-                "the schema file's own directory fsync covers the sidecar's rename: {outcome:?}"
-            );
+            fail_publish_syncs(0, 16);
+            let outcome = state.put_schema(&id, installed).unwrap();
+            assert!(clear_publish_sync_fault(), "fewer than 16 syncs are tried");
+            assert!(matches!(outcome, Err(PutSchemaError::Io(_))), "{outcome:?}");
 
-            let stem = state.stem_of("sake").unwrap();
-            let bytes = fs::read(schema_path(&dir, &stem)).unwrap();
-            assert_eq!(
-                read_meta_file(&dir, &stem).schema_digest.as_deref(),
-                Some(crate::sha256::sha256_hex(&bytes).as_str())
-            );
+            assert_eq!(fs::read(schema_path(&dir, &stem)).unwrap(), standing_bytes);
+            let sidecar = read_meta_file(&dir, &stem);
+            assert_eq!(sidecar.schema_digest, standing_sidecar.schema_digest);
+            assert_eq!(sidecar.revision.config, standing_sidecar.revision.config);
             assert_eq!(
                 state
                     .directory_entry("sake")
                     .unwrap()
                     .schema_mode
                     .as_deref(),
-                Some("strict")
+                Some("warn")
             );
         }
         let state = AppState::boot(dir.clone(), usize::MAX, None).unwrap();
-        assert!(
+        assert_eq!(
             state
-                .schema_of(&state.id_of("sake"))
+                .directory_entry("sake")
                 .unwrap()
-                .unwrap()
-                .is_some()
+                .schema_mode
+                .as_deref(),
+            Some("warn")
         );
         let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
-    fn a_directory_fsync_that_fails_once_after_a_publish_is_retried_and_the_call_succeeds() {
+    fn a_rename_refused_by_a_failed_directory_fsync_keeps_the_previous_name() {
         use crate::storage::{clear_publish_sync_fault, fail_publish_syncs_after};
-        let dir = scratch_dir("publish-sync-retried");
+        let dir = scratch_dir("rename-sidecar-unsynced");
         {
             let state = AppState::boot(dir.clone(), usize::MAX, None).unwrap();
             state.create("sake", ContextMeta::default()).unwrap();
             let id = state.id_of("sake");
 
             fail_publish_syncs_after(0);
-            let renamed = state.rename_context(&id, "shochu");
-            assert!(!clear_publish_sync_fault(), "the rename's sync must fail");
-            assert!(renamed.is_ok(), "{renamed:?}");
-
-            fail_publish_syncs_after(0);
-            let updated = state
-                .update_meta(&id, Some("junmai".to_string()), None, None, None)
-                .unwrap();
-            assert!(!clear_publish_sync_fault(), "the update's sync must fail");
-            assert!(updated.is_ok(), "{updated:?}");
-
-            let installed = schema::install(valid_schema_document()).unwrap();
-            fail_publish_syncs_after(1);
-            let put = state.put_schema(&id, installed).unwrap();
-            assert!(
-                !clear_publish_sync_fault(),
-                "the schema file's sync must fail"
-            );
-            assert!(put.is_ok(), "{put:?}");
-        }
-        let state = AppState::boot(dir.clone(), usize::MAX, None).unwrap();
-        let rebooted = state.directory_entry("shochu").unwrap();
-        assert_eq!(rebooted.description, "junmai");
-        assert_eq!(rebooted.schema_mode.as_deref(), Some("strict"));
-        let _ = fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn a_rename_whose_sidecar_published_before_its_fsync_failed_keeps_the_new_name() {
-        use crate::storage::{clear_publish_sync_fault, fail_publish_syncs};
-        let dir = scratch_dir("rename-sidecar-unsynced");
-        {
-            let state = AppState::boot(dir.clone(), usize::MAX, None).unwrap();
-            state.create("sake", ContextMeta::default()).unwrap();
-
-            fail_publish_syncs(0, 2);
-            let outcome = state.rename_context(&state.id_of("sake"), "shochu");
-            assert!(
-                !clear_publish_sync_fault(),
-                "the sidecar's sync and its retry must fail"
-            );
+            let outcome = state.rename_context(&id, "shochu");
+            assert!(!clear_publish_sync_fault(), "the sidecar's sync must fail");
             assert!(
                 matches!(outcome, Err(RenameContextError::Io(_))),
                 "{outcome:?}"
             );
-            assert!(state.directory_entry("shochu").is_some());
-            assert!(state.directory_entry("sake").is_none());
+            assert!(state.directory_entry("sake").is_some());
+            assert!(state.directory_entry("shochu").is_none());
+            assert_eq!(
+                read_meta_file(&dir, &id).name.as_deref(),
+                Some("sake"),
+                "the sidecar must hold the name the server serves"
+            );
         }
         let state = AppState::boot(dir.clone(), usize::MAX, None).unwrap();
-        assert!(state.directory_entry("shochu").is_some());
-        assert!(state.directory_entry("sake").is_none());
+        assert!(state.directory_entry("sake").is_some());
+        assert!(state.directory_entry("shochu").is_none());
         let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
-    fn a_meta_update_whose_sidecar_published_before_its_fsync_failed_keeps_the_new_meta() {
-        use crate::storage::{clear_publish_sync_fault, fail_publish_syncs};
+    fn a_meta_update_refused_by_a_failed_directory_fsync_keeps_the_previous_meta() {
+        use crate::storage::{clear_publish_sync_fault, fail_publish_syncs_after};
         let dir = scratch_dir("update-meta-sidecar-unsynced");
         let live = {
             let state = AppState::boot(dir.clone(), usize::MAX, None).unwrap();
             state.create("sake", ContextMeta::default()).unwrap();
-            let before_revision = state.directory_entry("sake").unwrap().revision.config;
+            let before = state.directory_entry("sake").unwrap();
 
-            fail_publish_syncs(0, 2);
+            fail_publish_syncs_after(0);
             let outcome = state
                 .update_meta(
                     &state.id_of("sake"),
@@ -2782,16 +2804,13 @@ mod tests {
                     None,
                 )
                 .unwrap();
-            assert!(
-                !clear_publish_sync_fault(),
-                "the sidecar's sync and its retry must fail"
-            );
+            assert!(!clear_publish_sync_fault(), "the sidecar's sync must fail");
             assert!(outcome.is_err(), "{outcome:?}");
 
             let live = state.directory_entry("sake").unwrap();
-            assert_eq!(live.description, "junmai");
-            assert_eq!(live.dice_floor, Some(0.5));
-            assert_eq!(live.revision.config, before_revision + 1);
+            assert_eq!(live.description, before.description);
+            assert_eq!(live.dice_floor, before.dice_floor);
+            assert_eq!(live.revision.config, before.revision.config);
             live
         };
         let state = AppState::boot(dir.clone(), usize::MAX, None).unwrap();

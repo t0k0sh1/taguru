@@ -579,72 +579,14 @@ pub async fn rename_context(
         ),
         Err(RenameContextError::Io(io_error)) => {
             state.metrics().record_error(ErrorKind::Io);
-            let standing = if crate::storage::is_published_unsynced(&io_error) {
-                "the new name stands"
-            } else {
-                "the previous name still stands"
-            };
             error(
                 ErrorCode::Internal,
-                format!("context '{id}' rename not persisted: {io_error} ({standing})"),
+                format!(
+                    "context '{id}' rename not persisted: {io_error} \
+                     (the previous name still stands)"
+                ),
                 started_at,
             )
         }
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    async fn rename_error(state: &AppState, id: &str, to: &str) -> String {
-        let response = rename_context(
-            State(state.clone()),
-            ContextIdPath(id.to_string()),
-            None,
-            axum::Extension(Deadline::unbounded()),
-            AppJson(RenameRequest { to: to.to_string() }),
-        )
-        .await;
-        let bytes = axum::body::to_bytes(response.into_body(), 65536)
-            .await
-            .unwrap();
-        let body: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
-        body["error"].as_str().unwrap().to_string()
-    }
-
-    #[tokio::test(flavor = "multi_thread")]
-    async fn a_failed_rename_names_the_name_that_stands() {
-        use crate::storage::{
-            clear_persistence_fault, clear_publish_sync_fault, fail_persistence_ops_after,
-            fail_publish_syncs,
-        };
-        let dir = std::env::temp_dir().join(format!(
-            "taguru-api-contexts-rename-stands-{}",
-            std::process::id()
-        ));
-        let _ = std::fs::remove_dir_all(&dir);
-        let state = AppState::boot(dir.clone(), usize::MAX, None).unwrap();
-        let id = state.create("sake", ContextMeta::default()).unwrap();
-
-        fail_persistence_ops_after(0);
-        let unpublished = rename_error(&state, &id, "shochu").await;
-        assert!(!clear_persistence_fault(), "the sidecar write must fail");
-        assert!(
-            unpublished.ends_with("(the previous name still stands)"),
-            "{unpublished}"
-        );
-        assert!(state.directory_entry("sake").is_some());
-
-        fail_publish_syncs(0, 2);
-        let published = rename_error(&state, &id, "shochu").await;
-        assert!(
-            !clear_publish_sync_fault(),
-            "the sidecar's sync and its retry must fail"
-        );
-        assert!(published.ends_with("(the new name stands)"), "{published}");
-        assert!(state.directory_entry("shochu").is_some());
-
-        let _ = std::fs::remove_dir_all(&dir);
     }
 }
