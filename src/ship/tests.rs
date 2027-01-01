@@ -6060,3 +6060,14 @@ async fn a_new_context_saved_before_any_manifest_was_read_shows_as_lag() {
     assert_eq!(lag_of_sake(&shipper.state, &id, "passages")[0], 2);
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[tokio::test]
+async fn a_shipped_context_whose_deletion_is_under_way_shows_no_lag() {
+    let writer = LiveWriter::with_one_shipped_record("deleting-shipped", "none").await;
+    let deletion = DeletionUnderWay::of(&writer);
+
+    writer.shipper.refresh_lag().await;
+
+    assert_eq!(writer.lag("graph"), [0, 0]);
+    deletion.finish();
+}

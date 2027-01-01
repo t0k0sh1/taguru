@@ -15,8 +15,8 @@ impl Incarnation {
         Self(CREATED.fetch_add(1, Ordering::Relaxed) + 1)
     }
 
-    pub(crate) fn is_of_a_context_created_since_the_start(self) -> bool {
-        self != Self::default()
+    pub(crate) fn is_created_after(self, other: Self) -> bool {
+        self.0 > other.0
     }
 }
 

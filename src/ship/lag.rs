@@ -375,7 +375,7 @@ impl LagMeter {
             return known;
         }
         let lane = self.baseline_lane(name);
-        let lane = lane.filter(|lane| lane.incarnation == incarnation);
+        let lane = lane.filter(|lane| !incarnation.is_created_after(lane.incarnation));
         let has_all_of_the_lane = lane.is_some_and(|lane| lane.is_prefix_of(log));
         let shipped_seq = match self.seq_in_baseline(name, incarnation) {
             _ if has_all_of_the_lane => lane.map(|lane| lane.seq),
@@ -399,7 +399,7 @@ impl LagMeter {
             return Some(if is_of_this_log { lane.seq } else { 0 });
         }
         if self.baseline.is_none() {
-            let has_shipped_nothing = incarnation.is_of_a_context_created_since_the_start();
+            let has_shipped_nothing = incarnation.is_created_after(Incarnation::default());
             return has_shipped_nothing.then_some(0);
         }
         match self.snapshot_in_baseline(name) {
