@@ -54,7 +54,9 @@ Entries that change an on-disk format or a response shape say so.
   on disk. After such a schema PUT the schema file and the digest recorded
   for it differed, so the next start refused the data directory; after a
   rename or a metadata update the next start served the value whose write
-  had been reported as failed. The previous file is now put back.
+  had been reported as failed. The previous file is now put back. When
+  putting a schema back fails as well, the new schema stays in effect, on
+  disk and in the server, although the PUT answered with an error.
 
 ## [0.14.0] - 2026-12-31
 
