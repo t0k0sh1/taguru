@@ -403,8 +403,9 @@ pub(crate) fn stage_bytes(path: &Path, bytes: &[u8], private: bool) -> io::Resul
 /// [`is_published_unsynced`] recognizes: `path` already holds the new
 /// file — every later read and the next boot see it — and only its
 /// survival across power loss is unconfirmed. A caller that keeps
-/// memory in step with disk must treat that shape as published; one
-/// that only reports or retries may treat both alike.
+/// memory in step with disk must treat that shape as published, or
+/// put the previous file back; one that only reports or retries may
+/// treat both alike.
 pub(crate) fn commit_staged(staged: &Path, path: &Path) -> io::Result<()> {
     rename_persisted_file(staged, path)?;
     let synced = match injected_publish_sync_failure() {
