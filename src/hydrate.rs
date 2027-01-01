@@ -543,10 +543,12 @@ async fn prepare_judged_by(
         return Err(io::Error::other(format!(
             "{would_depose} (starting a writer against a bucket IS the takeover). If that is \
              intended, pass --take-over or set TAGURU_TAKEOVER=1: this server then serves \
-             without whatever that writer had not shipped. A writer that stopped once its \
-             generation was complete in the bucket never trips this. One that crashed, or \
-             that was stopped before that (its log says so at the stop; restarting it on \
-             its own data directory ships what the bucket lacks), ages out of it in {}s",
+             without whatever that writer had not shipped. A writer that marked its \
+             generation retired when it stopped never trips this. One that crashed, or that \
+             was stopped without that mark because its last shipping cycle failed or kept a \
+             change back, or because its generation had no manifest yet (its log says so at \
+             the stop; restarting it on its own data directory ships what the bucket \
+             lacks), ages out of it in {}s",
             ship::TAKEOVER_GRACE.as_secs(),
         )));
     }

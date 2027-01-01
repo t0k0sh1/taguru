@@ -19,7 +19,7 @@
 #     trade honestly before choosing this file.
 #   - TAGURU_TAKEOVER=1 baked in: every fresh pod starts empty, so
 #     after a CRASH (no clean shutdown, heartbeat still fresh), or a
-#     stop before the generation was complete in the bucket (a bucket
+#     stop that could not mark the generation retired (a bucket
 #     outage, a pod stopped while it still hydrates), the
 #     replacement must depose its predecessor's generation to serve at
 #     all — without this it would refuse for the 300s takeover grace.
