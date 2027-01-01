@@ -16,6 +16,14 @@ Entries that change an on-disk format or a response shape say so.
   down to 0, while acknowledged records existed only on the writer's disk.
   The same holds for a context that is deleted and created again under the
   same id while the server runs. Shipping itself was not affected.
+- `taguru_replication_lag_records` no longer reads 0 in two more cases
+  (#1523), both while the bucket cannot be read or shipping does not work.
+  One is a context deleted and created again under the same id whose log
+  begins with the very records the deleted one had shipped, as when the
+  same import runs again. The other is a context created since the start
+  whose log was emptied into its snapshot before the lag was first
+  measured, while no manifest of the bucket had been read yet. Shipping
+  itself was not affected.
 - With replication, a context that is deleted and created again under the
   same id while the server runs no longer shares a manifest with the
   deleted one (#1519). When both happened around a shipping cycle, a

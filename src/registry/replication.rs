@@ -14,6 +14,10 @@ impl Incarnation {
         static CREATED: AtomicU64 = AtomicU64::new(0);
         Self(CREATED.fetch_add(1, Ordering::Relaxed) + 1)
     }
+
+    pub(crate) fn is_of_a_context_created_since_the_start(self) -> bool {
+        self != Self::default()
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
