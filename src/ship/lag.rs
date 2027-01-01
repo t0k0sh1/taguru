@@ -18,7 +18,7 @@ pub(super) struct LagMeter {
     state: AppState,
     hydration: Option<Arc<crate::hydrate::Hydrator>>,
     baseline: Option<Manifest>,
-    sent: Option<Manifest>,
+    lanes_sent: BTreeMap<String, Vec<ManifestLane>>,
     has_landed: bool,
     first_answer_due: Option<Instant>,
     lanes: BTreeMap<String, LaneLag>,
@@ -166,7 +166,7 @@ impl LagMeter {
             state,
             hydration,
             baseline: None,
-            sent: None,
+            lanes_sent: BTreeMap::new(),
             has_landed: false,
             first_answer_due: awaits_an_answer.then(|| Instant::now() + FIRST_ANSWER_PATIENCE),
             lanes: BTreeMap::new(),
@@ -178,23 +178,42 @@ impl LagMeter {
         for step in progress {
             match step {
                 Progress::ReadFromBucket(read) if !self.has_landed => {
-                    let sent = self.sent.take_if(|sent| sent.digest() == read.digest());
-                    self.has_landed = sent.is_some();
-                    self.start_over_from(sent.unwrap_or(read));
+                    let read = self.with_the_incarnations_of_the_lanes_sent(read);
+                    self.start_over_from(read);
                 }
                 Progress::ReadFromBucket(_) => {}
                 Progress::BucketUnreadable => self.first_answer_due = None,
-                Progress::Sent(manifest) if !self.has_landed => self.sent = Some(manifest),
+                Progress::Sent(manifest) if !self.has_landed => self.remember_lanes_of(manifest),
                 Progress::Sent(_) => {}
                 Progress::Landed(manifest) if self.has_landed => self.go_on_from(manifest),
                 Progress::Landed(manifest) => {
                     self.has_landed = true;
-                    self.sent = None;
+                    self.lanes_sent.clear();
                     self.start_over_from(manifest);
                 }
                 Progress::Published { name, seq } => self.settle(&name, seq),
             }
         }
+    }
+
+    fn remember_lanes_of(&mut self, sent: Manifest) {
+        for (name, lane) in sent.lanes {
+            let lanes = self.lanes_sent.entry(name).or_default();
+            if !lanes.contains(&lane) {
+                lanes.push(lane);
+            }
+        }
+    }
+
+    fn with_the_incarnations_of_the_lanes_sent(&self, mut read: Manifest) -> Manifest {
+        for (name, lane) in &mut read.lanes {
+            let extent = |it: &ManifestLane| (it.len, it.crc, it.seq);
+            let mut sent = self.lanes_sent.get(name).into_iter().flatten();
+            if let Some(sent) = sent.rfind(|sent| extent(sent) == extent(lane)) {
+                lane.incarnation = sent.incarnation;
+            }
+        }
+        read
     }
 
     fn start_over_from(&mut self, baseline: Manifest) {
@@ -626,13 +645,20 @@ mod tests {
     }
 
     #[test]
-    fn a_manifest_read_from_the_bucket_has_landed_only_when_this_writer_sent_it() {
-        for (is_sent_by_this_writer, behind) in [(true, 0), (false, 1)] {
+    fn a_lane_read_from_the_bucket_is_of_a_context_created_here_only_when_this_writer_sent_it() {
+        for (manifests_sent, behind) in [(0, 1), (1, 0), (2, 0)] {
             let (mut meter, name, manifest) = meter_beside_a_shipped_log("read-back");
-            let as_stored = serde_json::to_vec(&manifest).unwrap();
+            let mut later = manifest.clone();
+            let lane = later.lanes.get_mut(&name).unwrap();
+            (lane.len, lane.crc, lane.seq) = (lane.len * 2, !lane.crc, 2);
+            let of_a_newer_writer = Manifest {
+                generation: manifest.generation + 1,
+                ..manifest.clone()
+            };
+            let as_stored = serde_json::to_vec(&of_a_newer_writer).unwrap();
             let read = Progress::ReadFromBucket(serde_json::from_slice(&as_stored).unwrap());
-            let sent = is_sent_by_this_writer.then_some(Progress::Sent(manifest));
-            meter.follow(sent.into_iter().chain([read]).collect());
+            let sent = [manifest, later].into_iter().map(Progress::Sent);
+            meter.follow(sent.take(manifests_sent).chain([read]).collect());
 
             meter.refresh();
 
