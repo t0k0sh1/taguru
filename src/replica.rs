@@ -45,8 +45,9 @@
 //! restart re-verifies cheaply (matching bytes are reused), and the
 //! new writer's claim fences the old one wherever it is. The takeover
 //! guard applies exactly as documented in `hydrate`: a cleanly
-//! retired predecessor promotes without ceremony; a crashed one
-//! demands `--take-over` until it ages out. What promotion cannot
+//! retired predecessor promotes without ceremony; a crashed one, or
+//! one stopped before its generation was complete, demands
+//! `--take-over` until it ages out. What promotion cannot
 //! recover is stated plainly: the old writer's acknowledged-but-
 //! unshipped tail — the async-replication RPO, read straight off the
 //! replica's lag metrics before flipping.

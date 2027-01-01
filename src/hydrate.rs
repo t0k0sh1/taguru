@@ -542,8 +542,11 @@ async fn prepare_judged_by(
         }
         return Err(io::Error::other(format!(
             "{would_depose} (starting a writer against a bucket IS the takeover). If that is \
-             intended, pass --take-over or set TAGURU_TAKEOVER=1; a cleanly stopped writer \
-             never trips this, and a crashed one ages out of it in {}s",
+             intended, pass --take-over or set TAGURU_TAKEOVER=1: this server then serves \
+             without whatever that writer had not shipped. A writer that stopped once its \
+             generation was complete in the bucket never trips this. One that crashed, or \
+             that was stopped before that (its log says so at the stop; restarting it on \
+             its own data directory ships what the bucket lacks), ages out of it in {}s",
             ship::TAKEOVER_GRACE.as_secs(),
         )));
     }
