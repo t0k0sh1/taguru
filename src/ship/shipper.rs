@@ -1448,6 +1448,10 @@ impl Shipper {
         }
     }
 
+    pub(super) fn has_published_manifest(&self) -> bool {
+        self.baseline_complete
+    }
+
     /// Marks this generation cleanly stopped (`gen-{N}/retired`): the
     /// takeover guard reads it as "no live writer remains", so the
     /// next boot against this bucket proceeds without explicit intent.

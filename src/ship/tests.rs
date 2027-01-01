@@ -4453,6 +4453,55 @@ async fn a_shutdown_marks_and_ships_nothing_once_the_claim_is_gone() {
     }
 }
 
+#[tokio::test]
+async fn a_shutdown_whose_last_cycle_failed_leaves_the_generation_unretired() {
+    let writer = RationedWriter::with_two_shipped_contexts("shutdown-cycle-failed").await;
+    let complete = complete_key(&gen_root(&StorePath::default(), 1));
+    writer.bucket.delete(&complete).await.unwrap();
+    let shipping = spawn(
+        Arc::clone(&writer.shipper_store),
+        StorePath::default(),
+        ReplicateConfig {
+            url: "mem://test".to_string(),
+            interval: Duration::from_secs(3600),
+        },
+        writer.dir.clone(),
+        Arc::clone(&writer.progress),
+        writer.state.clone(),
+        None,
+        false,
+        Some(writer.shipper.claim.clone()),
+    );
+    while count_objects(&writer.bucket, COMPLETE_MARKER).await == 0 {
+        tokio::task::yield_now().await;
+    }
+
+    writer.flush_a();
+    writer.refused.set(&["ctx_a"]);
+    writer.stops(shipping).await;
+
+    assert!(*writer.refused.answered.lock() > 0);
+    assert_eq!(count_objects(&writer.bucket, RETIRED_MARKER).await, 0);
+    assert_ne!(writer.restored().await, contents(&writer.dir));
+}
+
+#[tokio::test]
+async fn a_shutdown_before_the_generation_has_a_manifest_leaves_it_unretired() {
+    let (store, dir, shipper) = shipper_with_undrained_hydration("shutdown-undrained").await;
+    wal::append_batch(&dir.join("ctx_a.wal.jsonl"), 1, &[associate("a")]).unwrap();
+    let generation = gen_root(&StorePath::default(), shipper.claim.generation);
+    let state = shipper.state.clone();
+    let (_stop, mut stopped) = tokio::sync::watch::channel(true);
+
+    handle::ship_until_stopped(shipper, &state, Duration::ZERO, &mut stopped).await;
+
+    let count = async |part: &str| count_objects(&store, &format!("{generation}/{part}")).await;
+    assert_eq!(count("wal/ctx_a.wal.jsonl/").await, 1);
+    assert_eq!(count(COMPLETE_MARKER).await, 0);
+    assert_eq!(count(RETIRED_MARKER).await, 0);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 fn losing_the_next_answer(bucket: &Arc<InMemory>) -> Arc<dyn ObjectStore> {
     Arc::new(FlakyStore {
         puts_land_but_fail: Arc::new(Mutex::new(1)),

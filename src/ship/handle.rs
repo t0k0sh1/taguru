@@ -156,7 +156,7 @@ pub(crate) fn spawn(
     ShipperHandle { stop, task }
 }
 
-async fn ship_until_stopped(
+pub(super) async fn ship_until_stopped(
     mut shipper: Shipper,
     state: &AppState,
     interval: Duration,
@@ -167,8 +167,8 @@ async fn ship_until_stopped(
         if stopping {
             shipper.pair_patience = Duration::ZERO;
         }
-        match shipper.cycle().await {
-            Ok(_) => {}
+        let drained = match shipper.cycle().await {
+            Ok(_) => shipper.has_published_manifest(),
             Err(ShipError::Fenced { newer_generation }) => {
                 // Fail-stop, permanently: the successor owns the
                 // bucket. The serve path is untouched — it keeps
@@ -187,6 +187,7 @@ async fn ship_until_stopped(
                 // advance past anything unshipped, so the next
                 // cycle retries exactly where this one failed.
                 tracing::warn!(%error, "replication cycle failed; will retry");
+                false
             }
             Err(ShipError::Permanent(error)) => {
                 // Not fail-stop like `Fenced` — credentials can be
@@ -219,14 +220,26 @@ async fn ship_until_stopped(
                      operator action; see the preceding warning for the store's own \
                      error text",
                 );
+                false
             }
-        }
+        };
         if stopping {
-            // The final cycle above drained the post-flush state;
-            // saying "cleanly stopped" is now true, and it is what
-            // lets the next writer against this bucket start
-            // without a takeover handshake.
-            shipper.retire_generation().await;
+            if drained {
+                // The final cycle above drained the post-flush state;
+                // saying "cleanly stopped" is now true, and it is what
+                // lets the next writer against this bucket start
+                // without a takeover handshake.
+                shipper.retire_generation().await;
+            } else {
+                tracing::warn!(
+                    generation = shipper.claim.generation,
+                    takeover_grace_secs = TAKEOVER_GRACE.as_secs(),
+                    "the replication generation was not marked retired: its last cycle failed, \
+                     or the generation has no manifest yet, so the bucket may lack writes this \
+                     server acknowledged; until the takeover grace has passed, a writer started \
+                     elsewhere against this bucket refuses to start without --take-over"
+                );
+            }
             return;
         }
         tokio::select! {
