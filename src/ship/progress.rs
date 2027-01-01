@@ -78,9 +78,10 @@ impl ShipProgress {
     /// bucket. Called by the shipper only, before it is known whether
     /// a manifest that names those records lands, and not for a log
     /// whose `context` the cycle keeps as published. Until such a
-    /// manifest lands, a restore lacks the records. A log emptied in
-    /// that time loses none, because the saved image holds them, but
-    /// the bucket then catches up through the whole snapshot (#1521).
+    /// manifest lands, a restore can lack the newest of them. A log
+    /// emptied in that time loses none, because the saved image holds
+    /// them, but the bucket then catches up through the whole snapshot
+    /// (#1521).
     pub(crate) fn note_shipped(&self, log: &FsPath, incarnation: Incarnation, seq: u64) {
         let shipped = ShippedUpTo { incarnation, seq };
         self.lanes.lock().insert(log.to_path_buf(), shipped);
