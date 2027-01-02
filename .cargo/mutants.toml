@@ -218,4 +218,14 @@ exclude_re = [
     # `Shipper::ship_schema_pair`: `retire` of a name that never shipped
     # only marks the manifest dirty, and an equal manifest is not uploaded.
     "replace match guard self\\.files\\.contains_key\\(name\\) with true in Shipper::ship_schema_pair",
+    # `compaction_failed_recently`, `large_snapshot_was_rewritten_recently`:
+    # `<` and `<=` differ only when the elapsed time equals the 30 s retry
+    # to the nanosecond, which no test can arrange with a running clock.
+    "replace < with <= in PassageStore::compaction_failed_recently",
+    "replace < with <= in PassageStore::large_snapshot_was_rewritten_recently",
+    # `AppState::cue_age`: called only for a cached vector, which is stored
+    # together with its start time, so the left side is never `None`. `<`
+    # and `<=` then differ only when two separate `Instant::now()` calls
+    # return the same instant.
+    "replace < with <= in AppState::cue_age", # matches 2
 ]

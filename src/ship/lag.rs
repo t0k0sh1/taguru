@@ -678,14 +678,18 @@ mod tests {
         }
     }
 
+    fn restarted(meter: LagMeter) -> LagMeter {
+        let dir = meter.data_dir.clone();
+        drop(meter);
+        let state = AppState::boot(dir.clone(), usize::MAX, None).unwrap();
+        LagMeter::new(dir, state, None)
+    }
+
     #[test]
     fn a_carried_snapshot_newer_than_all_a_restarted_context_holds_ships_none_of_it() {
         let (meter, name, _) = meter_beside_a_shipped_log("carried-over-restart");
         store_second_passage(&meter, &name);
-        let dir = meter.data_dir.clone();
-        drop(meter);
-        let state = AppState::boot(dir.clone(), usize::MAX, None).unwrap();
-        let mut meter = LagMeter::new(dir, state, None);
+        let mut meter = restarted(meter);
         store_second_passage(&meter, &name);
         crate::wal::reset(&meter.data_dir.join(&name)).unwrap();
 
@@ -697,6 +701,30 @@ mod tests {
             lag_of_sake(&meter.state, lane_stem(&name), "passages")[0],
             3
         );
+        let _ = std::fs::remove_dir_all(&meter.data_dir);
+    }
+
+    #[test]
+    fn a_manifest_that_carries_the_same_snapshot_does_not_ship_a_log_emptied_since() {
+        let (meter, name, _) = meter_beside_a_shipped_log("same-snapshot");
+        let mut meter = restarted(meter);
+        let carried_over = || {
+            let manifest = manifest_with_passage_snapshot(&name, Incarnation::default(), 0);
+            let as_stored = serde_json::to_vec(&manifest).unwrap();
+            Progress::Landed(serde_json::from_slice(&as_stored).unwrap())
+        };
+        let lag = |meter: &LagMeter| lag_of_sake(&meter.state, lane_stem(&name), "passages")[0];
+        meter.follow(vec![carried_over()]);
+        meter.refresh();
+        assert_eq!(lag(&meter), 1);
+        crate::wal::reset(&meter.data_dir.join(&name)).unwrap();
+        meter.refresh();
+        assert_eq!(lag(&meter), 1);
+
+        meter.follow(vec![carried_over()]);
+        meter.refresh();
+
+        assert_eq!(lag(&meter), 1);
         let _ = std::fs::remove_dir_all(&meter.data_dir);
     }
 

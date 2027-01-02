@@ -1490,6 +1490,29 @@ mod tests {
     }
 
     #[test]
+    fn a_cached_query_still_reaches_vectors_of_its_width_after_another_context_changed_width() {
+        let dir = scratch_dir("pvec-width-other-context");
+        let provider = SwitchableEmbeddings::healthy("good");
+        let state = boot_sake(&dir, &provider);
+        state.create("sake", ContextMeta::default()).unwrap();
+        store_sake(&state, "doc-a", "一番目の段落。");
+        refresh_sake(&state).unwrap();
+        assert!(vector_lane_ran(&state));
+
+        let other = state.create("mill", ContextMeta::default()).unwrap();
+        let text = BTreeMap::from([("doc".to_string(), "粉。".to_string())]);
+        state.store_passages(&other, plain(text)).unwrap().unwrap();
+        provider.width.store(4, Ordering::Relaxed);
+        state
+            .refresh_passage_embeddings(&other, Deadline::unbounded())
+            .unwrap()
+            .unwrap();
+
+        assert!(vector_lane_ran(&state));
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
     fn a_query_cached_during_a_width_change_that_was_undone_reaches_the_vectors_again() {
         let dir = scratch_dir("pvec-width-undone");
         let provider = SwitchableEmbeddings::healthy("good");

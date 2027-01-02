@@ -1,22 +1,13 @@
 //! A credential or security setting whose value is not valid UTF-8 is
 //! refused by name, never read as unset (issue #1286).
 
-use std::ffi::OsStr;
-use std::io::{BufRead, BufReader, Read};
 use std::os::unix::ffi::OsStrExt;
-use std::process::{Command, Stdio};
-use std::sync::atomic::{AtomicUsize, Ordering};
 
 use serde_json::json;
 
-use crate::support::{FakeShard, batch_dir, common};
+use crate::support::{FakeShard, Run, batch_dir, run_until_exit_or_listening};
 
 const NOT_UTF8: &[u8] = b"do-not-print-this\xff";
-
-struct Run {
-    code: Option<i32>,
-    stderr: String,
-}
 
 impl Run {
     fn assert_refused(&self, code: i32, variable: &str) {
@@ -32,46 +23,6 @@ impl Run {
             "{variable}: {}",
             self.stderr
         );
-    }
-}
-
-fn run_until_exit_or_listening(binary: &str, args: &[&str], env: &[(&str, &[u8])]) -> Run {
-    static RUNS: AtomicUsize = AtomicUsize::new(0);
-    let run = RUNS.fetch_add(1, Ordering::Relaxed);
-    let data_dir = batch_dir(&format!("non-utf8-env-data-{run}"));
-    let mut command = Command::new(binary);
-    common::scrub_taguru_env(&mut command)
-        .env("TAGURU_ADDR", "127.0.0.1:0")
-        .env("TAGURU_DATA_DIR", &data_dir)
-        .args(args);
-    for (key, value) in env {
-        command.env(key, OsStr::from_bytes(value));
-    }
-    let mut child = command
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .expect("binary must spawn");
-    let listening = BufReader::new(child.stdout.take().unwrap())
-        .lines()
-        .map_while(Result::ok)
-        .any(|line| line.starts_with("listening on "));
-    if listening {
-        child.kill().unwrap();
-    }
-    let mut stderr = Vec::new();
-    child
-        .stderr
-        .take()
-        .unwrap()
-        .read_to_end(&mut stderr)
-        .unwrap();
-    let status = child.wait().unwrap();
-    let _ = std::fs::remove_dir_all(&data_dir);
-    Run {
-        code: status.code(),
-        stderr: String::from_utf8_lossy(&stderr).into_owned(),
     }
 }
 

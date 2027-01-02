@@ -1619,6 +1619,16 @@ async fn a_new_context_whose_log_was_emptied_before_it_shipped_shows_as_lag() {
 }
 
 #[tokio::test]
+async fn the_log_of_a_context_created_since_the_start_begins_at_the_first_series() {
+    let writer = LiveWriter::with_one_shipped_record("first-series", "none").await;
+    let lane = format!("{}{GRAPH_LOG}", writer.id);
+    let first_segment =
+        lane_prefix(&gen_root(&StorePath::default(), 1), &lane).join(segment_name(0, 0));
+    let shipped = fetch(writer.store.as_ref(), &first_segment).await.unwrap();
+    assert_eq!(shipped, std::fs::read(writer.log(GRAPH_LOG)).unwrap());
+}
+
+#[tokio::test]
 async fn the_lag_grows_while_an_upload_waits_for_an_answer() {
     let complete = complete_key(&gen_root(&StorePath::default(), 1));
     let mut writer = LiveWriter::with_one_shipped_record("hanging-upload", complete.as_ref()).await;
