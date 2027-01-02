@@ -43,11 +43,12 @@ Before you upgrade:
   shows the clean stop of the run before, and a writer started elsewhere
   serves without those writes.
 
-In both cases, start again on the same data directory and stop that
-server gracefully before you move the writer. It logs `replication
-generation claimed` with a number; everything is in the bucket once the
-object `retired` exists under `gen-` and that number, padded to 20
-digits.
+In both cases, start again on the same data directory, wait until the
+server has shipped, and stop it gracefully before you move the writer.
+Everything is in the bucket once `gen-<number>/retired` exists under
+`TAGURU_REPLICATE_URL`, where the number is the one in the last
+`replication generation claimed` line of that run, zero-padded to 20
+digits. Without that line or that object, do not move the writer yet.
 
 ### Fixed
 
