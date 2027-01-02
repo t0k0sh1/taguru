@@ -522,6 +522,7 @@ async fn token(State(state): State<OauthState>, Form(params): Form<TokenParams>)
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::scratch::scratch_dir;
     use axum::http::header::LOCATION;
 
     fn params_with(redirect_uri: &str, state: &str) -> AuthorizeParams {
@@ -629,12 +630,7 @@ mod tests {
     /// stops a correct guess; key entropy does).
     #[tokio::test]
     async fn a_wrong_consent_key_spends_the_failed_auth_budget() {
-        let dir = std::env::temp_dir().join(format!(
-            "taguru-oauth-consent-throttle-{}",
-            std::process::id()
-        ));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
+        let dir = scratch_dir("oauth-consent-throttle");
         let oauth = crate::oauth::Oauth::open("https://memory.example", &dir);
         let client = oauth
             .register_client("claude", vec!["https://claude.ai/cb".to_string()])
@@ -696,7 +692,5 @@ mod tests {
         )
         .await;
         assert_eq!(ok.status(), StatusCode::SEE_OTHER);
-
-        let _ = std::fs::remove_dir_all(&dir);
     }
 }

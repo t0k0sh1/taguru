@@ -10,12 +10,6 @@ use serde_json::{Value, json};
 
 use crate::support::*;
 
-fn eval_dir(tag: &str) -> PathBuf {
-    let dir = common::scratch_dir(&format!("evaluate-{tag}"));
-    std::fs::create_dir_all(&dir).expect("eval scratch dir must be creatable");
-    dir
-}
-
 fn write_eval_file(dir: &Path, contents: &str) -> PathBuf {
     let path = dir.join("eval.jsonl");
     std::fs::write(&path, contents).unwrap();
@@ -83,7 +77,7 @@ fn write_smoke_eval(dir: &Path) -> PathBuf {
 fn evaluate_runs_both_lanes_and_writes_evaluation_json() {
     let server = Server::start("evaluate-smoke");
     seed_context(&server, "sake", None);
-    let dir = eval_dir("smoke");
+    let dir = scratch_dir("smoke");
     let eval_path = write_smoke_eval(&dir);
     let out_path = dir.join("evaluation.json");
 
@@ -187,8 +181,6 @@ fn evaluate_runs_both_lanes_and_writes_evaluation_json() {
         evaluation["matching"]["normalization"], "taguru::context::normalize_entry",
         "{evaluation}"
     );
-
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]
@@ -201,7 +193,7 @@ fn evaluate_completes_on_a_read_only_api_key() {
         ],
     );
     seed_context(&server, "sake", Some("tok-admin"));
-    let dir = eval_dir("readonly");
+    let dir = scratch_dir("readonly");
     let eval_path = write_smoke_eval(&dir);
     let out_path = dir.join("evaluation.json");
 
@@ -221,15 +213,13 @@ fn evaluate_completes_on_a_read_only_api_key() {
     );
     assert_eq!(code, 0, "{stderr}");
     assert!(out_path.exists(), "evaluation.json must be written");
-
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]
 fn evaluate_refuses_an_expected_source_the_context_does_not_carry() {
     let server = Server::start("evaluate-missing-source");
     seed_context(&server, "sake", None);
-    let dir = eval_dir("missing-source");
+    let dir = scratch_dir("missing-source");
     let eval_path = write_eval_file(
         &dir,
         "{\"type\": \"eval\",\"name\":\"missing source\"}\n\
@@ -259,8 +249,6 @@ fn evaluate_refuses_an_expected_source_the_context_does_not_carry() {
         !out_path.exists(),
         "evaluation.json must not be written on a preflight failure"
     );
-
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]
@@ -282,7 +270,7 @@ fn evaluate_marks_an_ambiguous_position_and_never_calls_query_for_it() {
             {"subject": "東京都", "label": "分類", "object": "日本の首都", "weight": 1.0},
         ])),
     );
-    let dir = eval_dir("ambiguous");
+    let dir = scratch_dir("ambiguous");
     let eval_path = write_eval_file(
         &dir,
         "{\"type\": \"eval\",\"name\":\"ambiguous subject\"}\n\
@@ -322,8 +310,6 @@ fn evaluate_marks_an_ambiguous_position_and_never_calls_query_for_it() {
     // Neither guessed at nor fanned out over (ADR 0004 §7 step 2):
     // query is simply never called for an ambiguous position.
     assert!(assoc["query"].is_null(), "{assoc}");
-
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]
@@ -331,7 +317,7 @@ fn evaluate_runs_the_citation_lane_without_preflighting_it_and_distinguishes_no_
  {
     let server = Server::start("evaluate-citations");
     seed_context(&server, "sake", None);
-    let dir = eval_dir("citations");
+    let dir = scratch_dir("citations");
     // No `expected_sources` at all — the passage-lane search for this
     // query surfaces nothing relevant, exercising ADR 0004 §8's
     // orthogonality claim: the citation lane runs and is scored
@@ -396,8 +382,6 @@ fn evaluate_runs_the_citation_lane_without_preflighting_it_and_distinguishes_no_
     );
     assert_eq!(metrics["citations.resolved"]["numerator"], 0, "{metrics}");
     assert_eq!(metrics["citations.resolved"]["n"], 2, "{metrics}");
-
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 fn write_thresholds(dir: &Path, contents: &str) -> PathBuf {
@@ -414,7 +398,7 @@ fn write_thresholds(dir: &Path, contents: &str) -> PathBuf {
 fn evaluate_exits_0_and_records_a_passing_thresholds_block_when_every_bound_is_satisfied() {
     let server = Server::start("evaluate-thresholds-pass");
     seed_context(&server, "sake", None);
-    let dir = eval_dir("thresholds-pass");
+    let dir = scratch_dir("thresholds-pass");
     let eval_path = write_smoke_eval(&dir);
     let thresholds_path = write_thresholds(
         &dir,
@@ -486,8 +470,6 @@ fn evaluate_exits_0_and_records_a_passing_thresholds_block_when_every_bound_is_s
                 .is_empty(),
         "{evaluation}"
     );
-
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// #276: an unsatisfiable `--thresholds` file exits 3, the artifact is
@@ -513,7 +495,7 @@ fn evaluate_exits_3_and_records_violations_when_a_threshold_is_not_met() {
         ],
     );
     seed_context(&server, "sake", Some("tok-admin"));
-    let dir = eval_dir("thresholds-fail");
+    let dir = scratch_dir("thresholds-fail");
     let eval_path = write_smoke_eval(&dir);
     // `latency.passage_ms`'s real value is some small, non-deterministic
     // number of milliseconds — a `min` this high is guaranteed to be
@@ -573,8 +555,6 @@ fn evaluate_exits_3_and_records_violations_when_a_threshold_is_not_met() {
     // this is checked against the whole file.
     assert!(!raw.contains(CANARY_TOKEN), "{raw}");
     assert!(!raw.contains("tok-admin"), "{raw}");
-
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// The FAIL summary on stdout: aggregate violations print under their
@@ -585,7 +565,7 @@ fn evaluate_exits_3_and_records_violations_when_a_threshold_is_not_met() {
 fn the_threshold_fail_summary_prints_each_scope_and_exactly_ten_case_lines_without_a_tail() {
     let server = Server::start("evaluate-thresholds-summary");
     seed_context(&server, "sake", None);
-    let dir = eval_dir("thresholds-summary");
+    let dir = scratch_dir("thresholds-summary");
     let case_ids: Vec<String> = (1..=10).map(|n| format!("case-{n:02}")).collect();
     let mut eval = String::from("{\"type\": \"eval\",\"name\":\"summary cap\"}\n");
     for id in &case_ids {
@@ -640,8 +620,6 @@ fn the_threshold_fail_summary_prints_each_scope_and_exactly_ten_case_lines_witho
         "{stdout}"
     );
     assert!(!stdout.contains("skipped as not applicable"), "{stdout}");
-
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// #276, ADR 0004 §12: `corpus.stable == false` (a write landing
@@ -664,7 +642,7 @@ fn the_threshold_fail_summary_prints_each_scope_and_exactly_ten_case_lines_witho
 fn evaluate_passes_by_default_when_the_corpus_is_in_fact_stable() {
     let server = Server::start("evaluate-thresholds-stable");
     seed_context(&server, "sake", None);
-    let dir = eval_dir("thresholds-stable");
+    let dir = scratch_dir("thresholds-stable");
     let eval_path = write_smoke_eval(&dir);
     let thresholds_path = write_thresholds(
         &dir,
@@ -696,8 +674,6 @@ fn evaluate_passes_by_default_when_the_corpus_is_in_fact_stable() {
         evaluation["thresholds"]["allow_unstable_corpus"], false,
         "{evaluation}"
     );
-
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// ADR 0004 §2.4, §11 / issue #289, mirroring `benchmark search`'s own
@@ -707,7 +683,7 @@ fn evaluate_passes_by_default_when_the_corpus_is_in_fact_stable() {
 /// is started here.
 #[test]
 fn evaluate_rejects_a_url_carrying_userinfo() {
-    let dir = eval_dir("userinfo");
+    let dir = scratch_dir("userinfo");
     let eval_path = write_smoke_eval(&dir);
     let out_path = dir.join("evaluation.json");
 
@@ -731,8 +707,6 @@ fn evaluate_rejects_a_url_carrying_userinfo() {
         !out_path.exists(),
         "no evaluation.json should be written on a rejected URL"
     );
-
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// Issue #289, mirroring `benchmark search`'s own fix (issue #281 /
@@ -744,7 +718,7 @@ fn evaluate_rejects_a_url_carrying_userinfo() {
 /// be refused here rather than reaching `mask_url`.
 #[test]
 fn evaluate_rejects_an_unparsable_url() {
-    let dir = eval_dir("unparsable-url");
+    let dir = scratch_dir("unparsable-url");
     let eval_path = write_smoke_eval(&dir);
     let out_path = dir.join("evaluation.json");
 
@@ -768,13 +742,11 @@ fn evaluate_rejects_an_unparsable_url() {
         !out_path.exists(),
         "no evaluation.json should be written on a rejected URL"
     );
-
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]
 fn evaluate_exits_1_when_the_server_is_unreachable() {
-    let dir = eval_dir("unreachable");
+    let dir = scratch_dir("unreachable");
     let eval_path = write_smoke_eval(&dir);
     let out_path = dir.join("evaluation.json");
 
@@ -795,8 +767,6 @@ fn evaluate_exits_1_when_the_server_is_unreachable() {
     assert_eq!(code, 1, "{stderr}");
     assert!(stderr.contains("not reachable"), "{stderr}");
     assert!(!out_path.exists());
-
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// An unrecognized `--flag` and a bare positional word are refused with

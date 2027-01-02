@@ -260,7 +260,7 @@ fn the_plan_names_every_stable_vector_lane_state() {
                           'beta' — they are never served, and the next refresh re-embeds"}),
         "{changed}"
     );
-    let _ = std::fs::remove_dir_all(renamed.stop_gracefully());
+    let _ = renamed.stop_gracefully();
 }
 
 /// The one lane state that recovers with no revision bump: a refused

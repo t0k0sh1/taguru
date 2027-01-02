@@ -490,7 +490,6 @@ mod tests {
     #[test]
     fn replay_wal_guarded_names_the_panicking_op_after_a_prior_capacity_loss() {
         let dir = scratch_dir("wal-replay-guarded-wiring");
-        fs::create_dir_all(&dir).unwrap();
         let path = dir.join("replay.wal.jsonl");
         let ops = vec![
             WalOp::RetractSource {
@@ -521,7 +520,5 @@ mod tests {
             message.contains("forced test panic"),
             "the forced panic's own payload must reach the line: {message}"
         );
-
-        let _ = fs::remove_dir_all(&dir);
     }
 }

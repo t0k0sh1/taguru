@@ -1,4 +1,6 @@
 use super::*;
+use crate::registry::test_support::scratch_state;
+use crate::scratch::{ScratchPath, scratch_dir, scratch_path};
 
 #[test]
 fn every_usage_variable_is_a_known_key() {
@@ -681,12 +683,7 @@ fn parse_batch_refuses_schema_records() {
 /// `schema_import_refusal` maps to 404 `no_context`.
 #[test]
 fn apply_schema_record_refuses_a_context_that_does_not_exist() {
-    let dir = std::env::temp_dir().join(format!(
-        "taguru-ingest-schema-no-context-{}",
-        std::process::id()
-    ));
-    let _ = fs::remove_dir_all(&dir);
-    let state = AppState::boot(dir.clone(), usize::MAX, None).unwrap();
+    let state = scratch_state("ingest-schema-no-context");
 
     let installed = schema::install(schema::SchemaDocument {
         record_type: schema::SchemaType::Schema,
@@ -699,8 +696,6 @@ fn apply_schema_record_refuses_a_context_that_does_not_exist() {
     .unwrap();
     let error = apply_schema_record(&state, "ghost", installed).unwrap_err();
     assert!(matches!(error, SchemaApplyError::NoContext), "{error:?}");
-
-    let _ = fs::remove_dir_all(&dir);
 }
 
 /// A line longer than the cap is refused at the cap, not buffered
@@ -764,11 +759,7 @@ fn split_batches_keeps_unparseable_lines_inside_the_enclosing_range() {
 /// checkpoints.
 #[test]
 fn apply_batch_threads_the_deadline_into_association_writes() {
-    let dir = std::env::temp_dir().join(format!(
-        "taguru-ingest-apply-deadline-{}",
-        std::process::id()
-    ));
-    let _ = fs::remove_dir_all(&dir);
+    let dir = scratch_path("ingest-apply-deadline");
     let state = AppState::boot(dir.clone(), usize::MAX, None).unwrap();
     let batch = parse(&format!(
         "{}\n{}\n",
@@ -808,8 +799,6 @@ fn apply_batch_threads_the_deadline_into_association_writes() {
         crate::registry::import_marker_paths(&dir, &state.stem_of("sake").unwrap()).is_empty(),
         "the completed retry clears the marker"
     );
-
-    let _ = fs::remove_dir_all(&dir);
 }
 
 /// Source metadata (#167) rides the passage line; a pre-metadata
@@ -1227,9 +1216,7 @@ fn empty_subject_label_or_object_is_refused() {
 /// `context` outright where the unstripped one would create it.
 #[test]
 fn a_stripped_create_block_downgrades_creation_to_a_no_context_refusal() {
-    let dir = std::env::temp_dir().join(format!("taguru-ingest-strip-{}", std::process::id()));
-    let _ = fs::remove_dir_all(&dir);
-    let state = AppState::boot(dir.clone(), usize::MAX, None).unwrap();
+    let state = scratch_state("ingest-strip");
 
     let mut batch = parse(
         "{\"type\": \"source\", \"context_id\": \"017a80b6-80ac-4531-b4ca-a82c4659f007\", \"id\": \"doc-1\", \"create\": {\"name\": \"perm\"}}\n\
@@ -1243,8 +1230,6 @@ fn a_stripped_create_block_downgrades_creation_to_a_no_context_refusal() {
         matches!(refusal, ApplyRefusal::NoContext(ref context) if context == "017a80b6-80ac-4531-b4ca-a82c4659f007"),
         "{refusal:?}"
     );
-
-    let _ = fs::remove_dir_all(&dir);
 }
 
 #[test]
@@ -1266,8 +1251,7 @@ fn a_line_that_is_no_known_shape_names_the_known_shapes() {
 /// [`apply_batch_refuses_when_an_unreplaced_passage_cannot_be_retracted`].
 #[test]
 fn apply_batch_brackets_its_steps_with_the_import_marker() {
-    let dir = std::env::temp_dir().join(format!("taguru-ingest-marker-{}", std::process::id()));
-    let _ = fs::remove_dir_all(&dir);
+    let dir = scratch_path("ingest-marker");
     let state = AppState::boot(dir.clone(), usize::MAX, None).unwrap();
 
     // A completed batch leaves no marker: its truth is fully on disk.
@@ -1314,8 +1298,6 @@ fn apply_batch_brackets_its_steps_with_the_import_marker() {
         crate::registry::import_marker_paths(&dir, &stem).is_empty(),
         "a normal import leaves no marker"
     );
-
-    let _ = fs::remove_dir_all(&dir);
 }
 
 /// The idempotent-importer opt-out (issue #443 item 2): with
@@ -1327,11 +1309,7 @@ fn apply_batch_brackets_its_steps_with_the_import_marker() {
 /// documented repair).
 #[test]
 fn disabled_import_markers_write_nothing_but_still_heal_stale_ones() {
-    let dir = std::env::temp_dir().join(format!(
-        "taguru-ingest-marker-optout-{}",
-        std::process::id()
-    ));
-    let _ = fs::remove_dir_all(&dir);
+    let dir = scratch_path("ingest-marker-optout");
     let state = AppState::boot_with(
         dir.clone(),
         usize::MAX,
@@ -1380,8 +1358,6 @@ fn disabled_import_markers_write_nothing_but_still_heal_stale_ones() {
         !stale.exists(),
         "a completed batch still heals a stale marker"
     );
-
-    let _ = fs::remove_dir_all(&dir);
 }
 
 /// An associations-only re-import (no passage line in this batch)
@@ -1397,11 +1373,7 @@ fn apply_batch_refuses_when_an_unreplaced_passage_cannot_be_retracted() {
     let mut exhausted = false;
     let mut saw_the_refusal = false;
     for failure in 0..24 {
-        let dir = std::env::temp_dir().join(format!(
-            "taguru-ingest-marker-passage-fault-{failure}-{}",
-            std::process::id()
-        ));
-        let _ = fs::remove_dir_all(&dir);
+        let dir = scratch_path(&format!("ingest-marker-passage-fault-{failure}"));
         let state = AppState::boot(dir.clone(), usize::MAX, None).unwrap();
 
         let seeded = parse(
@@ -1444,9 +1416,6 @@ fn apply_batch_refuses_when_an_unreplaced_passage_cannot_be_retracted() {
             );
         }
 
-        drop(state);
-        let _ = fs::remove_dir_all(&dir);
-
         if past_end {
             exhausted = true;
             break;
@@ -1468,12 +1437,7 @@ fn apply_batch_refuses_when_an_unreplaced_passage_cannot_be_retracted() {
 /// must report `passage_dropped: false` from both entrances alike.
 #[test]
 fn a_preview_lets_a_later_batch_ride_the_create_of_an_earlier_one_in_the_stream() {
-    let dir = std::env::temp_dir().join(format!(
-        "taguru-ingest-preview-seeded-create-{}",
-        std::process::id()
-    ));
-    let _ = fs::remove_dir_all(&dir);
-    let state = AppState::boot(dir.clone(), usize::MAX, None).unwrap();
+    let state = scratch_state("ingest-preview-seeded-create");
 
     let first = parse(
         "{\"type\": \"source\", \"context_id\": \"cef2e28b-43f0-4b6c-8201-abab0785399f\", \"id\": \"a.md\", \"create\": {\"name\": \"sake\"}}\n\
@@ -1506,18 +1470,11 @@ fn a_preview_lets_a_later_batch_ride_the_create_of_an_earlier_one_in_the_stream(
         !state.context_id_exists("cef2e28b-43f0-4b6c-8201-abab0785399f"),
         "a preview creates nothing"
     );
-
-    let _ = fs::remove_dir_all(&dir);
 }
 
 #[test]
 fn apply_and_preview_agree_that_a_replaced_passage_is_not_dropped() {
-    let dir = std::env::temp_dir().join(format!(
-        "taguru-ingest-passage-replace-parity-{}",
-        std::process::id()
-    ));
-    let _ = fs::remove_dir_all(&dir);
-    let state = AppState::boot(dir.clone(), usize::MAX, None).unwrap();
+    let state = scratch_state("ingest-passage-replace-parity");
 
     let seeded = parse(
         "{\"type\": \"source\", \"context_id\": \"cef2e28b-43f0-4b6c-8201-abab0785399f\", \"id\": \"doc-1\", \"create\": {\"name\": \"sake\"}}\n\
@@ -1544,8 +1501,6 @@ fn apply_and_preview_agree_that_a_replaced_passage_is_not_dropped() {
         "apply: a replacement passage was carried, so nothing was dropped, \
          matching preview_batch's own report for the identical batch"
     );
-
-    let _ = fs::remove_dir_all(&dir);
 }
 
 /// A batch that pairs a valid association with a conflicting
@@ -1557,12 +1512,7 @@ fn apply_and_preview_agree_that_a_replaced_passage_is_not_dropped() {
 /// created.
 #[test]
 fn a_predicted_alias_rejection_creates_nothing_and_applies_nothing() {
-    let dir = std::env::temp_dir().join(format!(
-        "taguru-ingest-predicted-rejection-{}",
-        std::process::id()
-    ));
-    let _ = fs::remove_dir_all(&dir);
-    let state = AppState::boot(dir.clone(), usize::MAX, None).unwrap();
+    let state = scratch_state("ingest-predicted-rejection");
 
     let torn = parse(
         "{\"type\": \"source\", \"context_id\": \"cef2e28b-43f0-4b6c-8201-abab0785399f\", \"id\": \"doc-1\", \"create\": {\"name\": \"sake\"}}\n\
@@ -1581,8 +1531,6 @@ fn a_predicted_alias_rejection_creates_nothing_and_applies_nothing() {
         state.directory_entry("sake").is_none(),
         "a predicted rejection must not create the context the batch named"
     );
-
-    let _ = fs::remove_dir_all(&dir);
 }
 
 #[test]
@@ -1644,11 +1592,7 @@ fn ops_written_counts_what_landed_before_the_refusal() {
 fn every_import_persistence_failure_is_detected_or_fully_repaired() {
     let mut exhausted = false;
     for failure in 0..24 {
-        let dir = std::env::temp_dir().join(format!(
-            "taguru-ingest-fault-{failure}-{}",
-            std::process::id()
-        ));
-        let _ = fs::remove_dir_all(&dir);
+        let dir = scratch_path(&format!("ingest-fault-{failure}"));
         let state = AppState::boot(dir.clone(), usize::MAX, None).unwrap();
         state
             .create_if_absent(
@@ -1734,8 +1678,6 @@ fn every_import_persistence_failure_is_detected_or_fully_repaired() {
                 .0["doc-1"],
             "青嶺酒造の杜氏は高瀬。"
         );
-        drop(state);
-        let _ = fs::remove_dir_all(&dir);
         if past_end {
             exhausted = true;
             break;
@@ -1746,9 +1688,7 @@ fn every_import_persistence_failure_is_detected_or_fully_repaired() {
 
 #[test]
 fn directories_expand_to_their_sorted_jsonl_files() {
-    let dir = std::env::temp_dir().join(format!("taguru-ingest-expand-{}", std::process::id()));
-    let _ = fs::remove_dir_all(&dir);
-    fs::create_dir_all(&dir).unwrap();
+    let dir = scratch_dir("ingest-expand");
     fs::write(dir.join("b.jsonl"), "x").unwrap();
     fs::write(dir.join("a.jsonl"), "x").unwrap();
     fs::write(dir.join("ignored.txt"), "x").unwrap();
@@ -1769,7 +1709,6 @@ fn directories_expand_to_their_sorted_jsonl_files() {
     fs::create_dir_all(&empty).unwrap();
     let error = expand(&[empty.to_string_lossy().into_owned()]).unwrap_err();
     assert!(error.contains("no .jsonl files"), "{error}");
-    let _ = fs::remove_dir_all(&dir);
 }
 
 fn unit(label: &str, bytes: usize) -> Unit {
@@ -2882,13 +2821,6 @@ fn every_refusal_after_the_first_write_says_it_wrote_something() {
     assert!(!ApplyRefusal::IoBeforeWrite("boom".to_string()).wrote_anything());
 }
 
-fn booted(tag: &str) -> (std::path::PathBuf, AppState) {
-    let dir = std::env::temp_dir().join(format!("taguru-ingest-{tag}-{}", std::process::id()));
-    let _ = fs::remove_dir_all(&dir);
-    let state = AppState::boot(dir.clone(), usize::MAX, None).unwrap();
-    (dir, state)
-}
-
 const CREATING_HEADER: &str = "{\"type\": \"source\", \"context_id\": \"cef2e28b-43f0-4b6c-8201-abab0785399f\", \"id\": \"doc-1\", \"create\": {\"name\": \"sake\"}}";
 
 const THREE_ASSOCIATIONS: &str = "{\"subject\": \"蔵\", \"label\": \"杜氏\", \"object\": \"高瀬\", \"weight\": 1.0}\n\
@@ -2897,7 +2829,7 @@ const THREE_ASSOCIATIONS: &str = "{\"subject\": \"蔵\", \"label\": \"杜氏\", 
 
 #[test]
 fn a_partial_association_write_reports_the_ops_that_landed() {
-    let (dir, state) = booted("partial-associations");
+    let state = scratch_state("partial-associations");
     let batch = parse(&format!("{CREATING_HEADER}\n{THREE_ASSOCIATIONS}")).unwrap();
 
     crate::registry::force_write_rejection_at_op(false, 2);
@@ -2914,7 +2846,6 @@ fn a_partial_association_write_reports_the_ops_that_landed() {
         ),
         "{refusal:?}"
     );
-    let _ = fs::remove_dir_all(&dir);
 }
 
 /// Applies `body` to a fresh `sake` once per persistence step, failing
@@ -2923,15 +2854,13 @@ fn refusals_at_every_persistence_step(tag: &str, body: &str) -> Vec<ApplyRefusal
     let batch = parse(&format!("{CREATING_HEADER}\n{body}")).unwrap();
     let mut refusals = Vec::new();
     for step in 0..32 {
-        let (dir, state) = booted(&format!("{tag}-{step}"));
+        let state = scratch_state(&format!("{tag}-{step}"));
         state
             .create_if_absent(SAKE_ID, "sake", ContextMeta::default())
             .unwrap();
         crate::storage::fail_persistence_ops_after(step);
         let outcome = apply_batch(&state, &batch, Deadline::unbounded());
         let past_end = crate::storage::clear_persistence_fault();
-        drop(state);
-        let _ = fs::remove_dir_all(&dir);
         refusals.extend(outcome.err());
         if past_end {
             return refusals;
@@ -3010,7 +2939,7 @@ fn refused_annotations_report_the_associations_and_aliases_that_landed() {
 
 #[test]
 fn a_partial_alias_write_reports_the_associations_and_aliases_that_landed() {
-    let (dir, state) = booted("partial-aliases");
+    let state = scratch_state("partial-aliases");
     let batch = parse(&format!(
         "{CREATING_HEADER}\n{THREE_ASSOCIATIONS}\
          {{\"alias\": \"酒蔵\", \"canonical\": \"蔵\", \"kind\": \"concept\"}}\n\
@@ -3033,12 +2962,11 @@ fn a_partial_alias_write_reports_the_associations_and_aliases_that_landed() {
         ),
         "{refusal:?}"
     );
-    let _ = fs::remove_dir_all(&dir);
 }
 
 #[test]
 fn a_batch_with_only_concept_or_only_label_aliases_applies_them() {
-    let (dir, state) = booted("one-sided-aliases");
+    let state = scratch_state("one-sided-aliases");
     let concepts = parse(&format!(
         "{CREATING_HEADER}\n{THREE_ASSOCIATIONS}\
          {{\"alias\": \"酒蔵\", \"canonical\": \"蔵\", \"kind\": \"concept\"}}\n"
@@ -3063,12 +2991,11 @@ fn a_batch_with_only_concept_or_only_label_aliases_applies_them() {
             .aliases,
         2
     );
-    let _ = fs::remove_dir_all(&dir);
 }
 
 #[test]
 fn a_preview_counts_what_the_batch_would_store_and_drop() {
-    let (dir, state) = booted("preview-counts");
+    let state = scratch_state("preview-counts");
     let batch = parse(&format!(
         "{CREATING_HEADER}\n{THREE_ASSOCIATIONS}\
          {{\"passage\": \"一。\\n\\n二。\\n\\n三。\"}}\n\
@@ -3107,14 +3034,12 @@ fn a_preview_counts_what_the_batch_would_store_and_drop() {
         (previewed.locators_stored, previewed.locators_dropped),
         (3, 2)
     );
-    let _ = fs::remove_dir_all(&dir);
 }
 
 const SAKE_ID: &str = "cef2e28b-43f0-4b6c-8201-abab0785399f";
 
-fn capped(tag: &str) -> (std::path::PathBuf, AppState) {
-    let dir = std::env::temp_dir().join(format!("taguru-ingest-{tag}-{}", std::process::id()));
-    let _ = fs::remove_dir_all(&dir);
+fn capped(tag: &str) -> (ScratchPath, AppState) {
+    let dir = scratch_path(&format!("ingest-{tag}"));
     let state = AppState::boot_with(
         dir.clone(),
         usize::MAX,
@@ -3161,7 +3086,6 @@ fn a_batch_admitted_under_the_ceiling_lands_whole_though_its_passage_crosses_it(
         "the batch's own growth crossed the 1-byte ceiling"
     );
     assert!(crate::registry::import_marker_paths(&dir, SAKE_ID).is_empty());
-    let _ = fs::remove_dir_all(&dir);
 }
 
 #[test]
@@ -3201,7 +3125,6 @@ fn a_batch_over_the_ceiling_is_refused_before_its_first_write() {
         retracted.retracted, 3,
         "a header-only batch passes at the ceiling"
     );
-    let _ = fs::remove_dir_all(&dir);
 }
 
 fn annotation_line(id: &str, extra: &str) -> String {
@@ -3307,12 +3230,7 @@ fn annotation_lines_are_refused_by_name() {
 
 #[test]
 fn preview_counts_the_annotations_a_restore_would_add() {
-    let dir = std::env::temp_dir().join(format!(
-        "taguru-ingest-preview-annotations-{}",
-        std::process::id()
-    ));
-    let _ = fs::remove_dir_all(&dir);
-    let state = AppState::boot(dir.clone(), usize::MAX, None).unwrap();
+    let state = scratch_state("ingest-preview-annotations");
     let context = "cef2e28b-43f0-4b6c-8201-abab0785399f";
     let batch = |source: &str, create: &str, ids: &[&str]| {
         let notes: Vec<String> = ids.iter().map(|id| annotation_line(id, "")).collect();
@@ -3368,7 +3286,6 @@ fn preview_counts_the_annotations_a_restore_would_add() {
             .annotations_stored,
         0
     );
-    let _ = fs::remove_dir_all(&dir);
 }
 
 /// A batch that leaves its source with no passage drops that source's
@@ -3377,12 +3294,7 @@ fn preview_counts_the_annotations_a_restore_would_add() {
 /// whether the id stood in the `context` or an earlier batch brought it.
 #[test]
 fn preview_counts_an_annotation_an_earlier_batch_drops() {
-    let dir = std::env::temp_dir().join(format!(
-        "taguru-ingest-preview-dropped-annotations-{}",
-        std::process::id()
-    ));
-    let _ = fs::remove_dir_all(&dir);
-    let state = AppState::boot(dir.clone(), usize::MAX, None).unwrap();
+    let state = scratch_state("ingest-preview-dropped-annotations");
     let context = "cef2e28b-43f0-4b6c-8201-abab0785399f";
     let header = |create: &str| {
         format!("{{\"type\": \"source\", \"context_id\": \"{context}\", \"id\": \"a.md\"{create}}}")
@@ -3440,7 +3352,6 @@ fn preview_counts_an_annotation_an_earlier_batch_drops() {
         1,
         "the apply the preview predicts"
     );
-    let _ = fs::remove_dir_all(&dir);
 }
 
 /// Each per-line cap in the import parser is inclusive: the limit
@@ -3553,7 +3464,7 @@ fn carries_growth_counts_each_payload_kind_alone() {
 /// otherwise.
 #[test]
 fn display_name_picks_the_registered_name_then_the_create_name_then_the_id() {
-    let dir = crate::registry::test_support::scratch_dir("ingest-display-name");
+    let dir = scratch_dir("ingest-display-name");
     let state = AppState::boot(dir.clone(), usize::MAX, None).unwrap();
     let existing = "cef2e28b-43f0-4b6c-8201-abab0785399f";
     state
@@ -3578,8 +3489,6 @@ fn display_name_picks_the_registered_name_then_the_create_name_then_the_id() {
     ))
     .unwrap();
     assert_eq!(bare.display_name(&state), unknown);
-
-    let _ = fs::remove_dir_all(&dir);
 }
 
 /// Every pair of sources judged by a dry run of the stream and by the
@@ -3671,12 +3580,7 @@ fn preview_judges_aliases_against_the_aliases_of_earlier_batches() {
         ),
     ];
     for (index, (what, first, second, expected)) in cases.into_iter().enumerate() {
-        let dir = std::env::temp_dir().join(format!(
-            "taguru-ingest-preview-earlier-aliases-{index}-{}",
-            std::process::id()
-        ));
-        let _ = fs::remove_dir_all(&dir);
-        let state = AppState::boot(dir.clone(), usize::MAX, None).unwrap();
+        let state = scratch_state(&format!("ingest-preview-earlier-aliases-{index}"));
         let batch = |source: &str, records: &str| {
             parse(&format!(
                 "{{\"type\": \"source\", \"context_id\": \
@@ -3703,6 +3607,5 @@ fn preview_judges_aliases_against_the_aliases_of_earlier_batches() {
 
         assert_eq!(previewed, applied, "{what}");
         assert_eq!(applied.map(|(_, error)| error), expected, "{what}");
-        let _ = fs::remove_dir_all(&dir);
     }
 }

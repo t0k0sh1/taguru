@@ -488,11 +488,12 @@ fn last_record_of(log: &mut File) -> io::Result<Option<LastRecord>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::scratch::{ScratchPath, scratch_path};
     use crate::ship::tests::lag_of_sake;
 
     #[test]
     fn the_newest_seq_is_found_behind_torn_corrupt_and_long_lines() {
-        let path = std::env::temp_dir().join(format!("taguru-lag-tail-{}", std::process::id()));
+        let path = scratch_path("lag-tail");
         let long = format!("{{\"seq\":7,\"text\":\"{}\"}}\n", "x".repeat(300_000));
         let complete = format!("{{\"seq\":6}}\n{long}");
         let corrupt = "corrupt\n".repeat(20_000);
@@ -530,12 +531,10 @@ mod tests {
                 is_still_there
             );
         }
-        std::fs::remove_file(path).unwrap();
     }
 
-    fn meter_beside_a_shipped_log(tag: &str) -> (LagMeter, String, Manifest) {
-        let dir = std::env::temp_dir().join(format!("taguru-lag-{tag}-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
+    fn meter_beside_a_shipped_log(tag: &str) -> (ScratchPath, LagMeter, String, Manifest) {
+        let dir = scratch_path(&format!("lag-{tag}"));
         let state = AppState::boot(dir.clone(), usize::MAX, None).unwrap();
         let id = state.create("sake", Default::default()).unwrap();
         let passage = crate::passages::PassageSubmission::plain("text");
@@ -555,12 +554,13 @@ mod tests {
             lanes: BTreeMap::from([(name.clone(), lane)]),
             ..Manifest::default()
         };
-        (LagMeter::new(dir, state, None), name, manifest)
+        let meter = LagMeter::new(dir.clone(), state, None);
+        (dir, meter, name, manifest)
     }
 
     #[test]
     fn an_upload_that_was_rolled_back_here_does_not_unship_the_records_before_it() {
-        let (mut meter, name, manifest) = meter_beside_a_shipped_log("rolled-back");
+        let (_dir, mut meter, name, manifest) = meter_beside_a_shipped_log("rolled-back");
         meter.follow(vec![Progress::Landed(manifest.clone())]);
         meter.refresh();
         assert_eq!(
@@ -581,12 +581,11 @@ mod tests {
             lag_of_sake(&meter.state, lane_stem(&name), "passages")[0],
             0
         );
-        let _ = std::fs::remove_dir_all(&meter.data_dir);
     }
 
     #[test]
     fn a_log_emptied_before_it_was_first_measured_holds_what_the_manifest_names() {
-        let (mut meter, name, manifest) = meter_beside_a_shipped_log("emptied-first");
+        let (_dir, mut meter, name, manifest) = meter_beside_a_shipped_log("emptied-first");
         crate::wal::reset(&meter.data_dir.join(&name)).unwrap();
         meter.follow(vec![Progress::Landed(manifest)]);
 
@@ -596,12 +595,11 @@ mod tests {
             lag_of_sake(&meter.state, lane_stem(&name), "passages")[0],
             0
         );
-        let _ = std::fs::remove_dir_all(&meter.data_dir);
     }
 
     #[test]
     fn a_new_log_emptied_before_it_was_first_measured_holds_nothing_while_no_manifest_is_read() {
-        let (mut meter, name, _) = meter_beside_a_shipped_log("emptied-unread");
+        let (_dir, mut meter, name, _) = meter_beside_a_shipped_log("emptied-unread");
         crate::wal::reset(&meter.data_dir.join(&name)).unwrap();
         meter.follow(vec![Progress::BucketUnreadable]);
 
@@ -611,12 +609,11 @@ mod tests {
             lag_of_sake(&meter.state, lane_stem(&name), "passages")[0],
             1
         );
-        let _ = std::fs::remove_dir_all(&meter.data_dir);
     }
 
     #[test]
     fn a_lane_read_from_the_bucket_is_not_of_a_context_created_since_the_start() {
-        let (mut meter, name, manifest) = meter_beside_a_shipped_log("read-lane");
+        let (_dir, mut meter, name, manifest) = meter_beside_a_shipped_log("read-lane");
         let as_stored = serde_json::to_vec(&manifest).unwrap();
         let read = Progress::ReadFromBucket(serde_json::from_slice(&as_stored).unwrap());
         meter.follow(vec![read]);
@@ -627,7 +624,6 @@ mod tests {
             lag_of_sake(&meter.state, lane_stem(&name), "passages")[0],
             1
         );
-        let _ = std::fs::remove_dir_all(&meter.data_dir);
     }
 
     fn manifest_with_passage_snapshot(name: &str, incarnation: Incarnation, seq: u64) -> Manifest {
@@ -654,7 +650,7 @@ mod tests {
         for (is_measured_before_the_log_is_emptied, seq_carried_over) in
             [(true, 2), (false, 2), (false, 5)]
         {
-            let (mut meter, name, _) = meter_beside_a_shipped_log("carried-over");
+            let (_dir, mut meter, name, _) = meter_beside_a_shipped_log("carried-over");
             store_second_passage(&meter, &name);
             let carried_over =
                 manifest_with_passage_snapshot(&name, Incarnation::default(), seq_carried_over);
@@ -674,7 +670,6 @@ mod tests {
                 lag_of_sake(&meter.state, lane_stem(&name), "passages")[0],
                 2
             );
-            let _ = std::fs::remove_dir_all(&meter.data_dir);
         }
     }
 
@@ -687,7 +682,7 @@ mod tests {
 
     #[test]
     fn a_carried_snapshot_newer_than_all_a_restarted_context_holds_ships_none_of_it() {
-        let (meter, name, _) = meter_beside_a_shipped_log("carried-over-restart");
+        let (_dir, meter, name, _) = meter_beside_a_shipped_log("carried-over-restart");
         store_second_passage(&meter, &name);
         let mut meter = restarted(meter);
         store_second_passage(&meter, &name);
@@ -701,12 +696,11 @@ mod tests {
             lag_of_sake(&meter.state, lane_stem(&name), "passages")[0],
             3
         );
-        let _ = std::fs::remove_dir_all(&meter.data_dir);
     }
 
     #[test]
     fn a_manifest_that_carries_the_same_snapshot_does_not_ship_a_log_emptied_since() {
-        let (meter, name, _) = meter_beside_a_shipped_log("same-snapshot");
+        let (_dir, meter, name, _) = meter_beside_a_shipped_log("same-snapshot");
         let mut meter = restarted(meter);
         let carried_over = || {
             let manifest = manifest_with_passage_snapshot(&name, Incarnation::default(), 0);
@@ -725,12 +719,11 @@ mod tests {
         meter.refresh();
 
         assert_eq!(lag(&meter), 1);
-        let _ = std::fs::remove_dir_all(&meter.data_dir);
     }
 
     #[test]
     fn a_snapshot_that_lands_ships_a_log_that_was_first_seen_during_its_cycle() {
-        let (mut meter, name, _) = meter_beside_a_shipped_log("seen-in-cycle");
+        let (_dir, mut meter, name, _) = meter_beside_a_shipped_log("seen-in-cycle");
         store_second_passage(&meter, &name);
         let log = meter.data_dir.join(&name);
         let hidden = log.with_extension("hidden");
@@ -754,6 +747,5 @@ mod tests {
         meter.finish_cycle();
 
         assert_eq!(lag(&meter), 0);
-        let _ = std::fs::remove_dir_all(&meter.data_dir);
     }
 }

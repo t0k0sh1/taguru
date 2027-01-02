@@ -867,6 +867,7 @@ mod tests {
     use crate::context_proptest::{GeneratedGroupOp, config as proptest_config, group_op_strategy};
     use crate::registry::ContextMeta;
     use crate::registry::test_support::scratch_dir;
+    use crate::scratch::ScratchPath;
     use crate::storage::{clear_persistence_fault, fail_persistence_ops_after};
 
     /// A hand-planted `group` id (the shape boot accepts).
@@ -1071,8 +1072,6 @@ mod tests {
         assert!(!group_file_names(&dir).contains("drinks"));
         assert_eq!(state.group_page(None, None, usize::MAX), (0, Vec::new()));
         assert!(state.directory().iter().any(|entry| entry.name == "beer"));
-
-        let _ = fs::remove_dir_all(dir);
     }
 
     #[test]
@@ -1127,8 +1126,6 @@ mod tests {
                 state.group_named("drinks").unwrap().record.description,
                 "new"
             );
-            drop(state);
-            let _ = fs::remove_dir_all(&dir);
             if past_end {
                 exhausted = true;
                 break;
@@ -1173,8 +1170,6 @@ mod tests {
                 BTreeSet::from([state.id_of("beer")])
             );
         }
-
-        let _ = fs::remove_dir_all(dir);
     }
 
     /// The child cap counts the ids a record would carry — children
@@ -1227,8 +1222,6 @@ mod tests {
             groups::MAX_GROUP_MEMBERS,
             "nothing landed"
         );
-
-        let _ = fs::remove_dir_all(dir);
     }
 
     #[test]
@@ -1297,8 +1290,6 @@ mod tests {
             Err(UpdateGroupError::OverCap("child groups"))
         ));
         assert_eq!(state.group_named("g").unwrap().record.context_ids, one);
-
-        let _ = fs::remove_dir_all(dir);
     }
 
     #[test]
@@ -1382,8 +1373,6 @@ mod tests {
                 .all(|(_, outcome)| outcome.as_str() == "unchanged"),
             "{again:?}"
         );
-
-        let _ = fs::remove_dir_all(dir);
     }
 
     #[test]
@@ -1444,8 +1433,6 @@ mod tests {
             state.group_named("a").is_some(),
             "\"a\"'s successful write must not be rolled back"
         );
-
-        let _ = fs::remove_dir_all(dir);
     }
 
     /// A record whose rename landed but whose directory fsync failed
@@ -1480,7 +1467,6 @@ mod tests {
         let state = AppState::boot(dir.clone(), 1 << 20, None).unwrap();
         assert!(state.group(&fixed_id("a")).is_some());
         assert!(state.group(&fixed_id("b")).is_some());
-        let _ = fs::remove_dir_all(dir);
     }
 
     /// The scenario a plain depth-tie-break order gets wrong: "a"
@@ -1577,8 +1563,6 @@ mod tests {
         let standing = state.0.groups.read().records().clone();
         groups::nesting_depths(&standing)
             .expect("the untouched standing map must still be within the depth cap");
-
-        let _ = fs::remove_dir_all(dir);
     }
 
     /// The same stranding one level further down: the record that
@@ -1642,8 +1626,6 @@ mod tests {
         state.restore_groups(&batch, Deadline::unbounded()).unwrap();
         let landed = state.0.groups.read().records().clone();
         groups::nesting_depths(&landed).unwrap();
-
-        let _ = fs::remove_dir_all(dir);
     }
 
     /// Issue #1170: a parent that ADDS an edge to a standing child whose
@@ -1738,8 +1720,6 @@ mod tests {
                     held,
                     "{fault} {step}: the next boot loads exactly what memory held"
                 );
-                drop(rebooted);
-                let _ = fs::remove_dir_all(dir);
 
                 if finished {
                     result.unwrap();
@@ -1797,8 +1777,6 @@ mod tests {
             1,
             "\"a\" must count as landed via the unchanged branch"
         );
-
-        let _ = fs::remove_dir_all(dir);
     }
 
     #[test]
@@ -1834,8 +1812,6 @@ mod tests {
             !group_file_names(&dir).contains("a"),
             "no group file may be written past the budget"
         );
-
-        let _ = fs::remove_dir_all(dir);
     }
 
     #[test]
@@ -1957,8 +1933,6 @@ mod tests {
                 ..
             }
         ));
-
-        let _ = fs::remove_dir_all(dir);
     }
 
     #[test]
@@ -2064,8 +2038,6 @@ mod tests {
             state.group_named("leaf").unwrap().record.context_ids,
             BTreeSet::from([state.id_of("tea")])
         );
-
-        let _ = fs::remove_dir_all(dir);
     }
 
     fn assert_live_group_invariants(state: &AppState) {
@@ -2213,8 +2185,6 @@ mod tests {
                 assert_live_group_invariants(&state);
             }
 
-            drop(state);
-            let _ = fs::remove_dir_all(dir);
         }
     }
 
@@ -2255,8 +2225,6 @@ mod tests {
             record.record.context_ids,
             BTreeSet::from([state.id_of("sake")])
         );
-
-        let _ = fs::remove_dir_all(dir);
     }
 
     /// The create/update/rename twin of the restore case above: a
@@ -2309,7 +2277,6 @@ mod tests {
         let rebooted = state.group(&id).expect("the published file re-registers");
         assert_eq!(rebooted.name, "sake");
         assert_eq!(rebooted.record.description, "second");
-        let _ = fs::remove_dir_all(dir);
     }
 
     #[test]
@@ -2382,8 +2349,6 @@ mod tests {
             state.group_named("spirits").unwrap().record.description,
             "d"
         );
-
-        let _ = fs::remove_dir_all(dir);
     }
 
     #[test]
@@ -2435,8 +2400,6 @@ mod tests {
         assert_eq!(state.rename_group(&drinks, "food").unwrap(), "drinks");
         assert_eq!(state.groups_named("food").len(), 2);
         assert_eq!(state.group(&drinks).unwrap().name, "food");
-
-        let _ = fs::remove_dir_all(dir);
     }
 
     #[test]
@@ -2482,8 +2445,6 @@ mod tests {
                     .contains(&leaf),
                 "failure at step {failure} left a dangling child after boot"
             );
-            drop(state);
-            let _ = fs::remove_dir_all(&dir);
             if past_end {
                 exhausted = true;
                 break;
@@ -2524,8 +2485,6 @@ mod tests {
             !on_disk.contains("gone"),
             "the dangling member survived on disk: {on_disk}"
         );
-
-        let _ = fs::remove_dir_all(dir);
     }
 
     #[test]
@@ -2551,8 +2510,6 @@ mod tests {
         );
         let on_disk: StoredGroup = serde_json::from_slice(&fs::read(&live).unwrap()).unwrap();
         assert_eq!(on_disk, StoredGroup::empty(GROUP_A, GROUP_A));
-
-        let _ = fs::remove_dir_all(dir);
     }
 
     #[test]
@@ -2588,7 +2545,6 @@ mod tests {
                 drop(state);
             }
 
-            let _ = fs::remove_dir_all(&dir);
             if past_end {
                 exhausted = true;
                 break;
@@ -2616,8 +2572,6 @@ mod tests {
         // Clearing the obstacle heals without further ceremony.
         fs::remove_dir(&imposter).unwrap();
         assert!(AppState::boot(dir.clone(), 1 << 20, None).is_ok());
-
-        let _ = fs::remove_dir_all(dir);
     }
 
     #[test]
@@ -2666,8 +2620,6 @@ mod tests {
                 "'{group}' still names '{dropped}' on disk: {on_disk}"
             );
         }
-
-        let _ = fs::remove_dir_all(dir);
     }
 
     /// The member cap admits EXACTLY the cap and refuses one past it —
@@ -2689,7 +2641,7 @@ mod tests {
     /// Plants two `groups` named "kura" (ids differ) plus a parent "p"
     /// bundling both, and boots — names are labels (ADR 0050), so this is
     /// an ordinary directory.
-    fn boot_with_twin_names(tag: &str) -> (std::path::PathBuf, AppState) {
+    fn boot_with_twin_names(tag: &str) -> (ScratchPath, AppState) {
         let dir = scratch_dir(tag);
         drop(AppState::boot(dir.clone(), 1 << 20, None).unwrap());
         for id in [fixed_id("k1"), fixed_id("k2")] {
@@ -2713,7 +2665,7 @@ mod tests {
     /// name means.
     #[test]
     fn groups_that_share_a_name_stay_apart_at_every_entrance() {
-        let (dir, state) = boot_with_twin_names("groups-twin-names");
+        let (_dir, state) = boot_with_twin_names("groups-twin-names");
         let (k1, k2, p) = (fixed_id("k1"), fixed_id("k2"), fixed_id("p"));
         let none = BTreeSet::<String>::new;
         let only = |id: &str| BTreeSet::from([id.to_string()]);
@@ -2762,7 +2714,6 @@ mod tests {
             page.iter().map(|view| view.id.clone()).collect::<Vec<_>>(),
             [k1, k2, p, q.id]
         );
-        let _ = fs::remove_dir_all(dir);
     }
 
     /// The #995 review case (#996): a parent bundles children `a` and
@@ -2808,7 +2759,6 @@ mod tests {
             )
             .unwrap();
         assert_eq!(after.record.group_ids, BTreeSet::from([a]));
-        let _ = fs::remove_dir_all(dir);
     }
 
     #[test]
@@ -2883,7 +2833,6 @@ mod tests {
             }]),
             BTreeSet::from([beer.clone()])
         );
-        let _ = fs::remove_dir_all(dir);
     }
 
     #[test]
@@ -2963,8 +2912,6 @@ mod tests {
         let judged = state.group_restore_within(Some(&grant), &[record(&ours, &[])]);
         assert!(judged.is_ok());
         assert!(state.0.groups.try_write().is_none(), "{held}");
-        drop(judged);
-        let _ = fs::remove_dir_all(dir);
     }
 
     #[test]
@@ -3029,7 +2976,6 @@ mod tests {
             state.resolve_groups(&[p.clone(), fixed_id("ghost")]),
             Err(fixed_id("ghost"))
         );
-        let _ = fs::remove_dir_all(dir);
     }
 
     /// A create or update names the `group` its nesting refusal blames
@@ -3080,7 +3026,6 @@ mod tests {
                 .unwrap_err(),
             RestoreGroupsError::Nesting(groups::NestingViolation::TooDeep(blamed)) if blamed == fresh
         ));
-        let _ = fs::remove_dir_all(dir);
     }
 
     /// A rename leaves the old name to anyone: a fresh create under it
@@ -3103,6 +3048,5 @@ mod tests {
         assert_ne!(state.group_named("old").unwrap().id, old_id);
         assert_eq!(state.group_named("new").unwrap().id, old_id);
         assert!(groups::is_group_id(&old_id), "{old_id}");
-        let _ = fs::remove_dir_all(dir);
     }
 }

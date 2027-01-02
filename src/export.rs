@@ -2015,6 +2015,8 @@ fn export_one(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::registry::test_support::scratch_state;
+    use crate::scratch::{ScratchPath, scratch_dir};
     use std::collections::BTreeMap;
 
     use taguru::context::Attribution;
@@ -2032,19 +2034,12 @@ mod tests {
         crate::config::assert_usage_vars_are_known_keys(USAGE);
     }
 
-    fn scratch_dir(tag: &str) -> PathBuf {
-        let dir = std::env::temp_dir().join(format!("taguru-export-{tag}-{}", std::process::id()));
-        let _ = fs::remove_dir_all(&dir);
-        dir
-    }
-
     /// Issue #751's pruning contract at the unit level: everything a
     /// full export names survives, every other `*.jsonl` goes, and a
     /// non-stream file is never touched.
     #[test]
     fn prune_removes_exactly_the_unexpected_stream_files() {
         let dir = scratch_dir("prune");
-        fs::create_dir_all(&dir).unwrap();
         fs::write(dir.join("keep.jsonl"), b"{}").unwrap();
         fs::write(dir.join("keep.group.jsonl"), b"{}").unwrap();
         fs::write(dir.join("stale.jsonl"), b"{}").unwrap();
@@ -2062,8 +2057,6 @@ mod tests {
         assert!(!dir.join("stale.jsonl").exists());
         assert!(!dir.join("stale.group.jsonl").exists());
         assert!(dir.join("notes.txt").exists());
-
-        let _ = fs::remove_dir_all(&dir);
     }
 
     /// An unexpected `*.jsonl` entry the prune cannot unlink — forced
@@ -2098,14 +2091,11 @@ mod tests {
             ),
             1
         );
-
-        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
     fn prune_keeps_a_context_stream_it_may_not_remove() {
         let dir = scratch_dir("prune-may-not-remove");
-        fs::create_dir_all(&dir).unwrap();
         fs::write(dir.join("hidden.jsonl"), br#"{"context_id": "hidden"}"#).unwrap();
         fs::write(dir.join("unjudged.jsonl"), br#"{"context_id": "unjudged"}"#).unwrap();
         fs::write(dir.join("gone.jsonl"), br#"{"context_id": "gone"}"#).unwrap();
@@ -2136,8 +2126,6 @@ mod tests {
             .map(String::from)
             .into()
         );
-
-        let _ = fs::remove_dir_all(&dir);
     }
 
     /// Context file names arrive precomputed (`context_file_names`
@@ -2191,7 +2179,6 @@ mod tests {
     #[test]
     fn contexts_differing_only_in_case_never_share_a_file() {
         let dir = scratch_dir("export-case-twins");
-        fs::create_dir_all(&dir).unwrap();
         let contexts = vec![
             ("id-1".to_string(), "Live".to_string()),
             ("id-2".to_string(), "live".to_string()),
@@ -2205,12 +2192,10 @@ mod tests {
 
         assert_eq!(context_file_names(&contexts, &dir).unwrap(), expected);
         assert_eq!(fs::read_dir(&dir).unwrap().count(), 0);
-
-        let _ = fs::remove_dir_all(&dir);
     }
 
     struct ExportScene {
-        dir: PathBuf,
+        dir: ScratchPath,
         contexts: Vec<(String, String)>,
         failing: BTreeSet<&'static str>,
         is_subset: bool,
@@ -2219,7 +2204,6 @@ mod tests {
     impl ExportScene {
         fn new(tag: &str, contexts: &[(&str, &str)], backups: &[(&str, &str)]) -> Self {
             let dir = scratch_dir(tag);
-            fs::create_dir_all(&dir).unwrap();
             for (file, id) in backups {
                 fs::write(dir.join(file), Self::stream(id, "old")).unwrap();
             }
@@ -2278,12 +2262,6 @@ mod tests {
                     )
                 })
                 .collect()
-        }
-    }
-
-    impl Drop for ExportScene {
-        fn drop(&mut self) {
-            let _ = fs::remove_dir_all(&self.dir);
         }
     }
 
@@ -2490,7 +2468,6 @@ mod tests {
     #[test]
     fn prune_keeps_a_failed_contexts_previous_stream_under_any_name() {
         let dir = scratch_dir("export-prune-failed");
-        fs::create_dir_all(&dir).unwrap();
         for (file, id) in [("live.jsonl", "id-1"), ("gone.jsonl", "id-2")] {
             let header = format!("{{\"type\": \"source\", \"context_id\": \"{id}\"}}\n{{}}\n");
             fs::write(dir.join(file), header).unwrap();
@@ -2509,14 +2486,11 @@ mod tests {
             0
         );
         assert!(!dir.join("live.jsonl").exists());
-
-        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
     fn prune_removes_nothing_unless_every_expected_name_can_be_looked_up() {
         let dir = scratch_dir("export-prune-uninspectable");
-        fs::create_dir_all(&dir).unwrap();
         fs::write(dir.join("live.jsonl"), b"{}").unwrap();
         let below_a_file: BTreeSet<String> = ["live.jsonl/x.jsonl".to_string()].into();
         assert_eq!(
@@ -2531,14 +2505,11 @@ mod tests {
             0
         );
         assert!(!dir.join("live.jsonl").exists());
-
-        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
     fn prune_keeps_the_expected_file_listed_under_another_case() {
         let dir = scratch_dir("export-prune-case");
-        fs::create_dir_all(&dir).unwrap();
         let expected: BTreeSet<String> = ["Live.jsonl".to_string()].into();
 
         fs::write(dir.join("live.jsonl"), b"previous").unwrap();
@@ -2560,8 +2531,6 @@ mod tests {
         );
         assert_eq!(fs::read(dir.join("Live.jsonl")).unwrap(), b"current");
         assert_eq!(fs::read_dir(&dir).unwrap().count(), 1);
-
-        let _ = fs::remove_dir_all(&dir);
     }
 
     fn op(
@@ -2646,8 +2615,7 @@ mod tests {
 
     #[test]
     fn a_context_round_trips_through_export_and_import() {
-        let state_a =
-            crate::registry::AppState::boot(scratch_dir("roundtrip-a"), usize::MAX, None).unwrap();
+        let state_a = scratch_state("roundtrip-a");
         state_a
             .create(
                 "sake",
@@ -2747,8 +2715,7 @@ mod tests {
 
         // Restore into a fresh directory, twice — the second pass
         // proves the stream is idempotent (retract-then-apply).
-        let state_b =
-            crate::registry::AppState::boot(scratch_dir("roundtrip-b"), usize::MAX, None).unwrap();
+        let state_b = scratch_state("roundtrip-b");
         for _ in 0..2 {
             let stream = ingest::parse_stream(rendered.stream.as_bytes()).unwrap();
             assert_eq!(
@@ -2773,9 +2740,7 @@ mod tests {
         let rendered_b = render(&state_b.id_of("sake"), &snapshot_b, Deadline::unbounded())
             .expect("re-export must not refuse");
         let rendered_c = {
-            let state_c =
-                crate::registry::AppState::boot(scratch_dir("roundtrip-c"), usize::MAX, None)
-                    .unwrap();
+            let state_c = scratch_state("roundtrip-c");
             for batch in ingest::parse_stream(rendered_b.stream.as_bytes())
                 .unwrap()
                 .batches
@@ -2923,7 +2888,7 @@ mod tests {
     /// `context` does not hold.
     #[test]
     fn annotations_round_trip_whole_and_a_restore_adds_only_missing_ids() {
-        let state_a = AppState::boot(scratch_dir("annotations-a"), usize::MAX, None).unwrap();
+        let state_a = scratch_state("annotations-a");
         state_a
             .create("sake", ContextMeta::default())
             .map_err(|_| "create")
@@ -2982,7 +2947,7 @@ mod tests {
             crate::sha256::sha256_hex("壱。".as_bytes())
         );
 
-        let state_b = AppState::boot(scratch_dir("annotations-b"), usize::MAX, None).unwrap();
+        let state_b = scratch_state("annotations-b");
         assert_eq!(apply_stream(&state_b, &stream), 3);
         assert_eq!(
             note_views(&state_b, &id),
@@ -3079,7 +3044,7 @@ mod tests {
             assert_eq!(lines[1]["passage"], "壱。");
         }
 
-        let state = AppState::boot(dir, usize::MAX, None).unwrap();
+        let state = AppState::boot(dir.clone(), usize::MAX, None).unwrap();
         apply_stream(&state, &reimport);
         assert_eq!(
             note_views(&state, &id),

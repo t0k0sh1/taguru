@@ -72,8 +72,6 @@ mod tests {
             .unwrap();
         assert_eq!((again.embedded, again.total), (0, 3));
         assert_eq!(calls.load(Ordering::Relaxed), 2);
-
-        let _ = fs::remove_dir_all(dir);
     }
 
     /// Issue #677 item 2, passage side: the auto-embed ticker's variant
@@ -116,8 +114,6 @@ mod tests {
             "the no-op ticker refresh's own width probe must be skipped \
              entirely: the pass just above already confirmed this width"
         );
-
-        let _ = fs::remove_dir_all(dir);
     }
 
     #[test]
@@ -162,8 +158,6 @@ mod tests {
             "the unchanged paragraph rides its hash, only the edit re-embeds"
         );
         assert_eq!(outcome.total, 2);
-
-        let _ = fs::remove_dir_all(dir);
     }
 
     #[test]
@@ -201,8 +195,6 @@ mod tests {
         let sidecar =
             PassageVectorStore::load(&pvectors_path(&dir, &state.stem_of("sake").unwrap()));
         assert_eq!(sidecar.len(), 1, "the prune reached the disk too");
-
-        let _ = fs::remove_dir_all(dir);
     }
 
     /// A provider that changes output width behind a stable model name (a
@@ -328,8 +320,6 @@ mod tests {
             sidecar.iter().all(|(_, row)| row.len() == 4),
             "the carried old-width row was re-embedded, not dropped"
         );
-
-        let _ = fs::remove_dir_all(dir);
     }
 
     /// `PassageVectorStore::push` already drops whichever chunk lands at
@@ -401,8 +391,6 @@ mod tests {
         let sidecar =
             PassageVectorStore::load(&pvectors_path(&dir, &state.stem_of("sake").unwrap()));
         assert!(sidecar.iter().all(|(_, row)| row.len() == 2));
-
-        let _ = fs::remove_dir_all(dir);
     }
 
     #[test]
@@ -433,8 +421,6 @@ mod tests {
             (2, 2, 1),
             "past the limit the lexical lane still serves; only the vector lane goes partial"
         );
-
-        let _ = fs::remove_dir_all(dir);
     }
 
     #[test]
@@ -512,8 +498,6 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!((outcome.embedded, outcome.total), (1, 129));
-
-        let _ = fs::remove_dir_all(dir);
     }
 
     #[test]
@@ -580,8 +564,6 @@ mod tests {
             "the retried save must have actually landed on disk"
         );
         assert!(outcome.total > 0);
-
-        let _ = fs::remove_dir_all(dir);
     }
 
     #[test]
@@ -630,8 +612,6 @@ mod tests {
             (1, 2),
             "the unchanged paragraph row is carried; only the reworded question re-embeds"
         );
-
-        let _ = fs::remove_dir_all(dir);
     }
 
     #[test]
@@ -670,8 +650,6 @@ mod tests {
             (2, 2, 1),
             "a question row spends the same budget a paragraph row does"
         );
-
-        let _ = fs::remove_dir_all(dir);
     }
 
     #[test]
@@ -689,8 +667,6 @@ mod tests {
             .unwrap()
             .unwrap_err();
         assert!(error.contains("TAGURU_EMBED_PASSAGES"), "{error}");
-
-        let _ = fs::remove_dir_all(dir);
     }
 
     #[test]
@@ -741,8 +717,6 @@ mod tests {
             "129 paragraphs split into two chunks; with embed_parallel=2 both \
              should reach the provider at once"
         );
-
-        let _ = fs::remove_dir_all(dir);
     }
 
     #[test]
@@ -843,8 +817,6 @@ mod tests {
             sidecar.iter().all(|(key, _)| key.index >= 128),
             "no paragraph from the failed first chunk (index < 128) should be present"
         );
-
-        let _ = fs::remove_dir_all(dir);
     }
 
     /// A width change behind a stable model name must still force a
@@ -947,8 +919,6 @@ mod tests {
             "a sibling chunk's transient failure must not block reconciling a width \
              disagreement the surviving chunk already proved"
         );
-
-        let _ = fs::remove_dir_all(dir);
     }
 
     /// A pass that buys nothing, prunes nothing, and owes no retry
@@ -996,8 +966,6 @@ mod tests {
             config,
             "nothing served changed; the revision must hold"
         );
-
-        let _ = fs::remove_dir_all(dir);
     }
 
     /// A lowered row limit prunes on disk without buying anything —
@@ -1051,8 +1019,6 @@ mod tests {
             config + 1,
             "served rows changed; the revision must move"
         );
-
-        let _ = fs::remove_dir_all(dir);
     }
 
     /// A model change over a `context` that has no passages at all must
@@ -1084,8 +1050,6 @@ mod tests {
             state.context_revision(&state.id_of("sake")).unwrap().config,
             config
         );
-
-        let _ = fs::remove_dir_all(dir);
     }
 
     /// An edited paragraph re-embeds under the same row COUNT, and —
@@ -1155,8 +1119,6 @@ mod tests {
             config + 1,
             "a re-embedded row is served content; the revision must move"
         );
-
-        let _ = fs::remove_dir_all(dir);
     }
 
     /// Issue #677 item 3, passage side — mirrors gloss_tests.rs's
@@ -1242,8 +1204,6 @@ mod tests {
             entry.passage_vectors.lock().is_some(),
             "a genuinely successful load must be cached like any other"
         );
-
-        let _ = fs::remove_dir_all(dir);
     }
 
     fn boot_sake(dir: &std::path::Path, provider: &Arc<SwitchableEmbeddings>) -> AppState {
@@ -1307,7 +1267,6 @@ mod tests {
 
         let state = boot_sake(&dir, &SwitchableEmbeddings::healthy("good"));
         assert_eq!(refresh_sake(&state).unwrap(), (1, 3));
-        let _ = fs::remove_dir_all(dir);
     }
 
     #[test]
@@ -1337,7 +1296,6 @@ mod tests {
         provider.width.store(2, Ordering::Relaxed);
         provider.fail_after(usize::MAX);
         assert_eq!(refresh_sake(&state).unwrap(), (0, 1));
-        let _ = fs::remove_dir_all(dir);
     }
 
     #[test]
@@ -1378,7 +1336,6 @@ mod tests {
         assert_eq!(state.passage_embed_dirty_contexts().len(), 1);
         assert_eq!(refresh_sake(&state).unwrap(), (0, 1));
         assert!(!search_sake(&state).lanes.transiently_degraded());
-        let _ = fs::remove_dir_all(dir);
     }
 
     fn vector_lane_ran(state: &AppState) -> bool {
@@ -1407,7 +1364,6 @@ mod tests {
         provider.take_inputs_sold();
         assert!(vector_lane_ran(&state));
         assert_eq!(provider.take_inputs_sold(), 0);
-        let _ = fs::remove_dir_all(dir);
     }
 
     #[test]
@@ -1421,7 +1377,6 @@ mod tests {
         assert!(vector_lane_ran(&state));
 
         let other_dir = scratch_dir("pvec-width-other-process-copy");
-        fs::create_dir_all(&other_dir).unwrap();
         state.flush_dirty();
         for file in fs::read_dir(&dir).unwrap().map(Result::unwrap) {
             if file.file_type().unwrap().is_file() {
@@ -1453,8 +1408,6 @@ mod tests {
         assert!(keeps_the_cached_vector());
         provider.width.store(4, Ordering::Relaxed);
         assert!(vector_lane_ran(&state));
-        let _ = fs::remove_dir_all(dir);
-        let _ = fs::remove_dir_all(other_dir);
     }
 
     fn awaits_a_refresh(state: &AppState) -> bool {
@@ -1486,7 +1439,6 @@ mod tests {
         *entry.passage_vectors.lock() = None;
         provider.fail_after(0);
         assert!(awaits_a_refresh(&state));
-        let _ = fs::remove_dir_all(dir);
     }
 
     #[test]
@@ -1509,7 +1461,6 @@ mod tests {
             .unwrap();
 
         assert!(vector_lane_ran(&state));
-        let _ = fs::remove_dir_all(dir);
     }
 
     #[test]
@@ -1526,7 +1477,6 @@ mod tests {
         provider.width.store(2, Ordering::Relaxed);
         assert_eq!(refresh_sake(&state).unwrap(), (0, 1));
         assert!(vector_lane_ran(&state));
-        let _ = fs::remove_dir_all(dir);
     }
 
     #[test]
@@ -1550,7 +1500,6 @@ mod tests {
         ));
         provider.fail_after(usize::MAX);
         assert!(vector_lane_ran(&state));
-        let _ = fs::remove_dir_all(dir);
     }
 
     #[test]
@@ -1579,7 +1528,6 @@ mod tests {
         assert!(searched.unwrap().is_err());
         let entry = state.lookup_named("sake").unwrap();
         assert!(entry.passage_vectors.lock().is_none());
-        let _ = fs::remove_dir_all(dir);
     }
 
     #[test]
@@ -1635,7 +1583,6 @@ mod tests {
                 .unwrap();
             assert_eq!(resolved, Ok(Vec::new()));
         }
-        let _ = fs::remove_dir_all(dir);
     }
 
     #[test]
@@ -1667,7 +1614,6 @@ mod tests {
         state.replica_note_replaced_vectors(&stem);
         state.replica_refresh(&stem);
         assert!(vector_lane_ran(&state));
-        let _ = fs::remove_dir_all(dir);
     }
 
     fn buy_passage_vectors_a_blocked_disk_cannot_save(
@@ -1703,7 +1649,6 @@ mod tests {
         assert_eq!(PassageVectorStore::load(&sidecar).len(), 2);
         assert!(state.evict_entry("sake", &entry));
         assert_eq!(entry.passage_vectors_footprint(), 0);
-        let _ = fs::remove_dir_all(dir);
     }
 
     #[test]
@@ -1720,7 +1665,6 @@ mod tests {
         assert!(state.evict_entry("sake", &entry));
         assert_eq!(entry.passage_vectors_footprint(), 0);
         assert_eq!(refresh_sake(&state).unwrap(), (0, 2));
-        let _ = fs::remove_dir_all(dir);
     }
 
     #[test]
@@ -1734,7 +1678,6 @@ mod tests {
         }
         let state = boot_sake(&dir, &SwitchableEmbeddings::healthy("good"));
         assert_eq!(refresh_sake(&state).unwrap(), (0, 2));
-        let _ = fs::remove_dir_all(dir);
     }
 
     #[test]
@@ -1773,6 +1716,5 @@ mod tests {
         ask("甲?", "甲?");
         assert_eq!(refresh_sake(&state).unwrap(), (0, 3));
         assert_eq!(stored_questions(), 1);
-        let _ = fs::remove_dir_all(dir);
     }
 }

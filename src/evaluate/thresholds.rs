@@ -430,7 +430,6 @@ fn check_bound(
 
 #[cfg(test)]
 mod tests {
-    use std::path::PathBuf;
 
     use super::*;
     use crate::evaluate::{
@@ -438,6 +437,7 @@ mod tests {
         RecallBlock, build_definitions,
     };
     use crate::measure::{Distribution, ratio_metric};
+    use crate::scratch::scratch_file;
 
     #[test]
     fn case_scoped_metrics_are_all_known_definitions() {
@@ -466,18 +466,9 @@ mod tests {
 
     // ============================ load_thresholds ============================
 
-    fn write_temp(tag: &str, contents: &str) -> PathBuf {
-        let path = std::env::temp_dir().join(format!(
-            "taguru-thresholds-unit-{tag}-{}.json",
-            std::process::id()
-        ));
-        fs::write(&path, contents).unwrap();
-        path
-    }
-
     #[test]
     fn rejects_a_stamp_mismatch() {
-        let path = write_temp(
+        let path = scratch_file(
             "stamp",
             "{\"type\":\"evaluate_thresholds\",\"version\":\"2008-10-17\"}",
         );
@@ -488,7 +479,7 @@ mod tests {
         );
 
         // The current date reads; so does a file that names none.
-        let path = write_temp(
+        let path = scratch_file(
             "stamp-current",
             &format!(
                 "{{\"type\":\"evaluate_thresholds\",\"version\":\"{}\"}}",
@@ -506,7 +497,7 @@ mod tests {
             // An explicit null is a value, not the omission the file allows.
             "{\"type\":\"evaluate_thresholds\",\"version\":null}",
         ] {
-            let path = write_temp("not-thresholds", other);
+            let path = scratch_file("not-thresholds", other);
             assert!(
                 load_thresholds(&path, &build_definitions(), &BTreeSet::new()).is_err(),
                 "{other}"
@@ -516,7 +507,7 @@ mod tests {
 
     #[test]
     fn rejects_an_unknown_top_level_key() {
-        let path = write_temp(
+        let path = scratch_file(
             "top-level",
             "{\"type\": \"evaluate_thresholds\",\"bogus\":true}",
         );
@@ -526,7 +517,7 @@ mod tests {
 
     #[test]
     fn rejects_an_unknown_aggregate_metric_name() {
-        let path = write_temp(
+        let path = scratch_file(
             "agg-unknown",
             "{\"type\": \"evaluate_thresholds\",\"aggregate\":{\"not.a.metric\":{\"min\":0.1}}}",
         );
@@ -536,7 +527,7 @@ mod tests {
 
     #[test]
     fn rejects_a_non_case_scoped_metric_in_cases_default() {
-        let path = write_temp(
+        let path = scratch_file(
             "case-default-bad",
             "{\"type\": \"evaluate_thresholds\",\
              \"cases\":{\"default\":{\"latency.resolve_ms\":{\"max\":1.0}}}}",
@@ -547,7 +538,7 @@ mod tests {
 
     #[test]
     fn rejects_an_unknown_case_id_in_overrides() {
-        let path = write_temp(
+        let path = scratch_file(
             "case-id-bad",
             "{\"type\": \"evaluate_thresholds\",\
              \"cases\":{\"overrides\":{\"ghost\":{\"recall.recall_at_k\":{\"min\":0.1}}}}}",
@@ -559,7 +550,7 @@ mod tests {
 
     #[test]
     fn rejects_a_bound_with_neither_min_nor_max() {
-        let path = write_temp(
+        let path = scratch_file(
             "empty-bound",
             "{\"type\": \"evaluate_thresholds\",\"aggregate\":{\"recall.recall_at_k\":{}}}",
         );
@@ -569,7 +560,7 @@ mod tests {
 
     #[test]
     fn rejects_min_greater_than_max() {
-        let path = write_temp(
+        let path = scratch_file(
             "inverted",
             "{\"type\": \"evaluate_thresholds\",\
              \"aggregate\":{\"recall.recall_at_k\":{\"min\":0.9,\"max\":0.1}}}",
@@ -586,7 +577,7 @@ mod tests {
         // [`validate_bound`]'s own finiteness check at all. The exact
         // wording is serde_json's own, so this only asserts that
         // loading fails, not what it says.
-        let path = write_temp(
+        let path = scratch_file(
             "overflow",
             "{\"type\": \"evaluate_thresholds\",\
              \"aggregate\":{\"recall.recall_at_k\":{\"min\":1e400}}}",
@@ -615,7 +606,7 @@ mod tests {
     #[test]
     fn sha256_hashes_the_raw_file_bytes() {
         let contents = "{\"type\": \"evaluate_thresholds\"}";
-        let path = write_temp("sha", contents);
+        let path = scratch_file("sha", contents);
         let loaded = load_thresholds(&path, &build_definitions(), &BTreeSet::new()).unwrap();
         assert_eq!(
             loaded.sha256,
@@ -625,7 +616,7 @@ mod tests {
 
     #[test]
     fn every_problem_in_a_file_is_reported_together_not_just_the_first() {
-        let path = write_temp(
+        let path = scratch_file(
             "many-problems",
             "{\"type\": \"evaluate_thresholds\",\
              \"aggregate\":{\"not.a.metric\":{\"min\":0.1}},\

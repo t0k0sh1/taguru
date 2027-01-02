@@ -593,6 +593,7 @@ mod tests {
     use axum::Extension;
 
     use super::*;
+    use crate::scratch::scratch_path;
 
     /// A `context` name long enough that its percent-encoded path exceeds
     /// `http::Uri`'s length limit must come back as a JSON-RPC tool
@@ -761,11 +762,7 @@ mod tests {
             panic!("kaboom")
         }
 
-        let dir = std::env::temp_dir().join(format!(
-            "taguru-remote-mcp-dispatched-panic-{}",
-            std::process::id()
-        ));
-        let _ = std::fs::remove_dir_all(&dir);
+        let dir = scratch_path("remote-mcp-dispatched-panic");
         let state = AppState::boot(dir.clone(), 1 << 20, None).unwrap();
 
         let panicking = Router::new()
@@ -808,8 +805,6 @@ mod tests {
             "a panic dispatched through /mcp must still reach taguru_errors_total, \
              the only place this failure is visible outside the log line: {rendered}"
         );
-
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// retrieve composes many dispatched calls into one response; each is

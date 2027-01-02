@@ -593,6 +593,8 @@ impl Tailer {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::registry::test_support::scratch_state;
+    use crate::scratch::{ScratchPath, scratch_dir};
     use crate::ship::test_support::published_path;
     use crate::ship::{ShipProgress, Shipper};
     use crate::wal::{self, WalOp};
@@ -610,11 +612,8 @@ mod tests {
         format!(r#"{{"id":"{stem}","name":"{name}","description":"{description}","pinned":false}}"#)
     }
 
-    fn scratch(tag: &str) -> PathBuf {
-        let dir = std::env::temp_dir().join(format!("taguru-replica-{tag}-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        dir
+    fn scratch(tag: &str) -> ScratchPath {
+        scratch_dir(&format!("replica-{tag}"))
     }
 
     fn local_store(bucket: &FsPath) -> Arc<dyn ObjectStore> {
@@ -875,7 +874,7 @@ mod tests {
 
     /// A bucket holding one `context` whose graph lane spans TWO shipped
     /// segments — the shape the torn-segment fault needs.
-    async fn two_segment_bucket(tag: &str) -> (PathBuf, PathBuf) {
+    async fn two_segment_bucket(tag: &str) -> (ScratchPath, ScratchPath) {
         let bucket = scratch(&format!("{tag}-bucket"));
         let writer = scratch(&format!("{tag}-writer"));
         std::fs::write(writer.join(format!("{CTX_A}.ctx")), b"image-v1").unwrap();
@@ -984,10 +983,6 @@ mod tests {
              'nothing complete yet'",
         );
         assert_ne!(error.kind(), std::io::ErrorKind::NotFound, "{error}");
-
-        for dir in [bucket, target] {
-            let _ = std::fs::remove_dir_all(dir);
-        }
     }
 
     /// #618: the very FIRST poll against a bucket whose fence already
@@ -1031,10 +1026,6 @@ mod tests {
             "the very first poll against an existing fence must resolve the holder \
              line, not wait for a repeat poll of the same generation: {refusal}"
         );
-
-        for dir in [bucket, target] {
-            let _ = std::fs::remove_dir_all(dir);
-        }
     }
 
     /// #618: the OTHER half of the guard above — a genuine `NotFound`
@@ -1075,15 +1066,11 @@ mod tests {
             .poll_once()
             .await
             .expect("a fence with no complete generation yet must be a quiet Ok, not an error");
-
-        for dir in [bucket, writer, target] {
-            let _ = std::fs::remove_dir_all(dir);
-        }
     }
 
     #[tokio::test]
     async fn a_context_the_writer_cannot_ship_is_reported_behind() {
-        let (bucket, writer) = two_segment_bucket("held-back").await;
+        let (bucket, _writer) = two_segment_bucket("held-back").await;
         let url = url_of("held-back");
         let store = local_store(&bucket);
         let target = scratch("held-back-target");
@@ -1126,10 +1113,6 @@ mod tests {
         publish(&[]);
         tailer.poll_once().await.unwrap();
         assert_eq!(row(CTX_A), Some(0));
-
-        for dir in [bucket, writer, target] {
-            let _ = std::fs::remove_dir_all(dir);
-        }
     }
 
     #[tokio::test]
@@ -1206,10 +1189,6 @@ mod tests {
             text.contains(&format!("taguru_replica_behind_seconds{{context=\"ctx_a\",context_id=\"{CTX_A}\",lane=\"graph\"}} 0")),
             "{text}"
         );
-
-        for dir in [bucket, writer, target] {
-            let _ = std::fs::remove_dir_all(dir);
-        }
     }
 
     /// The refresh debt outlives the staleness signal: when the
@@ -1321,10 +1300,6 @@ mod tests {
             "the remembered debt must pay out even though retarget \
              reported nothing stale"
         );
-
-        for dir in [bucket, writer, target] {
-            let _ = std::fs::remove_dir_all(dir);
-        }
     }
 
     /// The debt must be recorded before `hydrate_shared` can fail the
@@ -1426,10 +1401,6 @@ mod tests {
             "a debt recorded only after the shared pass would have been \
              lost with the error"
         );
-
-        for dir in [bucket, writer, target] {
-            let _ = std::fs::remove_dir_all(dir);
-        }
     }
 
     /// #617 item 1: a generation switch whose shared-hydration pass
@@ -1541,10 +1512,6 @@ mod tests {
             after.contains(&format!("taguru_replica_applied_seq{{context=\"ctx_a\",context_id=\"{CTX_A}\",lane=\"graph\"}} 1")),
             "the previous lineage's lag row must survive a failed switch, not go blank: {after}"
         );
-
-        for dir in [bucket, writer, target] {
-            let _ = std::fs::remove_dir_all(dir);
-        }
     }
 
     /// #634 review: `switched` must stay true across a failed-then-
@@ -1689,10 +1656,6 @@ mod tests {
             after.contains(&format!("taguru_replica_applied_seq{{context=\"ctx_a\",context_id=\"{CTX_A}\",lane=\"graph\"}}")),
             "{after}"
         );
-
-        for dir in [bucket, writer, target] {
-            let _ = std::fs::remove_dir_all(dir);
-        }
     }
 
     #[tokio::test]
@@ -1731,17 +1694,13 @@ mod tests {
             std::fs::read(writer.join(format!("{CTX_A}.wal.jsonl"))).unwrap(),
             "the torn lane is refetched whole"
         );
-
-        for dir in [bucket, writer, target] {
-            let _ = std::fs::remove_dir_all(dir);
-        }
     }
 
     #[tokio::test]
     async fn a_poll_that_fails_midway_leaves_no_proof_that_the_directory_is_a_writers_own() {
         use std::os::unix::fs::PermissionsExt;
         let tag = "unproven";
-        let (bucket, writer) = two_segment_bucket(tag).await;
+        let (bucket, _writer) = two_segment_bucket(tag).await;
         let url = url_of(tag);
         let store = local_store(&bucket);
         let target = scratch("unproven-target");
@@ -1770,8 +1729,14 @@ mod tests {
         let object = published_path(&bucket, 1, &sidecar);
         let hidden = object.with_extension("hidden");
         std::fs::rename(&object, &hidden).unwrap();
-        let state = AppState::boot(scratch("unproven-state"), usize::MAX, None).unwrap();
-        let mut tailer = tailer_for(&bucket, url.clone(), target.clone(), state, hydrator);
+        let state = scratch_state("unproven-state");
+        let mut tailer = tailer_for(
+            &bucket,
+            url.clone(),
+            target.clone(),
+            state.clone(),
+            hydrator,
+        );
         tailer.poll_once().await.unwrap_err();
         std::fs::rename(&hidden, &object).unwrap();
 
@@ -1779,9 +1744,6 @@ mod tests {
             .await
             .unwrap()
             .expect("a half-converted directory is verified against the bucket");
-        for dir in [bucket, writer, target] {
-            let _ = std::fs::remove_dir_all(dir);
-        }
     }
 
     fn last_poll_epoch(text: &str) -> u64 {
@@ -1856,10 +1818,6 @@ mod tests {
             epoch_at_shutdown, epoch_after_wait,
             "no poll may land after shutdown() has returned"
         );
-
-        for dir in [bucket, target] {
-            let _ = std::fs::remove_dir_all(dir);
-        }
     }
 
     /// #616 item 4, the precise property: `shutdown()` must BLOCK
@@ -1932,10 +1890,6 @@ mod tests {
             "shutdown() must not block far longer than the slow polls it is waiting on: \
              {elapsed:?} (ceiling {ceiling:?})"
         );
-
-        for dir in [bucket, target] {
-            let _ = std::fs::remove_dir_all(dir);
-        }
     }
 
     /// #617 item 4, the pure classification logic: a `String` payload
@@ -1968,7 +1922,6 @@ mod tests {
     #[tokio::test]
     async fn a_panicking_poll_is_caught_recorded_and_does_not_hang_shutdown() {
         let bucket = scratch("panic-guard-bucket");
-        std::fs::create_dir_all(&bucket).unwrap();
         let url = url_of("panic-guard");
         let real_store = local_store(&bucket);
         let target = scratch("panic-guard-target");
@@ -2012,10 +1965,6 @@ mod tests {
             "shutdown() must not hang waiting for an already-dead thread: {:?}",
             started.elapsed()
         );
-
-        for dir in [bucket, target] {
-            let _ = std::fs::remove_dir_all(dir);
-        }
     }
 
     #[test]

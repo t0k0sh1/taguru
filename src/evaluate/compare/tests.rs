@@ -3,6 +3,7 @@ use std::collections::BTreeSet;
 use serde_json::Value;
 
 use super::*;
+use crate::scratch::scratch_file;
 
 // ============================== Argument parsing ==============================
 
@@ -520,15 +521,6 @@ fn changes_jsonl_never_carries_corpus_body_text() {
 
 // ============================== load_report ==============================
 
-fn write_temp(tag: &str, contents: &str) -> PathBuf {
-    let path = std::env::temp_dir().join(format!(
-        "taguru-evaluate-compare-unit-{tag}-{}.json",
-        std::process::id()
-    ));
-    fs::write(&path, contents).unwrap();
-    path
-}
-
 #[test]
 fn load_report_rejects_a_missing_file() {
     let error = load_report(Path::new("/does/not/exist/evaluation.json")).unwrap_err();
@@ -537,14 +529,14 @@ fn load_report_rejects_a_missing_file() {
 
 #[test]
 fn load_report_rejects_malformed_json() {
-    let path = write_temp("malformed", "{not json");
+    let path = scratch_file("malformed", "{not json");
     let error = load_report(&path).unwrap_err();
     assert!(error.contains("malformed evaluation.json"));
 }
 
 #[test]
 fn load_report_rejects_another_version_and_another_type() {
-    let path = write_temp("version", r#"{"type":"evaluation","version":"2008-10-17"}"#);
+    let path = scratch_file("version", r#"{"type":"evaluation","version":"2008-10-17"}"#);
     let error = load_report(&path).unwrap_err();
     assert!(
         error.contains("version '2008-10-17' is not a format"),
@@ -554,7 +546,7 @@ fn load_report_rejects_another_version_and_another_type() {
     // A report from before ADR 0042 names no `type`; a file of another
     // kind names the wrong one. Neither is compared as a report.
     for other in [r#"{"evaluation":1}"#, r#"{"type":"eval"}"#] {
-        let path = write_temp("not-a-report", other);
+        let path = scratch_file("not-a-report", other);
         let error = load_report(&path).unwrap_err();
         assert!(
             error.contains("not an evaluation report"),
@@ -563,18 +555,18 @@ fn load_report_rejects_another_version_and_another_type() {
     }
 
     // An explicit null is a value, not an omission.
-    let path = write_temp("null-version", r#"{"type":"evaluation","version":null}"#);
+    let path = scratch_file("null-version", r#"{"type":"evaluation","version":null}"#);
     let error = load_report(&path).unwrap_err();
     assert!(error.contains("malformed evaluation.json"), "{error}");
 
     // The version column is optional: absent reads as this build's own.
-    let path = write_temp("no-version", r#"{"type":"evaluation"}"#);
+    let path = scratch_file("no-version", r#"{"type":"evaluation"}"#);
     load_report(&path).expect("an absent version is the running build's own");
 }
 
 #[test]
 fn load_report_accepts_a_well_formed_report() {
-    let path = write_temp(
+    let path = scratch_file(
         "ok",
         r#"{"type": "evaluation","generated_at":"2026-07-29T00:00:00Z",
            "inputs":{"context":"demo"},

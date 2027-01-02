@@ -656,7 +656,6 @@ mod tests {
         // The lock dies with its holder; the directory is reusable.
         drop(holder);
         let _reborn = AppState::boot(dir.clone(), usize::MAX, None).unwrap();
-        let _ = fs::remove_dir_all(&dir);
     }
 
     /// A `.deleted` marker is the durable half of a delete: boot
@@ -698,7 +697,6 @@ mod tests {
             !deleted_marker_path(&dir, &stem).exists(),
             "the marker leaves once the family did"
         );
-        let _ = fs::remove_dir_all(&dir);
     }
 
     /// A resumed deletion that still cannot unlink the image keeps its
@@ -741,7 +739,6 @@ mod tests {
         assert!(state.directory_entry("sake").is_none());
         assert!(!image_path(&dir, &stem).exists());
         assert!(!deleted_marker_path(&dir, &stem).exists());
-        let _ = fs::remove_dir_all(&dir);
     }
 
     /// Boot's marker pass: a surviving marker whose `context` exists is
@@ -785,7 +782,6 @@ mod tests {
             "a marker without its context is moot; boot removes it"
         );
         drop(state);
-        let _ = fs::remove_dir_all(&dir);
     }
 
     /// A `group` rename rewrites its own record and nothing else (#994):
@@ -835,7 +831,6 @@ mod tests {
             BTreeSet::from([state.id_of("sake")]),
             "membership rides the group rename unchanged"
         );
-        let _ = fs::remove_dir_all(dir);
     }
 
     /// ADR 0045 §2.7 for `groups`: a data directory whose `group` file
@@ -844,7 +839,6 @@ mod tests {
     #[test]
     fn a_pre_id_group_file_refuses_the_boot_with_a_migration_message() {
         let dir = scratch_dir("boot-pre-id-group");
-        fs::create_dir_all(&dir).unwrap();
         let pre_id = br#"{"description":"","context_ids":[],"groups":[]}"#;
         fs::write(dir.join("drinks.group"), pre_id).unwrap();
         let error = AppState::boot(dir.clone(), usize::MAX, None)
@@ -853,7 +847,6 @@ mod tests {
         assert!(error.to_string().contains("records no group id"), "{error}");
         assert!(error.to_string().contains("export"), "{error}");
         assert_eq!(fs::read(dir.join("drinks.group")).unwrap(), pre_id);
-        let _ = fs::remove_dir_all(&dir);
     }
 
     /// `reconcile_groups`'s `write_group` failure arm (warn-only: the
@@ -909,8 +902,6 @@ mod tests {
             BTreeSet::from([stem.clone()]),
             "the on-disk file stays stale until the next successful write"
         );
-
-        let _ = fs::remove_dir_all(dir);
     }
 
     /// `preload_pinned`'s worker-pool path (`workers =
@@ -961,8 +952,6 @@ mod tests {
             Some(&false),
             "the corrupt pinned context stays cold with a warning, not down the whole boot"
         );
-
-        let _ = fs::remove_dir_all(dir);
     }
 
     #[test]
@@ -1005,8 +994,6 @@ mod tests {
         let loaded = loaded_map(&state);
         assert!(loaded["glossary"], "pinned must preload");
         assert!(!loaded["other"], "unpinned must boot cold");
-
-        let _ = fs::remove_dir_all(dir);
     }
 
     #[test]
@@ -1032,8 +1019,6 @@ mod tests {
         let mut expected: Vec<String> = names.iter().map(|s| s.to_string()).collect();
         expected.sort();
         assert_eq!(found, expected);
-
-        let _ = fs::remove_dir_all(dir);
     }
 
     /// A `context` with no `{stem}.schema.json` and no recorded digest
@@ -1052,8 +1037,6 @@ mod tests {
         }
         let state = AppState::boot(dir.clone(), usize::MAX, None).unwrap();
         assert!(state.directory_entry("sake").is_some());
-        drop(state);
-        let _ = fs::remove_dir_all(&dir);
     }
 
     /// ADR 0045 §2.7: a data directory written before contexts had
@@ -1063,7 +1046,6 @@ mod tests {
     #[test]
     fn a_pre_id_sidecar_refuses_the_boot_with_a_migration_message() {
         let dir = scratch_dir("boot-pre-id");
-        fs::create_dir_all(&dir).unwrap();
         fs::write(dir.join("sake.ctx"), b"whatever").unwrap();
         fs::write(
             dir.join("sake.meta.json"),
@@ -1084,7 +1066,6 @@ mod tests {
                 .ends_with(&crate::format::migration_hint()),
             "the refusal must name the migration path: {error}"
         );
-        let _ = fs::remove_dir_all(&dir);
     }
 
     /// A `.ctx` stem that is not a canonical context id is pre-id data
@@ -1098,7 +1079,6 @@ mod tests {
     fn a_non_id_stem_refuses_the_boot_with_a_migration_message() {
         for sidecar in [None, Some(&br#"{"id":"sake","name":"sake"}"#[..])] {
             let dir = scratch_dir("boot-non-id-stem");
-            fs::create_dir_all(&dir).unwrap();
             let image = Context::default().to_bytes();
             fs::write(dir.join("sake.ctx"), &image).unwrap();
             if let Some(sidecar) = sidecar {
@@ -1126,7 +1106,6 @@ mod tests {
                 sidecar,
                 "a refused boot writes nothing"
             );
-            let _ = fs::remove_dir_all(&dir);
         }
     }
 
@@ -1156,7 +1135,6 @@ mod tests {
             .map(|_| ())
             .unwrap_err();
         assert!(error.to_string().contains("not its own"), "{error}");
-        let _ = fs::remove_dir_all(&dir);
     }
 
     /// A missing (or unreadable) sidecar must not make the image
@@ -1188,7 +1166,6 @@ mod tests {
         drop(state);
         let state = AppState::boot(dir.clone(), usize::MAX, None).unwrap();
         assert!(state.directory_entry("sake").is_some());
-        let _ = fs::remove_dir_all(&dir);
     }
 
     /// Names are display strings and not unique (issue #961 decision
@@ -1243,8 +1220,6 @@ mod tests {
         // third, distinct context (issue #961 decision 1).
         state.create("sake", ContextMeta::default()).unwrap();
         assert_eq!(state.context_count(), 3);
-
-        let _ = fs::remove_dir_all(&dir);
     }
 
     /// Hand-edits the meta sidecar's `schema_digest` directly — S1 ships
@@ -1285,8 +1260,6 @@ mod tests {
             .unwrap_err();
         assert!(error.to_string().contains("does not parse"), "{error}");
         assert_eq!(fs::read(schema_corrupt_path(&dir, &stem)).unwrap(), bytes);
-
-        let _ = fs::remove_dir_all(&dir);
     }
 
     /// ADR 0009 §5.2: the whole point of the recorded digest is to
@@ -1320,8 +1293,6 @@ mod tests {
             .map(|_| ())
             .unwrap_err();
         assert!(error.to_string().contains("does not match"), "{error}");
-
-        let _ = fs::remove_dir_all(&dir);
     }
 
     /// Regression for issue #561's item 7: a corrupt `.meta.json`
@@ -1361,8 +1332,6 @@ mod tests {
                 .contains("sidecar itself is corrupt or missing"),
             "the message must point at the sidecar as the likely cause: {error}"
         );
-
-        let _ = fs::remove_dir_all(&dir);
     }
 
     /// The other branch of the same hazard as the test above:
@@ -1402,8 +1371,6 @@ mod tests {
                 .contains("sidecar itself is corrupt or missing"),
             "the message must point at the sidecar as the likely cause: {error}"
         );
-
-        let _ = fs::remove_dir_all(&dir);
     }
 
     /// The other direction of §5.2's mismatch: a digest recorded with
@@ -1427,8 +1394,6 @@ mod tests {
             .map(|_| ())
             .unwrap_err();
         assert!(error.to_string().contains("is missing"), "{error}");
-
-        let _ = fs::remove_dir_all(&dir);
     }
 
     /// `EntryInner::schema_digest` must survive every `write_meta`
@@ -1474,7 +1439,5 @@ mod tests {
             serde_json::json!(digest),
             "a write must not silently drop the recorded schema digest"
         );
-        drop(state);
-        let _ = fs::remove_dir_all(&dir);
     }
 }

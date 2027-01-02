@@ -364,6 +364,7 @@ impl AppState {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::scratch::scratch_dir;
 
     fn key(params: &str) -> RetrievalKey {
         RetrievalKey {
@@ -399,7 +400,7 @@ mod tests {
     /// fails instead of the assumption quietly rotting.
     #[test]
     fn a_passage_vector_publish_moves_the_search_passages_key() {
-        let dir = crate::registry::test_support::scratch_dir("retrieval-cache-publish-moves-key");
+        let dir = scratch_dir("retrieval-cache-publish-moves-key");
         let calls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let embedder = std::sync::Arc::new(crate::registry::test_support::MockEmbeddings::fruity(
             &calls,
@@ -447,13 +448,11 @@ mod tests {
             before, after,
             "a passage vector publish must move the SearchPassages key"
         );
-
-        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]
     fn a_store_indexed_after_a_later_one_moves_the_community_search_key() {
-        let dir = crate::registry::test_support::scratch_dir("retrieval-cache-late-fold");
+        let dir = scratch_dir("retrieval-cache-late-fold");
         let state = AppState::boot(dir.clone(), usize::MAX, None).unwrap();
         state
             .create("sake", crate::registry::ContextMeta::default())
@@ -498,8 +497,6 @@ mod tests {
         late_store.join().unwrap();
 
         assert_ne!(between, key());
-
-        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]

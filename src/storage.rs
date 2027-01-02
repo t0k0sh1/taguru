@@ -637,6 +637,7 @@ pub(crate) fn offload<T>(work: impl FnOnce() -> T) -> T {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::scratch::{scratch_dir, scratch_path};
 
     /// A single-component relative path (`"mydata"`, no leading `./`)
     /// makes `Path::parent()` answer `Some("")` — the exact shape
@@ -654,10 +655,7 @@ mod tests {
 
     #[test]
     fn a_directory_that_fails_to_list_for_another_reason_than_permission_is_an_error() {
-        let missing = std::env::temp_dir().join(format!(
-            "taguru-storage-unlisted-directory-{}",
-            std::process::id()
-        ));
+        let missing = scratch_path("storage-unlisted-directory");
         let error = is_empty_or_forbidden(&missing).unwrap_err();
         assert_eq!(error.kind(), io::ErrorKind::NotFound);
         assert!(error.to_string().contains("taguru-storage-unlisted"));
@@ -691,11 +689,7 @@ mod tests {
     /// marker to tell which happened.
     #[test]
     fn write_atomic_marks_only_a_post_rename_sync_failure_as_published() {
-        let dir = std::env::temp_dir().join(format!(
-            "taguru-storage-published-unsynced-{}",
-            std::process::id()
-        ));
-        fs::create_dir_all(&dir).unwrap();
+        let dir = scratch_dir("storage-published-unsynced");
         let path = dir.join("output.txt");
 
         // Ops: stage (0), commit (1) — the rename fails.
@@ -740,8 +734,6 @@ mod tests {
         fail_publish_syncs_after(1);
         write_atomic(&path, b"first").expect("the first publish syncs normally");
         assert!(clear_publish_sync_fault(), "only one publish has run");
-
-        let _ = fs::remove_dir_all(&dir);
     }
 
     /// `unpublished` drops exactly the marker — keeping the fsync
@@ -788,10 +780,7 @@ mod tests {
 
     #[test]
     fn read_sidecar_round_trips_bytes_and_answers_none_when_missing() {
-        let path = std::env::temp_dir().join(format!(
-            "taguru-storage-read-sidecar-{}",
-            std::process::id()
-        ));
+        let path = scratch_path("storage-read-sidecar");
         assert_eq!(
             read_sidecar(&path, "test sidecar"),
             None,
@@ -803,8 +792,6 @@ mod tests {
             read_sidecar(&path, "test sidecar"),
             Some(b"the sidecar's bytes".to_vec())
         );
-
-        let _ = fs::remove_file(&path);
     }
 
     /// `Path::extension()` only ever returns the bytes after the LAST
@@ -860,11 +847,7 @@ mod tests {
     /// onto a fresh, unclaimed name and still succeed.
     #[test]
     fn stage_bytes_retries_past_a_forced_staging_collision() {
-        let dir = std::env::temp_dir().join(format!(
-            "taguru-storage-stage-collision-{}",
-            std::process::id()
-        ));
-        fs::create_dir_all(&dir).unwrap();
+        let dir = scratch_dir("storage-stage-collision");
         let path = dir.join("output.txt");
 
         // Force two AlreadyExists results before letting a real
@@ -874,8 +857,6 @@ mod tests {
         let staged = stage_bytes(&path, b"my bytes", false)
             .expect("stage_bytes must retry past forced collisions, not fail the write");
         assert_eq!(fs::read(&staged).unwrap(), b"my bytes");
-
-        let _ = fs::remove_dir_all(&dir);
     }
 
     /// The sibling above forces a collision through the test hook,
@@ -891,11 +872,7 @@ mod tests {
     /// the forcing hook specifically to avoid depending on that.
     #[test]
     fn stage_bytes_retries_past_a_genuine_open_collision() {
-        let dir = std::env::temp_dir().join(format!(
-            "taguru-storage-real-collision-{}",
-            std::process::id()
-        ));
-        fs::create_dir_all(&dir).unwrap();
+        let dir = scratch_dir("storage-real-collision");
         let path = dir.join("output.txt");
 
         // `staging_path`'s own nonce only ever grows, so calling it
@@ -918,8 +895,6 @@ mod tests {
             "the collided name must be left untouched"
         );
         assert_eq!(fs::read(&staged).unwrap(), b"my bytes");
-
-        let _ = fs::remove_dir_all(&dir);
     }
 
     /// A collision on every single attempt (pathological, but the
@@ -927,11 +902,7 @@ mod tests {
     /// than looping forever.
     #[test]
     fn stage_bytes_exhausts_its_retries_and_reports_a_clear_error() {
-        let dir = std::env::temp_dir().join(format!(
-            "taguru-storage-stage-exhausted-{}",
-            std::process::id()
-        ));
-        fs::create_dir_all(&dir).unwrap();
+        let dir = scratch_dir("storage-stage-exhausted");
         let path = dir.join("output.txt");
 
         // More than MAX_STAGING_ATTEMPTS, so every real attempt this
@@ -945,8 +916,6 @@ mod tests {
         // The forcing hook still has collisions armed; clear it so it
         // cannot bleed into a later test sharing this thread.
         force_next_staging_collisions(0);
-
-        let _ = fs::remove_dir_all(&dir);
     }
 
     /// A forced collision must never let this attempt clobber some
@@ -962,11 +931,7 @@ mod tests {
     /// occupied the colliding name" in the real, cross-process case.
     #[test]
     fn stage_bytes_leaves_an_unrelated_neighbor_untouched_across_a_forced_collision() {
-        let dir = std::env::temp_dir().join(format!(
-            "taguru-storage-stage-collision-owner-{}",
-            std::process::id()
-        ));
-        fs::create_dir_all(&dir).unwrap();
+        let dir = scratch_dir("storage-stage-collision-owner");
         let path = dir.join("output.txt");
 
         // Stand-in for a file some other allocator already legitimately
@@ -985,8 +950,6 @@ mod tests {
             "the neighbor's file must be untouched"
         );
         assert_eq!(fs::read(&staged).unwrap(), b"my bytes");
-
-        let _ = fs::remove_dir_all(&dir);
     }
 
     /// The private path must also retry past a collision — and the
@@ -997,11 +960,7 @@ mod tests {
     fn stage_bytes_private_retries_past_a_collision_and_stays_owner_only() {
         use std::os::unix::fs::PermissionsExt;
 
-        let dir = std::env::temp_dir().join(format!(
-            "taguru-storage-stage-private-collision-{}",
-            std::process::id()
-        ));
-        fs::create_dir_all(&dir).unwrap();
+        let dir = scratch_dir("storage-stage-private-collision");
         let path = dir.join("secret.txt");
 
         force_next_staging_collisions(2);
@@ -1011,8 +970,6 @@ mod tests {
         assert_eq!(fs::read(&staged).unwrap(), b"secret bytes");
         let mode = fs::metadata(&staged).unwrap().permissions().mode() & 0o777;
         assert_eq!(mode, 0o600, "staging file mode {mode:o}");
-
-        let _ = fs::remove_dir_all(&dir);
     }
 
     /// `lock_data_dir`'s `WouldBlock` arm (issue #587) — untested
@@ -1025,11 +982,7 @@ mod tests {
     /// the first even from within one process; no subprocess needed.
     #[test]
     fn lock_data_dir_refuses_a_second_lock_naming_the_conflict() {
-        let dir = std::env::temp_dir().join(format!(
-            "taguru-storage-lock-data-dir-{}",
-            std::process::id()
-        ));
-        fs::create_dir_all(&dir).unwrap();
+        let dir = scratch_dir("storage-lock-data-dir");
 
         let held = lock_data_dir(&dir).expect("the first lock must succeed");
 
@@ -1044,8 +997,6 @@ mod tests {
 
         drop(held);
         lock_data_dir(&dir).expect("once the first lock drops, a fresh lock must succeed");
-
-        let _ = fs::remove_dir_all(&dir);
     }
 
     /// The extract `--out` lock is the same mechanism on its own file
@@ -1054,11 +1005,7 @@ mod tests {
     /// refusal names the output directory and the plausible holder.
     #[test]
     fn lock_extract_out_dir_refuses_a_second_lock_and_is_independent_of_the_data_lock() {
-        let dir = std::env::temp_dir().join(format!(
-            "taguru-storage-lock-out-dir-{}",
-            std::process::id()
-        ));
-        fs::create_dir_all(&dir).unwrap();
+        let dir = scratch_dir("storage-lock-out-dir");
 
         let held = lock_extract_out_dir(&dir).expect("the first lock must succeed");
         let error = lock_extract_out_dir(&dir).expect_err("a second lock must be refused");
@@ -1074,8 +1021,6 @@ mod tests {
 
         drop(held);
         lock_extract_out_dir(&dir).expect("once the first lock drops, a fresh lock must succeed");
-
-        let _ = fs::remove_dir_all(&dir);
     }
 
     /// `offload`'s three arms (issue #587): a multi-thread Tokio runtime

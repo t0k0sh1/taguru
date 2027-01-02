@@ -156,11 +156,8 @@ fn calibration_server(tag: &str, flat: Arc<AtomicBool>) -> Server {
     server
 }
 
-fn write_probes(tag: &str, lines: &str) -> std::path::PathBuf {
-    let dir = batch_dir(tag);
-    let path = dir.join("probes.tsv");
-    std::fs::write(&path, lines).expect("probe file must be writable");
-    path
+fn write_probes(tag: &str, lines: &str) -> ScratchPath {
+    scratch_file(&format!("{tag}.tsv"), lines)
 }
 
 /// The main arc: three clean paraphrase probes measure two bands

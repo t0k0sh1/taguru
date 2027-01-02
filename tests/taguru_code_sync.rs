@@ -15,33 +15,19 @@ mod common;
 use common::context_stem;
 
 struct Repo {
-    dir: PathBuf,
+    dir: common::ScratchPath,
     /// Where this test's usage log lands. Every spawn of the binary
     /// must point `TAGURU_USAGE_LOG_DIR` here (outside the repo, so
     /// log writes never read as working-tree changes) — without it
     /// the binary would append to the developer's real
     /// `$HOME/.taguru/logs`.
-    logs_dir: PathBuf,
+    logs_dir: common::ScratchPath,
 }
 
 impl Repo {
     fn new() -> Repo {
-        // Not a timestamp: two tests constructing Repos concurrently
-        // have collided inside the clock's real resolution ("could not
-        // lock config file … File exists" from the raced `git init`),
-        // and the process id deduplicates nothing within one test
-        // binary. A counter is unique by construction.
-        static NEXT_REPO: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
-        let name = format!(
-            "taguru-code-e2e-{}-{}",
-            std::process::id(),
-            NEXT_REPO.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
-        );
-        let dir = std::env::temp_dir().join(&name);
-        let logs_dir = std::env::temp_dir().join(format!("{name}-logs"));
-        let _ = fs::remove_dir_all(&dir);
-        let _ = fs::remove_dir_all(&logs_dir);
-        fs::create_dir_all(&dir).unwrap();
+        let dir = common::scratch_dir("code-e2e");
+        let logs_dir = common::scratch_path("code-e2e-logs");
         let repo = Repo { dir, logs_dir };
         repo.git(&["init", "-q", "-b", "main"]);
         repo.git(&["config", "user.email", "e2e@example.com"]);
@@ -121,13 +107,6 @@ impl Repo {
                     .collect::<Vec<serde_json::Value>>()
             })
             .collect()
-    }
-}
-
-impl Drop for Repo {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.dir);
-        let _ = fs::remove_dir_all(&self.logs_dir);
     }
 }
 
@@ -601,16 +580,6 @@ fn every_same_name_definition_keeps_its_own_location() {
     );
 }
 
-/// Kills the watch process even when an assertion panics first.
-struct WatchGuard(std::process::Child);
-
-impl Drop for WatchGuard {
-    fn drop(&mut self) {
-        let _ = self.0.kill();
-        let _ = self.0.wait();
-    }
-}
-
 /// An edit racing the INITIAL sync must not vanish: watch records its
 /// baseline snapshot before that sync, so anything landing during it
 /// still reads as a change on a later poll. The repo is padded so the
@@ -635,7 +604,7 @@ fn watch_catches_an_edit_racing_the_initial_sync() {
         .stderr(std::process::Stdio::null())
         .spawn()
         .unwrap();
-    let _guard = WatchGuard(child);
+    let _guard = common::KilledOnDrop(child);
     // No waiting: this write races the initial sync on purpose.
     repo.write("src/raced.rs", "pub fn wrote_during_initial_sync() {}\n");
 
@@ -665,7 +634,7 @@ fn watch_follows_edits_without_manual_syncs() {
         .stderr(std::process::Stdio::null())
         .spawn()
         .unwrap();
-    let _guard = WatchGuard(child);
+    let _guard = common::KilledOnDrop(child);
 
     // The initial sync lands first; then an untracked file appears
     // and must become findable with no manual sync. Polling stays at
@@ -723,9 +692,7 @@ fn watch_follows_edits_without_manual_syncs() {
 
 #[test]
 fn sync_refuses_outside_a_git_repository() {
-    let dir = std::env::temp_dir().join(format!("taguru-code-nonrepo-e2e-{}", std::process::id()));
-    let _ = fs::remove_dir_all(&dir);
-    fs::create_dir_all(&dir).unwrap();
+    let dir = common::scratch_dir("code-nonrepo-e2e");
     let logs_dir = dir.join("logs"); // hermetic: never the real $HOME
     let output = common::scrub_taguru_env(&mut Command::new(env!("CARGO_BIN_EXE_taguru-code")))
         .current_dir(&dir)
@@ -734,7 +701,6 @@ fn sync_refuses_outside_a_git_repository() {
         .output()
         .unwrap();
     assert_eq!(output.status.code(), Some(1));
-    let _ = fs::remove_dir_all(&dir);
 }
 
 /// Axis-1 machinery end to end: evalset derives cases from the AST,

@@ -66,7 +66,7 @@ fn json_log_session(tag: &str, extra_env: &[(&str, &str)], drive: impl FnOnce(&s
 }
 
 fn stderr_session(tag: &str, extra_env: &[(&str, &str)], drive: impl FnOnce(&str)) -> Vec<String> {
-    let data_dir = common::scratch_dir(&format!("log-{tag}"));
+    let data_dir = scratch_path(&format!("log-{tag}"));
     let mut command = Command::new(env!("CARGO_BIN_EXE_taguru"));
     common::scrub_taguru_env(&mut command)
         .env("TAGURU_ADDR", "127.0.0.1:0")
@@ -74,11 +74,13 @@ fn stderr_session(tag: &str, extra_env: &[(&str, &str)], drive: impl FnOnce(&str
     for (key, value) in extra_env {
         command.env(key, value);
     }
-    let mut child = command
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .expect("server binary must spawn");
+    let mut child = KilledOnDrop(
+        command
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("server binary must spawn"),
+    );
 
     let stdout = child.stdout.take().expect("stdout must be piped");
     let (addr, _stdout_lines) = common::read_listen_line("server", stdout);
@@ -100,9 +102,7 @@ fn stderr_session(tag: &str, extra_env: &[(&str, &str)], drive: impl FnOnce(&str
         .status()
         .expect("kill must run");
     let _ = child.wait();
-    let lines = reader.join().expect("stderr reader must finish");
-    let _ = std::fs::remove_dir_all(&data_dir);
-    lines
+    reader.join().expect("stderr reader must finish")
 }
 
 #[test]

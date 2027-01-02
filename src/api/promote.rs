@@ -599,13 +599,8 @@ fn audit_skip_reason(failure: AccessError) -> &'static str {
 mod tests {
     use super::*;
     use crate::registry::ContextMeta;
-
-    fn scratch_state(tag: &str) -> AppState {
-        let dir =
-            std::env::temp_dir().join(format!("taguru-api-promote-{tag}-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        AppState::boot(dir, usize::MAX, None).unwrap()
-    }
+    use crate::registry::test_support::scratch_state;
+    use crate::scratch::scratch_path;
 
     /// `budget_refusal`: the apply loop's per-batch deadline check
     /// trips after the first batch has landed — a resumable-prefix 408
@@ -685,13 +680,9 @@ mod tests {
     #[tokio::test(flavor = "multi_thread")]
     async fn a_batch_refused_after_its_first_write_leaves_an_audit_line() {
         const CAPPED: &str = "cef2e28b-43f0-4b6c-8201-abab0785399f";
-        let dir = std::env::temp_dir().join(format!(
-            "taguru-api-promote-refused-audit-{}",
-            std::process::id()
-        ));
-        let _ = std::fs::remove_dir_all(&dir);
+        let dir = scratch_path("api-promote-refused-audit");
         let state = AppState::boot_with(
-            dir,
+            dir.clone(),
             usize::MAX,
             None,
             crate::registry::BootOptions {

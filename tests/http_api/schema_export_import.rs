@@ -301,6 +301,4 @@ fn cli_export_and_import_url_round_trip_a_schema_record() {
         json!({"Brewery": {"is_a": []}}),
         "{installed}"
     );
-
-    let _ = std::fs::remove_dir_all(&batches);
 }

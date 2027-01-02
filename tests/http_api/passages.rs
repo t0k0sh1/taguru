@@ -165,7 +165,7 @@ fn passage_hits_carry_the_paragraphs_section_and_locator() {
         .unwrap_or_else(|| panic!("{cross}"));
     assert_eq!(table["section"], "機能対応表", "{cross}");
     assert_eq!(table["locator"]["kind"], "table", "{cross}");
-    let _ = std::fs::remove_dir_all(server.stop_gracefully());
+    let _ = server.stop_gracefully();
 }
 
 #[test]
@@ -943,7 +943,7 @@ fn a_tick_that_embeds_no_paragraph_reports_none() {
         Some(json!({"source_id": "b.md"})),
     );
     wait_for_rows(1);
-    let data_dir = server.stop_gracefully();
+    let _ = server.stop_gracefully();
 
     let log = std::fs::read_to_string(&log).unwrap();
     let embedded: Vec<Value> = log
@@ -953,6 +953,4 @@ fn a_tick_that_embeds_no_paragraph_reports_none() {
         .map(|line| line["fields"]["embedded"].clone())
         .collect();
     assert_eq!(embedded, [2], "{log}");
-    let _ = std::fs::remove_dir_all(&dir);
-    let _ = std::fs::remove_dir_all(&data_dir);
 }

@@ -45,6 +45,8 @@ mod remote_mcp;
 mod replica;
 mod route;
 mod schema;
+#[cfg(test)]
+mod scratch;
 mod sensitive;
 mod sha256;
 mod ship;

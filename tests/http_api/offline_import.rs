@@ -19,7 +19,7 @@ fn an_offline_import_lands_facts_passage_and_aliases_the_server_serves() {
     )
     .unwrap();
 
-    let data_dir = common::scratch_dir("http-import-serve");
+    let data_dir = scratch_path("http-import-serve");
     let (code, stdout, stderr) = run_import(&data_dir, &[file.to_str().unwrap()]);
     assert_eq!(code, 0, "stdout: {stdout}\nstderr: {stderr}");
     assert!(stdout.contains("+2 association(s)"), "{stdout}");
@@ -45,7 +45,6 @@ fn an_offline_import_lands_facts_passage_and_aliases_the_server_serves() {
         passages["passages"]["doc-guide"],
         json!("青嶺酒造の杜氏は高瀬。1907年創業。")
     );
-    let _ = std::fs::remove_dir_all(&batches);
 }
 
 /// A reader's note is free text a search serves back, so the gate reads
@@ -65,7 +64,7 @@ fn an_offline_import_refuses_a_source_whose_only_secret_is_in_an_annotation() {
         ),
     )
     .unwrap();
-    let data_dir = common::scratch_dir("http-import-refuse-sensitive-note");
+    let data_dir = scratch_path("http-import-refuse-sensitive-note");
 
     let (code, stdout, stderr) =
         run_import(&data_dir, &["--refuse-sensitive", file.to_str().unwrap()]);
@@ -83,8 +82,6 @@ fn an_offline_import_refuses_a_source_whose_only_secret_is_in_an_annotation() {
         !stdout.contains(key) && !stderr.contains(key),
         "{stdout}\n{stderr}"
     );
-    let _ = std::fs::remove_dir_all(&batches);
-    let _ = std::fs::remove_dir_all(&data_dir);
 }
 
 /// Two files claiming one source are refused by a message that names
@@ -110,7 +107,7 @@ fn a_duplicate_source_refusal_masks_a_sensitive_id() {
         std::fs::write(&a, &header).unwrap();
         std::fs::write(&b, &header).unwrap();
         let (a, b) = (a.to_str().unwrap(), b.to_str().unwrap());
-        let data_dir = common::scratch_dir("http-import-duplicate-sensitive");
+        let data_dir = scratch_path("http-import-duplicate-sensitive");
         let mut runs = vec![vec!["--refuse-sensitive", a, b]];
         if format == "current" {
             // Refused during validation: nothing is ever sent.
@@ -132,8 +129,6 @@ fn a_duplicate_source_refusal_masks_a_sensitive_id() {
             assert!(stderr.contains("source '«redacted email "), "{stderr}");
             assert!(!stdout.contains(mail) && !stderr.contains(mail), "{stderr}");
         }
-        let _ = std::fs::remove_dir_all(&batches);
-        let _ = std::fs::remove_dir_all(&data_dir);
     }
 }
 
@@ -167,7 +162,7 @@ fn the_sensitive_gate_refuses_a_group_record_and_restores_the_rest() {
     std::fs::write(&broken, "not json\n").unwrap();
     let broken = broken.to_str().unwrap();
 
-    let data_dir = common::scratch_dir("http-import-sensitive-group");
+    let data_dir = scratch_path("http-import-sensitive-group");
     let remote = Server::start("import-sensitive-group-remote");
     for url in [None, Some(remote.base.as_str())] {
         let run = |flags: &[&str]| {
@@ -259,7 +254,6 @@ fn the_sensitive_gate_refuses_a_group_record_and_restores_the_rest() {
             "{listed}"
         );
     }
-    let _ = std::fs::remove_dir_all(&batches);
 }
 
 /// A v0.9.7 group record is judged in a dry run and in the import, and
@@ -281,7 +275,7 @@ fn the_sensitive_gate_reads_v097_group_records_and_masks_their_names() {
     let mixed = write("mixed.jsonl", &format!("{clean}{leaky}"));
     let (group_a, group_b) = (write("ga.jsonl", &leaky), write("gb.jsonl", &leaky));
     let (schema_a, schema_b) = (write("sa.jsonl", &schema), write("sb.jsonl", &schema));
-    let data_dir = common::scratch_dir("http-import-sensitive-v097-group");
+    let data_dir = scratch_path("http-import-sensitive-v097-group");
     let run = |args: &[&str]| {
         let mut all = vec!["--refuse-sensitive"];
         all.extend(args);
@@ -326,8 +320,6 @@ fn the_sensitive_gate_reads_v097_group_records_and_masks_their_names() {
         stderr.contains("context '«redacted email ") && stderr.contains("is not on this server"),
         "{stderr}"
     );
-    let _ = std::fs::remove_dir_all(&batches);
-    let _ = std::fs::remove_dir_all(&data_dir);
 }
 
 /// A v0.9.7 file states a context's create block on its first source
@@ -359,7 +351,7 @@ fn a_v097_dry_run_refuses_every_source_the_import_refuses() {
     // The create block's file comes last: order must not matter.
     let (b, a) = (write("b.jsonl", &second), write("a.jsonl", &first));
     let lone = write("lone.jsonl", &format!("{second}{secret}{schema}"));
-    let data_dir = common::scratch_dir("http-import-sensitive-v097-create");
+    let data_dir = scratch_path("http-import-sensitive-v097-create");
     let run = |args: &[&str]| {
         let mut all = vec!["--refuse-sensitive"];
         all.extend(args);
@@ -399,8 +391,6 @@ fn a_v097_dry_run_refuses_every_source_the_import_refuses() {
         stderr.contains("batches[1] (context '«redacted email "),
         "{stderr}"
     );
-    let _ = std::fs::remove_dir_all(&batches);
-    let _ = std::fs::remove_dir_all(&data_dir);
 }
 
 /// ADR 0038 §3.4 (#883): `--refuse-sensitive` refuses the batch that
@@ -425,7 +415,7 @@ fn an_offline_import_refuses_a_sensitive_batch_by_path_and_applies_the_rest() {
         ),
     )
     .unwrap();
-    let data_dir = common::scratch_dir("http-import-refuse-sensitive");
+    let data_dir = scratch_path("http-import-refuse-sensitive");
 
     // Dry run: judged, nothing applied, exit 1.
     let (code, stdout, stderr) = run_import(
@@ -489,7 +479,7 @@ fn an_offline_import_refuses_a_sensitive_batch_by_path_and_applies_the_rest() {
     assert!(error.starts_with("sensitive: batches[1]."), "{error}");
     assert!(!error.contains(key), "{error}");
 
-    let server = Server::start_on("import-refuse-sensitive", data_dir.clone());
+    let server = Server::start_on("import-refuse-sensitive", data_dir);
     let passages = server.ok(
         "POST",
         &format!("/contexts/{}/sources/lookup", server.cx("sake")),
@@ -511,7 +501,7 @@ fn an_offline_import_refuses_a_sensitive_batch_by_path_and_applies_the_rest() {
         Some(0),
         "{leaky}"
     );
-    drop(server);
+    let data_dir = server.stop_hard();
 
     // A refused batch and a file that fails validation, under --json:
     // the run ends early, the document still names both.
@@ -544,7 +534,7 @@ fn an_offline_import_refuses_a_sensitive_batch_by_path_and_applies_the_rest() {
 
     // Without the flag, the same file applies whole — import judges
     // nothing it was not asked to — and the leaky batch is served.
-    let data_dir = common::scratch_dir("http-import-refuse-sensitive-off");
+    let data_dir = scratch_path("http-import-refuse-sensitive-off");
     let (code, stdout, stderr) = run_import(&data_dir, &[file.to_str().unwrap()]);
     assert_eq!(code, 0, "stdout: {stdout}\nstderr: {stderr}");
     assert!(
@@ -577,8 +567,6 @@ fn an_offline_import_refuses_a_sensitive_batch_by_path_and_applies_the_rest() {
         Some(json!({"subject": "高瀬", "label": "鍵"})),
     );
     assert_eq!(leaky["matches"][0]["object"], json!(key), "{leaky}");
-    drop(server);
-    let _ = std::fs::remove_dir_all(&batches);
 }
 
 /// The offline exit code is 1 for EACH failure kind on its own — a
@@ -600,7 +588,7 @@ fn an_offline_import_exits_one_for_each_failure_kind_alone() {
         ),
     )
     .unwrap();
-    let data_dir = common::scratch_dir("http-import-exit-schema");
+    let data_dir = scratch_path("http-import-exit-schema");
     let (code, stdout, stderr) = run_import(&data_dir, &[schema.to_str().unwrap()]);
     assert_eq!(code, 1, "stdout: {stdout}\nstderr: {stderr}");
     assert!(
@@ -623,7 +611,7 @@ fn an_offline_import_exits_one_for_each_failure_kind_alone() {
         format!("{batch}{{\"type\": \"group\", \"id\": \"00000000-0000-4000-9000-670000000000\", \"name\": \"g\", \"context_ids\": [\"20aeff04-94e8-48d1-88c7-04e1f488a589\"]}}\n"),
     )
     .unwrap();
-    let data_dir = common::scratch_dir("http-import-exit-group");
+    let data_dir = scratch_path("http-import-exit-group");
     let (code, stdout, stderr) = run_import(&data_dir, &[group.to_str().unwrap()]);
     assert_eq!(code, 1, "stdout: {stdout}\nstderr: {stderr}");
     assert!(
@@ -648,7 +636,7 @@ fn an_offline_import_exits_one_for_each_failure_kind_alone() {
          {\"alias\": \"A\", \"canonical\": \"Y\", \"kind\": \"concept\"}\n",
     )
     .unwrap();
-    let data_dir = common::scratch_dir("http-import-exit-apply");
+    let data_dir = scratch_path("http-import-exit-apply");
     let (code, stdout, stderr) = run_import(&data_dir, &[conflict.to_str().unwrap()]);
     assert_eq!(code, 1, "stdout: {stdout}\nstderr: {stderr}");
     assert!(
@@ -666,7 +654,7 @@ fn an_offline_import_exits_one_for_each_failure_kind_alone() {
         format!("{batch}{{\"passage\": \"青嶺酒造の杜氏は高瀬。\"}}\n"),
     )
     .unwrap();
-    let data_dir = common::scratch_dir("http-import-exit-embed");
+    let data_dir = scratch_path("http-import-exit-embed");
     let (code, stdout, stderr) = run_cli(
         &["import", plain.to_str().unwrap()],
         &[
@@ -682,7 +670,6 @@ fn an_offline_import_exits_one_for_each_failure_kind_alone() {
         "{stdout}"
     );
     assert!(stderr.contains("embedding refresh failed"), "{stderr}");
-    let _ = std::fs::remove_dir_all(&batches);
 }
 
 /// An offline run flushes every 100,000 ops it wrote, refused batches'
@@ -723,7 +710,7 @@ fn an_offline_import_flushes_mid_run_so_a_full_log_takes_writes_again() {
     .concat();
     std::fs::write(&file, stream).unwrap();
 
-    let data_dir = common::scratch_dir("http-import-mid-run-flush");
+    let data_dir = scratch_path("http-import-mid-run-flush");
     let (code, stdout, stderr) = run_cli(
         &["import", "--json", file.to_str().unwrap()],
         &[
@@ -751,7 +738,6 @@ fn an_offline_import_flushes_mid_run_so_a_full_log_takes_writes_again() {
         ["full-1a", "full-1b", "full-2a"],
         "{stderr}"
     );
-    let _ = std::fs::remove_dir_all(&batches);
 }
 
 /// #884: `--redact-rules` joins the built-ins for the import gate; it
@@ -768,7 +754,7 @@ fn an_offline_import_refuses_by_a_user_rule_and_needs_the_gate_for_it() {
     .unwrap();
     let rules = batches.join("rules.tsv");
     std::fs::write(&rules, "emp_id\t\\bEMP-\\d{6}\\b\n").unwrap();
-    let data_dir = common::scratch_dir("http-import-refuse-user-rule");
+    let data_dir = scratch_path("http-import-refuse-user-rule");
 
     let (code, stdout, stderr) = run_import(
         &data_dir,
@@ -831,7 +817,6 @@ fn an_offline_import_refuses_by_a_user_rule_and_needs_the_gate_for_it() {
         stderr.contains("line 1: 'email' is a built-in rule's name"),
         "{stderr}"
     );
-    let _ = std::fs::remove_dir_all(&batches);
 }
 
 /// `import --json` (issue #371) must answer the same shape `POST
@@ -847,7 +832,7 @@ fn an_offline_import_json_matches_the_http_endpoints_own_shape() {
                 {\"passage\": \"蔵の杜氏は高瀬。\"}\n";
     std::fs::write(&file, body).unwrap();
 
-    let data_dir = common::scratch_dir("http-import-json");
+    let data_dir = scratch_path("http-import-json");
     let (code, stdout, stderr) = run_import(&data_dir, &["--json", file.to_str().unwrap()]);
     assert_eq!(code, 0, "stdout: {stdout}\nstderr: {stderr}");
     let local: Value = serde_json::from_str(&stdout)
@@ -872,9 +857,6 @@ fn an_offline_import_json_matches_the_http_endpoints_own_shape() {
     assert_eq!(status, 200, "{remote}");
     let remote_outcome = &remote["result"]["batches"][0];
     assert_eq!(local_outcome, remote_outcome, "local vs remote outcome");
-
-    let _ = std::fs::remove_dir_all(&batches);
-    let _ = std::fs::remove_dir_all(&data_dir);
 }
 
 /// A batch refused mid-run must still leave `--json`'s stdout as one
@@ -900,11 +882,7 @@ fn an_offline_import_json_represents_a_refused_batch_in_failed_batches() {
     )
     .unwrap();
 
-    let data_dir = std::env::temp_dir().join(format!(
-        "taguru-http-import-json-failed-batch-{}",
-        std::process::id()
-    ));
-    let _ = std::fs::remove_dir_all(&data_dir);
+    let data_dir = scratch_path("http-import-json-failed-batch");
     let (code, stdout, stderr) = run_import(&data_dir, &["--json", file.to_str().unwrap()]);
     assert_eq!(code, 1, "stdout: {stdout}\nstderr: {stderr}");
     let report: Value = serde_json::from_str(&stdout)
@@ -943,8 +921,6 @@ fn an_offline_import_json_represents_a_refused_batch_in_failed_batches() {
         status, 200,
         "the batch after the refusal must still have landed"
     );
-
-    let _ = std::fs::remove_dir_all(&batches);
 }
 
 /// `import --dry-run --json` offline never boots the registry, so it
@@ -970,11 +946,7 @@ fn an_offline_dry_run_json_reports_pre_apply_counts_only() {
     )
     .unwrap();
 
-    let data_dir = std::env::temp_dir().join(format!(
-        "taguru-http-import-json-dry-run-{}",
-        std::process::id()
-    ));
-    let _ = std::fs::remove_dir_all(&data_dir);
+    let data_dir = scratch_path("http-import-json-dry-run");
     let (code, stdout, stderr) =
         run_import(&data_dir, &["--dry-run", "--json", file.to_str().unwrap()]);
     assert_eq!(code, 0, "stdout: {stdout}\nstderr: {stderr}");
@@ -1009,8 +981,6 @@ fn an_offline_dry_run_json_reports_pre_apply_counts_only() {
         !data_dir.exists(),
         "a dry run must not create TAGURU_DATA_DIR"
     );
-
-    let _ = std::fs::remove_dir_all(&batches);
 }
 
 /// `apply_batch`'s question bookkeeping (src/ingest.rs) had no coverage
@@ -1033,11 +1003,7 @@ fn an_offline_import_carries_questions_through_to_the_search_index() {
     )
     .unwrap();
 
-    let data_dir = std::env::temp_dir().join(format!(
-        "taguru-http-import-questions-{}",
-        std::process::id()
-    ));
-    let _ = std::fs::remove_dir_all(&data_dir);
+    let data_dir = scratch_path("http-import-questions");
     let (code, stdout, stderr) = run_import(&data_dir, &[file.to_str().unwrap()]);
     assert_eq!(code, 0, "stdout: {stdout}\nstderr: {stderr}");
     assert!(
@@ -1057,7 +1023,6 @@ fn an_offline_import_carries_questions_through_to_the_search_index() {
     let hit = &hits["hits"][0];
     assert_eq!(hit["source_id"], "doc-guide");
     assert_eq!(hit["paragraph"], 1, "the hit names the answering PARAGRAPH");
-    let _ = std::fs::remove_dir_all(&batches);
 }
 
 /// The import-time bookkeeping for storing/dropping section markers —
@@ -1078,18 +1043,13 @@ fn an_offline_import_carries_sections_through_and_drops_out_of_range_ones() {
     )
     .unwrap();
 
-    let data_dir = std::env::temp_dir().join(format!(
-        "taguru-http-import-sections-{}",
-        std::process::id()
-    ));
-    let _ = std::fs::remove_dir_all(&data_dir);
+    let data_dir = scratch_path("http-import-sections");
     let (code, stdout, stderr) = run_import(&data_dir, &[file.to_str().unwrap()]);
     assert_eq!(code, 0, "stdout: {stdout}\nstderr: {stderr}");
     assert!(
         stdout.contains("+1 section(s) (1 dropped: no such paragraph)"),
         "{stdout}"
     );
-    let _ = std::fs::remove_dir_all(&batches);
 }
 
 /// The locator line (ADR 0007 §7) rides the same batch shape and the
@@ -1109,11 +1069,7 @@ fn an_offline_import_carries_locators_through_and_drops_out_of_range_ones() {
     )
     .unwrap();
 
-    let data_dir = std::env::temp_dir().join(format!(
-        "taguru-http-import-locators-{}",
-        std::process::id()
-    ));
-    let _ = std::fs::remove_dir_all(&data_dir);
+    let data_dir = scratch_path("http-import-locators");
     let (code, stdout, stderr) = run_import(&data_dir, &[file.to_str().unwrap()]);
     assert_eq!(code, 0, "stdout: {stdout}\nstderr: {stderr}");
     assert!(
@@ -1132,7 +1088,6 @@ fn an_offline_import_carries_locators_through_and_drops_out_of_range_ones() {
         json!({"kind": "page", "value": "12"}),
         "{citation}"
     );
-    let _ = std::fs::remove_dir_all(&batches);
 }
 
 /// Unlike questions/sections above, an association's paragraph is
@@ -1156,11 +1111,7 @@ fn an_offline_import_drops_an_out_of_range_association_paragraph_but_keeps_the_f
     )
     .unwrap();
 
-    let data_dir = std::env::temp_dir().join(format!(
-        "taguru-http-import-assoc-paragraph-{}",
-        std::process::id()
-    ));
-    let _ = std::fs::remove_dir_all(&data_dir);
+    let data_dir = scratch_path("http-import-assoc-paragraph");
     let (code, stdout, stderr) = run_import(&data_dir, &[file.to_str().unwrap()]);
     assert_eq!(code, 0, "stdout: {stdout}\nstderr: {stderr}");
     // Both facts land — the out-of-range locator does not cost its
@@ -1197,7 +1148,6 @@ fn an_offline_import_drops_an_out_of_range_association_paragraph_but_keeps_the_f
         json!(null),
         "an out-of-range paragraph must be cleared, not left dangling: {brewer}"
     );
-    let _ = std::fs::remove_dir_all(&batches);
 }
 
 /// The same silent clamp, reached through the direct HTTP path instead
@@ -1286,11 +1236,7 @@ fn an_attributions_section_label_resolves_on_read_but_is_never_fabricated() {
     )
     .unwrap();
 
-    let data_dir = std::env::temp_dir().join(format!(
-        "taguru-http-import-section-resolution-{}",
-        std::process::id()
-    ));
-    let _ = std::fs::remove_dir_all(&data_dir);
+    let data_dir = scratch_path("http-import-section-resolution");
     let (code, stdout, stderr) = run_import(&data_dir, &[file.to_str().unwrap()]);
     assert_eq!(code, 0, "stdout: {stdout}\nstderr: {stderr}");
 
@@ -1431,8 +1377,6 @@ fn an_attributions_section_label_resolves_on_read_but_is_never_fabricated() {
         json!("杜氏"),
         "unreachable_from's associations must resolve sections too: {orphan_match}"
     );
-
-    let _ = std::fs::remove_dir_all(&batches);
 }
 
 #[test]
@@ -1449,7 +1393,7 @@ fn reimporting_a_source_replaces_it_instead_of_doubling() {
     )
     .unwrap();
 
-    let data_dir = common::scratch_dir("http-import-idem");
+    let data_dir = scratch_path("http-import-idem");
     // Twice: the weight must not accumulate across identical imports.
     for _ in 0..2 {
         let (code, stdout, stderr) = run_import(&data_dir, &[file.to_str().unwrap()]);
@@ -1487,7 +1431,6 @@ fn reimporting_a_source_replaces_it_instead_of_doubling() {
         Some(json!({"subject": "蔵", "label": "杜氏"})),
     );
     assert_eq!(edge["matches"][0]["weight"], json!(5.0));
-    let _ = std::fs::remove_dir_all(&batches);
 }
 
 /// A predicted alias rejection is caught before the first mutation, so
@@ -1508,11 +1451,7 @@ fn a_predicted_alias_rejection_touches_no_context_for_the_refresh_pass() {
 "#,
     )
     .unwrap();
-    let data_dir = std::env::temp_dir().join(format!(
-        "taguru-http-import-partial-touch-{}",
-        std::process::id()
-    ));
-    let _ = std::fs::remove_dir_all(&data_dir);
+    let data_dir = scratch_path("http-import-partial-touch");
     let (code, stdout, stderr) = run_import(&data_dir, &[setup.to_str().unwrap()]);
     assert_eq!(code, 0, "stdout: {stdout}\nstderr: {stderr}");
 
@@ -1551,7 +1490,6 @@ fn a_predicted_alias_rejection_touches_no_context_for_the_refresh_pass() {
         json!([]),
         "the rejected batch's association must not have landed"
     );
-    let _ = std::fs::remove_dir_all(&batches);
 }
 
 /// The CLI-facing test above confirms nothing NEW landed; this
@@ -1614,7 +1552,6 @@ fn import_refuses_a_data_directory_a_live_server_holds() {
     // way out — importing into a RUNNING server is `import --url`,
     // not a second offline process racing the first.
     assert!(stderr.contains("import --url"), "{stderr}");
-    let _ = std::fs::remove_dir_all(&batches);
 }
 
 #[test]
@@ -1633,7 +1570,7 @@ fn a_malformed_file_refuses_the_whole_import_before_any_write() {
     )
     .unwrap();
 
-    let data_dir = common::scratch_dir("http-import-refuse");
+    let data_dir = scratch_path("http-import-refuse");
     let (code, _, stderr) = run_import(&data_dir, &[good.to_str().unwrap(), bad.to_str().unwrap()]);
     assert_eq!(code, 1, "{stderr}");
     assert!(stderr.contains("line 3"), "{stderr}");
@@ -1647,7 +1584,6 @@ fn a_malformed_file_refuses_the_whole_import_before_any_write() {
     assert_eq!(code, 0, "{stderr}");
     assert!(stdout.contains("dry run"), "{stdout}");
     assert!(!data_dir.exists(), "a dry run must not touch the disk");
-    let _ = std::fs::remove_dir_all(&batches);
 }
 
 #[test]
@@ -2869,16 +2805,10 @@ fn importing_into_an_absent_context_needs_a_create_block() {
         "{\"type\": \"source\", \"context_id\": \"ead6ef03-d61e-460c-933d-6d450c50a1e5\", \"id\": \"s\"}\n",
     )
     .unwrap();
-    let data_dir = std::env::temp_dir().join(format!(
-        "taguru-http-import-nocreate-{}",
-        std::process::id()
-    ));
-    let _ = std::fs::remove_dir_all(&data_dir);
+    let data_dir = scratch_path("http-import-nocreate");
     let (code, _, stderr) = run_import(&data_dir, &[file.to_str().unwrap()]);
     assert_eq!(code, 1, "{stderr}");
     assert!(stderr.contains("no create block"), "{stderr}");
-    let _ = std::fs::remove_dir_all(&batches);
-    let _ = std::fs::remove_dir_all(&data_dir);
 }
 
 /// A schema document (#382, S4 of #218's ADR 0009 split): one relation
@@ -2931,9 +2861,6 @@ fn import_report_line_names_schema_warnings_in_warn_mode() {
     let (code, stdout, stderr) = run_import(&data_dir, &[file.to_str().unwrap()]);
     assert_eq!(code, 0, "stdout: {stdout}\nstderr: {stderr}");
     assert!(stdout.contains("schema warnings: 1"), "{stdout}");
-
-    let _ = std::fs::remove_dir_all(&batches);
-    let _ = std::fs::remove_dir_all(&data_dir);
 }
 
 /// `strict`: a schema violation refuses the batch — exit 1, the
@@ -2967,8 +2894,6 @@ fn import_refuses_a_strict_schema_violation_and_writes_nothing() {
         json!(0),
         "the refused batch must not have written the type assertion or the fact"
     );
-
-    let _ = std::fs::remove_dir_all(&batches);
 }
 
 /// An embeddings stub: every call answers 200 with one width-4 vector
@@ -3050,7 +2975,7 @@ fn an_offline_import_exits_one_when_only_the_gloss_refresh_fails() {
     let batches = batch_dir("import-exit-gloss-only");
     let file = batches.join("a.jsonl");
     std::fs::write(&file, EMBED_BATCH).unwrap();
-    let data_dir = common::scratch_dir("http-import-exit-gloss-only");
+    let data_dir = scratch_path("http-import-exit-gloss-only");
     let (code, stdout, stderr) = run_cli(
         &["import", file.to_str().unwrap()],
         &[
@@ -3069,7 +2994,6 @@ fn an_offline_import_exits_one_when_only_the_gloss_refresh_fails() {
         !stderr.contains("passage embedding refresh failed"),
         "{stderr}"
     );
-    let _ = std::fs::remove_dir_all(&batches);
 }
 
 /// The passage refresh failing while the gloss refresh succeeds is
@@ -3081,7 +3005,7 @@ fn an_offline_import_exits_one_when_only_the_passage_refresh_fails() {
     let batches = batch_dir("import-exit-passage-only");
     let file = batches.join("a.jsonl");
     std::fs::write(&file, EMBED_BATCH).unwrap();
-    let data_dir = common::scratch_dir("http-import-exit-passage-only");
+    let data_dir = scratch_path("http-import-exit-passage-only");
     let (code, stdout, stderr) = run_cli(
         &["import", file.to_str().unwrap()],
         &[
@@ -3101,7 +3025,6 @@ fn an_offline_import_exits_one_when_only_the_passage_refresh_fails() {
         !stderr.contains("sake: embedding refresh failed"),
         "{stderr}"
     );
-    let _ = std::fs::remove_dir_all(&batches);
 }
 
 /// With a working provider the human report names both embedding
@@ -3122,7 +3045,7 @@ fn an_offline_import_reports_embedding_lines_only_outside_json() {
         ]
     };
 
-    let data_dir = common::scratch_dir("http-import-embed-lines-text");
+    let data_dir = scratch_path("http-import-embed-lines-text");
     let owned = env(&data_dir);
     let pairs: Vec<(&str, &str)> = owned.iter().map(|(k, v)| (*k, v.as_str())).collect();
     let (code, stdout, stderr) = run_cli(&["import", file.to_str().unwrap()], &pairs);
@@ -3130,7 +3053,7 @@ fn an_offline_import_reports_embedding_lines_only_outside_json() {
     assert!(stdout.contains("sake: embedded 3 glosses"), "{stdout}");
     assert!(stdout.contains("sake: embedded 1 passages"), "{stdout}");
 
-    let data_dir = common::scratch_dir("http-import-embed-lines-json");
+    let data_dir = scratch_path("http-import-embed-lines-json");
     let owned = env(&data_dir);
     let pairs: Vec<(&str, &str)> = owned.iter().map(|(k, v)| (*k, v.as_str())).collect();
     let (code, stdout, stderr) = run_cli(&["import", "--json", file.to_str().unwrap()], &pairs);
@@ -3138,7 +3061,6 @@ fn an_offline_import_reports_embedding_lines_only_outside_json() {
     let report: Value = serde_json::from_str(&stdout)
         .unwrap_or_else(|error| panic!("--json must be one JSON document: {error}\n{stdout}"));
     assert_eq!(report["batches"][0]["source_id"], json!("a.md"));
-    let _ = std::fs::remove_dir_all(&batches);
 }
 
 /// `--dry-run --json` counts concept and label aliases together, and
@@ -3159,7 +3081,7 @@ fn an_offline_dry_run_counts_every_alias_kind_and_describes_schemas() {
          \"closed_labels\": false, \"types\": {}, \"relations\": {}}\n",
     )
     .unwrap();
-    let data_dir = common::scratch_dir("http-import-dry-run-aliases-schema");
+    let data_dir = scratch_path("http-import-dry-run-aliases-schema");
 
     let (code, stdout, stderr) =
         run_import(&data_dir, &["--dry-run", "--json", file.to_str().unwrap()]);
@@ -3177,7 +3099,6 @@ fn an_offline_dry_run_counts_every_alias_kind_and_describes_schemas() {
         )),
         "{stdout}"
     );
-    let _ = std::fs::remove_dir_all(&batches);
 }
 
 /// A v0.9.7 export directory as that release's `taguru export --out`
@@ -3206,7 +3127,7 @@ const V097_ALL: &str = "{\"taguru_group\":1,\"name\":\"all\",\"groups\":[\"drink
 const V097_DRINKS: &str = "{\"taguru_group\":1,\"name\":\"drinks\",\"description\":\"飲み物\",\
                            \"contexts\":[\"sake/kura\",\"wine\"]}\n";
 
-fn write_v097_export(tag: &str) -> std::path::PathBuf {
+fn write_v097_export(tag: &str) -> ScratchPath {
     let dir = batch_dir(tag);
     std::fs::write(dir.join("sake%2Fkura.jsonl"), V097_KURA).unwrap();
     std::fs::write(dir.join("wine.jsonl"), V097_WINE).unwrap();
@@ -3217,7 +3138,7 @@ fn write_v097_export(tag: &str) -> std::path::PathBuf {
 
 /// The same data in the current format, under ids chosen here — what a
 /// v0.9.7 import must read back equal to.
-fn write_current_equivalent(tag: &str) -> std::path::PathBuf {
+fn write_current_equivalent(tag: &str) -> ScratchPath {
     let kura = "3f2a9c1e-5b7d-4e86-9a10-0c4d8e2f7a63";
     let wine = "1d8b4cf8-54cd-42f4-8688-49c4ce329da7";
     let all = "00000000-0000-4000-9000-0000000000a1";
@@ -3268,7 +3189,7 @@ fn export_by_name(
     data_dir: &std::path::Path,
     tag: &str,
 ) -> std::collections::BTreeMap<String, String> {
-    let out = common::scratch_dir(&format!("legacy-export-{tag}"));
+    let out = scratch_path(&format!("legacy-export-{tag}"));
     let (code, stdout, stderr) = run_cli(
         &["export", "--out", out.to_str().unwrap()],
         &[("TAGURU_DATA_DIR", data_dir.to_str().unwrap())],
@@ -3310,7 +3231,6 @@ fn export_by_name(
         };
         files.insert(rename(&file_name), text);
     }
-    let _ = std::fs::remove_dir_all(&out);
     files
 }
 
@@ -3322,8 +3242,8 @@ fn export_by_name(
 fn a_v097_export_imports_offline_and_reads_back_equal() {
     let legacy = write_v097_export("legacy-offline");
     let reference = write_current_equivalent("legacy-offline-reference");
-    let data_dir = common::scratch_dir("http-import-legacy-offline");
-    let reference_dir = common::scratch_dir("http-import-legacy-offline-reference");
+    let data_dir = scratch_path("http-import-legacy-offline");
+    let reference_dir = scratch_path("http-import-legacy-offline-reference");
 
     // A dry run names each v0.9.7 batch by the context name its header
     // carried (no id is settled before the import runs) and writes
@@ -3392,8 +3312,6 @@ fn a_v097_export_imports_offline_and_reads_back_equal() {
         drinks["context_ids"],
         server.cx_sorted(&["sake/kura", "wine"])
     );
-    let _ = std::fs::remove_dir_all(&legacy);
-    let _ = std::fs::remove_dir_all(&reference);
 }
 
 /// Concurrent v0.9.7 bodies naming the same absent context: each one
@@ -3427,12 +3345,12 @@ fn concurrent_v097_imports_of_one_absent_name_create_it_once() {
 #[test]
 fn a_v097_export_imports_over_post_import_and_reads_back_equal() {
     let reference = write_current_equivalent("legacy-post-reference");
-    let reference_dir = common::scratch_dir("http-import-legacy-post-reference");
+    let reference_dir = scratch_path("http-import-legacy-post-reference");
     let (code, stdout, stderr) = run_import(&reference_dir, &[reference.to_str().unwrap()]);
     assert_eq!(code, 0, "stdout: {stdout}\nstderr: {stderr}");
 
-    let data_dir = common::scratch_dir("http-import-legacy-post");
-    let server = Server::start_on("legacy-post", data_dir.clone());
+    let data_dir = scratch_path("http-import-legacy-post");
+    let server = Server::start_on("legacy-post", data_dir);
     let groups = format!("{V097_ALL}{V097_DRINKS}");
     for round in 0..2 {
         for body in [V097_KURA, V097_WINE, groups.as_str()] {
@@ -3452,7 +3370,6 @@ fn a_v097_export_imports_over_post_import_and_reads_back_equal() {
         export_by_name(&data_dir, "post"),
         export_by_name(&reference_dir, "post-reference")
     );
-    let _ = std::fs::remove_dir_all(&reference);
 }
 
 /// A v0.9.7 name several standing contexts carry is refused by name,
@@ -3469,7 +3386,7 @@ fn a_v097_name_several_contexts_carry_is_refused_and_nothing_written() {
          \"id\":\"seed\",\"create\":{\"name\":\"wine\"}}\n",
     )
     .unwrap();
-    let data_dir = common::scratch_dir("http-import-legacy-ambiguous");
+    let data_dir = scratch_path("http-import-legacy-ambiguous");
     let (code, stdout, stderr) = run_import(&data_dir, &[twins.to_str().unwrap()]);
     assert_eq!(code, 0, "stdout: {stdout}\nstderr: {stderr}");
 
@@ -3496,8 +3413,6 @@ fn a_v097_name_several_contexts_carry_is_refused_and_nothing_written() {
     assert_eq!(body["retryable_after_correction"], json!(true), "{body}");
     let (status, body) = post_import(&server, V097_KURA, None);
     assert_eq!(status, 200, "an unambiguous name still imports: {body}");
-    let _ = std::fs::remove_dir_all(&legacy);
-    let _ = std::fs::remove_dir_all(&twins);
 }
 
 /// A file mixing v0.9.7 records with current-format ones is refused by
@@ -3511,7 +3426,7 @@ fn a_file_mixing_v097_and_current_records_is_refused() {
          \"id\":\"a.md\",\"create\":{{\"name\":\"sake\"}}}}\n"
     );
     std::fs::write(&file, &mixed).unwrap();
-    let data_dir = common::scratch_dir("http-import-legacy-mixed");
+    let data_dir = scratch_path("http-import-legacy-mixed");
     let (code, stdout, stderr) = run_import(&data_dir, &[file.to_str().unwrap()]);
     assert_eq!(code, 1, "stdout: {stdout}\nstderr: {stderr}");
     assert!(
@@ -3525,7 +3440,6 @@ fn a_file_mixing_v097_and_current_records_is_refused() {
     assert_eq!(status, 400, "{body}");
     assert_eq!(body["integrity"], json!("nothing_written"), "{body}");
     assert!(server.try_cx("wine").is_none() && server.try_cx("sake").is_none());
-    let _ = std::fs::remove_dir_all(&batches);
 }
 
 /// Two v0.9.7 files stating the same source of the same context conflict
@@ -3538,7 +3452,7 @@ fn two_v097_files_stating_one_source_refuse_the_run() {
     let second = batches.join("wine-b.jsonl");
     std::fs::write(&first, V097_WINE).unwrap();
     std::fs::write(&second, V097_WINE).unwrap();
-    let data_dir = common::scratch_dir("http-import-legacy-duplicate");
+    let data_dir = scratch_path("http-import-legacy-duplicate");
     let (code, stdout, stderr) = run_import(
         &data_dir,
         &[first.to_str().unwrap(), second.to_str().unwrap()],
@@ -3553,7 +3467,6 @@ fn two_v097_files_stating_one_source_refuse_the_run() {
         "{stderr}"
     );
     assert!(common::try_context_stem(&data_dir, "wine").is_none());
-    let _ = std::fs::remove_dir_all(&batches);
 }
 
 /// The conflict only ids reveal: a v0.9.7 file naming a standing
@@ -3575,7 +3488,7 @@ fn a_v097_file_and_a_current_file_claiming_one_source_by_id_refuse_the_run() {
         ),
     )
     .unwrap();
-    let data_dir = common::scratch_dir("http-import-legacy-id-conflict");
+    let data_dir = scratch_path("http-import-legacy-id-conflict");
     let (code, stdout, stderr) = run_import(&data_dir, &[seed.to_str().unwrap()]);
     assert_eq!(code, 0, "stdout: {stdout}\nstderr: {stderr}");
 
@@ -3625,7 +3538,6 @@ fn a_v097_file_and_a_current_file_claiming_one_source_by_id_refuse_the_run() {
         ["杜氏"],
         "nothing of the refused run landed: {facts}"
     );
-    let _ = std::fs::remove_dir_all(&batches);
 }
 
 /// `import --url` does not read a v0.9.7 file: it refuses before
@@ -3649,5 +3561,4 @@ fn import_url_refuses_a_v097_file_naming_the_entrances_that_read_it() {
         "{stderr}"
     );
     assert!(server.try_cx("wine").is_none());
-    let _ = std::fs::remove_dir_all(&legacy);
 }

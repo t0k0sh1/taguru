@@ -87,6 +87,9 @@ mod remote;
 mod replica;
 #[path = "../schema.rs"]
 mod schema;
+#[cfg(test)]
+#[path = "../scratch.rs"]
+mod scratch;
 #[path = "../sensitive.rs"]
 mod sensitive;
 #[path = "../sha256.rs"]

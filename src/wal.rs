@@ -1014,13 +1014,10 @@ pub fn truncate_to(path: &Path, len: u64) -> io::Result<()> {
 mod tests {
     use super::*;
     use crate::registry::AssocOp;
-    use std::path::PathBuf;
+    use crate::scratch::{ScratchPath, scratch_path};
 
-    fn scratch_wal(tag: &str) -> PathBuf {
-        let dir = std::env::temp_dir().join(format!("taguru-wal-{tag}-{}", std::process::id()));
-        let _ = fs::remove_dir_all(&dir);
-        fs::create_dir_all(&dir).unwrap();
-        dir.join("test.wal.jsonl")
+    fn scratch_wal(tag: &str) -> ScratchPath {
+        scratch_path(&format!("wal-{tag}"))
     }
 
     fn associate(subject: &str) -> WalOp {

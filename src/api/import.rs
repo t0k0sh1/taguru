@@ -1542,13 +1542,7 @@ pub async fn export_group(
 mod tests {
     use super::*;
     use crate::registry::ContextMeta;
-
-    fn scratch_state(tag: &str) -> AppState {
-        let dir =
-            std::env::temp_dir().join(format!("taguru-api-import-{tag}-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        AppState::boot(dir, usize::MAX, None).unwrap()
-    }
+    use crate::registry::test_support::scratch_state;
 
     fn schema_line(context_id: &str) -> String {
         format!(

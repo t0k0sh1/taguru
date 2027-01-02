@@ -201,6 +201,7 @@ impl LaneState {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::scratch::scratch_dir;
 
     /// #562 item 6: at or above the default WAL ceiling (every real
     /// deployment), the deferral budget is unaffected.
@@ -245,8 +246,7 @@ mod tests {
 
     #[test]
     fn a_file_stays_the_same_while_it_grows_but_not_when_another_takes_its_name() {
-        let dir = std::env::temp_dir().join(format!("taguru-same-file-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
+        let dir = scratch_dir("same-file");
         let [path, other] = ["log", "other"].map(|name| dir.join(name));
         let sig = || FileSig::of(&std::fs::metadata(&path).unwrap());
         std::fs::write(&path, b"one").unwrap();
@@ -257,6 +257,5 @@ mod tests {
         std::fs::write(&other, b"one").unwrap();
         std::fs::rename(&other, &path).unwrap();
         assert!(!first.is_same_file(sig()));
-        let _ = std::fs::remove_dir_all(&dir);
     }
 }

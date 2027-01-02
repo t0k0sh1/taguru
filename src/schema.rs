@@ -681,15 +681,7 @@ fn is_pre_revision_shape(bytes: &[u8]) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    /// A fresh, private scratch directory for one test — same shape as
-    /// `crate::registry::test_support::scratch_dir`, duplicated here
-    /// rather than imported: that module is private to `registry`.
-    fn scratch_dir(tag: &str) -> std::path::PathBuf {
-        let dir = std::env::temp_dir().join(format!("taguru-schema-{tag}-{}", std::process::id()));
-        let _ = fs::remove_dir_all(&dir);
-        dir
-    }
+    use crate::scratch::scratch_dir;
 
     fn valid() -> SchemaDocument {
         SchemaDocument {
@@ -809,12 +801,10 @@ mod tests {
     #[test]
     fn document_bytes_hashes_to_what_write_schema_bytes_persists() {
         let dir = scratch_dir("schema-bytes");
-        fs::create_dir_all(&dir).unwrap();
         let document = valid();
         let bytes = document_bytes(&document).unwrap();
         write_schema_bytes(&dir, "sake", &bytes).unwrap();
         assert_eq!(fs::read(schema_path(&dir, "sake")).unwrap(), bytes);
-        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -998,7 +988,6 @@ mod tests {
     #[test]
     fn write_then_load_round_trips_and_matches_the_written_digest() {
         let dir = scratch_dir("schema-roundtrip");
-        fs::create_dir_all(&dir).unwrap();
         let document = valid();
         write_schema(&dir, "sake", &document).unwrap();
         let bytes = fs::read(schema_path(&dir, "sake")).unwrap();
@@ -1008,31 +997,24 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!(loaded.document(), &document);
-
-        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
     fn no_file_and_no_recorded_digest_is_off() {
         let dir = scratch_dir("schema-off");
-        fs::create_dir_all(&dir).unwrap();
         assert!(load_schema(&dir, "sake", None, true).unwrap().is_none());
-        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
     fn a_recorded_digest_with_no_file_refuses() {
         let dir = scratch_dir("schema-missing");
-        fs::create_dir_all(&dir).unwrap();
         let error = load_schema(&dir, "sake", Some("deadbeef"), true).unwrap_err();
         assert!(error.to_string().contains("is missing"), "{error}");
-        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
     fn a_digest_mismatch_refuses_in_either_direction() {
         let dir = scratch_dir("schema-mismatch");
-        fs::create_dir_all(&dir).unwrap();
         write_schema(&dir, "sake", &valid()).unwrap();
 
         // Stale recorded digest under fresh content.
@@ -1042,14 +1024,11 @@ mod tests {
         // A stray file with nothing recorded for it at all.
         let error = load_schema(&dir, "sake", None, true).unwrap_err();
         assert!(error.to_string().contains("does not match"), "{error}");
-
-        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
     fn unparseable_bytes_are_quarantined_and_the_boot_refuses() {
         let dir = scratch_dir("schema-corrupt");
-        fs::create_dir_all(&dir).unwrap();
         let path = schema_path(&dir, "sake");
         fs::write(&path, b"not json").unwrap();
         let digest = sha256_hex(b"not json");
@@ -1062,8 +1041,6 @@ mod tests {
         );
         // The original path is untouched — no empty-record fallback.
         assert_eq!(fs::read(&path).unwrap(), b"not json");
-
-        let _ = fs::remove_dir_all(&dir);
     }
 
     /// `set_aside_corrupt: false` is `taguru inspect`'s contract: it
@@ -1072,7 +1049,6 @@ mod tests {
     #[test]
     fn set_aside_corrupt_false_never_writes_the_quarantine_file() {
         let dir = scratch_dir("schema-corrupt-readonly");
-        fs::create_dir_all(&dir).unwrap();
         let path = schema_path(&dir, "sake");
         fs::write(&path, b"not json").unwrap();
         let digest = sha256_hex(b"not json");
@@ -1083,8 +1059,6 @@ mod tests {
             !schema_corrupt_path(&dir, "sake").exists(),
             "inspect must never write, not even a quarantine copy"
         );
-
-        let _ = fs::remove_dir_all(&dir);
     }
 
     /// `load_schema`'s last failure path: the file reads, its digest
@@ -1094,7 +1068,6 @@ mod tests {
     #[test]
     fn a_parseable_but_invalid_document_refuses_without_quarantine() {
         let dir = scratch_dir("schema-invalid");
-        fs::create_dir_all(&dir).unwrap();
         let bytes =
             br#"{"type":"schema","version":"2099-01-01","mode":"off","closed_labels":false,"types":{},"relations":{}}"#;
         fs::write(schema_path(&dir, "sake"), bytes).unwrap();
@@ -1106,8 +1079,6 @@ mod tests {
             !schema_corrupt_path(&dir, "sake").exists(),
             "a parseable file is not corrupt bytes; nothing is set aside"
         );
-
-        let _ = fs::remove_dir_all(&dir);
     }
 
     /// ReviewImportExport BLOCKER 2: a `{stem}.schema.json` stamped by
@@ -1119,7 +1090,6 @@ mod tests {
     fn a_document_stamped_with_an_earlier_revision_loads_as_this_builds() {
         for (tag, version) in [("schema-0917", "2026-09-17"), ("schema-1001", "2026-10-01")] {
             let dir = scratch_dir(tag);
-            fs::create_dir_all(&dir).unwrap();
             let bytes = format!(
                 r#"{{"type":"schema","version":"{version}","mode":"warn","closed_labels":true,"types":{{"Brewery":{{"is_a":["Org"]}}}},"relations":{{"brews":{{"domain":["Brewery"],"range":[]}}}}}}"#
             );
@@ -1137,7 +1107,6 @@ mod tests {
             assert_eq!(document.mode, SchemaMode::Warn);
             assert!(document.closed_labels);
             assert!(loaded.closure_of("Brewery").contains("Org"));
-            let _ = fs::remove_dir_all(&dir);
         }
     }
 
@@ -1146,7 +1115,6 @@ mod tests {
     #[test]
     fn a_pre_revision_document_refuses_with_the_migration_hint() {
         let dir = scratch_dir("schema-pre-revision");
-        fs::create_dir_all(&dir).unwrap();
         let bytes = br#"{"schema":1,"mode":"off","closed_labels":false,"types":{},"relations":{}}"#;
         fs::write(schema_path(&dir, "sake"), bytes).unwrap();
         let digest = sha256_hex(bytes);
@@ -1159,7 +1127,6 @@ mod tests {
             "{error}"
         );
         assert!(!schema_corrupt_path(&dir, "sake").exists());
-        let _ = fs::remove_dir_all(&dir);
     }
 
     /// A revision that is neither this build's nor an earlier one it
@@ -1168,7 +1135,6 @@ mod tests {
     #[test]
     fn an_unknown_revision_is_named_as_a_newer_build_not_a_hand_edit() {
         let dir = scratch_dir("schema-unknown-revision");
-        fs::create_dir_all(&dir).unwrap();
         let bytes = br#"{"type":"schema","version":"2099-01-01","mode":"off","closed_labels":false,"types":{},"relations":{}}"#;
         fs::write(schema_path(&dir, "sake"), bytes).unwrap();
         let digest = sha256_hex(bytes);
@@ -1178,6 +1144,5 @@ mod tests {
             .to_string();
         assert!(error.contains("a newer one, or a hand edit"), "{error}");
         assert!(!error.contains("a hand-edited file only"), "{error}");
-        let _ = fs::remove_dir_all(&dir);
     }
 }

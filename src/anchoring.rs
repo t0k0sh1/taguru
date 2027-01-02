@@ -772,6 +772,7 @@ fn print_table(segments: &BTreeMap<String, SegmentReport>, totals: &Counts, skip
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::scratch::scratch_dir;
 
     /// Only a source moved to a disambiguated key warns; one listed
     /// under its own name is the ordinary case and stays silent.
@@ -800,12 +801,7 @@ mod tests {
     /// directory with no `.jsonl` is named as such.
     #[test]
     fn harvest_aliases_reads_only_jsonl_files_from_a_directory() {
-        let dir = std::env::temp_dir().join(format!(
-            "taguru-anchoring-vocab-jsonl-{}",
-            std::process::id()
-        ));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
+        let dir = scratch_dir("anchoring-vocab-jsonl");
         std::fs::write(
             dir.join("prior.jsonl"),
             "{\"type\": \"source\",\"context_id\": \"2e7d2c03-a950-4ae2-a5ec-f5b5356885a5\",\"id\":\"prior.md\"}\n\
@@ -827,8 +823,6 @@ mod tests {
         std::fs::write(empty.join(".extract-manifest.json"), "{}\n").unwrap();
         let error = harvest_aliases(&empty).unwrap_err();
         assert_eq!(error, format!("no .jsonl files under {}", empty.display()));
-
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// The issue's own example: 「ごはん/ご飯」×「食べる/たべる」 — any
@@ -1090,9 +1084,7 @@ mod tests {
     /// unparseable lines are not counted.
     #[test]
     fn association_lines_are_the_subject_bearing_lines() {
-        let dir =
-            std::env::temp_dir().join(format!("taguru-anchoring-lines-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
+        let dir = scratch_dir("anchoring-lines");
         let file = dir.join("b.jsonl");
         std::fs::write(
             &file,
@@ -1106,7 +1098,6 @@ mod tests {
         .unwrap();
         assert_eq!(association_lines(&file), vec![3, 6]);
         assert!(association_lines(&dir.join("missing.jsonl")).is_empty());
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// `--list` takes a non-negative integer; anything else is a usage

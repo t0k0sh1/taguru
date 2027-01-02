@@ -2483,6 +2483,7 @@ fn activations_out(state: &AppState, id: &str, matches: Vec<Activation>) -> Vec<
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::scratch::scratch_path;
     use taguru::context::{MatchKind, Resolution};
     use taguru::deadline::Deadline;
 
@@ -2675,11 +2676,7 @@ mod tests {
             panic!("kaboom")
         }
 
-        let dir = std::env::temp_dir().join(format!(
-            "taguru-api-panic-response-shape-{}",
-            std::process::id()
-        ));
-        let _ = std::fs::remove_dir_all(&dir);
+        let dir = scratch_path("api-panic-response-shape");
         let state = AppState::boot(dir.clone(), 1 << 20, None).unwrap();
 
         let app = Router::new().route("/boom", get(boom)).layer({
@@ -2714,8 +2711,6 @@ mod tests {
             !body["error"].as_str().unwrap().contains("kaboom"),
             "{body}"
         );
-
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// The real layer order (CatchPanicLayer inside metrics::track_http,
@@ -2737,11 +2732,7 @@ mod tests {
             panic!("kaboom")
         }
 
-        let dir = std::env::temp_dir().join(format!(
-            "taguru-api-panic-metrics-visibility-{}",
-            std::process::id()
-        ));
-        let _ = std::fs::remove_dir_all(&dir);
+        let dir = scratch_path("api-panic-metrics-visibility");
         let state = AppState::boot(dir.clone(), 1 << 20, None).unwrap();
 
         let app = Router::new()
@@ -2779,8 +2770,6 @@ mod tests {
             rendered.contains("taguru_errors_total{kind=\"panic\"} 1"),
             "{rendered}"
         );
-
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     fn assoc(object: &str, weight: f64) -> Association {
@@ -3233,9 +3222,7 @@ mod tests {
         // the generic "every batch landed" refusal the validation arms emit.
         // Guards the Timeout arm of the message match against deletion, which
         // would fall the Timeout case through to that generic wording.
-        let dir =
-            std::env::temp_dir().join(format!("taguru-api-restore-refusal-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
+        let dir = scratch_path("api-restore-refusal");
         let state = AppState::boot(dir.clone(), 1 << 20, None).unwrap();
 
         let response = restore_refusal(
@@ -3263,8 +3250,6 @@ mod tests {
         // have to parse it out of the message on this arm alone.
         assert_eq!(body["integrity"], "durable_prefix", "{body}");
         assert_eq!(body["durable_batches"], 2, "{body}");
-
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// A group record that fails to persist after some source files
@@ -3275,11 +3260,7 @@ mod tests {
     async fn restore_refusal_reports_durable_batches_when_a_group_fails_to_persist() {
         use crate::registry::RestoreGroupsError;
 
-        let dir = std::env::temp_dir().join(format!(
-            "taguru-api-restore-io-detail-{}",
-            std::process::id()
-        ));
-        let _ = std::fs::remove_dir_all(&dir);
+        let dir = scratch_path("api-restore-io-detail");
         let state = AppState::boot(dir.clone(), 1 << 20, None).unwrap();
 
         let response = restore_refusal(
@@ -3308,8 +3289,6 @@ mod tests {
         );
         assert_eq!(body["integrity"], "durable_prefix", "{body}");
         assert_eq!(body["durable_batches"], 3, "{body}");
-
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// A render refusal while the budget still stands is the conflict
@@ -3318,9 +3297,7 @@ mod tests {
     /// inviting a pointless retry.
     #[tokio::test]
     async fn export_frames_a_render_refusal_as_conflict_while_the_budget_stands() {
-        let dir =
-            std::env::temp_dir().join(format!("taguru-api-export-conflict-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
+        let dir = scratch_path("api-export-conflict");
         let state = AppState::boot(dir.clone(), 1 << 20, None).unwrap();
 
         let response = export_response(
@@ -3345,8 +3322,6 @@ mod tests {
                 .contains("reserved by export"),
             "{body}"
         );
-
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// The same render failure with the budget spent is a timeout, not
@@ -3357,9 +3332,7 @@ mod tests {
     async fn export_reclassifies_a_render_failure_as_timeout_once_the_budget_is_spent() {
         use taguru::deadline::DeadlineExceeded;
 
-        let dir =
-            std::env::temp_dir().join(format!("taguru-api-export-timeout-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
+        let dir = scratch_path("api-export-timeout");
         let state = AppState::boot(dir.clone(), 1 << 20, None).unwrap();
 
         // Mirrors deadline.rs's `a_zero_budget_is_already_expired`: the
@@ -3381,8 +3354,6 @@ mod tests {
             .unwrap();
         let body: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
         assert_eq!(body["code"], ErrorCode::Timeout.as_str(), "{body}");
-
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// A group-restore refusal on a validation arm carries issue #182's
@@ -3393,9 +3364,7 @@ mod tests {
     async fn restore_refusal_carries_the_durable_prefix_fields_on_a_validation_arm() {
         use crate::registry::RestoreGroupsError;
 
-        let dir =
-            std::env::temp_dir().join(format!("taguru-api-restore-detail-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
+        let dir = scratch_path("api-restore-detail");
         let state = AppState::boot(dir.clone(), 1 << 20, None).unwrap();
 
         let response = restore_refusal(
@@ -3413,8 +3382,6 @@ mod tests {
         assert_eq!(body["integrity"], "durable_prefix", "{body}");
         assert_eq!(body["durable_batches"], 2, "{body}");
         assert_eq!(body["retryable_after_correction"], true, "{body}");
-
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// A refused schema record reports the stream's durable prefix the
@@ -3423,11 +3390,7 @@ mod tests {
     /// field, not prose.
     #[tokio::test]
     async fn schema_import_refusal_carries_the_durable_prefix_fields() {
-        let dir = std::env::temp_dir().join(format!(
-            "taguru-api-schema-refusal-detail-{}",
-            std::process::id()
-        ));
-        let _ = std::fs::remove_dir_all(&dir);
+        let dir = scratch_path("api-schema-refusal-detail");
         let state = AppState::boot(dir.clone(), 1 << 20, None).unwrap();
 
         let response = schema_import_refusal(
@@ -3446,8 +3409,6 @@ mod tests {
         assert_eq!(body["integrity"], "durable_prefix", "{body}");
         assert_eq!(body["durable_batches"], 1, "{body}");
         assert_eq!(body["retryable_after_correction"], true, "{body}");
-
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// A budget spent mid-stream answers the timeout with the same
@@ -3499,11 +3460,7 @@ mod tests {
         use axum::routing::post;
         use tower::util::ServiceExt;
 
-        let dir = std::env::temp_dir().join(format!(
-            "taguru-api-audit-drift-permit-{}",
-            std::process::id()
-        ));
-        let _ = std::fs::remove_dir_all(&dir);
+        let dir = scratch_path("api-audit-drift-permit");
         let state = AppState::boot(dir.clone(), 1 << 20, None).unwrap();
         let sake = state.create("sake", ContextMeta::default()).unwrap();
 
@@ -3549,8 +3506,6 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(recovered.status(), StatusCode::OK);
-
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// `limit_to_reach` must be the smallest limit VERIFIED to serve the
@@ -3606,11 +3561,7 @@ mod tests {
             }
         }
 
-        let dir = std::env::temp_dir().join(format!(
-            "taguru-api-limit-to-reach-nonmonotonic-{}",
-            std::process::id()
-        ));
-        let _ = std::fs::remove_dir_all(&dir);
+        let dir = scratch_path("api-limit-to-reach-nonmonotonic");
 
         // rank-1 cosine 1.0 for the canonical, rank-2 cosine 0.9 for a
         // decoy that never touches the lexical tier — two semantic
@@ -3684,8 +3635,6 @@ mod tests {
              serves it in semantic-only mode; a doubling search that starts \
              past merged_at and never looks back would report 13 — {result}"
         );
-
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// issue #620: `bounded_parallel_map` must not let one job's panic
@@ -3760,9 +3709,7 @@ mod tests {
     /// — a caller matching on status/body must see a real refusal.
     #[tokio::test]
     async fn cross_job_panic_names_the_target_and_answers_a_500() {
-        let dir =
-            std::env::temp_dir().join(format!("taguru-api-cross-job-panic-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
+        let dir = scratch_path("api-cross-job-panic");
         let state = AppState::boot(dir.clone(), 1 << 20, None).unwrap();
 
         let response = cross_job_panic(&state, "ghost", Instant::now());
@@ -3778,8 +3725,6 @@ mod tests {
         let body: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
         assert_eq!(body["code"], ErrorCode::Internal.as_str());
         assert!(body["error"].as_str().unwrap().contains("ghost"), "{body}");
-
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// issue #622 finding 2: `check_bounded_len`'s three outcomes
@@ -4036,9 +3981,7 @@ mod tests {
     /// capacity/conflict split is the `full` flag's alone.
     #[tokio::test]
     async fn partial_write_error_counts_a_write_only_when_something_landed() {
-        let dir =
-            std::env::temp_dir().join(format!("taguru-api-partial-write-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
+        let dir = scratch_path("api-partial-write");
         let state = AppState::boot(dir.clone(), 1 << 20, None).unwrap();
         let id = state
             .create("sake", crate::registry::ContextMeta::default())
@@ -4078,8 +4021,6 @@ mod tests {
             ErrorCode::StorageFull.as_str()
         );
         assert_eq!(writes(), 1, "two ops landed, so the write is counted");
-
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// A cache hit replays its passage lane contributions whichever
@@ -4088,11 +4029,7 @@ mod tests {
     /// `taguru_passage_lane_contributions_total`.
     #[test]
     fn replay_cached_search_replays_lane_hits_carried_by_any_single_lane() {
-        let dir = std::env::temp_dir().join(format!(
-            "taguru-api-replay-lane-hits-{}",
-            std::process::id()
-        ));
-        let _ = std::fs::remove_dir_all(&dir);
+        let dir = scratch_path("api-replay-lane-hits");
         let state = AppState::boot(dir.clone(), 1 << 20, None).unwrap();
         let key = RetrievalKey {
             op: crate::metrics::RetrievalCacheOp::SearchPassages,
@@ -4128,7 +4065,5 @@ mod tests {
             (lane("bm25_only"), lane("both_lanes"), lane("vector_only")),
             (7, 3, 5)
         );
-
-        let _ = std::fs::remove_dir_all(&dir);
     }
 }

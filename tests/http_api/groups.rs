@@ -779,7 +779,7 @@ fn a_failed_group_unlink_resurfaces_the_group_at_restart() {
     let server = Server::start_on("group-unlink-reboot", data_dir);
     let row = server.ok("GET", &format!("/groups/{}", server.gx("kura")), None);
     assert_eq!(row["context_ids"], server.cx_sorted(&["sake"]), "{row}");
-    let _ = std::fs::remove_dir_all(server.stop_gracefully());
+    let _ = server.stop_gracefully();
 }
 
 /// Context rows carry `revision` counters and group rows a
@@ -894,7 +894,7 @@ fn revision_and_group_fingerprint_move_exactly_with_member_changes() {
         .find(|row| row["name"] == json!("banana"))
         .unwrap();
     assert_eq!(banana["revision"]["passages"], json!(1), "{banana}");
-    let _ = std::fs::remove_dir_all(server.stop_gracefully());
+    let _ = server.stop_gracefully();
 }
 
 /// Members are ids (#965): a name — in a create, in either PATCH list, or
@@ -963,7 +963,7 @@ fn a_context_name_where_an_id_belongs_is_a_400_everywhere_members_are_listed() {
         server.ok("GET", &format!("/groups/{}", server.gx("g")), None)["context_ids"],
         server.cx_sorted(&["sake"])
     );
-    let _ = std::fs::remove_dir_all(server.stop_gracefully());
+    let _ = server.stop_gracefully();
 }
 
 /// A rename touches no group: membership names ids, which a rename never
@@ -1027,7 +1027,7 @@ fn renaming_a_context_leaves_its_groups_alone_and_cross_search_shows_the_new_nam
     );
     assert_eq!(via_group["matches"][0]["context_name"], json!("after"));
     assert_eq!(via_group["plan"]["context_ids"], json!([id]), "{via_group}");
-    let _ = std::fs::remove_dir_all(server.stop_gracefully());
+    let _ = server.stop_gracefully();
 }
 
 /// Names are labels (ADR 0050): two `groups` may share one, each
@@ -1146,7 +1146,7 @@ fn groups_sharing_a_name_are_two_groups_at_every_entrance() {
         );
     }
     assert_eq!(server.ok("GET", "/groups", None)["total"], json!(3));
-    let _ = std::fs::remove_dir_all(server.stop_gracefully());
+    let _ = server.stop_gracefully();
 }
 
 /// `taguru groups` (#997): the CLI bridge from a group's display name
@@ -1211,7 +1211,7 @@ fn the_groups_verb_finds_ids_by_exact_name_and_lists_twins() {
     let (code, _, stderr) = run_cli(&["groups", "--bogus"], &[]);
     assert_eq!(code, 2, "stderr: {stderr}");
     assert!(stderr.contains("unknown argument '--bogus'"), "{stderr}");
-    let _ = std::fs::remove_dir_all(server.stop_gracefully());
+    let _ = server.stop_gracefully();
 }
 
 /// The pre-0.10.0 member keys are refused by name, each naming its

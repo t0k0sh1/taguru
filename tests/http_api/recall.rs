@@ -124,8 +124,7 @@ fn cross_recall_mid_loop_pool_cut_still_yields_the_exact_global_top_limit() {
 #[test]
 fn cross_recall_warns_once_it_floors_a_zero_concurrency_knob() {
     for (knob, warns) in [("0", true), ("2", false)] {
-        let dir = crate::support::common::scratch_dir(&format!("recall-concurrency-{knob}"));
-        std::fs::create_dir_all(&dir).unwrap();
+        let dir = scratch_dir(&format!("recall-concurrency-{knob}"));
         let config = dir.join("taguru.env");
         std::fs::write(&config, format!("TAGURU_CROSS_SEARCH_CONCURRENCY={knob}\n")).unwrap();
         let stderr = dir.join("stderr.log");

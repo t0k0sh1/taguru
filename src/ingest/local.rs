@@ -956,6 +956,7 @@ pub(super) fn duplicate_group_message(id: &str, earlier: &Path) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::scratch::scratch_dir;
 
     /// The dry-run line counts members by id and child groups apart.
     #[test]
@@ -984,7 +985,7 @@ mod tests {
     #[test]
     fn a_group_restore_that_fails_after_its_last_rename_is_still_an_error() {
         use crate::storage::{clear_publish_sync_fault, fail_publish_syncs_after};
-        let dir = crate::registry::test_support::scratch_dir("import-group-unsynced");
+        let dir = scratch_dir("import-group-unsynced");
         let state = AppState::boot(dir.clone(), 1 << 20, None).unwrap();
         let path = PathBuf::from("g.jsonl");
         let groups = [(
@@ -997,6 +998,5 @@ mod tests {
         assert_eq!(done.restored, groups.len());
         assert!(done.error.is_some());
         assert!(done.outcomes.is_empty());
-        let _ = fs::remove_dir_all(dir);
     }
 }

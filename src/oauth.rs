@@ -842,11 +842,10 @@ pub fn escape_html(text: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::scratch::{ScratchPath, scratch_dir};
 
-    fn scratch_oauth(tag: &str) -> (Oauth, PathBuf) {
-        let dir = std::env::temp_dir().join(format!("taguru-oauth-{tag}-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
+    fn scratch_oauth(tag: &str) -> (Oauth, ScratchPath) {
+        let dir = scratch_dir(&format!("oauth-{tag}"));
         (Oauth::open("https://memory.example", &dir), dir)
     }
 
@@ -863,9 +862,7 @@ mod tests {
     /// trusted store".
     #[test]
     fn a_corrupt_store_starts_empty_instead_of_failing_the_boot() {
-        let dir = std::env::temp_dir().join(format!("taguru-oauth-corrupt-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
+        let dir = scratch_dir("oauth-corrupt");
         std::fs::write(dir.join("oauth.json"), b"{ definitely not json").unwrap();
 
         let oauth = Oauth::open("https://memory.example", &dir);
@@ -874,8 +871,6 @@ mod tests {
         assert!(oauth.authenticate("tg_oauth_anything", 0).is_none());
         // And the store still works: a fresh registration goes through.
         register(&oauth);
-
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// RFC 4648 §5 (unpadded) and the RFC 7636 appendix B vector: the
@@ -899,7 +894,7 @@ mod tests {
 
     #[test]
     fn the_code_flow_issues_tokens_and_codes_are_single_use() {
-        let (oauth, dir) = scratch_oauth("flow");
+        let (oauth, _dir) = scratch_oauth("flow");
         let client = register(&oauth);
         let verifier = "dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk";
         let code = oauth.issue_code(
@@ -968,13 +963,11 @@ mod tests {
                 .authenticate(&grant.access_token, 2001 + ACCESS_TTL_SECS + 1)
                 .is_none()
         );
-
-        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]
     fn expired_or_misbound_codes_are_refused() {
-        let (oauth, dir) = scratch_oauth("bind");
+        let (oauth, _dir) = scratch_oauth("bind");
         let client = register(&oauth);
         let verifier = "0123456789012345678901234567890123456789012345";
         let challenge = s256_challenge(verifier);
@@ -1004,13 +997,11 @@ mod tests {
                 )
                 .is_err()
         );
-
-        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]
     fn a_verifier_outside_the_rfc_length_bounds_is_refused() {
-        let (oauth, dir) = scratch_oauth("verifier-length");
+        let (oauth, _dir) = scratch_oauth("verifier-length");
         let client = register(&oauth);
         // The RFC 7636 §4.1 floor is 43 characters.
         let verifier = "0123456789012345678901234567890123456789012";
@@ -1074,8 +1065,6 @@ mod tests {
                 .unwrap_err(),
             OauthError("invalid_grant")
         );
-
-        let _ = std::fs::remove_dir_all(dir);
     }
 
     /// Rotation: a refresh token works exactly once, its replacement
@@ -1122,8 +1111,6 @@ mod tests {
                 .exchange_refresh(&client.client_id, &first.refresh_token, 1005)
                 .is_err()
         );
-
-        let _ = std::fs::remove_dir_all(dir);
     }
 
     /// A refresh token belongs to ONE client. Presented under a
@@ -1133,7 +1120,7 @@ mod tests {
     /// session at will. The rightful client must still rotate it after.
     #[test]
     fn a_refresh_token_under_the_wrong_client_is_refused_without_burning() {
-        let (oauth, dir) = scratch_oauth("refresh-wrongclient");
+        let (oauth, _dir) = scratch_oauth("refresh-wrongclient");
         let victim = register(&oauth);
         let attacker = oauth
             .register_client("attacker", vec!["https://claude.ai/cb".to_string()])
@@ -1168,13 +1155,11 @@ mod tests {
                 .exchange_refresh(&victim.client_id, &grant.refresh_token, 1003)
                 .is_ok()
         );
-
-        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]
     fn registration_validates_redirects_and_caps_the_store() {
-        let (oauth, dir) = scratch_oauth("register");
+        let (oauth, _dir) = scratch_oauth("register");
         assert!(oauth.register_client("x", vec![]).is_err());
         // The rejected uri is a security-relevant string (it may still
         // carry characters is_invisible doesn't catch), so the error
@@ -1277,12 +1262,11 @@ mod tests {
             CLIENT_CAP,
             "the store stays bounded at the cap"
         );
-        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]
     fn token_stores_self_heal_at_the_cap_instead_of_growing_without_bound() {
-        let (oauth, dir) = scratch_oauth("token-cap");
+        let (oauth, _dir) = scratch_oauth("token-cap");
         let client = register(&oauth);
         let verifier = "dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk";
         let challenge = s256_challenge(verifier);
@@ -1347,13 +1331,11 @@ mod tests {
                 .is_some(),
             "the newest access token must still authenticate despite the flood"
         );
-
-        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]
     fn a_flooding_client_evicts_its_own_grants_not_another_clients() {
-        let (oauth, dir) = scratch_oauth("cross-client-evict");
+        let (oauth, _dir) = scratch_oauth("cross-client-evict");
         let victim = oauth
             .register_client("victim", vec!["https://victim.example/cb".to_string()])
             .unwrap();
@@ -1389,8 +1371,6 @@ mod tests {
                 .is_none(),
             "the flooding client's own oldest grant is evicted instead"
         );
-
-        let _ = std::fs::remove_dir_all(dir);
     }
 
     /// Registration is free and unauthenticated (RFC 7591), so an
@@ -1410,7 +1390,7 @@ mod tests {
     /// client_id to evict first.
     #[test]
     fn a_registration_per_grant_cannot_evict_the_victim_past_the_first_round() {
-        let (oauth, dir) = scratch_oauth("cross-client-evict-fresh-registration");
+        let (oauth, _dir) = scratch_oauth("cross-client-evict-fresh-registration");
         let victim = oauth
             .register_client("victim", vec!["https://victim.example/cb".to_string()])
             .unwrap();
@@ -1461,8 +1441,6 @@ mod tests {
              another, unrelated (and older) client's live grant just because \
              every attacker client_id happens to be brand new"
         );
-
-        let _ = std::fs::remove_dir_all(dir);
     }
 
     /// Unlike codes/access/refresh, a registration flood cannot be
@@ -1473,7 +1451,7 @@ mod tests {
     /// grant, which only exists once a human approved that client_id.
     #[test]
     fn a_registration_flood_evicts_unapproved_clients_not_an_approved_one() {
-        let (oauth, dir) = scratch_oauth("register-flood-approved");
+        let (oauth, _dir) = scratch_oauth("register-flood-approved");
         // A real client: registered, then actually approved — this is
         // the one an eviction must spare.
         let approved = register(&oauth);
@@ -1527,13 +1505,11 @@ mod tests {
             CLIENT_CAP,
             "the store stays bounded at the cap"
         );
-
-        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]
     fn registration_bounds_name_and_redirect_sizes() {
-        let (oauth, dir) = scratch_oauth("register-bounds");
+        let (oauth, _dir) = scratch_oauth("register-bounds");
         let ok = vec!["https://ok.example/cb".to_string()];
 
         // Unauthenticated input must not carry a body-sized label into
@@ -1557,7 +1533,6 @@ mod tests {
                 .register_client(&"n".repeat(MAX_CLIENT_NAME_BYTES), ok)
                 .is_ok()
         );
-        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]
@@ -1573,7 +1548,7 @@ mod tests {
 
     #[test]
     fn registration_strips_invisible_and_direction_control_characters() {
-        let (oauth, dir) = scratch_oauth("invisible-name");
+        let (oauth, _dir) = scratch_oauth("invisible-name");
         // U+202E flips rendering order, a zero-width space hides a
         // boundary, a tag character is an invisible ASCII mirror — a
         // consent page showing any of them shows a lie, so none may
@@ -1585,12 +1560,11 @@ mod tests {
             )
             .unwrap();
         assert_eq!(client.client_name, "Claude Code");
-        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]
     fn registration_rejects_invisible_characters_in_redirect_uris() {
-        let (oauth, dir) = scratch_oauth("invisible-redirect");
+        let (oauth, _dir) = scratch_oauth("invisible-redirect");
         // A redirect uri is a security-critical exact-match target, not a
         // display label, so an invisible character is rejected rather than
         // stripped: stripping would change the string the authorize step
@@ -1637,7 +1611,6 @@ mod tests {
                 .register_client("app", vec!["https://example.com/cb".to_string()])
                 .is_ok()
         );
-        let _ = std::fs::remove_dir_all(dir);
     }
 
     /// mint() must sweep expired refresh grants before appending, the
@@ -1692,7 +1665,6 @@ mod tests {
             1,
             "the expired grant must be swept, not re-persisted"
         );
-        let _ = std::fs::remove_dir_all(dir);
     }
 
     /// `register_client` persists under `clients` + `refresh`; `mint`
@@ -1702,7 +1674,7 @@ mod tests {
     /// named failure instead of a suite-wide timeout.
     #[test]
     fn concurrent_registration_and_token_grants_do_not_deadlock() {
-        let (oauth, dir) = scratch_oauth("lock-order");
+        let (oauth, _dir) = scratch_oauth("lock-order");
         let client = register(&oauth);
         let verifier = "dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk";
         let code = oauth.issue_code(
@@ -1757,7 +1729,6 @@ mod tests {
             Ok(clean) => assert!(clean, "a worker thread panicked"),
             Err(_) => panic!("registration deadlocked against a token grant"),
         }
-        let _ = std::fs::remove_dir_all(dir);
     }
 
     /// A `client()` lookup — what `/oauth/authorize` calls on every
@@ -1772,7 +1743,7 @@ mod tests {
     /// hook, so the `recv_timeout` below fails loudly instead.
     #[test]
     fn a_client_lookup_does_not_wait_while_persist_writes_to_disk() {
-        let (oauth, dir) = scratch_oauth("persist-lock-scope-lookup");
+        let (oauth, _dir) = scratch_oauth("persist-lock-scope-lookup");
         let client = register(&oauth);
         let oauth = std::sync::Arc::new(oauth);
 
@@ -1810,7 +1781,6 @@ mod tests {
 
         let _ = proceed_tx.send(());
         let _ = handle.join();
-        let _ = std::fs::remove_dir_all(dir);
     }
 
     /// `register_client`'s data mutation must be complete and visible
@@ -1824,7 +1794,7 @@ mod tests {
     /// load the way a "wait 200ms and hope" check could.
     #[test]
     fn a_registrations_data_mutation_lands_before_its_persist_writes_to_disk() {
-        let (oauth, dir) = scratch_oauth("persist-lock-scope-mutation");
+        let (oauth, _dir) = scratch_oauth("persist-lock-scope-mutation");
         let oauth = std::sync::Arc::new(oauth);
 
         let (arrived_tx, arrived_rx) = std::sync::mpsc::channel();
@@ -1865,7 +1835,5 @@ mod tests {
             ),
             Err(_) => panic!("register_client never returned after persist finished"),
         }
-
-        let _ = std::fs::remove_dir_all(dir);
     }
 }

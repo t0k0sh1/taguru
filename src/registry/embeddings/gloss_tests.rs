@@ -67,7 +67,6 @@ mod tests {
             1,
             "a refresh that embedded nothing new bumps nothing"
         );
-        let _ = fs::remove_dir_all(dir);
     }
 
     /// The mid-race view a delete leaves behind: the entry still
@@ -116,7 +115,6 @@ mod tests {
                 )
                 .is_none()
         );
-        let _ = fs::remove_dir_all(dir);
     }
 
     #[test]
@@ -188,8 +186,6 @@ mod tests {
             ),
             "{body}"
         );
-
-        let _ = fs::remove_dir_all(dir);
     }
 
     /// Issue #563 item 1: a provider answering `Ok(vec![])` for a cue
@@ -290,8 +286,6 @@ mod tests {
             ),
             "{body}"
         );
-
-        let _ = fs::remove_dir_all(dir);
     }
 
     /// `semantic_resolve` deliberately folds provider-off, model-changed,
@@ -506,8 +500,6 @@ mod tests {
                 .unwrap(),
             GlossLaneReport::Off
         ));
-
-        let _ = fs::remove_dir_all(dir);
     }
 
     /// The two provider call sites declare opposite purposes: gloss
@@ -561,8 +553,6 @@ mod tests {
         assert!(!refresh_calls.is_empty());
         assert!(refresh_calls.iter().all(|p| *p == EmbedPurpose::Index));
         assert_eq!(*cue_call, EmbedPurpose::Query);
-
-        let _ = fs::remove_dir_all(dir);
     }
 
     /// A provider that changes output width behind a stable model name
@@ -643,8 +633,6 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!((embedded, total), (0, 3));
-
-        let _ = fs::remove_dir_all(dir);
     }
 
     /// Issue #677 item 2: a busy, gloss-stable `context` used to pay one
@@ -722,8 +710,6 @@ mod tests {
              entirely, not just cheap: the pass just above already \
              confirmed this width"
         );
-
-        let _ = fs::remove_dir_all(dir);
     }
 
     /// The throttle only ever defers detection, never cancels it: once
@@ -818,8 +804,6 @@ mod tests {
                 .all(|(_, vector)| vector.len() == 3),
             "the swap must actually heal, not just get noticed"
         );
-
-        let _ = fs::remove_dir_all(dir);
     }
 
     /// The width observation is shared by the whole process, not scoped
@@ -908,8 +892,6 @@ mod tests {
             1,
             "b's probe is skipped: a's already confirmed the width this boot"
         );
-
-        let _ = fs::remove_dir_all(dir);
     }
 
     /// A width change that rides alongside genuinely new content (rather
@@ -1010,8 +992,6 @@ mod tests {
                 .all(|(_, vector)| vector.len() == 3),
             "old-width rows must not survive the width change"
         );
-
-        let _ = fs::remove_dir_all(dir);
     }
 
     #[test]
@@ -1097,8 +1077,6 @@ mod tests {
                 .all(|(_, vector)| vector.len() == 3),
             "the label table's stale width must not survive reconciliation"
         );
-
-        let _ = fs::remove_dir_all(dir);
     }
 
     #[test]
@@ -1164,8 +1142,6 @@ mod tests {
             "the retried save must have actually landed on disk"
         );
         assert!(total > 0);
-
-        let _ = fs::remove_dir_all(dir);
     }
 
     /// Chunks within one `embed_stale` call dispatch concurrently, so a
@@ -1290,8 +1266,6 @@ mod tests {
             1,
             "the dropped label was stale all along and lands once the provider settles"
         );
-
-        let _ = fs::remove_dir_all(dir);
     }
 
     #[test]
@@ -1351,8 +1325,6 @@ mod tests {
             !sidecar.labels.contains_key("廃止銘柄"),
             "the dropped label's row reached neither memory nor disk"
         );
-
-        let _ = fs::remove_dir_all(dir);
     }
 
     #[test]
@@ -1423,8 +1395,6 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!((embedded, total), (1, 3));
-
-        let _ = fs::remove_dir_all(dir);
     }
 
     /// A width change behind a stable model name must still force a
@@ -1522,8 +1492,6 @@ mod tests {
                 .all(|(_, v)| v.len() == 3),
             "a sibling table's transient failure must not leave a mixed-width store live"
         );
-
-        let _ = fs::remove_dir_all(dir);
     }
 
     /// `existing`/`embed_stale` run before the entry's data lock is
@@ -1581,8 +1549,6 @@ mod tests {
              overlap and whichever merges last can clobber a fresher gloss with a \
              staler one"
         );
-
-        let _ = fs::remove_dir_all(dir);
     }
 
     #[test]
@@ -1632,8 +1598,6 @@ mod tests {
             "129 stale concepts split into two chunks; with embed_parallel=2 both \
              should reach the provider at once"
         );
-
-        let _ = fs::remove_dir_all(dir);
     }
 
     /// Two `contexts` refreshing at once (what the flush tick's outer
@@ -1700,8 +1664,6 @@ mod tests {
              embed_parallel=2 concurrent provider calls process-wide, not \
              the 4 a per-pool-only ceiling would allow"
         );
-
-        let _ = fs::remove_dir_all(dir);
     }
 
     /// Issue #563 item 5: `BootOptions { embed_parallel: 0 }` built
@@ -1751,8 +1713,6 @@ mod tests {
             .unwrap()
             .unwrap();
         assert!(embedded.0 > 0, "the one stale concept must actually embed");
-
-        let _ = fs::remove_dir_all(dir);
     }
 
     #[test]
@@ -1854,8 +1814,6 @@ mod tests {
                 )
                 .is_none()
         );
-
-        let _ = fs::remove_dir_all(dir);
     }
 
     #[test]
@@ -1946,8 +1904,6 @@ mod tests {
                 .unwrap()
                 .is_empty()
         );
-
-        let _ = fs::remove_dir_all(dir);
     }
 
     #[test]
@@ -2024,7 +1980,6 @@ mod tests {
                 .semantic_twins(&state.id_of("nope"), 0.6, Deadline::unbounded())
                 .is_none()
         );
-        let _ = fs::remove_dir_all(dir);
     }
 
     #[test]
@@ -2073,8 +2028,6 @@ mod tests {
             .unwrap();
         assert_eq!(miss(None)[0].0, "りんご");
         assert_eq!(state.directory()[0].semantic_floor, Some(0.2));
-
-        let _ = fs::remove_dir_all(dir);
     }
 
     /// TAGURU_SEMANTIC_FLOOR reaches boot as a server-wide default that
@@ -2134,8 +2087,6 @@ mod tests {
         assert!(hits(None).is_empty());
         // ... and the one-call override still beats them both.
         assert_eq!(hits(Some(0.1))[0].0, "りんご");
-
-        let _ = fs::remove_dir_all(dir);
     }
 
     /// `semantic_twins` works off the stored sidecar alone, so a store
@@ -2183,8 +2134,6 @@ mod tests {
         assert!(a != b, "a name paired with itself: {concepts:?}");
         assert_eq!((a.as_str(), b.as_str()), ("りんご", "アップル"));
         assert!(*score > 0.9 && *score < 1.0, "{score}");
-
-        let _ = fs::remove_dir_all(dir);
     }
 
     /// The O(N²) sweep cap turns away a namespace just PAST the cap,
@@ -2240,8 +2189,6 @@ mod tests {
             pairs.is_empty(),
             "a skipped namespace returns no pairs: {pairs:?}"
         );
-
-        let _ = fs::remove_dir_all(dir);
     }
 
     /// The explain lane must run whenever the QUERIED table has rows —
@@ -2309,8 +2256,6 @@ mod tests {
             panic!("an empty label table must not read as EmptyTable");
         };
         assert_eq!(rank, Some(2), "bbb sits behind aaa on the same cosine");
-
-        let _ = fs::remove_dir_all(dir);
     }
 
     /// Every text lands on the same vector at a fixed width — the
@@ -2437,8 +2382,6 @@ mod tests {
             "the failed label redo must stay stale, not linger at width 2: {:?}",
             store.labels.keys()
         );
-
-        let _ = fs::remove_dir_all(dir);
     }
 
     /// A pass that buys nothing, prunes nothing, and owes no retry
@@ -2482,8 +2425,6 @@ mod tests {
             before,
             "a no-op refresh rewrote the sidecar (write_atomic mints a new inode)"
         );
-
-        let _ = fs::remove_dir_all(dir);
     }
 
     /// A refresh whose only work is pruning retracted names must still
@@ -2557,8 +2498,6 @@ mod tests {
             config + 1,
             "served vectors changed; the revision must move"
         );
-
-        let _ = fs::remove_dir_all(dir);
     }
 
     /// The accessor hands back the CONFIGURED slot count — main's
@@ -2578,7 +2517,6 @@ mod tests {
         )
         .unwrap();
         assert_eq!(state.embed_parallel(), 3);
-        let _ = fs::remove_dir_all(dir);
     }
 
     /// #678: `PAIR_CAP` truncates a namespace's returned pairs at
@@ -2657,8 +2595,6 @@ mod tests {
                 .any(|(_, _, score)| (*score - max_score).abs() < 1e-6),
             "the highest-scoring pair must survive the truncation"
         );
-
-        let _ = fs::remove_dir_all(dir);
     }
 
     /// #678: the sentinel guard between `ModelChanged` and `Ran` — a
@@ -2730,8 +2666,6 @@ mod tests {
             panic!("a same-named model's wider query vectors must report WidthChanged");
         };
         assert_eq!((stored, current), (2, 3));
-
-        let _ = fs::remove_dir_all(dir);
     }
 
     /// #678: the provider-refusal arm of `explain_semantic_resolve` —
@@ -2793,8 +2727,6 @@ mod tests {
             panic!("a failed cue embedding must be reported, not folded elsewhere");
         };
         assert!(message.contains("provider down"), "{message}");
-
-        let _ = fs::remove_dir_all(dir);
     }
 
     /// Issue #677 item 3: a genuine read failure on the vector sidecar
@@ -2877,8 +2809,6 @@ mod tests {
             entry.vectors.lock().is_some(),
             "a genuinely successful load must be cached like any other"
         );
-
-        let _ = fs::remove_dir_all(&dir);
     }
 
     fn boot_fruit(dir: &std::path::Path, provider: &Arc<SwitchableEmbeddings>) -> AppState {
@@ -2937,7 +2867,6 @@ mod tests {
 
         let state = boot_fruit(&dir, &SwitchableEmbeddings::healthy("good"));
         assert_eq!(refresh_fruit(&state).unwrap(), (0, 3));
-        let _ = fs::remove_dir_all(dir);
     }
 
     #[test]
@@ -2962,7 +2891,6 @@ mod tests {
         provider.fail_after(usize::MAX);
         assert_eq!(refresh_fruit(&state).unwrap(), (0, 3));
         assert_eq!(VectorStore::load(&path).width(), Some(2));
-        let _ = fs::remove_dir_all(dir);
     }
 
     #[test]
@@ -3000,7 +2928,6 @@ mod tests {
         assert_eq!(refresh_fruit(&state).unwrap(), (0, 3));
         assert!(state.gloss_refresh_candidates(Vec::new()).is_empty());
         assert_eq!(state.gloss_refresh_candidates(fruit.clone()), fruit);
-        let _ = fs::remove_dir_all(dir);
     }
 
     #[test]
@@ -3038,7 +2965,6 @@ mod tests {
         assert!(error.contains("width"), "{error}");
         assert_eq!(stored_gloss_width(&state), Some(2));
         assert_eq!(refresh_fruit(&state).unwrap(), (0, 3));
-        let _ = fs::remove_dir_all(dir);
     }
 
     #[test]
@@ -3047,7 +2973,6 @@ mod tests {
         let state = boot_fruit(&dir, &SwitchableEmbeddings::healthy("good"));
         state.create("fruit", ContextMeta::default()).unwrap();
         assert_eq!(refresh_fruit(&state).unwrap(), (0, 0));
-        let _ = fs::remove_dir_all(dir);
     }
 
     fn buy_glosses_a_blocked_disk_cannot_save(
@@ -3091,7 +3016,6 @@ mod tests {
         assert_eq!(VectorStore::load(&sidecar).width(), Some(2));
         assert!(state.evict_entry("fruit", &entry));
         assert_eq!(entry.vectors_footprint(), 0);
-        let _ = fs::remove_dir_all(dir);
     }
 
     #[test]
@@ -3108,7 +3032,6 @@ mod tests {
         assert!(state.evict_entry("fruit", &entry));
         assert_eq!(entry.vectors_footprint(), 0);
         assert_eq!(refresh_fruit(&state).unwrap(), (0, 3));
-        let _ = fs::remove_dir_all(dir);
     }
 
     #[test]
@@ -3129,7 +3052,6 @@ mod tests {
         }
         let state = boot_fruit(&dir, &SwitchableEmbeddings::healthy("good"));
         assert_eq!(refresh_fruit(&state).unwrap(), (0, 3));
-        let _ = fs::remove_dir_all(dir);
     }
 
     #[test]
@@ -3176,7 +3098,6 @@ mod tests {
         healthy.width.store(2, Ordering::Relaxed);
         healthy.fail_after(usize::MAX);
         assert_eq!(refresh_fruit(&state).unwrap(), (0, 3));
-        let _ = fs::remove_dir_all(dir);
     }
 
     #[test]
@@ -3192,7 +3113,6 @@ mod tests {
         state.evict_entry("fruit", &entry);
         assert_eq!(entry.vectors_footprint(), 0);
         assert!(!sidecar.exists());
-        let _ = fs::remove_dir_all(dir);
     }
 
     #[test]
@@ -3208,7 +3128,6 @@ mod tests {
         entry.vectors_save.age_the_failure(LOAD_FAILURE_RETRY);
         state.flush_dirty_contexts();
         assert_eq!(VectorStore::load(&sidecar).width(), Some(2));
-        let _ = fs::remove_dir_all(dir);
     }
 
     #[test]
@@ -3238,7 +3157,6 @@ mod tests {
             let image = crate::registry::image_path(&dir, &state.stem_of(name).unwrap());
             assert!(written_at(image) <= vectors_written_at, "{name}");
         }
-        let _ = fs::remove_dir_all(dir);
     }
 
     #[test]
@@ -3251,7 +3169,6 @@ mod tests {
         fs::remove_dir(&sidecar).unwrap();
         state.flush_dirty();
         assert_eq!(VectorStore::load(&sidecar).width(), Some(2));
-        let _ = fs::remove_dir_all(dir);
     }
 
     #[test]
@@ -3270,6 +3187,5 @@ mod tests {
             state.0.resident_estimate.load(Ordering::Relaxed),
             kept as i64
         );
-        let _ = fs::remove_dir_all(dir);
     }
 }

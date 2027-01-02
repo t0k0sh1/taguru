@@ -20,12 +20,8 @@ use crate::support::*;
 /// query term "青嶺" but not the expected concept — so recall/MRR and
 /// pair overlap have something real, asymmetric, and non-vacuous to
 /// measure instead of two identical corpora.
-fn write_results_dir(tag: &str) -> PathBuf {
-    let dir = std::env::temp_dir().join(format!(
-        "taguru-benchmark-search-results-{tag}-{}",
-        std::process::id()
-    ));
-    let _ = std::fs::remove_dir_all(&dir);
+fn write_results_dir(tag: &str) -> ScratchPath {
+    let dir = scratch_path(&format!("benchmark-search-results-{tag}"));
     std::fs::create_dir_all(dir.join("cells/m1/run01")).unwrap();
     std::fs::create_dir_all(dir.join("cells/m2/run01")).unwrap();
 
@@ -117,12 +113,8 @@ fn write_eval_file(dir: &Path) -> PathBuf {
 /// reject its only model (`m1`) and exit before `retrieval.json` is
 /// ever written, short-circuiting the assertion this fixture exists
 /// to make.
-fn write_two_run_results_dir(tag: &str) -> PathBuf {
-    let dir = std::env::temp_dir().join(format!(
-        "taguru-benchmark-search-two-run-{tag}-{}",
-        std::process::id()
-    ));
-    let _ = std::fs::remove_dir_all(&dir);
+fn write_two_run_results_dir(tag: &str) -> ScratchPath {
+    let dir = scratch_path(&format!("benchmark-search-two-run-{tag}"));
     for (model, run) in [("m1", "run01"), ("m1", "run02"), ("m2", "run02")] {
         std::fs::create_dir_all(dir.join(format!("cells/{model}/{run}"))).unwrap();
         std::fs::write(
@@ -275,8 +267,6 @@ fn benchmark_search_builds_corpora_searches_them_and_writes_retrieval_json() {
     assert_eq!(code2, 0, "{stderr2}");
     let after = associations_count(&server, "sake::m1");
     assert_eq!(before, after, "a re-run must not duplicate associations");
-
-    let _ = std::fs::remove_dir_all(&results_dir);
 }
 
 #[test]
@@ -301,8 +291,6 @@ fn benchmark_search_rejects_a_run_the_manifest_never_recorded() {
     );
     assert_eq!(code, 2);
     assert!(stderr.contains("no cell recorded for run 2"), "{stderr}");
-
-    let _ = std::fs::remove_dir_all(&results_dir);
 }
 
 /// ADR 0004 §2.4, §11 / issue #281: `benchmark search` used to be the
@@ -334,8 +322,6 @@ fn benchmark_search_rejects_a_url_carrying_userinfo() {
         !results_dir.join("retrieval.json").exists(),
         "no retrieval.json should be written on a rejected URL"
     );
-
-    let _ = std::fs::remove_dir_all(&results_dir);
 }
 
 /// Review follow-up on issue #281: `reject_userinfo` deliberately
@@ -368,8 +354,6 @@ fn benchmark_search_rejects_an_unparsable_url() {
         !results_dir.join("retrieval.json").exists(),
         "no retrieval.json should be written on a rejected URL"
     );
-
-    let _ = std::fs::remove_dir_all(&results_dir);
 }
 
 #[test]
@@ -432,8 +416,6 @@ fn benchmark_search_refuses_to_merge_a_second_run_into_a_corpus_the_first_run_bu
         retrieval2["corpus"]["m2"]["outcome"], "built",
         "{retrieval2}"
     );
-
-    let _ = std::fs::remove_dir_all(&results_dir);
 }
 
 #[test]
@@ -485,8 +467,6 @@ fn benchmark_search_skip_import_searches_existing_corpora_and_flags_a_missing_on
     let case = &retrieval["cases"][0];
     assert_eq!(case["models"]["m1"]["outcome"], "searched", "{case}");
     assert_eq!(case["models"]["m2"]["outcome"], "failed", "{case}");
-
-    let _ = std::fs::remove_dir_all(&results_dir);
 }
 
 #[test]
@@ -542,8 +522,6 @@ fn benchmark_search_builds_a_corpus_and_still_names_a_batch_that_failed_to_impor
         reason.contains("broken.jsonl") && reason.contains("header is not JSON"),
         "{reason}"
     );
-
-    let _ = std::fs::remove_dir_all(&results_dir);
 }
 
 #[test]
@@ -611,8 +589,6 @@ fn benchmark_search_reports_import_counts_skips_non_batch_files_and_pairs_distin
         unscored["models"]["m1"].get("recall").is_none(),
         "{unscored}"
     );
-
-    let _ = std::fs::remove_dir_all(&results_dir);
 }
 
 #[test]
@@ -636,8 +612,6 @@ fn benchmark_search_refuses_a_corpus_context_name_one_byte_over_the_limit() {
     assert_eq!(code, 2, "{stderr}");
     assert!(stderr.contains("exceed 64 bytes"), "{stderr}");
     assert!(stderr.contains("(65 bytes)"), "{stderr}");
-
-    let _ = std::fs::remove_dir_all(&results_dir);
 }
 
 /// An always-succeeding OpenAI-style embeddings stub, width 4: one
@@ -751,6 +725,4 @@ fn benchmark_search_skip_import_reports_the_existing_corpus_passage_vectors() {
         json!({"model": "pv-mock", "rows": 1}),
         "{m1}"
     );
-
-    let _ = std::fs::remove_dir_all(&results_dir);
 }

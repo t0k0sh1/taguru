@@ -12,11 +12,10 @@
 
 use std::io::{Read, Write};
 use std::net::TcpListener;
-use std::path::PathBuf;
 
 use serde_json::json;
 
-use crate::support::{Server, run_cli, run_import};
+use crate::support::{ScratchPath, Server, run_cli, run_import, scratch_dir, scratch_path};
 
 /// A well-formed id no context carries — CONTEXT arguments are ids
 /// (#964), so "unknown context" means an unresolvable id.
@@ -26,15 +25,9 @@ const GHOST: &str = "00000000-0000-4000-8000-00000000dead";
 /// fact, `b.md` restates the same source with a different fact,
 /// retracting the first and leaving dead weight for compact to
 /// reclaim — the same fixture shape `tests/cli.rs`'s own
-/// `compact_rewrites_a_data_directory_offline` seeds. Returns the
-/// `TAGURU_DATA_DIR` path; the caller cleans up its parent.
-fn seed_dead_edge(tag: &str) -> PathBuf {
-    let dir = std::env::temp_dir().join(format!(
-        "taguru-remote-compact-{tag}-{}",
-        std::process::id()
-    ));
-    let _ = std::fs::remove_dir_all(&dir);
-    std::fs::create_dir_all(&dir).expect("scratch dir must be creatable");
+/// `compact_rewrites_a_data_directory_offline` seeds.
+fn seed_dead_edge(tag: &str) -> ScratchPath {
+    let dir = scratch_dir(&format!("remote-compact-{tag}"));
     std::fs::write(
         dir.join("a.jsonl"),
         "{\"type\": \"source\", \"context_id\": \"cef2e28b-43f0-4b6c-8201-abab0785399f\", \"id\": \"a.md\", \
@@ -49,7 +42,7 @@ fn seed_dead_edge(tag: &str) -> PathBuf {
     )
     .expect("fixture must be writable");
 
-    let data = dir.join("data");
+    let data = scratch_path(&format!("remote-compact-{tag}-data"));
     let (code, _stdout, stderr) = run_import(&data, &[dir.join("a.jsonl").to_str().unwrap()]);
     assert_eq!(code, 0, "{stderr}");
     let (code, _stdout, stderr) = run_import(&data, &[dir.join("b.jsonl").to_str().unwrap()]);
@@ -66,9 +59,7 @@ fn seed_dead_edge(tag: &str) -> PathBuf {
 #[test]
 fn a_remote_per_context_compact_matches_the_local_run_byte_for_byte() {
     let remote_data = seed_dead_edge("bytematch-remote");
-    let remote_scratch = remote_data.parent().unwrap().to_path_buf();
     let local_data = seed_dead_edge("bytematch-local");
-    let local_scratch = local_data.parent().unwrap().to_path_buf();
 
     let server = Server::start_on("remote-compact-bytematch", remote_data);
     let (code, remote_stdout, remote_stderr) =
@@ -94,10 +85,6 @@ fn a_remote_per_context_compact_matches_the_local_run_byte_for_byte() {
         remote_stdout, local_stdout,
         "a remote per-context compact must report the same bytes shed as the local run"
     );
-
-    drop(server);
-    let _ = std::fs::remove_dir_all(&remote_scratch);
-    let _ = std::fs::remove_dir_all(&local_scratch);
 }
 
 /// No CONTEXT arguments means the whole-server sweep, `POST
@@ -108,7 +95,6 @@ fn a_remote_per_context_compact_matches_the_local_run_byte_for_byte() {
 #[test]
 fn a_full_remote_sweep_hits_maintenance_compact_and_never_enumerates() {
     let data = seed_dead_edge("sweep-noenum");
-    let scratch = data.parent().unwrap().to_path_buf();
     let server = Server::start_on("remote-compact-sweep", data);
 
     let (code, stdout, stderr) = run_cli(&["compact", "--url", &server.base], &[]);
@@ -128,9 +114,6 @@ fn a_full_remote_sweep_hits_maintenance_compact_and_never_enumerates() {
         !metrics_text.contains("route=\"/contexts\""),
         "a full sweep must never call GET /contexts: {metrics_text}"
     );
-
-    drop(server);
-    let _ = std::fs::remove_dir_all(&scratch);
 }
 
 /// `compact --dry-run --url` with no CONTEXT arguments (issue #371)
@@ -140,7 +123,6 @@ fn a_full_remote_sweep_hits_maintenance_compact_and_never_enumerates() {
 #[test]
 fn dry_run_url_enumerates_get_contexts_and_never_compacts() {
     let data = seed_dead_edge("dry-run-noenum");
-    let scratch = data.parent().unwrap().to_path_buf();
     let server = Server::start_on("remote-compact-dry-run", data);
 
     let (code, stdout, stderr) = run_cli(&["compact", "--dry-run", "--url", &server.base], &[]);
@@ -175,9 +157,6 @@ fn dry_run_url_enumerates_get_contexts_and_never_compacts() {
     let (code, real_stdout, real_stderr) = run_cli(&["compact", "--url", &server.base], &[]);
     assert_eq!(code, 0, "stdout: {real_stdout}\nstderr: {real_stderr}");
     assert!(real_stdout.contains("dead edge(s) shed"), "{real_stdout}");
-
-    drop(server);
-    let _ = std::fs::remove_dir_all(&scratch);
 }
 
 /// `compact --dry-run --json --url` decodes as one JSON array of the
@@ -186,7 +165,6 @@ fn dry_run_url_enumerates_get_contexts_and_never_compacts() {
 #[test]
 fn dry_run_json_url_emits_a_single_parseable_document() {
     let data = seed_dead_edge("dry-run-json");
-    let scratch = data.parent().unwrap().to_path_buf();
     let server = Server::start_on("remote-compact-dry-run-json", data);
 
     let (code, stdout, stderr) = run_cli(
@@ -200,9 +178,6 @@ fn dry_run_json_url_emits_a_single_parseable_document() {
     assert_eq!(rows.len(), 1);
     assert_eq!(rows[0]["context"], "sake");
     assert!(rows[0]["dead_edges"].as_u64().unwrap() > 0);
-
-    drop(server);
-    let _ = std::fs::remove_dir_all(&scratch);
 }
 
 /// `compact --dry-run --json --url NAME` takes the single-context path
@@ -212,7 +187,6 @@ fn dry_run_json_url_emits_a_single_parseable_document() {
 #[test]
 fn dry_run_json_url_with_a_named_context_uses_the_single_context_path() {
     let data = seed_dead_edge("dry-run-json-named");
-    let scratch = data.parent().unwrap().to_path_buf();
     let server = Server::start_on("remote-compact-dry-run-json-named", data);
 
     let (code, stdout, stderr) = run_cli(
@@ -250,9 +224,6 @@ fn dry_run_json_url_with_a_named_context_uses_the_single_context_path() {
         !metrics_text.contains("route=\"/contexts/{id}/compact\""),
         "--dry-run must not compact the named context: {metrics_text}"
     );
-
-    drop(server);
-    let _ = std::fs::remove_dir_all(&scratch);
 }
 
 /// An unknown context name must count as a per-item failure — a
@@ -265,7 +236,6 @@ fn dry_run_json_url_with_a_named_context_uses_the_single_context_path() {
 #[test]
 fn dry_run_json_url_reports_an_unknown_context_as_a_failure() {
     let data = seed_dead_edge("dry-run-json-unknown");
-    let scratch = data.parent().unwrap().to_path_buf();
     let server = Server::start_on("remote-compact-dry-run-json-unknown", data);
 
     let (code, stdout, stderr) = run_cli(
@@ -291,9 +261,6 @@ fn dry_run_json_url_reports_an_unknown_context_as_a_failure() {
         "the failed name must not appear in the array, but 'sake' still must: {value}"
     );
     assert_eq!(rows[0]["context"], "sake");
-
-    drop(server);
-    let _ = std::fs::remove_dir_all(&scratch);
 }
 
 /// Enumeration is not in play here (per-context mode never enumerates
@@ -303,7 +270,6 @@ fn dry_run_json_url_reports_an_unknown_context_as_a_failure() {
 #[test]
 fn an_unknown_context_counts_as_a_failure_and_the_rest_still_lands() {
     let data = seed_dead_edge("unknown");
-    let scratch = data.parent().unwrap().to_path_buf();
     let server = Server::start_on("remote-compact-unknown", data);
 
     let (code, stdout, stderr) = run_cli(
@@ -315,9 +281,6 @@ fn an_unknown_context_counts_as_a_failure_and_the_rest_still_lands() {
     assert!(stderr.contains("404"), "{stderr}");
     assert!(stdout.contains("context 'sake':"), "{stdout}");
     assert!(stdout.contains("1 of 2 context(s) rewritten"), "{stdout}");
-
-    drop(server);
-    let _ = std::fs::remove_dir_all(&scratch);
 }
 
 /// ADR 0002 §5/§7: a bare `--url` with no value, and a URL carrying
@@ -366,7 +329,6 @@ fn a_userinfo_url_or_a_valueless_url_flag_is_a_usage_error() {
 #[test]
 fn the_environment_token_authenticates_and_its_absence_is_the_servers_401() {
     let data = seed_dead_edge("auth");
-    let scratch = data.parent().unwrap().to_path_buf();
     let server = Server::start_on_with_env(
         "remote-compact-auth",
         data,
@@ -387,9 +349,6 @@ fn the_environment_token_authenticates_and_its_absence_is_the_servers_401() {
     let (code, _stdout, stderr) = run_cli(&["compact", "--url", &server.base], &[]);
     assert_eq!(code, 1, "{stderr}");
     assert!(stderr.contains("401"), "{stderr}");
-
-    drop(server);
-    let _ = std::fs::remove_dir_all(&scratch);
 }
 
 /// `--parallel N`'s remote per-context path must be reordered back to
@@ -399,13 +358,8 @@ fn the_environment_token_authenticates_and_its_absence_is_the_servers_401() {
 /// independent entry locks.
 #[test]
 fn remote_parallel_output_matches_the_sequential_remote_run() {
-    fn seed(tag: &str) -> PathBuf {
-        let dir = std::env::temp_dir().join(format!(
-            "taguru-remote-compact-par-{tag}-{}",
-            std::process::id()
-        ));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).expect("scratch dir must be creatable");
+    fn seed(tag: &str) -> ScratchPath {
+        let dir = scratch_dir(&format!("remote-compact-par-{tag}"));
         // Created out of alphabetical order, same as the local
         // --parallel pin: a sorted result only comes from something
         // that actually sorts it.
@@ -432,7 +386,7 @@ fn remote_parallel_output_matches_the_sequential_remote_run() {
              {\"subject\": \"s\", \"label\": \"l\", \"object\": \"o2\", \"weight\": 1.0}\n",
         )
         .expect("fixture must be writable");
-        let data = dir.join("data");
+        let data = scratch_path(&format!("remote-compact-par-{tag}-data"));
         let (code, _stdout, stderr) = run_import(&data, &[dir.join("a.jsonl").to_str().unwrap()]);
         assert_eq!(code, 0, "{stderr}");
         let (code, _stdout, stderr) = run_import(&data, &[dir.join("b.jsonl").to_str().unwrap()]);
@@ -441,9 +395,7 @@ fn remote_parallel_output_matches_the_sequential_remote_run() {
     }
 
     let seq_data = seed("seq");
-    let seq_scratch = seq_data.parent().unwrap().to_path_buf();
     let par_data = seed("par");
-    let par_scratch = par_data.parent().unwrap().to_path_buf();
 
     let seq_server = Server::start_on("remote-compact-par-seq", seq_data);
     let (code, sequential_stdout, stderr) = run_cli(
@@ -495,9 +447,6 @@ fn remote_parallel_output_matches_the_sequential_remote_run() {
         sequential_stdout, parallel_stdout,
         "--parallel output must match the sequential remote run byte for byte"
     );
-
-    let _ = std::fs::remove_dir_all(&seq_scratch);
-    let _ = std::fs::remove_dir_all(&par_scratch);
 }
 
 /// A server whose `/health` names a different minor version prints the

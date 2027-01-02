@@ -1050,7 +1050,6 @@ mod tests {
             state.create("", ContextMeta::default()),
             Err(CreateError::InvalidName)
         ));
-        let _ = fs::remove_dir_all(&dir);
     }
 
     /// Every stage/commit/unlink position in `context` deletion either
@@ -1107,8 +1106,6 @@ mod tests {
                 !deleted_marker_path(&dir, &stem).exists(),
                 "boot did not finish the marker at step {failure}"
             );
-            drop(state);
-            let _ = fs::remove_dir_all(&dir);
 
             if past_end {
                 assert!(outcome.is_ok());
@@ -1173,7 +1170,6 @@ mod tests {
             .map_err(|_| "read")
             .unwrap();
         assert_eq!(count, 1, "its data must be intact");
-        let _ = fs::remove_dir_all(&dir);
     }
 
     /// The import-marker half of the same defusal: a marker the
@@ -1218,7 +1214,6 @@ mod tests {
             state.directory_entry("sake").is_some(),
             "the recreated namesake is untouched"
         );
-        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -1271,8 +1266,6 @@ mod tests {
             meta.description, "A",
             "the failed update to \"B\" must not have survived in memory"
         );
-
-        let _ = fs::remove_dir_all(dir);
     }
 
     #[test]
@@ -1303,8 +1296,6 @@ mod tests {
             Err(AccessError::NotFound)
         ));
         assert!(!wal_path(&dir, &stale.id).exists());
-
-        let _ = fs::remove_dir_all(dir);
     }
 
     /// A failed create leaves nothing behind that blocks the retry —
@@ -1349,8 +1340,6 @@ mod tests {
             ),
             "the failed attempt's reservation may not linger"
         );
-
-        let _ = fs::remove_dir_all(dir);
     }
 
     /// A create that reports failure must leave nothing for the next
@@ -1382,8 +1371,6 @@ mod tests {
             if past_end {
                 assert!(outcome.is_ok());
                 exhausted = true;
-                drop(state);
-                let _ = fs::remove_dir_all(&dir);
                 break;
             }
             assert!(
@@ -1400,8 +1387,6 @@ mod tests {
             drop(state);
             let state = AppState::boot(dir.clone(), usize::MAX, None).unwrap();
             assert!(state.directory_entry("sake").is_none());
-            drop(state);
-            let _ = fs::remove_dir_all(&dir);
         }
         assert!(exhausted, "create exceeded the sweep bound");
         assert!(
@@ -1485,9 +1470,6 @@ mod tests {
                 .unwrap()
                 .unwrap();
             assert_eq!(persisted(), expect(3, 2), "update_meta after a reboot");
-
-            drop(state);
-            let _ = fs::remove_dir_all(&dir);
         }
     }
 
@@ -1573,9 +1555,6 @@ mod tests {
         assert!(freed, "sanity: the fallback save must succeed");
         touch_meta(&state, &id, "evicted");
         assert_eq!(persisted(), 3, "the eviction save published the image");
-
-        drop(state);
-        let _ = fs::remove_dir_all(&dir);
     }
 
     /// A `create_if_absent` that loses the id's claim to a create still
@@ -1624,8 +1603,6 @@ mod tests {
         drop(winner);
         assert_eq!(loser.join().unwrap(), Ok(true));
         assert!(state.context_id_exists(&id));
-
-        let _ = fs::remove_dir_all(dir);
     }
 
     #[test]
@@ -1662,8 +1639,6 @@ mod tests {
         assert!(image_path(&dir, &new_id).exists());
         assert!(!image_path(&dir, &old_id).exists());
         assert_eq!(state.stem_of("sake").unwrap(), new_id);
-
-        let _ = fs::remove_dir_all(dir);
     }
 
     /// An import header or a derived id recreates a deleted id on
@@ -1724,8 +1699,6 @@ mod tests {
             state.context_id_exists(&id),
             "the recreate survives a restart"
         );
-
-        let _ = fs::remove_dir_all(dir);
     }
 
     /// A delete whose unlinks partly failed leaves its `.deleted`
@@ -1788,8 +1761,6 @@ mod tests {
             .map_err(|_| "read")
             .unwrap();
         assert_eq!(count, 0, "the old generation's WAL must not replay into it");
-
-        let _ = fs::remove_dir_all(dir);
     }
 
     /// Two renames of one `context` racing: A (sake → b) has swapped the
@@ -1841,8 +1812,6 @@ mod tests {
             "c",
             "the sidecar agrees with the listing"
         );
-
-        let _ = fs::remove_dir_all(dir);
     }
 
     #[test]
@@ -1894,8 +1863,6 @@ mod tests {
         let state = AppState::boot(dir.clone(), usize::MAX, None).unwrap();
         assert!(lands(&state), "floor must survive the restart");
         assert_eq!(state.directory()[0].dice_floor, Some(0.25));
-
-        let _ = fs::remove_dir_all(dir);
     }
 
     /// `update_meta`'s `dice_floor`/`semantic_floor` clamps
@@ -1929,8 +1896,6 @@ mod tests {
             Some(0.0),
             "an under-range semantic_floor must clamp to the floor"
         );
-
-        let _ = fs::remove_dir_all(dir);
     }
 
     /// `update_meta`'s pinned-`ensure_hot`-failure rollback
@@ -1985,8 +1950,6 @@ mod tests {
              not strand the context pinned yet cold and unloadable"
         );
         assert!(!after.loaded, "it must stay cold, not half-applied");
-
-        let _ = fs::remove_dir_all(dir);
     }
 
     #[test]
@@ -2069,8 +2032,6 @@ mod tests {
             state.group_named("drinks").unwrap().record.context_ids,
             BTreeSet::from([stem.clone()])
         );
-
-        let _ = fs::remove_dir_all(dir);
     }
 
     /// A rename never touches the file family (the stem is the id),
@@ -2121,9 +2082,6 @@ mod tests {
         // boot would refuse (§5.2: file present, nothing recorded).
         let state = AppState::boot(dir.clone(), usize::MAX, None).unwrap();
         assert!(state.directory_entry("shochu").is_some());
-        drop(state);
-
-        let _ = fs::remove_dir_all(dir);
     }
 
     /// `delete`'s unlink loop walks `context_files`, so the schema file
@@ -2142,8 +2100,6 @@ mod tests {
         state.delete(&state.id_of("sake")).unwrap().unwrap();
 
         assert!(!schema_path(&dir, &stem).exists());
-        drop(state);
-        let _ = fs::remove_dir_all(dir);
     }
 
     /// The rename's sidecar write snapshots the LIVE usage counters —
@@ -2190,8 +2146,6 @@ mod tests {
             (3, 1, 2),
             "usage counted while Cold must ride the rename's sidecar write"
         );
-
-        let _ = fs::remove_dir_all(&dir);
     }
 
     /// The rename fault sweep, under ids: every persistence step of
@@ -2262,8 +2216,6 @@ mod tests {
                      land under exactly one name, not {other:?}"
                 ),
             }
-            drop(state);
-            let _ = fs::remove_dir_all(&dir);
 
             if past_end {
                 assert!(outcome.is_ok());
@@ -2314,8 +2266,6 @@ mod tests {
             "renaming a name to itself is a no-op, not an error"
         );
         assert!(state.directory_entry("sake").is_some());
-
-        let _ = fs::remove_dir_all(dir);
     }
 
     /// The race the retired name reservations used to guard: a create
@@ -2359,8 +2309,6 @@ mod tests {
                 .count(),
             1
         );
-
-        let _ = fs::remove_dir_all(dir);
     }
 
     /// A rename tombstones nothing: the entry IS the same `context`,
@@ -2399,8 +2347,6 @@ mod tests {
             )
             .unwrap()
             .unwrap();
-
-        let _ = fs::remove_dir_all(dir);
     }
 
     fn valid_schema_document() -> schema::SchemaDocument {
@@ -2463,8 +2409,6 @@ mod tests {
             Some(crate::sha256::sha256_hex(&bytes).as_str()),
             "the recorded digest must match the bytes actually on disk"
         );
-
-        let _ = fs::remove_dir_all(&dir);
     }
 
     /// "A PUT that changes nothing bumps nothing" — `update_meta`'s own
@@ -2511,8 +2455,6 @@ mod tests {
             identity_after_first,
             "identical content must not re-mint cache_identity"
         );
-
-        let _ = fs::remove_dir_all(&dir);
     }
 
     /// ADR 0009 §6.3 guard 3's migration-boundary counterpart: an
@@ -2568,8 +2510,6 @@ mod tests {
             None,
             "a refused PUT must not touch the sidecar's digest"
         );
-
-        let _ = fs::remove_dir_all(&dir);
     }
 
     /// ADR 0009 §5.2's write order, proven rather than merely asserted
@@ -2612,9 +2552,6 @@ mod tests {
         assert_eq!(inner.schema_digest, before.schema_digest);
         assert_eq!(inner.config_revision, before.revision.config);
         assert!(inner.schema.is_none());
-        drop(inner);
-
-        let _ = fs::remove_dir_all(&dir);
     }
 
     fn lenient_schema_document() -> schema::SchemaDocument {
@@ -2680,8 +2617,6 @@ mod tests {
                         live.schema_mode.as_deref(),
                         "{step}"
                     );
-                    drop(state);
-                    let _ = fs::remove_dir_all(&dir);
 
                     if past_end {
                         assert!(outcome.is_ok(), "{step}");
@@ -2729,7 +2664,6 @@ mod tests {
             state.directory_entry("sake").unwrap().revision.config,
             before_revision + 1
         );
-        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -2774,7 +2708,6 @@ mod tests {
                 .as_deref(),
             Some("warn")
         );
-        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -2838,8 +2771,6 @@ mod tests {
                 let rebooted = state.directory_entry("sake").unwrap();
                 assert_eq!(rebooted.schema_mode, live.schema_mode, "{step}");
                 assert_eq!(rebooted.revision.config, live.revision.config, "{step}");
-                drop(state);
-                let _ = fs::remove_dir_all(&dir);
 
                 if past_end {
                     exhausted = true;
@@ -2889,7 +2820,6 @@ mod tests {
         let rebooted = state.directory_entry("sake").unwrap();
         assert_eq!(rebooted.schema_mode.as_deref(), Some("warn"));
         assert_eq!(rebooted.revision.config, before.revision.config);
-        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -2944,8 +2874,6 @@ mod tests {
                 kept.schema_mode,
                 "failure {failure}"
             );
-            drop(state);
-            let _ = fs::remove_dir_all(&dir);
             if past_end {
                 break;
             }
@@ -3017,8 +2945,6 @@ mod tests {
                     let rebooted = state.directory_entry(&state.name_of_stem(&id)).unwrap();
                     assert_eq!(rebooted.name, live.name, "{step}");
                     assert_eq!(rebooted.description, live.description, "{step}");
-                    drop(state);
-                    let _ = fs::remove_dir_all(&dir);
                     if past_end {
                         break;
                     }
@@ -3064,8 +2990,6 @@ mod tests {
                 rebooted.revision.config, live.revision.config,
                 "failure {failure}"
             );
-            drop(state);
-            let _ = fs::remove_dir_all(&dir);
             if past_end {
                 break;
             }
@@ -3091,7 +3015,6 @@ mod tests {
             let schema_file = schema_path(&dir, &state.stem_of("sake").unwrap());
             fs::set_permissions(&schema_file, fs::Permissions::from_mode(0o000)).unwrap();
             if fs::read(&schema_file).is_ok() {
-                let _ = fs::remove_dir_all(&dir);
                 return;
             }
 
@@ -3121,7 +3044,6 @@ mod tests {
                 .as_deref(),
             Some("strict")
         );
-        let _ = fs::remove_dir_all(&dir);
     }
 
     #[cfg(unix)]
@@ -3148,7 +3070,6 @@ mod tests {
             Some("strict")
         );
         assert!(fs::read(&schema_file).is_ok());
-        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -3178,7 +3099,6 @@ mod tests {
         let state = AppState::boot(dir.clone(), usize::MAX, None).unwrap();
         assert!(state.directory_entry("sake").is_some());
         assert!(state.directory_entry("shochu").is_none());
-        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -3214,7 +3134,6 @@ mod tests {
         assert_eq!(rebooted.description, live.description);
         assert_eq!(rebooted.dice_floor, live.dice_floor);
         assert_eq!(rebooted.revision.config, live.revision.config);
-        let _ = fs::remove_dir_all(&dir);
     }
 
     /// `schema_of`'s two direct cases: a schema-free `context` answers
@@ -3245,8 +3164,6 @@ mod tests {
             "a PUT against a context that never existed must answer the outer None, \
              not a PutSchemaError"
         );
-
-        let _ = fs::remove_dir_all(&dir);
     }
 
     /// `lookup` — the first step of both `schema_of` and `put_schema` —
@@ -3272,8 +3189,6 @@ mod tests {
                 )
                 .is_none()
         );
-
-        let _ = fs::remove_dir_all(&dir);
     }
 
     /// `hidden_label`'s `Err` arm (`Err(_) => Some(SCHEMA_TYPE_LABEL)`)
@@ -3334,8 +3249,6 @@ mod tests {
             "a schema-resolution failure must report hidden, not \
              silently unhide a schema-gated context"
         );
-
-        let _ = fs::remove_dir_all(&dir);
     }
 
     /// A delete that cannot clear the `context`'s import marker reports
@@ -3362,7 +3275,6 @@ mod tests {
             ),
             "an unremovable marker must surface through the delete"
         );
-        let _ = fs::remove_dir_all(&dir);
     }
 
     /// The delete-vs-rename race the retired `pending.renames`
@@ -3402,8 +3314,6 @@ mod tests {
             assert!(!registry.contains_name("shochu"));
         }
         assert!(!meta_path(&dir, &id).exists(), "the delete's unlink stands");
-
-        let _ = fs::remove_dir_all(&dir);
     }
 
     /// A meta or schema save that fails must roll the config revision
@@ -3454,7 +3364,5 @@ mod tests {
             config,
             "a failed schema save must leave the revision untouched"
         );
-
-        let _ = fs::remove_dir_all(&dir);
     }
 }

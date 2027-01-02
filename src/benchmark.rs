@@ -1169,20 +1169,11 @@ fn write_models_lock(path: &Path, models: &[ResolvedModel]) -> io::Result<()> {
 #[cfg(test)]
 mod models_json_tests {
     use super::*;
-
-    fn write_temp(tag: &str, text: &str) -> PathBuf {
-        let path = std::env::temp_dir().join(format!(
-            "taguru-benchmark-test-{tag}-{}-{}",
-            std::process::id(),
-            line!()
-        ));
-        fs::write(&path, text).unwrap();
-        path
-    }
+    use crate::scratch::scratch_file;
 
     #[test]
     fn a_wrong_version_is_refused_by_equality_not_range() {
-        let path = write_temp(
+        let path = scratch_file(
             "version",
             r#"{"type":"benchmark_models","version":"2008-10-17","models":[{"id":"m","model":"x","url":"http://h/v1/chat/completions"}]}"#,
         );
@@ -1191,11 +1182,10 @@ mod models_json_tests {
             error.contains("version '2008-10-17' is not a format"),
             "{error}"
         );
-        let _ = fs::remove_file(&path);
 
         // The current date reads, as does the file that names none (every
         // other test in this module).
-        let path = write_temp(
+        let path = scratch_file(
             "version-current",
             &format!(
                 r#"{{"type":"benchmark_models","version":"{}","models":[{{"id":"m","model":"x","url":"http://h/v1/chat/completions"}}]}}"#,
@@ -1203,7 +1193,6 @@ mod models_json_tests {
             ),
         );
         load_models_file(&path).expect("the current version must load");
-        let _ = fs::remove_file(&path);
 
         // A file of another kind, the pre-ADR-0042 stamp, and an explicit
         // null version are all refused.
@@ -1212,9 +1201,8 @@ mod models_json_tests {
             r#"{"benchmark_models":1,"models":[{"id":"m","model":"x","url":"http://h/v1/chat/completions"}]}"#,
             r#"{"type":"benchmark_models","version":null,"models":[{"id":"m","model":"x","url":"http://h/v1/chat/completions"}]}"#,
         ] {
-            let path = write_temp("not-models", other);
+            let path = scratch_file("not-models", other);
             assert!(load_models_file(&path).is_err(), "{other}");
-            let _ = fs::remove_file(&path);
         }
     }
 
@@ -1227,7 +1215,7 @@ mod models_json_tests {
         assert!(validate_model_id(dummy, "").is_err());
         assert!(validate_model_id(dummy, &"a".repeat(65)).is_err());
 
-        let path = write_temp(
+        let path = scratch_file(
             "dup",
             r#"{"type": "benchmark_models","models":[
                 {"id":"m","model":"x","url":"http://h/v1/chat/completions"},
@@ -1236,12 +1224,11 @@ mod models_json_tests {
         );
         let error = load_models_file(&path).unwrap_err();
         assert!(error.contains("duplicate"), "{error}");
-        let _ = fs::remove_file(&path);
     }
 
     #[test]
     fn a_url_carrying_inline_userinfo_is_refused() {
-        let path = write_temp(
+        let path = scratch_file(
             "userinfo",
             r#"{"type": "benchmark_models","models":[
                 {"id":"m","model":"x","url":"http://user:pass@h/v1/chat/completions"}
@@ -1249,12 +1236,11 @@ mod models_json_tests {
         );
         let error = load_models_file(&path).unwrap_err();
         assert!(error.contains("inline credentials"), "{error}");
-        let _ = fs::remove_file(&path);
     }
 
     #[test]
     fn an_api_key_env_that_looks_like_a_key_value_is_refused() {
-        let path = write_temp(
+        let path = scratch_file(
             "keyshaped",
             r#"{"type": "benchmark_models","models":[
                 {"id":"m","model":"x","url":"http://h/v1/chat/completions","api_key_env":"sk-abc123"}
@@ -1265,14 +1251,13 @@ mod models_json_tests {
             error.contains("does not look like an environment variable"),
             "{error}"
         );
-        let _ = fs::remove_file(&path);
     }
 
     #[test]
     fn an_unset_api_key_env_is_refused_before_any_model_is_called() {
         // SAFETY: single-threaded test process, this key is unique to it.
         unsafe { std::env::remove_var("TAGURU_BENCH_TEST_UNSET_KEY") };
-        let path = write_temp(
+        let path = scratch_file(
             "unsetkey",
             r#"{"type": "benchmark_models","models":[
                 {"id":"m","model":"x","url":"http://h/v1/chat/completions","api_key_env":"TAGURU_BENCH_TEST_UNSET_KEY"}
@@ -1280,12 +1265,11 @@ mod models_json_tests {
         );
         let error = load_models_file(&path).unwrap_err();
         assert!(error.contains("is not set"), "{error}");
-        let _ = fs::remove_file(&path);
     }
 
     #[test]
     fn an_unrecognized_structured_output_value_is_refused() {
-        let path = write_temp(
+        let path = scratch_file(
             "badstructured",
             r#"{"type": "benchmark_models","models":[
                 {"id":"m","model":"x","url":"http://h/v1/chat/completions","structured_output":"json_schema"}
@@ -1293,12 +1277,11 @@ mod models_json_tests {
         );
         let error = load_models_file(&path).unwrap_err();
         assert!(error.contains("structured_output"), "{error}");
-        let _ = fs::remove_file(&path);
     }
 
     #[test]
     fn an_empty_model_name_is_refused() {
-        let path = write_temp(
+        let path = scratch_file(
             "emptymodel",
             r#"{"type": "benchmark_models","models":[
                 {"id":"m","model":"","url":"http://h/v1/chat/completions"}
@@ -1306,12 +1289,11 @@ mod models_json_tests {
         );
         let error = load_models_file(&path).unwrap_err();
         assert!(error.contains("'model' must not be empty"), "{error}");
-        let _ = fs::remove_file(&path);
     }
 
     #[test]
     fn validation_errors_and_warnings_name_the_actual_configured_path_not_a_fixed_literal() {
-        let path = write_temp(
+        let path = scratch_file(
             "custompath",
             r#"{"type": "benchmark_models","models":[{"id":"Bad","model":"x","url":"http://h/v1/chat/completions"}]}"#,
         );
@@ -1321,12 +1303,11 @@ mod models_json_tests {
             "error must name the file actually given via --models, not a hardcoded \
              'models.json': {error}"
         );
-        let _ = fs::remove_file(&path);
     }
 
     #[test]
     fn defaults_fold_into_entries_that_omit_the_field() {
-        let path = write_temp(
+        let path = scratch_file(
             "defaults",
             r#"{"type": "benchmark_models",
                 "defaults":{"timeout_secs":123,"structured_output":"auto"},
@@ -1341,12 +1322,11 @@ mod models_json_tests {
         assert_eq!(resolved[0].structured_output, "auto");
         assert_eq!(resolved[1].timeout_secs, 9);
         assert_eq!(resolved[1].structured_output, "off");
-        let _ = fs::remove_file(&path);
     }
 
     #[test]
     fn an_unknown_key_earns_a_warning_not_a_hard_error() {
-        let path = write_temp(
+        let path = scratch_file(
             "typo",
             r#"{"type": "benchmark_models","modles":"typo","models":[
                 {"id":"m","model":"x","url":"http://h/v1/chat/completions","nte":"typo"}
@@ -1359,7 +1339,6 @@ mod models_json_tests {
             "{warnings:?}"
         );
         assert!(warnings.iter().any(|w| w.contains("nte")), "{warnings:?}");
-        let _ = fs::remove_file(&path);
     }
 }
 
@@ -1522,15 +1501,10 @@ fn build_segment_dictionary(
 #[cfg(test)]
 mod segment_dictionary_tests {
     use super::*;
+    use crate::scratch::{ScratchPath, scratch_dir};
 
-    fn corpus_dir(tag: &str, files: &[(&str, &str)]) -> PathBuf {
-        let dir = std::env::temp_dir().join(format!(
-            "taguru-benchmark-corpus-{tag}-{}-{}",
-            std::process::id(),
-            line!()
-        ));
-        let _ = fs::remove_dir_all(&dir);
-        fs::create_dir_all(&dir).unwrap();
+    fn corpus_dir(tag: &str, files: &[(&str, &str)]) -> ScratchPath {
+        let dir = scratch_dir(&format!("benchmark-corpus-{tag}"));
         for (name, text) in files {
             fs::write(dir.join(name), text).unwrap();
         }
@@ -1564,7 +1538,6 @@ mod segment_dictionary_tests {
         // Distinct file stems never collide, so no suffix is added.
         assert_eq!(segments[0].segment_id, "a");
         assert_eq!(segments[1].segment_id, "b");
-        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -1593,7 +1566,6 @@ mod segment_dictionary_tests {
             segments[0].segment_id, segments[1].segment_id,
             "the hash suffix is over the full source path, so it still disambiguates"
         );
-        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -1618,7 +1590,6 @@ mod segment_dictionary_tests {
             segments[0].sha256,
             crate::sha256::sha256_hex(text.as_bytes())
         );
-        let _ = fs::remove_dir_all(&dir);
     }
 }
 
@@ -2444,19 +2415,14 @@ fn cell_id_for(model_id: &str, run_index: usize) -> String {
 #[cfg(test)]
 mod manifest_tests {
     use super::*;
+    use crate::scratch::scratch_file;
 
     #[test]
     fn another_version_or_another_type_is_refused() {
-        let path = std::env::temp_dir().join(format!(
-            "taguru-benchmark-manifest-version-{}-{}",
-            std::process::id(),
-            line!()
-        ));
-        fs::write(
-            &path,
+        let path = scratch_file(
+            "benchmark-manifest-version",
             r#"{"type":"benchmark_manifest","version":"2008-10-17"}"#,
-        )
-        .unwrap();
+        );
         let error = load_bench_manifest(&path).unwrap_err();
         assert!(
             error.contains("version '2008-10-17' is not a format"),
@@ -2484,21 +2450,17 @@ mod manifest_tests {
         )
         .unwrap();
         load_bench_manifest(&path).expect("the current version must load");
-        let _ = fs::remove_file(&path);
     }
 
     #[test]
     fn an_old_manifest_missing_new_fields_still_loads() {
-        let path = std::env::temp_dir().join(format!(
-            "taguru-benchmark-manifest-old-{}-{}",
-            std::process::id(),
-            line!()
-        ));
-        fs::write(&path, r#"{"type": "benchmark_manifest","run_id":"abc"}"#).unwrap();
+        let path = scratch_file(
+            "benchmark-manifest-old",
+            r#"{"type": "benchmark_manifest","run_id":"abc"}"#,
+        );
         let manifest = load_bench_manifest(&path).expect("must load with defaults");
         assert_eq!(manifest.run_id, "abc");
         assert!(manifest.segments.is_empty());
-        let _ = fs::remove_file(&path);
     }
 
     #[test]
@@ -3348,6 +3310,7 @@ fn remove_stale_diagnostics(path: &Path) -> Result<(), String> {
 #[cfg(test)]
 mod cell_runs_tests {
     use super::*;
+    use crate::scratch::{scratch_dir, scratch_path};
 
     #[test]
     fn exit_code_2_is_recorded_failed_not_a_harness_bug() {
@@ -3368,12 +3331,7 @@ mod cell_runs_tests {
 
     #[test]
     fn resume_removes_the_stale_diagnostics_file_before_the_tail_reads_it() {
-        let dir = std::env::temp_dir().join(format!(
-            "taguru-stale-diag-{}-{}",
-            std::process::id(),
-            line!()
-        ));
-        std::fs::create_dir_all(&dir).unwrap();
+        let dir = scratch_dir("stale-diag");
         let path = dir.join("diagnostics.jsonl");
         std::fs::write(&path, "{\"kind\":\"attempt\"}\n").unwrap();
         remove_stale_diagnostics(&path).unwrap();
@@ -3383,17 +3341,11 @@ mod cell_runs_tests {
         );
         // A fresh cell has no file at all; that must not be an error.
         remove_stale_diagnostics(&path).unwrap();
-        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
     fn seed_counts_reads_both_the_old_and_new_kind_value() {
-        let dir = std::env::temp_dir().join(format!(
-            "taguru-seed-counts-{}-{}",
-            std::process::id(),
-            line!()
-        ));
-        std::fs::create_dir_all(&dir).unwrap();
+        let dir = scratch_dir("seed-counts");
         let path = dir.join("run01.jsonl");
         std::fs::write(
             &path,
@@ -3404,7 +3356,6 @@ mod cell_runs_tests {
         )
         .unwrap();
         assert_eq!(seed_counts_from_existing_runs_file(&path), (1, 2));
-        std::fs::remove_dir_all(&dir).ok();
     }
 
     #[test]
@@ -3474,11 +3425,7 @@ mod cell_runs_tests {
                 }],
             },
         );
-        let path = std::env::temp_dir().join(format!(
-            "taguru-benchmark-transcribe-{}-{}",
-            std::process::id(),
-            line!()
-        ));
+        let path = scratch_path("benchmark-transcribe");
         let mut writer = RunsWriter::open(&path, None).unwrap();
         let mut open = BTreeSet::new();
         let mut attempts = 0;
@@ -3520,7 +3467,6 @@ mod cell_runs_tests {
             attempt["state"], "stop_valid",
             "Layer 1 carries the original field verbatim"
         );
-        let _ = fs::remove_file(&path);
     }
 
     #[test]
@@ -3535,11 +3481,7 @@ mod cell_runs_tests {
                 ..Default::default()
             },
         );
-        let path = std::env::temp_dir().join(format!(
-            "taguru-benchmark-transcribe-chunk-{}-{}",
-            std::process::id(),
-            line!()
-        ));
+        let path = scratch_path("benchmark-transcribe-chunk");
         let mut writer = RunsWriter::open(&path, None).unwrap();
         let mut open = BTreeSet::new();
         let mut attempts = 0;
@@ -3572,7 +3514,6 @@ mod cell_runs_tests {
         );
         assert_eq!(chunk["cell_id"], "m.run01");
         assert_eq!(chunk["segment_id"], "a");
-        let _ = fs::remove_file(&path);
     }
 
     #[test]
@@ -3587,11 +3528,7 @@ mod cell_runs_tests {
                 ..Default::default()
             },
         );
-        let path = std::env::temp_dir().join(format!(
-            "taguru-benchmark-transcribe-end-{}-{}",
-            std::process::id(),
-            line!()
-        ));
+        let path = scratch_path("benchmark-transcribe-end");
         let mut writer = RunsWriter::open(&path, None).unwrap();
         let mut open = BTreeSet::new();
         open.insert("a".to_string());
@@ -3634,7 +3571,6 @@ mod cell_runs_tests {
         assert_eq!(end["type"], "segment");
         assert_eq!(end["phase"], "end");
         assert_eq!(end["outcome"], "written");
-        let _ = fs::remove_file(&path);
     }
 
     #[test]
@@ -3651,11 +3587,7 @@ mod cell_runs_tests {
         );
         let mut open = BTreeSet::new();
         open.insert("a".to_string());
-        let path = std::env::temp_dir().join(format!(
-            "taguru-benchmark-failed-end-{}-{}",
-            std::process::id(),
-            line!()
-        ));
+        let path = scratch_path("benchmark-failed-end");
         let mut writer = RunsWriter::open(&path, None).unwrap();
         synthesize_failed_ends(&open, &dictionary, &mut writer, "m.run01");
         drop(writer);
@@ -3664,7 +3596,6 @@ mod cell_runs_tests {
         assert_eq!(value["phase"], "end");
         assert_eq!(value["outcome"], "failed");
         assert!(value["associations"].is_null());
-        let _ = fs::remove_file(&path);
     }
 }
 

@@ -17,7 +17,9 @@ use std::path::Path;
 
 use serde_json::json;
 
-use crate::support::{Server, batch_dir, fixed_id, group_body, run_cli, run_import};
+use crate::support::{
+    Server, batch_dir, fixed_id, group_body, run_cli, run_import, scratch_dir, scratch_path,
+};
 
 /// A well-formed id no context carries — subset args are ids (#964),
 /// so "unknown context" means an unresolvable id, not an unknown name.
@@ -69,7 +71,7 @@ fn a_full_remote_export_matches_the_local_export_of_the_same_directory() {
     )
     .expect("fixture must be writable");
 
-    let data_dir = crate::support::common::scratch_dir("remote-export-full");
+    let data_dir = scratch_path("remote-export-full");
     let (code, stdout, stderr) = run_import(&data_dir, &[file.to_str().unwrap()]);
     assert_eq!(code, 0, "stdout: {stdout}\nstderr: {stderr}");
 
@@ -117,8 +119,6 @@ fn a_full_remote_export_matches_the_local_export_of_the_same_directory() {
         dir_contents(&out_local),
         "a remote export must land byte-identical files to the local export of the same data"
     );
-
-    let _ = std::fs::remove_dir_all(&batches);
 }
 
 /// A subset export (explicit CONTEXT names) never enumerates `GET
@@ -147,11 +147,7 @@ fn a_subset_remote_export_skips_enumeration_and_writes_no_groups() {
         ),
     );
 
-    let out = std::env::temp_dir().join(format!(
-        "taguru-remote-export-subset-{}",
-        std::process::id()
-    ));
-    let _ = std::fs::remove_dir_all(&out);
+    let out = scratch_path("remote-export-subset");
     let (code, stdout, stderr) = run_cli(
         &[
             "export",
@@ -182,8 +178,6 @@ fn a_subset_remote_export_skips_enumeration_and_writes_no_groups() {
         !metrics_text.contains("method=\"GET\",route=\"/groups\""),
         "a subset export must never call GET /groups: {metrics_text}"
     );
-
-    let _ = std::fs::remove_dir_all(&out);
 }
 
 /// The bearer rides the same environment variables the server reads
@@ -201,7 +195,7 @@ fn the_environment_token_authenticates_and_its_absence_is_the_servers_401() {
     );
     assert_eq!(status, 200);
 
-    let out = crate::support::common::scratch_dir("remote-export-auth");
+    let out = scratch_path("remote-export-auth");
 
     let (code, stdout, stderr) = run_cli(
         &[
@@ -227,8 +221,6 @@ fn the_environment_token_authenticates_and_its_absence_is_the_servers_401() {
     );
     assert_eq!(code, 1, "{stderr}");
     assert!(stderr.contains("401"), "{stderr}");
-
-    let _ = std::fs::remove_dir_all(&out);
 }
 
 /// Enumeration and fetch are independent per item: a name that 404s
@@ -243,11 +235,7 @@ fn an_unknown_context_counts_as_a_failure_and_the_rest_still_lands() {
         Some(json!({"name": "sake", "description": "d"})),
     );
 
-    let out = std::env::temp_dir().join(format!(
-        "taguru-remote-export-unknown-{}",
-        std::process::id()
-    ));
-    let _ = std::fs::remove_dir_all(&out);
+    let out = scratch_path("remote-export-unknown");
     let (code, stdout, stderr) = run_cli(
         &[
             "export",
@@ -266,8 +254,6 @@ fn an_unknown_context_counts_as_a_failure_and_the_rest_still_lands() {
     assert!(stdout.contains("1 of 2 context(s)"), "{stdout}");
     let contents = dir_contents(&out);
     assert!(contents.contains_key("sake.jsonl"), "{contents:?}");
-
-    let _ = std::fs::remove_dir_all(&out);
 }
 
 /// A full export against a server with no contexts refuses the same
@@ -276,7 +262,7 @@ fn an_unknown_context_counts_as_a_failure_and_the_rest_still_lands() {
 #[test]
 fn an_empty_server_refuses_the_full_export() {
     let server = Server::start("remote-export-empty");
-    let out = crate::support::common::scratch_dir("remote-export-empty");
+    let out = scratch_path("remote-export-empty");
     let (code, _stdout, stderr) = run_cli(
         &[
             "export",
@@ -300,10 +286,7 @@ fn a_userinfo_url_or_a_valueless_url_flag_is_a_usage_error() {
     assert_eq!(code, 2, "{stderr}");
     assert!(stderr.contains("--url needs a server URL"), "{stderr}");
 
-    let out = std::env::temp_dir().join(format!(
-        "taguru-remote-export-userinfo-{}",
-        std::process::id()
-    ));
+    let out = scratch_path("remote-export-userinfo");
     let (code, _stdout, stderr) = run_cli(
         &[
             "export",
@@ -369,8 +352,7 @@ fn a_full_remote_export_removes_stale_stream_files() {
         Some(json!({"name": "sake", "description": "d"})),
     );
 
-    let out = crate::support::common::scratch_dir("remote-export-prune");
-    std::fs::create_dir_all(&out).expect("out dir must be creatable");
+    let out = scratch_dir("remote-export-prune");
     std::fs::write(out.join("zombie.jsonl"), b"{}").expect("stale file must be writable");
     std::fs::write(out.join("zombie.group.jsonl"), b"{}").expect("stale file must be writable");
     std::fs::write(out.join("notes.txt"), b"keep me").expect("bystander must be writable");
@@ -435,13 +417,11 @@ fn a_full_remote_export_removes_stale_stream_files() {
     );
     assert_eq!(code, 1, "stdout: {stdout}\nstderr: {stderr}");
     assert!(stderr.contains("cannot remove stale"), "{stderr}");
-
-    let _ = std::fs::remove_dir_all(&out);
 }
 
 #[test]
 fn a_full_export_with_a_scoped_key_keeps_the_backups_the_key_cannot_see() {
-    let out = crate::support::common::scratch_dir("remote-export-scoped");
+    let out = scratch_path("remote-export-scoped");
     let grants = format!(
         r#"{{"bot": {{"role": "admin", "contexts": ["{}", "{}"]}}}}"#,
         fixed_id("sake"),
@@ -536,9 +516,6 @@ fn a_full_export_with_a_scoped_key_keeps_the_backups_the_key_cannot_see() {
         ["nihonshu.jsonl"],
         "{stdout}"
     );
-
-    let _ = std::fs::remove_dir_all(&out);
-    let _ = std::fs::remove_dir_all(&seed);
 }
 
 fn exported_ids(dir: &Path) -> std::collections::BTreeMap<String, String> {
@@ -584,7 +561,7 @@ fn a_scoped_key_never_replaces_a_backup_with_what_it_can_see_of_it() {
         );
         assert_eq!(code, 0, "stdout: {stdout}\nstderr: {stderr}");
     };
-    let out = crate::support::common::scratch_dir("remote-export-partial");
+    let out = scratch_path("remote-export-partial");
     let export = |token: &str| {
         let (code, stdout, stderr) = run_cli(
             &[
@@ -696,9 +673,6 @@ fn a_scoped_key_never_replaces_a_backup_with_what_it_can_see_of_it() {
             assert_eq!(std::fs::read(&path).unwrap(), before);
         }
     }
-
-    let _ = std::fs::remove_dir_all(&out);
-    let _ = std::fs::remove_dir_all(&seed);
 }
 
 #[test]
@@ -756,7 +730,7 @@ fn a_kept_group_file_loses_only_deleted_members_and_takes_the_current_child_grou
         &[("TAGURU_API_TOKEN", "atok")],
     );
     assert_eq!(code, 0, "stdout: {stdout}\nstderr: {stderr}");
-    let out = crate::support::common::scratch_dir("remote-export-kept");
+    let out = scratch_path("remote-export-kept");
     let export = |token: &str| {
         run_cli(
             &[
@@ -836,14 +810,10 @@ fn a_kept_group_file_loses_only_deleted_members_and_takes_the_current_child_grou
     );
     assert_eq!(std::fs::read_to_string(&group_file).unwrap(), stripped);
 
-    let restored = crate::support::common::scratch_dir("remote-export-kept-restored");
+    let restored = scratch_path("remote-export-kept-restored");
     let (code, stdout, stderr) = run_import(&restored, &[out.to_str().unwrap()]);
     assert_eq!(code, 0, "stdout: {stdout}\nstderr: {stderr}");
     assert!(stdout.contains("3 of 3 group record(s)"), "{stdout}");
-
-    for dir in [&out, &seed, &restored] {
-        let _ = std::fs::remove_dir_all(dir);
-    }
 }
 
 #[test]
@@ -937,7 +907,6 @@ fn a_kept_group_file_never_lists_what_the_same_run_removed() {
             &[],
         );
         let kept = std::fs::read_to_string(&group_file).unwrap();
-        let _ = std::fs::remove_dir_all(&out);
         (code, format!("{stdout}{stderr}"), older, kept)
     };
 
@@ -974,7 +943,7 @@ fn a_subset_export_never_replaces_the_backup_of_a_context_with_the_same_name() {
         &[],
     );
     assert_eq!(code, 0, "stdout: {stdout}\nstderr: {stderr}");
-    let out = crate::support::common::scratch_dir("remote-export-subset-twin");
+    let out = scratch_path("remote-export-subset-twin");
     let export = |id: &str| {
         let (code, stdout, stderr) = run_cli(
             &[
@@ -1009,9 +978,6 @@ fn a_subset_export_never_replaces_the_backup_of_a_context_with_the_same_name() {
         exported_ids(&out),
         [("sake.jsonl".to_string(), second)].into()
     );
-
-    let _ = std::fs::remove_dir_all(&out);
-    let _ = std::fs::remove_dir_all(&seed);
 }
 
 /// Issue #751: a well-formed response naming a DIFFERENT context or
@@ -1079,7 +1045,7 @@ fn a_response_naming_a_different_context_or_group_is_refused() {
     });
     let base = format!("http://{addr}");
 
-    let out = crate::support::common::scratch_dir("remote-export-wrongname");
+    let out = scratch_path("remote-export-wrongname");
     let (code, stdout, stderr) = run_cli(
         &["export", "--url", &base, "--out", out.to_str().unwrap()],
         &[],
@@ -1099,7 +1065,6 @@ fn a_response_naming_a_different_context_or_group_is_refused() {
             && !contents.contains_key("00000000-0000-4000-9000-00000000000a.group.jsonl"),
         "a wrong-name response must never land on disk: {contents:?}"
     );
-    let _ = std::fs::remove_dir_all(&out);
 }
 
 /// Issue #751: `GET /groups/{id}/export` answering something that is
@@ -1163,7 +1128,7 @@ fn a_group_export_response_that_is_not_a_group_record_is_refused() {
     });
     let base = format!("http://{addr}");
 
-    let out = crate::support::common::scratch_dir("remote-export-badgroup");
+    let out = scratch_path("remote-export-badgroup");
     let (code, stdout, stderr) = run_cli(
         &["export", "--url", &base, "--out", out.to_str().unwrap()],
         &[],
@@ -1179,7 +1144,6 @@ fn a_group_export_response_that_is_not_a_group_record_is_refused() {
         !contents.contains_key("00000000-0000-4000-9000-00000000000a.group.jsonl"),
         "a refused response must never land on disk: {contents:?}"
     );
-    let _ = std::fs::remove_dir_all(&out);
 }
 
 /// A minimal stub answering exactly two requests in order: `GET
@@ -1227,7 +1191,7 @@ fn spawn_mismatched_health_stub() -> String {
 #[test]
 fn a_mismatched_server_version_prints_the_skew_warning_once() {
     let base = spawn_mismatched_health_stub();
-    let out = crate::support::common::scratch_dir("remote-export-skew");
+    let out = scratch_path("remote-export-skew");
     let (_code, _stdout, stderr) = run_cli(
         &["export", "--url", &base, "--out", out.to_str().unwrap()],
         &[],
@@ -1288,10 +1252,9 @@ fn a_failed_group_enumeration_is_a_failure_the_summary_names() {
     });
     let base = format!("http://{addr}");
 
-    let out = crate::support::common::scratch_dir("remote-export-groups-fail");
+    let out = scratch_dir("remote-export-groups-fail");
     // Issue #751: without the group list, a stale `.group.jsonl` cannot
     // be told from a live one — a failed enumeration must prune nothing.
-    std::fs::create_dir_all(&out).expect("out dir must be creatable");
     std::fs::write(out.join("zombie.group.jsonl"), b"{}").expect("stale file must be writable");
     let (code, stdout, stderr) = run_cli(
         &["export", "--url", &base, "--out", out.to_str().unwrap()],
@@ -1307,7 +1270,6 @@ fn a_failed_group_enumeration_is_a_failure_the_summary_names() {
         out.join("zombie.group.jsonl").exists(),
         "a failed group enumeration must not prune"
     );
-    let _ = std::fs::remove_dir_all(&out);
 }
 
 /// Issue #753: per-item failures counted independently mid-run — a
@@ -1377,8 +1339,7 @@ fn per_item_failures_count_and_the_rest_still_lands() {
     });
     let base = format!("http://{addr}");
 
-    let out = crate::support::common::scratch_dir("remote-export-per-item");
-    std::fs::create_dir_all(&out).expect("out dir must be creatable");
+    let out = scratch_dir("remote-export-per-item");
     for (file, id) in [
         (
             "before-rename.jsonl",
@@ -1418,7 +1379,6 @@ fn per_item_failures_count_and_the_rest_still_lands() {
         !contents.contains_key("00000000-0000-4000-9000-00000000000a.group.jsonl"),
         "a failed fetch must leave nothing on disk: {contents:?}"
     );
-    let _ = std::fs::remove_dir_all(&out);
 }
 
 /// Two `groups` sharing a name are two `groups`: the remote export
@@ -1481,7 +1441,7 @@ fn groups_sharing_a_name_each_export_to_their_own_file() {
     });
     let base = format!("http://{addr}");
 
-    let out = crate::support::common::scratch_dir("remote-export-shared-name");
+    let out = scratch_path("remote-export-shared-name");
     let (code, stdout, stderr) = run_cli(
         &["export", "--url", &base, "--out", out.to_str().unwrap()],
         &[],
@@ -1505,7 +1465,6 @@ fn groups_sharing_a_name_each_export_to_their_own_file() {
             "{contents:?}"
         );
     }
-    let _ = std::fs::remove_dir_all(&out);
 }
 
 /// Issue #753: an `--out` that cannot be created — its parent is a
@@ -1520,8 +1479,7 @@ fn an_uncreatable_out_directory_refuses_the_remote_export() {
         Some(json!({"name": "sake", "description": "d"})),
     );
 
-    let scratch = crate::support::common::scratch_dir("remote-export-outfail");
-    std::fs::create_dir_all(&scratch).expect("scratch dir must be creatable");
+    let scratch = scratch_dir("remote-export-outfail");
     let blocker = scratch.join("blocker");
     std::fs::write(&blocker, b"a file where a directory must go").unwrap();
     let out = blocker.join("out");
@@ -1541,7 +1499,6 @@ fn an_uncreatable_out_directory_refuses_the_remote_export() {
         stderr.contains(out.to_str().unwrap()),
         "the refusal must name the path it could not create: {stderr}"
     );
-    let _ = std::fs::remove_dir_all(&scratch);
 }
 
 /// Issue #964: the subset remote export resolves each ID to its
@@ -1572,7 +1529,7 @@ fn a_row_without_a_name_is_a_counted_resolve_failure() {
         }
     });
 
-    let out = crate::support::common::scratch_dir("remote-export-no-name-row");
+    let out = scratch_path("remote-export-no-name-row");
     let (code, stdout, stderr) = run_cli(
         &[
             "export",
@@ -1587,5 +1544,4 @@ fn a_row_without_a_name_is_a_counted_resolve_failure() {
     assert_eq!(code, 1, "stdout: {stdout}\nstderr: {stderr}");
     assert!(stderr.contains("the row carries no name"), "{stderr}");
     assert!(stdout.contains("0 of 1 context(s)"), "{stdout}");
-    let _ = std::fs::remove_dir_all(&out);
 }

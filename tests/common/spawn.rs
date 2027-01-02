@@ -1,6 +1,36 @@
 use std::ffi::{OsStr, OsString};
 use std::io::{BufRead, BufReader, Lines};
-use std::process::{ChildStdout, Command};
+use std::ops::{Deref, DerefMut};
+use std::process::{Child, ChildStdout, Command};
+
+#[allow(dead_code)]
+#[path = "../../src/scratch.rs"]
+mod scratch;
+#[allow(unused_imports)]
+pub use scratch::{ScratchPath, scratch_dir, scratch_file, scratch_path};
+
+pub struct KilledOnDrop(pub Child);
+
+impl Drop for KilledOnDrop {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+impl Deref for KilledOnDrop {
+    type Target = Child;
+
+    fn deref(&self) -> &Child {
+        &self.0
+    }
+}
+
+impl DerefMut for KilledOnDrop {
+    fn deref_mut(&mut self) -> &mut Child {
+        &mut self.0
+    }
+}
 
 pub fn scrub_taguru_env(command: &mut Command) -> &mut Command {
     let set_by_the_test: Vec<OsString> = command
@@ -18,19 +48,6 @@ pub fn scrub_taguru_env(command: &mut Command) -> &mut Command {
 fn is_taguru_setting(key: &OsStr) -> bool {
     let key = key.as_encoded_bytes();
     key.starts_with(b"TAGURU_") || key.starts_with(b"OTEL_") || key == b"RUST_LOG"
-}
-
-/// A fresh scratch directory under the OS temp dir, named
-/// `taguru-<prefix>-<pid>`: any previous run's leftovers under this
-/// exact name are removed first. Does not create the directory —
-/// callers that need it to exist call `std::fs::create_dir_all`
-/// themselves (some want the bare directory, some a subdirectory,
-/// some let the spawned server create it on first write).
-#[allow(dead_code)]
-pub fn scratch_dir(prefix: &str) -> std::path::PathBuf {
-    let dir = std::env::temp_dir().join(format!("taguru-{prefix}-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&dir);
-    dir
 }
 
 /// Reads `stdout` until a `"listening on <addr>"` line appears,

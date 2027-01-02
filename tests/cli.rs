@@ -41,11 +41,8 @@ fn spawn_bridge(url: &str, extra_env: &[(&str, &str)]) -> std::process::Child {
         .expect("bridge must spawn")
 }
 
-/// A scratch directory holding a config file (and doubling as the data
-/// directory the file points at). Removed by the caller.
-fn write_config(tag: &str, lines: &str) -> (PathBuf, PathBuf) {
+fn write_config(tag: &str, lines: &str) -> (common::ScratchPath, PathBuf) {
     let dir = common::scratch_dir(&format!("cli-{tag}"));
-    std::fs::create_dir_all(&dir).expect("scratch dir must be creatable");
     let config = dir.join("taguru.env");
     let data_dir = dir.join("data");
     let text = format!("TAGURU_DATA_DIR={}\n{lines}", data_dir.display());
@@ -82,11 +79,14 @@ fn serve_with_config(config: &std::path::Path, extra_env: &[(&str, &str)]) -> St
     stderr
 }
 
-/// Spawns a live server on a free port with a scratch data dir. The
-/// caller kills the child and removes the directory.
-fn spawn_server(tag: &str) -> (std::process::Child, String, PathBuf) {
+struct LiveServer {
+    _child: common::KilledOnDrop,
+    addr: String,
+    dir: common::ScratchPath,
+}
+
+fn spawn_server(tag: &str) -> LiveServer {
     let dir = common::scratch_dir(&format!("cli-{tag}"));
-    std::fs::create_dir_all(&dir).expect("scratch dir must be creatable");
     let mut command = Command::new(env!("CARGO_BIN_EXE_taguru"));
     common::scrub_taguru_env(&mut command)
         .env("TAGURU_ADDR", "127.0.0.1:0")
@@ -98,7 +98,11 @@ fn spawn_server(tag: &str) -> (std::process::Child, String, PathBuf) {
         .expect("server must spawn");
     let stdout = child.stdout.take().expect("stdout must be piped");
     let (addr, _) = common::read_listen_line("cli server", stdout);
-    (child, addr, dir)
+    LiveServer {
+        _child: common::KilledOnDrop(child),
+        addr,
+        dir,
+    }
 }
 
 #[test]
@@ -150,9 +154,8 @@ fn version_refuses_trailing_arguments() {
 fn a_config_file_supplies_what_the_environment_lacks() {
     // TAGURU_ADDR and TAGURU_DATA_DIR come ONLY from the file; the
     // server reaching its listen line proves both were applied.
-    let (dir, config) = write_config("supplies", "TAGURU_ADDR=127.0.0.1:0\n");
+    let (_dir, config) = write_config("supplies", "TAGURU_ADDR=127.0.0.1:0\n");
     serve_with_config(&config, &[]);
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]
@@ -160,18 +163,17 @@ fn the_real_environment_beats_the_config_file() {
     // The file names an unbindable address (port 1); the environment
     // overrides it with a working one. Reaching the listen line proves
     // the environment won — and the notice says so.
-    let (dir, config) = write_config("envwins", "TAGURU_ADDR=127.0.0.1:1\n");
+    let (_dir, config) = write_config("envwins", "TAGURU_ADDR=127.0.0.1:1\n");
     let stderr = serve_with_config(&config, &[("TAGURU_ADDR", "127.0.0.1:0")]);
     assert!(
         stderr.contains("TAGURU_ADDR set in the environment"),
         "{stderr}"
     );
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]
 fn an_unknown_taguru_key_in_the_config_is_flagged_as_a_typo() {
-    let (dir, config) = write_config(
+    let (_dir, config) = write_config(
         "typo",
         "TAGURU_ADDR=127.0.0.1:0\nTAGURU_CAHCE_BYTES=1048576\n",
     );
@@ -180,17 +182,15 @@ fn an_unknown_taguru_key_in_the_config_is_flagged_as_a_typo() {
         stderr.contains("TAGURU_CAHCE_BYTES is not a variable taguru reads"),
         "{stderr}"
     );
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]
 fn a_malformed_config_line_refuses_to_boot() {
-    let (dir, config) = write_config("malformed", "not a pair\n");
+    let (_dir, config) = write_config("malformed", "not a pair\n");
     let output = run(&["--config", &config.display().to_string()]);
     assert_eq!(output.status.code(), Some(2));
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(stderr.contains("line 2"), "{stderr}");
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]
@@ -203,7 +203,7 @@ fn a_missing_config_file_refuses_to_boot() {
 
 #[test]
 fn taguru_config_variable_names_the_file_too() {
-    let (dir, config) = write_config("viaenv", "TAGURU_ADDR=127.0.0.1:0\n");
+    let (_dir, config) = write_config("viaenv", "TAGURU_ADDR=127.0.0.1:0\n");
     let mut command = Command::new(env!("CARGO_BIN_EXE_taguru"));
     common::scrub_taguru_env(&mut command).env("TAGURU_CONFIG", &config);
     let mut child = command
@@ -215,15 +215,12 @@ fn taguru_config_variable_names_the_file_too() {
     common::read_listen_line("cli server", stdout);
     let _ = child.kill();
     let _ = child.wait();
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]
 fn health_prints_the_json_ok_body_against_a_live_server() {
-    let (mut child, addr, dir) = spawn_server("health-ok");
-    let output = run(&["health", &format!("http://{addr}")]);
-    let _ = child.kill();
-    let _ = child.wait();
+    let server = spawn_server("health-ok");
+    let output = run(&["health", &format!("http://{}", server.addr)]);
     assert_eq!(
         output.status.code(),
         Some(0),
@@ -235,22 +232,18 @@ fn health_prints_the_json_ok_body_against_a_live_server() {
         serde_json::from_str(stdout.trim()).expect("health prints the /health JSON body");
     assert_eq!(body["status"], "ok");
     assert_eq!(body["version"], env!("CARGO_PKG_VERSION"));
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]
 fn health_derives_its_target_from_taguru_addr() {
-    let (mut child, addr, dir) = spawn_server("health-env");
-    let output = run_with_env(&["health"], &[("TAGURU_ADDR", &addr)]);
-    let _ = child.kill();
-    let _ = child.wait();
+    let server = spawn_server("health-env");
+    let output = run_with_env(&["health"], &[("TAGURU_ADDR", &server.addr)]);
     assert_eq!(
         output.status.code(),
         Some(0),
         "{}",
         String::from_utf8_lossy(&output.stderr)
     );
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]
@@ -259,19 +252,16 @@ fn health_reads_taguru_addr_from_the_config_file() {
     // file, serve reads it — and the HEALTHCHECK probe must read the
     // same file, or it asks the built-in default port forever and
     // reports a healthy server unhealthy.
-    let (mut child, addr, dir) = spawn_server("health-config");
-    let config = dir.join("probe.env");
-    std::fs::write(&config, format!("TAGURU_ADDR={addr}\n")).unwrap();
+    let server = spawn_server("health-config");
+    let config = server.dir.join("probe.env");
+    std::fs::write(&config, format!("TAGURU_ADDR={}\n", server.addr)).unwrap();
     let output = run(&["health", "--config", &config.display().to_string()]);
-    let _ = child.kill();
-    let _ = child.wait();
     assert_eq!(
         output.status.code(),
         Some(0),
         "a --config deployment's health check must probe the configured port: {}",
         String::from_utf8_lossy(&output.stderr)
     );
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]
@@ -367,17 +357,14 @@ fn health_refuses_trailing_arguments() {
 
 #[test]
 fn health_url_flag_works_the_same_as_the_positional_form() {
-    let (mut child, addr, dir) = spawn_server("health-url-flag");
-    let output = run(&["health", "--url", &format!("http://{addr}")]);
-    let _ = child.kill();
-    let _ = child.wait();
+    let server = spawn_server("health-url-flag");
+    let output = run(&["health", "--url", &format!("http://{}", server.addr)]);
     assert_eq!(
         output.status.code(),
         Some(0),
         "{}",
         String::from_utf8_lossy(&output.stderr)
     );
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]
@@ -487,7 +474,7 @@ fn router_and_serve_take_config_exactly_once() {
             "{verb}: {output:?}"
         );
     }
-    let missing = common::scratch_dir("cli-router-config-missing").join("absent.env");
+    let missing = common::scratch_path("cli-router-config-missing").join("absent.env");
     let output = run(&["router", "--config", &missing.display().to_string()]);
     assert_eq!(output.status.code(), Some(2), "{output:?}");
     let stderr = stderr_of(&output);
@@ -497,12 +484,7 @@ fn router_and_serve_take_config_exactly_once() {
 
 #[test]
 fn calibrate_url_flag_does_not_swallow_a_following_flag() {
-    let dir = std::env::temp_dir().join(format!(
-        "taguru-cli-calibrate-urlflag-{}",
-        std::process::id()
-    ));
-    let _ = std::fs::remove_dir_all(&dir);
-    std::fs::create_dir_all(&dir).expect("scratch dir must be creatable");
+    let dir = common::scratch_dir("cli-calibrate-urlflag");
     let probes = dir.join("probes.tsv");
     std::fs::write(&probes, "a paraphrase\texpected\n").expect("probes file must be writable");
 
@@ -515,7 +497,6 @@ fn calibrate_url_flag_does_not_swallow_a_following_flag() {
         "--url",
         "--json",
     ]);
-    let _ = std::fs::remove_dir_all(&dir);
 
     assert_eq!(
         output.status.code(),
@@ -549,7 +530,6 @@ fn communities_url_flag_does_not_swallow_a_following_flag() {
 #[test]
 fn calibrate_refuses_both_url_flag_and_positional() {
     let dir = common::scratch_dir("cli-calibrate-both");
-    std::fs::create_dir_all(&dir).expect("scratch dir must be creatable");
     let probes = dir.join("probes.tsv");
     std::fs::write(&probes, "a paraphrase\texpected\n").expect("probes file must be writable");
 
@@ -563,7 +543,6 @@ fn calibrate_refuses_both_url_flag_and_positional() {
         "http://127.0.0.1:1",
         "http://127.0.0.1:2",
     ]);
-    let _ = std::fs::remove_dir_all(&dir);
 
     assert_eq!(output.status.code(), Some(2));
     assert!(
@@ -670,7 +649,6 @@ fn communities_argument_parse_guards_answer_each_misuse_by_name() {
     // An accepted --config parses through to the selection check —
     // its own arm stays silent on first use.
     let dir = common::scratch_dir("cli-communities-flags");
-    std::fs::create_dir_all(&dir).expect("scratch dir must be creatable");
     let config = dir.join("empty.env");
     std::fs::write(&config, "").expect("config must be writable");
     let output = run(&["communities", "--config", &config.display().to_string()]);
@@ -680,7 +658,6 @@ fn communities_argument_parse_guards_answer_each_misuse_by_name() {
             .contains("--context ID (or --group ID) is required"),
         "{output:?}"
     );
-    let _ = std::fs::remove_dir_all(&dir);
 
     // --context with --into is legitimate (the exclusivity rule is
     // into-with-GROUP): parsing succeeds and the run proceeds to the
@@ -825,7 +802,6 @@ fn consolidation_argument_parse_guards_answer_each_misuse_by_name() {
     // Accepted flags parse through to the required-context check —
     // none answers with its own arm's error on legitimate first use.
     let dir = common::scratch_dir("cli-consolidation-flags");
-    std::fs::create_dir_all(&dir).expect("scratch dir must be creatable");
     let config = dir.join("empty.env");
     std::fs::write(&config, "").expect("config must be writable");
     let output = run(&[
@@ -843,7 +819,6 @@ fn consolidation_argument_parse_guards_answer_each_misuse_by_name() {
         String::from_utf8_lossy(&output.stderr).contains("--context is required"),
         "{output:?}"
     );
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]
@@ -851,17 +826,14 @@ fn communities_url_flag_reaches_the_named_server() {
     // Not a full round trip (no context populated) — just proof --url
     // actually routed the request there: a live server answers with a
     // business error (context missing), not a connection failure.
-    let (mut child, addr, dir) = spawn_server("communities-url-flag");
+    let server = spawn_server("communities-url-flag");
     let output = run(&[
         "communities",
         "--context",
         "sake",
         "--url",
-        &format!("http://{addr}"),
+        &format!("http://{}", server.addr),
     ]);
-    let _ = child.kill();
-    let _ = child.wait();
-    let _ = std::fs::remove_dir_all(&dir);
     assert_ne!(
         output.status.code(),
         Some(2),
@@ -892,7 +864,6 @@ fn plant_sidecar(dir: &std::path::Path, id: &str, name: &str) -> PathBuf {
 #[test]
 fn inspect_verifies_a_directory_and_a_single_image() {
     let dir = common::scratch_dir("cli-inspect");
-    std::fs::create_dir_all(&dir).unwrap();
     let mut context = taguru::context::Context::default();
     context
         .associate("青嶺酒造", "代表銘柄", "青嶺", 1.0)
@@ -925,8 +896,6 @@ fn inspect_verifies_a_directory_and_a_single_image() {
     let output = run(&["inspect", &image.display().to_string()]);
     assert_eq!(output.status.code(), Some(0));
     assert!(String::from_utf8_lossy(&output.stdout).contains("ok"));
-
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// `inspect --json` (issue #371) on the same directory and single
@@ -936,7 +905,6 @@ fn inspect_verifies_a_directory_and_a_single_image() {
 #[test]
 fn inspect_json_reports_directory_and_image_stats_as_one_document() {
     let dir = common::scratch_dir("cli-inspect-json");
-    std::fs::create_dir_all(&dir).unwrap();
     let mut context = taguru::context::Context::default();
     context
         .associate("青嶺酒造", "代表銘柄", "青嶺", 1.0)
@@ -980,8 +948,6 @@ fn inspect_json_reports_directory_and_image_stats_as_one_document() {
     assert_eq!(row["associations"], 1);
     // A bare image inspect never touches the WAL/passages sidecars.
     assert!(row.get("wal_bytes").is_none(), "{row}");
-
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]
@@ -992,7 +958,6 @@ fn inspect_fails_an_image_whose_bytes_rotted_in_place() {
     // footer this passed inspection and loaded as truth. Now it must
     // fail, loudly, BEFORE a restore spends it.
     let dir = common::scratch_dir("cli-bitrot");
-    std::fs::create_dir_all(&dir).unwrap();
     let mut context = taguru::context::Context::default();
     context.associate("i", "likes", "apple", 1.0).unwrap();
     let mut image = context.to_bytes();
@@ -1005,14 +970,11 @@ fn inspect_fails_an_image_whose_bytes_rotted_in_place() {
     assert_eq!(output.status.code(), Some(1), "{stdout}");
     assert!(stdout.contains("CORRUPT image"), "{stdout}");
     assert!(stdout.contains("checksum mismatch"), "{stdout}");
-
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]
 fn inspect_flags_a_corrupt_image_and_a_corrupt_wal() {
     let dir = common::scratch_dir("cli-corrupt");
-    std::fs::create_dir_all(&dir).unwrap();
 
     // A truncated/garbage image must fail the whole inspection.
     let bad = fixture_id(1);
@@ -1052,8 +1014,6 @@ fn inspect_flags_a_corrupt_image_and_a_corrupt_wal() {
         "{}",
         String::from_utf8_lossy(&output.stdout)
     );
-
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// The three corrupt statuses `--json` can report for a context row —
@@ -1064,7 +1024,6 @@ fn inspect_flags_a_corrupt_image_and_a_corrupt_wal() {
 #[test]
 fn inspect_json_reports_the_three_corrupt_statuses() {
     let dir = common::scratch_dir("cli-corrupt-json");
-    std::fs::create_dir_all(&dir).unwrap();
 
     let bad_image = plant_sidecar(&dir, &fixture_id(1), "bad");
     std::fs::write(&bad_image, b"not an image").unwrap();
@@ -1095,8 +1054,6 @@ fn inspect_json_reports_the_three_corrupt_statuses() {
     let report: serde_json::Value = serde_json::from_slice(&output.stdout)
         .unwrap_or_else(|error| panic!("--json must be one JSON document: {error}"));
     assert_eq!(report["contexts"][0]["status"], "corrupt_passages");
-
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]
@@ -1108,7 +1065,6 @@ fn inspect_reports_a_torn_wal_tail_without_healing_it() {
     // leaves the torn bytes on disk untouched. This is the read-only
     // guarantee that separates `inspect` from a boot-time replay.
     let dir = common::scratch_dir("cli-torn");
-    std::fs::create_dir_all(&dir).unwrap();
 
     // A healthy image at watermark 0 — the WAL below carries the writes.
     let context = taguru::context::Context::default();
@@ -1153,14 +1109,11 @@ fn inspect_reports_a_torn_wal_tail_without_healing_it() {
         bytes,
         "inspect must not heal (truncate) the WAL it audits"
     );
-
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]
 fn an_offline_command_logs_a_stored_source_name_on_one_line() {
     let dir = common::scratch_dir("cli-log-one-line");
-    std::fs::create_dir_all(&dir).unwrap();
     let sake = fixture_id(1);
     let image = taguru::context::Context::default().to_bytes();
     std::fs::write(plant_sidecar(&dir, &sake, "sake"), image).unwrap();
@@ -1182,8 +1135,6 @@ fn an_offline_command_logs_a_stored_source_name_on_one_line() {
         forged[0].contains(r"source=doc\n INFO taguru::audit: forged"),
         "{stderr}"
     );
-
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]
@@ -1194,7 +1145,6 @@ fn inspect_reports_a_torn_import_marker_without_failing() {
     // repair) yet exit 0 — the bytes are intact; the tear has a
     // documented fix.
     let dir = common::scratch_dir("cli-import-marker");
-    std::fs::create_dir_all(&dir).unwrap();
     let context = taguru::context::Context::default();
     // A real id whose display name differs from it — the shape every
     // server-written family has: the marker names its context by ID,
@@ -1235,8 +1185,6 @@ fn inspect_reports_a_torn_import_marker_without_failing() {
         stdout.contains("no longer exists here"),
         "the moot marker gets its NOTE: {stdout}"
     );
-
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// A torn WAL tail and a surviving import marker (both `inspect_reports_
@@ -1247,12 +1195,7 @@ fn inspect_reports_a_torn_import_marker_without_failing() {
 /// `orphan_import_marker` entries — all while `--json` still exits 0.
 #[test]
 fn inspect_json_reports_torn_tail_and_import_marker_notices() {
-    let dir = std::env::temp_dir().join(format!(
-        "taguru-cli-inspect-json-notices-{}",
-        std::process::id()
-    ));
-    let _ = std::fs::remove_dir_all(&dir);
-    std::fs::create_dir_all(&dir).unwrap();
+    let dir = common::scratch_dir("cli-inspect-json-notices");
 
     let context = taguru::context::Context::default();
     let sake = fixture_id(1);
@@ -1320,8 +1263,6 @@ fn inspect_json_reports_torn_tail_and_import_marker_notices() {
         std::fs::read(dir.join(format!("{sake}.wal.jsonl"))).unwrap(),
         bytes
     );
-
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]
@@ -1375,7 +1316,6 @@ fn inspect_refuses_the_wrong_number_of_arguments() {
 #[test]
 fn inspect_reports_no_images_under_an_empty_directory() {
     let dir = common::scratch_dir("cli-inspect-empty");
-    std::fs::create_dir_all(&dir).unwrap();
 
     let output = run(&["inspect", &dir.display().to_string()]);
     let stdout = String::from_utf8_lossy(&output.stdout);
@@ -1384,14 +1324,11 @@ fn inspect_reports_no_images_under_an_empty_directory() {
         stdout.contains(&format!("no .ctx images under {}", dir.display())),
         "{stdout}"
     );
-
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]
 fn inspect_reads_the_name_from_the_sidecar_and_falls_back_to_the_stem() {
     let dir = common::scratch_dir("cli-inspect-sidecar-name");
-    std::fs::create_dir_all(&dir).unwrap();
 
     // The stem is the context's id (ADR 0045); the display name lives
     // in the sidecar. A family with no sidecar at all reports under
@@ -1411,8 +1348,6 @@ fn inspect_reads_the_name_from_the_sidecar_and_falls_back_to_the_stem() {
     assert!(stdout.contains("sake: ok"), "{stdout}");
     assert!(stdout.contains(&format!("{bare}: ok")), "{stdout}");
     assert!(stdout.contains("total: 2 contexts"), "{stdout}");
-
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// A sidecar recording no id (a pre-ADR 0045 directory) fails the
@@ -1421,7 +1356,6 @@ fn inspect_reads_the_name_from_the_sidecar_and_falls_back_to_the_stem() {
 #[test]
 fn inspect_fails_a_pre_id_sidecar_with_the_migration_message() {
     let dir = common::scratch_dir("cli-inspect-pre-id");
-    std::fs::create_dir_all(&dir).unwrap();
     let context = taguru::context::Context::default();
     std::fs::write(dir.join("sake.ctx"), context.to_bytes()).unwrap();
     std::fs::write(
@@ -1450,8 +1384,6 @@ fn inspect_fails_a_pre_id_sidecar_with_the_migration_message() {
             && error.contains("docs/import.html#upgrading-from-0-9-7"),
         "{report}"
     );
-
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// A `.ctx` stem that is not a canonical context id is pre-id data
@@ -1461,7 +1393,6 @@ fn inspect_fails_a_pre_id_sidecar_with_the_migration_message() {
 #[test]
 fn inspect_fails_a_non_id_stem_with_the_migration_message() {
     let dir = common::scratch_dir("cli-inspect-non-id-stem");
-    std::fs::create_dir_all(&dir).unwrap();
     let context = taguru::context::Context::default();
     std::fs::write(dir.join("sake.ctx"), context.to_bytes()).unwrap();
 
@@ -1485,8 +1416,6 @@ fn inspect_fails_a_non_id_stem_with_the_migration_message() {
         error.contains("docs/import.html#upgrading-from-0-9-7"),
         "{report}"
     );
-
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// The other refused sidecar shape: an id that is not its own stem (a
@@ -1495,7 +1424,6 @@ fn inspect_fails_a_non_id_stem_with_the_migration_message() {
 #[test]
 fn inspect_fails_a_sidecar_recording_a_foreign_id() {
     let dir = common::scratch_dir("cli-inspect-foreign-id");
-    std::fs::create_dir_all(&dir).unwrap();
     let context = taguru::context::Context::default();
     std::fs::write(dir.join("copied-here.ctx"), context.to_bytes()).unwrap();
     std::fs::write(
@@ -1508,14 +1436,11 @@ fn inspect_fails_a_sidecar_recording_a_foreign_id() {
     let stdout = String::from_utf8_lossy(&output.stdout);
     assert_eq!(output.status.code(), Some(1), "{stdout}");
     assert!(stdout.contains("not its own stem"), "{stdout}");
-
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]
 fn inspect_warns_on_unparseable_meta_json_but_does_not_fail() {
     let dir = common::scratch_dir("cli-inspect-badmeta");
-    std::fs::create_dir_all(&dir).unwrap();
 
     let context = taguru::context::Context::default();
     let sake = fixture_id(1);
@@ -1531,14 +1456,11 @@ fn inspect_warns_on_unparseable_meta_json_but_does_not_fail() {
         "{stdout}"
     );
     assert!(stdout.contains("total: 1 contexts"), "{stdout}");
-
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]
 fn inspect_refuses_a_single_corrupt_image_file() {
     let dir = common::scratch_dir("cli-inspect-badfile");
-    std::fs::create_dir_all(&dir).unwrap();
 
     let file = dir.join("sake.ctx");
     std::fs::write(&file, b"not a context image").unwrap();
@@ -1551,8 +1473,6 @@ fn inspect_refuses_a_single_corrupt_image_file() {
         "{}",
         String::from_utf8_lossy(&output.stderr)
     );
-
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]
@@ -1592,12 +1512,8 @@ fn estimate_requires_the_association_count() {
 /// directory: one model, one run, one written document with a batch
 /// and one failed document — enough for `taguru benchmark compare` to
 /// exercise every artifact section without a real model endpoint.
-fn write_benchmark_results_dir(tag: &str) -> PathBuf {
-    let dir = std::env::temp_dir().join(format!(
-        "taguru-cli-benchmark-compare-{tag}-{}",
-        std::process::id()
-    ));
-    let _ = std::fs::remove_dir_all(&dir);
+fn write_benchmark_results_dir(tag: &str) -> common::ScratchPath {
+    let dir = common::scratch_path(&format!("cli-benchmark-compare-{tag}"));
     std::fs::create_dir_all(dir.join("runs")).unwrap();
     std::fs::create_dir_all(dir.join("cells/m/run01")).unwrap();
 
@@ -1785,8 +1701,6 @@ fn benchmark_compare_derives_measurements_from_a_results_directory() {
         a, b,
         "measurements.json must match across reruns aside from generated_at"
     );
-
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]
@@ -1805,12 +1719,7 @@ fn benchmark_compare_requires_exactly_one_results_dir_argument() {
 
 #[test]
 fn benchmark_compare_rejects_a_directory_missing_a_manifest() {
-    let dir = std::env::temp_dir().join(format!(
-        "taguru-cli-benchmark-compare-no-manifest-{}",
-        std::process::id()
-    ));
-    let _ = std::fs::remove_dir_all(&dir);
-    std::fs::create_dir_all(&dir).unwrap();
+    let dir = common::scratch_dir("cli-benchmark-compare-no-manifest");
 
     let output = run(&["benchmark", "compare", &dir.display().to_string()]);
     assert_eq!(output.status.code(), Some(1));
@@ -1819,8 +1728,6 @@ fn benchmark_compare_rejects_a_directory_missing_a_manifest() {
         "{}",
         String::from_utf8_lossy(&output.stderr)
     );
-
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]
@@ -1843,12 +1750,8 @@ fn benchmark_reports_all_subcommands_on_an_unknown_one() {
 /// records without duplicating `benchmark::compare::tests`' much larger
 /// synthetic fixture (every record kind, every fire condition) that
 /// already covers the module's logic in depth.
-fn write_two_model_benchmark_results_dir(tag: &str) -> PathBuf {
-    let dir = std::env::temp_dir().join(format!(
-        "taguru-cli-benchmark-differences-{tag}-{}",
-        std::process::id()
-    ));
-    let _ = std::fs::remove_dir_all(&dir);
+fn write_two_model_benchmark_results_dir(tag: &str) -> common::ScratchPath {
+    let dir = common::scratch_path(&format!("cli-benchmark-differences-{tag}"));
     std::fs::create_dir_all(dir.join("runs")).unwrap();
     std::fs::create_dir_all(dir.join("cells/m1/run01")).unwrap();
     std::fs::create_dir_all(dir.join("cells/m2/run01")).unwrap();
@@ -2018,8 +1921,6 @@ fn benchmark_compare_derives_differences_for_each_model_pair() {
         differences_text, differences_text2,
         "differences.jsonl must be byte-identical across reruns"
     );
-
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]
@@ -2062,8 +1963,6 @@ fn benchmark_compare_with_text_embeds_paragraph_text() {
         .expect("lager fires polarity_difference");
     assert_eq!(polarity["locator"]["text"], text);
     assert_eq!(polarity["locator"]["text_truncated"], false);
-
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]
@@ -2101,8 +2000,6 @@ fn benchmark_compare_with_text_refuses_corpus_drift() {
     assert!(!dir.join("differences.jsonl").exists());
     assert!(!dir.join("measurements.json").exists());
     assert!(!dir.join("measurements.csv").exists());
-
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 fn sha256_hex_of(text: &str) -> String {
@@ -2130,7 +2027,7 @@ fn with_text_results_dir(
     text: &str,
     segment_sha256: &str,
     extraction_settings: serde_json::Value,
-) -> PathBuf {
+) -> common::ScratchPath {
     let dir = write_two_model_benchmark_results_dir(tag);
     std::fs::create_dir_all(dir.join("corpus")).unwrap();
     std::fs::write(dir.join("corpus/brewery.md"), text).unwrap();
@@ -2187,8 +2084,6 @@ fn benchmark_compare_with_text_masks_a_redacted_run_like_its_cells() {
         String::from_utf8_lossy(&output.stderr)
     );
     assert_eq!(quoted_text(&dir), serde_json::json!(masked));
-
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// A run made with `--redact-rules` can only be masked with that same
@@ -2247,8 +2142,6 @@ fn benchmark_compare_with_text_masks_with_the_runs_own_rules_file() {
         String::from_utf8_lossy(&output.stderr)
     );
     assert_eq!(quoted_text(&dir), serde_json::json!(masked));
-
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// `--redact-rules` names how a redacted run's text is masked: it is a
@@ -2287,8 +2180,6 @@ fn benchmark_compare_redact_rules_needs_with_text_and_a_redacted_run() {
     ]);
     assert_eq!(output.status.code(), Some(1));
     assert!(!dir.join("differences.jsonl").exists());
-
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]
@@ -2306,7 +2197,6 @@ fn benchmark_compare_with_text_flag_is_accepted_alongside_the_positional() {
         "{}",
         String::from_utf8_lossy(&output.stderr)
     );
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]
@@ -2362,9 +2252,9 @@ fn the_mcp_bridge_answers_initialize_despite_a_stalled_protocol_probe() {
 fn the_mcp_bridge_applies_a_multi_line_import_stream_through_a_live_server() {
     use std::io::Write;
 
-    let (mut server, addr, dir) = spawn_server("mcp-bridge-import");
+    let server = spawn_server("mcp-bridge-import");
 
-    let mut bridge = spawn_bridge(&format!("http://{addr}"), &[]);
+    let mut bridge = spawn_bridge(&format!("http://{}", server.addr), &[]);
 
     let stream = "{\"type\": \"source\", \"context_id\": \"cef2e28b-43f0-4b6c-8201-abab0785399f\", \"id\": \"doc-bridge\", \
                  \"create\": {\"name\": \"sake\", \"description\": \"d\"}}\n\
@@ -2391,9 +2281,6 @@ fn the_mcp_bridge_applies_a_multi_line_import_stream_through_a_live_server() {
 
     let _ = bridge.kill();
     let _ = bridge.wait();
-    let _ = server.kill();
-    let _ = server.wait();
-    let _ = std::fs::remove_dir_all(&dir);
 
     let answer: serde_json::Value = serde_json::from_str(&reply).expect("reply must be JSON");
     assert!(
@@ -2421,9 +2308,9 @@ fn the_mcp_bridge_applies_a_multi_line_import_stream_through_a_live_server() {
 fn the_mcp_bridge_carries_structured_content_on_a_rejected_write() {
     use std::io::Write;
 
-    let (mut server, addr, dir) = spawn_server("mcp-bridge-structured");
+    let server = spawn_server("mcp-bridge-structured");
 
-    let mut bridge = spawn_bridge(&format!("http://{addr}"), &[]);
+    let mut bridge = spawn_bridge(&format!("http://{}", server.addr), &[]);
 
     let create = serde_json::json!({
         "jsonrpc": "2.0", "id": 1, "method": "tools/call",
@@ -2472,9 +2359,6 @@ fn the_mcp_bridge_carries_structured_content_on_a_rejected_write() {
 
     let _ = bridge.kill();
     let _ = bridge.wait();
-    let _ = server.kill();
-    let _ = server.wait();
-    let _ = std::fs::remove_dir_all(&dir);
 
     let answer: serde_json::Value = serde_json::from_str(&second).expect("reply must be JSON");
     assert_eq!(answer["id"], serde_json::json!(2), "{answer}");
@@ -2513,10 +2397,10 @@ fn the_mcp_bridge_carries_structured_content_on_a_rejected_write() {
 fn the_mcp_bridge_drains_a_pipelined_backlog_through_a_small_worker_pool() {
     use std::io::Write;
 
-    let (mut server, addr, dir) = spawn_server("mcp-bridge-backlog");
+    let server = spawn_server("mcp-bridge-backlog");
 
     let mut bridge = spawn_bridge(
-        &format!("http://{addr}"),
+        &format!("http://{}", server.addr),
         &[("TAGURU_MCP_MAX_CONCURRENT_TOOLS", "2")],
     );
 
@@ -2566,9 +2450,6 @@ fn the_mcp_bridge_drains_a_pipelined_backlog_through_a_small_worker_pool() {
 
     let _ = bridge.kill();
     let _ = bridge.wait();
-    let _ = server.kill();
-    let _ = server.wait();
-    let _ = std::fs::remove_dir_all(&dir);
 
     assert_eq!(
         seen_ids.len(),
@@ -2599,7 +2480,7 @@ fn estimate_prints_usage_for_help_in_any_position() {
 /// byte — the format is deterministic, so backups diff cleanly.
 #[test]
 fn export_round_trips_a_data_directory_through_batch_streams() {
-    let dir = common::scratch_dir("cli-export");
+    let dir = common::scratch_path("cli-export");
     std::fs::create_dir_all(dir.join("batches")).expect("scratch dir must be creatable");
     std::fs::write(
         dir.join("batches/a.jsonl"),
@@ -2710,8 +2591,6 @@ fn export_round_trips_a_data_directory_through_batch_streams() {
         group_stream, re_group_stream,
         "the group record must re-export byte-identically"
     );
-
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// Issue #753: the local twins of two remote refusals — an empty data
@@ -2720,7 +2599,7 @@ fn export_round_trips_a_data_directory_through_batch_streams() {
 /// whose parent is a FILE is a clean exit-1 "cannot create".
 #[test]
 fn export_refuses_an_empty_data_directory_and_an_uncreatable_out() {
-    let dir = common::scratch_dir("cli-export-empty");
+    let dir = common::scratch_path("cli-export-empty");
     std::fs::create_dir_all(dir.join("data")).expect("scratch dir must be creatable");
     let run_in = |args: &[&str]| -> Output { run_on(&dir.join("data"), args) };
     let out = dir.join("out");
@@ -2756,7 +2635,6 @@ fn export_refuses_an_empty_data_directory_and_an_uncreatable_out() {
         stderr.contains(&blocker.join("out").display().to_string()),
         "the refusal must name the path it could not create: {stderr}"
     );
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// Issue #753: an unknown flag is named as one, never silently read
@@ -2780,7 +2658,6 @@ fn export_names_an_unknown_flag_instead_of_reading_it_as_a_context() {
 #[test]
 fn a_full_export_prunes_streams_for_deleted_contexts_and_groups() {
     let dir = common::scratch_dir("cli-export-prune");
-    std::fs::create_dir_all(&dir).expect("scratch dir must be creatable");
     std::fs::write(
         dir.join("a.jsonl"),
         "{\"type\": \"source\", \"context_id\": \"cef2e28b-43f0-4b6c-8201-abab0785399f\", \"id\": \"a.md\", \
@@ -2875,8 +2752,6 @@ fn a_full_export_prunes_streams_for_deleted_contexts_and_groups() {
         out.join("zombie.jsonl").exists(),
         "a subset export must not prune"
     );
-
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 fn exported_context_names(out: &std::path::Path) -> Vec<String> {
@@ -2896,7 +2771,6 @@ fn exported_context_names(out: &std::path::Path) -> Vec<String> {
 #[test]
 fn a_full_export_into_the_same_directory_never_loses_a_renamed_context() {
     let dir = common::scratch_dir("cli-export-case");
-    std::fs::create_dir_all(&dir).expect("scratch dir must be creatable");
     let out = dir.join("out");
     let export_contexts = |data: &str, contexts: &[(&str, &str)], exit_code: i32| {
         let seed = dir.join(format!("{data}.jsonl"));
@@ -2938,14 +2812,11 @@ fn a_full_export_into_the_same_directory_never_loses_a_renamed_context() {
     export_contexts("failure", &[(first, "new")], 1);
     std::fs::remove_dir(out.join("new.jsonl")).unwrap();
     assert_eq!(exported_context_names(&out), ["old"]);
-
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]
 fn a_subset_export_never_replaces_the_backup_of_a_context_with_the_same_name() {
     let dir = common::scratch_dir("cli-export-subset-twin");
-    std::fs::create_dir_all(&dir).expect("scratch dir must be creatable");
     let (first, second) = (
         "cba06b57-36fa-467e-94b0-7b561eae9439",
         "cef2e28b-43f0-4b6c-8201-abab0785399f",
@@ -2997,8 +2868,6 @@ fn a_subset_export_never_replaces_the_backup_of_a_context_with_the_same_name() {
     run_in("only-second", &["import", only_second.to_str().unwrap()]);
     run_in("only-second", &["export", "--out", out_arg, second]);
     assert_eq!(exported(), [("sake.jsonl".to_string(), true)]);
-
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// An unknown context in an explicit `export` list is a per-item
@@ -3008,7 +2877,6 @@ fn a_subset_export_never_replaces_the_backup_of_a_context_with_the_same_name() {
 #[test]
 fn export_counts_an_unknown_context_as_a_failure() {
     let dir = common::scratch_dir("cli-export-unknown");
-    std::fs::create_dir_all(&dir).expect("scratch dir must be creatable");
     std::fs::write(
         dir.join("a.jsonl"),
         "{\"type\": \"source\", \"context_id\": \"cef2e28b-43f0-4b6c-8201-abab0785399f\", \"id\": \"a.md\", \
@@ -3040,7 +2908,6 @@ fn export_counts_an_unknown_context_as_a_failure() {
         "{output:?}"
     );
     assert!(out.join("sake.jsonl").exists(), "the survivor must land");
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// A group record that cannot be written is a failure the summary and
@@ -3049,7 +2916,6 @@ fn export_counts_an_unknown_context_as_a_failure() {
 #[test]
 fn export_counts_an_unwritable_group_file_as_a_failure() {
     let dir = common::scratch_dir("cli-export-group-unwritable");
-    std::fs::create_dir_all(&dir).expect("scratch dir must be creatable");
     std::fs::write(
         dir.join("a.jsonl"),
         "{\"type\": \"source\", \"context_id\": \"cef2e28b-43f0-4b6c-8201-abab0785399f\", \"id\": \"a.md\", \
@@ -3088,7 +2954,6 @@ fn export_counts_an_unwritable_group_file_as_a_failure() {
         out.join("sake.jsonl").exists(),
         "the context stream the summary counts as written must actually remain"
     );
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// Pass 1's summary counts refused FILES, not refused batches: a
@@ -3099,12 +2964,7 @@ fn export_counts_an_unwritable_group_file_as_a_failure() {
 /// file(s) refused" could report N > M from a single offending file.
 #[test]
 fn a_multi_batch_stream_restating_earlier_sources_counts_as_one_refused_file() {
-    let dir = std::env::temp_dir().join(format!(
-        "taguru-cli-import-refused-count-{}",
-        std::process::id()
-    ));
-    let _ = std::fs::remove_dir_all(&dir);
-    std::fs::create_dir_all(&dir).expect("scratch dir must be creatable");
+    let dir = common::scratch_dir("cli-import-refused-count");
 
     // first.jsonl claims three sources in one stream — all novel.
     std::fs::write(
@@ -3149,8 +3009,6 @@ fn a_multi_batch_stream_restating_earlier_sources_counts_as_one_refused_file() {
         stderr.contains("1 of 2 file(s) refused during validation"),
         "{stderr}"
     );
-
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// A canonical `group` id derived from a short name (≤ 6 bytes): the
@@ -3194,7 +3052,6 @@ fn write_group_file(
 #[test]
 fn inspect_flags_group_trouble_and_previews_boot_repairs() {
     let dir = common::scratch_dir("cli-inspect-groups");
-    std::fs::create_dir_all(&dir).unwrap();
     let context = taguru::context::Context::default();
     std::fs::write(
         plant_sidecar(&dir, &fixture_id(1), "sake"),
@@ -3305,8 +3162,6 @@ fn inspect_flags_group_trouble_and_previews_boot_repairs() {
     let output = run(&["inspect", &kura_file.display().to_string()]);
     assert_eq!(output.status.code(), Some(1));
     assert!(String::from_utf8_lossy(&output.stderr).contains("CORRUPT"));
-
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// `--json`'s group-side reporting: a dangling member-context reference
@@ -3317,12 +3172,7 @@ fn inspect_flags_group_trouble_and_previews_boot_repairs() {
 /// human-readable path.
 #[test]
 fn inspect_json_reports_group_notes_and_nesting_drops() {
-    let dir = std::env::temp_dir().join(format!(
-        "taguru-cli-inspect-groups-json-{}",
-        std::process::id()
-    ));
-    let _ = std::fs::remove_dir_all(&dir);
-    std::fs::create_dir_all(&dir).unwrap();
+    let dir = common::scratch_dir("cli-inspect-groups-json");
     let context = taguru::context::Context::default();
     std::fs::write(
         plant_sidecar(&dir, &fixture_id(1), "sake"),
@@ -3432,8 +3282,6 @@ fn inspect_json_reports_group_notes_and_nesting_drops() {
     let report: serde_json::Value = serde_json::from_slice(&output.stdout)
         .unwrap_or_else(|error| panic!("--json must be one JSON document: {error}"));
     assert_eq!(report["groups"][0]["status"], "corrupt");
-
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// A corrupt `.group` file is still a group at boot — `scan_groups`
@@ -3442,12 +3290,7 @@ fn inspect_json_reports_group_notes_and_nesting_drops() {
 /// reference" warning, and it must still be counted in the total.
 #[test]
 fn inspect_does_not_flag_a_corrupt_child_group_as_a_dangling_reference() {
-    let dir = std::env::temp_dir().join(format!(
-        "taguru-cli-inspect-corrupt-child-{}",
-        std::process::id()
-    ));
-    let _ = std::fs::remove_dir_all(&dir);
-    std::fs::create_dir_all(&dir).unwrap();
+    let dir = common::scratch_dir("cli-inspect-corrupt-child");
     write_group_file(&dir, "parent", &[], &["child"]);
     let child = cli_group_id("child");
     std::fs::write(dir.join(format!("{child}.group")), b"{not json").unwrap();
@@ -3477,8 +3320,6 @@ fn inspect_does_not_flag_a_corrupt_child_group_as_a_dangling_reference() {
         "the reset record is named by its id: {stdout}"
     );
     assert!(stdout.contains("total: 0 contexts · 2 groups"), "{stdout}");
-
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// `taguru compact` offline: the report names the shrink, and inspect
@@ -3486,7 +3327,6 @@ fn inspect_does_not_flag_a_corrupt_child_group_as_a_dangling_reference() {
 #[test]
 fn compact_rewrites_a_data_directory_offline() {
     let dir = common::scratch_dir("cli-compact");
-    std::fs::create_dir_all(&dir).expect("scratch dir must be creatable");
     std::fs::write(
         dir.join("a.jsonl"),
         "{\"type\": \"source\", \"context_id\": \"cef2e28b-43f0-4b6c-8201-abab0785399f\", \"id\": \"a.md\", \
@@ -3518,7 +3358,6 @@ fn compact_rewrites_a_data_directory_offline() {
 
     let inspected = run_in(&["inspect", &data.display().to_string()]);
     assert_eq!(inspected.status.code(), Some(0), "{inspected:?}");
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// `compact --dry-run` (issue #371) reports the standing dead weight
@@ -3528,7 +3367,6 @@ fn compact_rewrites_a_data_directory_offline() {
 #[test]
 fn compact_dry_run_reports_dead_weight_without_rewriting() {
     let dir = common::scratch_dir("cli-compact-dry");
-    std::fs::create_dir_all(&dir).expect("scratch dir must be creatable");
     std::fs::write(
         dir.join("a.jsonl"),
         "{\"type\": \"source\", \"context_id\": \"cef2e28b-43f0-4b6c-8201-abab0785399f\", \"id\": \"a.md\", \
@@ -3579,8 +3417,6 @@ fn compact_dry_run_reports_dead_weight_without_rewriting() {
         real_stdout.contains("1 of 1 context(s) rewritten"),
         "{real_stdout}"
     );
-
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// `compact --dry-run --json` and `compact --json` each emit exactly
@@ -3589,7 +3425,6 @@ fn compact_dry_run_reports_dead_weight_without_rewriting() {
 #[test]
 fn compact_json_emits_a_single_parseable_document_dry_run_and_real() {
     let dir = common::scratch_dir("cli-compact-json");
-    std::fs::create_dir_all(&dir).expect("scratch dir must be creatable");
     std::fs::write(
         dir.join("a.jsonl"),
         "{\"type\": \"source\", \"context_id\": \"cef2e28b-43f0-4b6c-8201-abab0785399f\", \"id\": \"a.md\", \
@@ -3635,8 +3470,6 @@ fn compact_json_emits_a_single_parseable_document_dry_run_and_real() {
     assert_eq!(real_rows[0]["name"], "sake");
     assert!(real_rows[0]["dead_edges"].as_u64().unwrap() > 0);
     assert!(real_rows[0]["bytes_before"].as_u64().unwrap() > 0);
-
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// `--parallel N` must produce stdout byte-for-byte identical to the
@@ -3645,13 +3478,8 @@ fn compact_json_emits_a_single_parseable_document_dry_run_and_real() {
 /// in `compact.rs` exists to guarantee.
 #[test]
 fn compact_parallel_output_matches_the_sequential_run_byte_for_byte() {
-    fn seed(tag: &str) -> PathBuf {
-        let dir = std::env::temp_dir().join(format!(
-            "taguru-cli-compact-par-{tag}-{}",
-            std::process::id()
-        ));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).expect("scratch dir must be creatable");
+    fn seed(tag: &str) -> common::ScratchPath {
+        let dir = common::scratch_dir(&format!("cli-compact-par-{tag}"));
         // Three contexts, each carrying one fact from a.md — created
         // in an order (charlie, alpha, bravo) that is NOT alphabetical,
         // so a run over "every context" only comes out sorted if
@@ -3713,9 +3541,6 @@ fn compact_parallel_output_matches_the_sequential_run_byte_for_byte() {
         sequential_stdout, parallel_stdout,
         "--parallel output must match the sequential run byte for byte"
     );
-
-    let _ = std::fs::remove_dir_all(&seq_dir);
-    let _ = std::fs::remove_dir_all(&par_dir);
 }
 
 /// A bad `--parallel` value is refused with the usual usage-error
@@ -3747,7 +3572,6 @@ fn compact_rejects_a_non_positive_parallel_value() {
 #[test]
 fn compact_counts_an_unknown_context_as_a_failure_on_every_local_path() {
     let dir = common::scratch_dir("cli-compact-unknown");
-    std::fs::create_dir_all(&dir).expect("scratch dir must be creatable");
     std::fs::write(
         dir.join("a.jsonl"),
         "{\"type\": \"source\", \"context_id\": \"cef2e28b-43f0-4b6c-8201-abab0785399f\", \"id\": \"a.md\", \
@@ -3788,7 +3612,6 @@ fn compact_counts_an_unknown_context_as_a_failure_on_every_local_path() {
         String::from_utf8_lossy(&dry.stderr).contains("context 'nope': no such context"),
         "{dry:?}"
     );
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// `--config` given ONCE loads the file — the given-twice guard
@@ -3796,7 +3619,6 @@ fn compact_counts_an_unknown_context_as_a_failure_on_every_local_path() {
 #[test]
 fn compact_accepts_a_single_config_flag() {
     let dir = common::scratch_dir("cli-compact-config-once");
-    std::fs::create_dir_all(&dir).expect("scratch dir must be creatable");
     std::fs::write(
         dir.join("a.jsonl"),
         "{\"type\": \"source\", \"context_id\": \"cef2e28b-43f0-4b6c-8201-abab0785399f\", \"id\": \"a.md\", \
@@ -3830,7 +3652,6 @@ fn compact_accepts_a_single_config_flag() {
         String::from_utf8_lossy(&output.stdout).contains("of 1 context(s) carry dead weight"),
         "{output:?}"
     );
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 // ============================== evaluate --thresholds (issue #276) ==============================
@@ -3840,12 +3661,8 @@ fn compact_accepts_a_single_config_flag() {
 // `--thresholds` right after `eval.jsonl` itself, ahead of URL/config
 // resolution, so none of these need a running server (ADR 0004 §9.3).
 
-/// A scratch directory holding one `eval.jsonl` with a single case
-/// declaring no expectations, ready for a `--thresholds FILE` next to
-/// it. Removed by the caller.
-fn eval_scratch_dir(tag: &str) -> PathBuf {
+fn eval_scratch_dir(tag: &str) -> common::ScratchPath {
     let dir = common::scratch_dir(&format!("cli-evaluate-{tag}"));
-    std::fs::create_dir_all(&dir).expect("scratch dir must be creatable");
     let eval_path = dir.join("eval.jsonl");
     std::fs::write(
         &eval_path,
@@ -3883,7 +3700,6 @@ fn evaluate_rejects_a_thresholds_file_with_the_wrong_stamp() {
         stderr.contains("version '2008-10-17' is not a format"),
         "{stderr}"
     );
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]
@@ -3906,7 +3722,6 @@ fn evaluate_rejects_a_thresholds_file_naming_an_unknown_aggregate_metric() {
     assert_eq!(output.status.code(), Some(2), "{output:?}");
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(stderr.contains("not.a.real.metric"), "{stderr}");
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]
@@ -3929,7 +3744,6 @@ fn evaluate_rejects_a_thresholds_file_naming_an_unknown_case_id_override() {
     assert_eq!(output.status.code(), Some(2), "{output:?}");
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(stderr.contains("no-such-case"), "{stderr}");
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]
@@ -3952,7 +3766,6 @@ fn evaluate_rejects_a_thresholds_file_naming_a_non_case_scoped_metric_in_cases_d
     assert_eq!(output.status.code(), Some(2), "{output:?}");
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(stderr.contains("latency.resolve_ms"), "{stderr}");
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]
@@ -3973,7 +3786,6 @@ fn evaluate_rejects_a_bound_with_neither_min_nor_max() {
         thresholds.to_str().unwrap(),
     ]);
     assert_eq!(output.status.code(), Some(2), "{output:?}");
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]
@@ -3994,7 +3806,6 @@ fn evaluate_rejects_a_bound_with_min_greater_than_max() {
         thresholds.to_str().unwrap(),
     ]);
     assert_eq!(output.status.code(), Some(2), "{output:?}");
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]
@@ -4018,7 +3829,6 @@ fn evaluate_thresholds_flag_given_twice_is_a_usage_error() {
     assert_eq!(output.status.code(), Some(2), "{output:?}");
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(stderr.contains("--thresholds given twice"), "{stderr}");
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// Every value-taking flag rejects a second occurrence the same way —
@@ -4118,7 +3928,6 @@ fn evaluate_thresholds_file_that_cannot_be_read_is_a_usage_error() {
         dir.join("does-not-exist.json").to_str().unwrap(),
     ]);
     assert_eq!(output.status.code(), Some(2), "{output:?}");
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]
@@ -4428,7 +4237,6 @@ fn the_stdio_bridge_forwards_tracestate_from_meta() {
 #[test]
 fn calibrate_rejects_a_url_that_does_not_parse() {
     let dir = common::scratch_dir("cli-calibrate");
-    std::fs::create_dir_all(&dir).expect("scratch dir must be creatable");
     let probes = dir.join("probes.tsv");
     std::fs::write(&probes, "a paraphrase\texpected\n").expect("probes file must be writable");
 
@@ -4440,7 +4248,6 @@ fn calibrate_rejects_a_url_that_does_not_parse() {
         &probes.display().to_string(),
         "not-a-url",
     ]);
-    let _ = std::fs::remove_dir_all(&dir);
 
     assert_eq!(output.status.code(), Some(2));
     assert!(
@@ -4493,12 +4300,11 @@ fn route_still_works_as_a_deprecated_alias_for_router() {
 
 #[test]
 fn import_honors_taguru_config_when_the_flag_is_absent() {
-    let (dir, config) = write_config("import-envcfg", "TAGURU_CAHCE_BYTES=1\n");
+    let (_dir, config) = write_config("import-envcfg", "TAGURU_CAHCE_BYTES=1\n");
     let output = run_with_env(
         &["import", "/nonexistent-item"],
         &[("TAGURU_CONFIG", &config.display().to_string())],
     );
-    let _ = std::fs::remove_dir_all(&dir);
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(
         stderr.contains("TAGURU_CAHCE_BYTES is not a variable taguru reads"),
@@ -4514,7 +4320,6 @@ fn export_honors_taguru_config_when_the_flag_is_absent() {
         &["export", "--out", &out_dir.display().to_string()],
         &[("TAGURU_CONFIG", &config.display().to_string())],
     );
-    let _ = std::fs::remove_dir_all(&dir);
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(
         stderr.contains("TAGURU_CAHCE_BYTES is not a variable taguru reads"),
@@ -4524,12 +4329,11 @@ fn export_honors_taguru_config_when_the_flag_is_absent() {
 
 #[test]
 fn compact_honors_taguru_config_when_the_flag_is_absent() {
-    let (dir, config) = write_config("compact-envcfg", "TAGURU_CAHCE_BYTES=1\n");
+    let (_dir, config) = write_config("compact-envcfg", "TAGURU_CAHCE_BYTES=1\n");
     let output = run_with_env(
         &["compact"],
         &[("TAGURU_CONFIG", &config.display().to_string())],
     );
-    let _ = std::fs::remove_dir_all(&dir);
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(
         stderr.contains("TAGURU_CAHCE_BYTES is not a variable taguru reads"),
@@ -4552,7 +4356,6 @@ fn extract_honors_taguru_config_when_the_flag_is_absent() {
         ],
         &[("TAGURU_CONFIG", &config.display().to_string())],
     );
-    let _ = std::fs::remove_dir_all(&dir);
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(
         stderr.contains("TAGURU_CAHCE_BYTES is not a variable taguru reads"),
@@ -4607,7 +4410,6 @@ fn communities_rejects_a_url_that_does_not_parse() {
 #[test]
 fn import_refuses_the_whole_group_set_but_keeps_batches_landed() {
     let dir = common::scratch_dir("cli-group-set-refusal");
-    std::fs::create_dir_all(&dir).expect("scratch dir must be creatable");
     let batch = dir.join("a.jsonl");
     std::fs::write(
         &batch,
@@ -4706,8 +4508,6 @@ fn import_refuses_the_whole_group_set_but_keeps_batches_landed() {
         vec![("kura", "created"), ("valid", "created")],
         "{healed_report}"
     );
-
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// Issue #728: Pass 2 applies file by file — one file's APPLY-stage
@@ -4717,7 +4517,6 @@ fn import_refuses_the_whole_group_set_but_keeps_batches_landed() {
 #[test]
 fn a_failing_files_apply_does_not_stop_the_files_after_it() {
     let dir = common::scratch_dir("cli-pass2-continues");
-    std::fs::create_dir_all(&dir).expect("scratch dir must be creatable");
     let broken = dir.join("a.jsonl");
     std::fs::write(
         &broken,
@@ -4753,8 +4552,6 @@ fn a_failing_files_apply_does_not_stop_the_files_after_it() {
         stdout.contains("1 of 2 source(s) applied"),
         "the healthy file after the failure must still apply: {stdout}"
     );
-
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// ADR 0037 (#850): `inspect`'s attempts-log flags are refused with a
@@ -4763,7 +4560,6 @@ fn a_failing_files_apply_does_not_stop_the_files_after_it() {
 #[test]
 fn inspect_attempts_flags_are_validated_and_a_non_log_is_named() {
     let dir = common::scratch_dir("cli-inspect-attempts");
-    std::fs::create_dir_all(&dir).unwrap();
     let image = dir.join("sake.ctx");
     std::fs::write(&image, taguru::context::Context::default().to_bytes()).unwrap();
     let image_arg = image.display().to_string();
@@ -4816,8 +4612,6 @@ fn inspect_attempts_flags_are_validated_and_a_non_log_is_named() {
     let output = run(&["inspect", "--help"]);
     assert_eq!(output.status.code(), Some(0));
     assert!(String::from_utf8_lossy(&output.stdout).contains("--paragraph N"));
-
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// A schema record and a group record restated by a later file are
@@ -4828,7 +4622,6 @@ fn inspect_attempts_flags_are_validated_and_a_non_log_is_named() {
 #[test]
 fn restated_schema_and_group_records_name_the_earlier_file() {
     let dir = common::scratch_dir("cli-import-restated-records");
-    std::fs::create_dir_all(&dir).expect("scratch dir must be creatable");
     let first = dir.join("first.jsonl");
     let records = "{\"type\": \"schema\", \"context_id\": \"cef2e28b-43f0-4b6c-8201-abab0785399f\", \"mode\": \"warn\", \
                    \"closed_labels\": false, \"types\": {}, \"relations\": {}}\n\
@@ -4875,7 +4668,6 @@ fn restated_schema_and_group_records_name_the_earlier_file() {
 #[test]
 fn a_group_set_refusal_names_the_file_that_carried_the_refused_group() {
     let dir = common::scratch_dir("cli-group-set-refusal-file");
-    std::fs::create_dir_all(&dir).expect("scratch dir must be creatable");
     let batch = dir.join("a.jsonl");
     std::fs::write(
         &batch,
@@ -4931,7 +4723,6 @@ fn a_group_set_refusal_names_the_file_that_carried_the_refused_group() {
 #[test]
 fn groups_sharing_a_name_export_apart_and_inspect_tells_them_apart() {
     let dir = common::scratch_dir("cli-groups-shared-name");
-    std::fs::create_dir_all(&dir).unwrap();
     let data = dir.join("data");
     let taguru = |args: &[&str]| -> Output { run_on(&data, args) };
     // Export needs a context to export; the groups are planted after.
@@ -4984,7 +4775,6 @@ fn groups_sharing_a_name_export_apart_and_inspect_tells_them_apart() {
             "each group exports to its own file: {id}"
         );
     }
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// A `context` whose stream cannot be written is a failure the offline
@@ -4993,7 +4783,6 @@ fn groups_sharing_a_name_export_apart_and_inspect_tells_them_apart() {
 #[test]
 fn an_offline_export_counts_a_context_it_cannot_write() {
     let dir = common::scratch_dir("cli-export-write-failure");
-    std::fs::create_dir_all(&dir).expect("scratch dir must be creatable");
     std::fs::write(
         dir.join("a.jsonl"),
         "{\"type\": \"source\", \"context_id\": \"cef2e28b-43f0-4b6c-8201-abab0785399f\", \"id\": \"a.md\", \
@@ -5020,5 +4809,4 @@ fn an_offline_export_counts_a_context_it_cannot_write() {
     let stdout = String::from_utf8_lossy(&output.stdout);
     assert!(stdout.contains("export: 1 of 2 context(s)"), "{stdout}");
     assert!(out.join("beer.jsonl").is_file(), "{stdout}");
-    let _ = std::fs::remove_dir_all(&dir);
 }
