@@ -25,20 +25,25 @@ and `PROMPT_VERSION` are unchanged, and the SDKs change only in version.
 Before you upgrade:
 
 - The manifests under `deploy/` in the `v0.14.1` tag still pin the 0.14.0
-  image. Set every `taguru` image to 0.14.1 before you apply them.
+  image. Set every `taguru` image to 0.14.1 before you apply them. Coming
+  from 0.13.1 or older with read replicas, also follow the upgrade order
+  in the 0.14.0 section.
 - **Replication: a writer started elsewhere can now be refused after a
   graceful stop**, when the last shipping cycle failed or kept a change
   back, or when the server was stopped before its hydration had finished.
   As after a crash, this holds without `--take-over` until the stopped
-  server's last heartbeat is 300 seconds old. Where its data directory
-  still exists, start there instead, which ships what is missing; a
-  writer started elsewhere later, or with `--take-over`, serves without
-  it.
-- **Replication: one case is still not refused.** A server that starts
-  while the bucket cannot be reached takes writes before it has claimed
-  the bucket. When it ends before that, the bucket still shows the clean
-  stop of the run before, and a writer started elsewhere serves without
-  those writes. Start again on the same data directory first.
+  server's last heartbeat is 300 seconds old. A writer started elsewhere
+  later, or with `--take-over`, serves without what was not shipped.
+  Where the stopped server's data directory still exists, start there
+  instead, and move the writer only once shipping works again and
+  `taguru_replication_lag_records` is 0.
+- **Replication: one case is still not refused.** A server that starts on
+  its own data takes writes before it has claimed the bucket, and keeps
+  retrying when the claim fails, for example because the bucket cannot be
+  reached or refuses writes. When it ends before a claim succeeds, the
+  bucket still shows the clean stop of the run before, and a writer
+  started elsewhere serves without those writes. Start again on the same
+  data directory first.
 
 ### Fixed
 
