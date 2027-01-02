@@ -6167,6 +6167,26 @@ mod tests {
     }
 
     #[test]
+    fn a_log_written_after_the_graph_was_loaded_again_waits_until_that_write_has_shipped() {
+        let (dir, state, ship_progress, id) =
+            leave_a_reset_waiting_for_the_shipper("owed-reset-written-after-reload");
+        let wal = wal_path(&dir, &id);
+        assert!(state.evict_entry("sake", &state.lookup_id(&id).unwrap()));
+        assert_eq!(objects(&state, &id), ["佐藤", "高瀬"]);
+        dirty_write(&state, &id, "鈴木");
+        let log = fs::read(&wal).unwrap();
+
+        ship_progress.note_shipped(&wal, state.incarnation_of(&id), 2);
+        assert_eq!(state.flush_dirty(), ["sake"]);
+        assert_eq!(fs::read(&wal).unwrap(), log);
+
+        ship_progress.note_shipped(&wal, state.incarnation_of(&id), 3);
+        state.flush_dirty();
+        assert_eq!(file_len(wal), 0);
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
     fn an_owed_reset_keeps_the_records_missing_from_an_image_restored_from_a_backup() {
         for loaded_before_the_flush in [true, false] {
             let (dir, state, ship_progress, id) =

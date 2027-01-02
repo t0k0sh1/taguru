@@ -5930,6 +5930,51 @@ async fn a_cycle_uploads_nothing_of_a_context_whose_deletion_is_under_way() {
     assert_eq!(writer.restored().await, contents(&writer.dir));
 }
 
+#[cfg(unix)]
+#[tokio::test]
+async fn a_file_read_while_its_context_is_created_again_is_not_uploaded() {
+    use std::io::Write;
+    use std::os::unix::fs::FileTypeExt;
+    let mut writer = LiveWriter::with_one_shipped_record("recreated-mid-read", "none").await;
+    let before = writer.restored().await;
+    let images = async |store: &dyn ObjectStore| {
+        let listed = store.list(None).map(|object| object.unwrap().location);
+        let images = listed.filter(|key| std::future::ready(key.as_ref().contains(".ctx")));
+        images.collect::<BTreeSet<_>>().await
+    };
+    let shipped = images(&writer.store).await;
+
+    let image = writer.log(".ctx");
+    std::fs::write(&image, b"image of the deleted context").unwrap();
+    let scan = writer.shipper.scan().unwrap();
+    std::fs::remove_file(&image).unwrap();
+    let made = std::process::Command::new("mkfifo").arg(&image).status();
+    assert!(made.unwrap().success());
+    let (state, id, fifo) = (writer.state.clone(), writer.id.clone(), image.clone());
+    let created_again = std::thread::spawn(move || {
+        let mut being_read = std::fs::File::options().write(true).open(&fifo).unwrap();
+        state.delete(&id).unwrap().unwrap();
+        let created = state.create_if_absent(&id, "sake", Default::default());
+        assert!(created.unwrap());
+        being_read
+            .write_all(b"image of the deleted context")
+            .unwrap();
+    });
+    writer.shipper.ship_scan(scan).await.unwrap();
+    let not_deleted = std::fs::metadata(&image).is_ok_and(|file| file.file_type().is_fifo());
+    assert!(
+        !not_deleted,
+        "the shipper never opened the image, or deleting its context failed"
+    );
+    created_again.join().unwrap();
+
+    assert_eq!(images(&writer.store).await, shipped);
+    assert_eq!(writer.restored().await, before);
+
+    writer.shipper.cycle().await.unwrap();
+    assert_eq!(writer.restored().await, contents(&writer.dir));
+}
+
 #[tokio::test]
 async fn a_context_being_created_again_does_not_share_a_manifest_with_the_deleted_one() {
     for scanned_during_the_deletion in [false, true] {

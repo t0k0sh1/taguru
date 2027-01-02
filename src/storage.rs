@@ -63,12 +63,17 @@ pub(crate) fn write_atomic_private(path: &Path, bytes: &[u8]) -> io::Result<()> 
 /// fault test counts by.
 #[cfg(test)]
 pub(crate) fn fail_persistence_ops_after(successes: u32) {
-    PERSISTENCE_FAULT.with(|cell| cell.set(Some(successes)));
+    fail_persistence_ops(successes, 1);
+}
+
+#[cfg(test)]
+pub(crate) fn fail_persistence_ops(successes: u32, times: u32) {
+    PERSISTENCE_FAULT.with(|cell| cell.set((times > 0).then_some((successes, times))));
 }
 
 #[cfg(test)]
 thread_local! {
-    static PERSISTENCE_FAULT: std::cell::Cell<Option<u32>> = const { std::cell::Cell::new(None) };
+    static PERSISTENCE_FAULT: std::cell::Cell<Option<(u32, u32)>> = const { std::cell::Cell::new(None) };
 }
 
 /// Clears an armed fault and reports whether it was still pending. A
@@ -137,14 +142,14 @@ fn injected_publish_sync_failure() -> Option<io::Error> {
 #[cfg(test)]
 pub(crate) fn injected_persistence_failure(operation: &str) -> Option<io::Error> {
     PERSISTENCE_FAULT.with(|cell| match cell.get() {
-        Some(0) => {
-            cell.set(None);
+        Some((0, times)) => {
+            cell.set((times > 1).then_some((0, times - 1)));
             Some(io::Error::other(format!(
                 "injected registry persistence failure during {operation}"
             )))
         }
-        Some(remaining) => {
-            cell.set(Some(remaining - 1));
+        Some((remaining, times)) => {
+            cell.set(Some((remaining - 1, times)));
             None
         }
         None => None,

@@ -2793,6 +2793,7 @@ mod tests {
                     let standing = schema::install(lenient_schema_document()).unwrap();
                     state.put_schema(&id, standing).unwrap().unwrap();
                 }
+                let before = state.directory_entry("sake").unwrap();
 
                 let installed = schema::install(valid_schema_document()).unwrap();
                 fail_publish_syncs_after(1);
@@ -2808,13 +2809,11 @@ mod tests {
                      {outcome:?}"
                 );
                 if outcome.is_ok() {
+                    let installed = state.directory_entry("sake").unwrap();
+                    assert_eq!(installed.schema_mode.as_deref(), Some("strict"), "{step}");
                     assert_eq!(
-                        state
-                            .directory_entry("sake")
-                            .unwrap()
-                            .schema_mode
-                            .as_deref(),
-                        Some("strict"),
+                        installed.revision.config,
+                        before.revision.config + 1,
                         "{step}"
                     );
                 }
@@ -2849,6 +2848,48 @@ mod tests {
             }
             assert!(exhausted, "the restore exceeded the sweep bound");
         }
+    }
+
+    #[test]
+    fn a_schema_put_that_can_neither_be_undone_nor_finished_keeps_serving_the_standing_schema() {
+        use crate::storage::{
+            clear_publish_sync_fault, fail_persistence_ops, fail_publish_syncs_after,
+        };
+        let dir = scratch_dir("put-schema-neither-undone-nor-finished");
+        let state = AppState::boot(dir.clone(), usize::MAX, None).unwrap();
+        state.create("sake", ContextMeta::default()).unwrap();
+        let id = state.id_of("sake");
+        let standing = schema::install(lenient_schema_document()).unwrap();
+        state.put_schema(&id, standing).unwrap().unwrap();
+        let standing_bytes = fs::read(schema_path(&dir, &id)).unwrap();
+        let before = state.directory_entry("sake").unwrap();
+        let sidecar_before = read_meta_file(&dir, &id);
+
+        let refused = schema::install(valid_schema_document()).unwrap();
+        fail_publish_syncs_after(1);
+        fail_persistence_ops(7, 2);
+        let outcome = state.put_schema(&id, refused).unwrap();
+        assert!(!clear_publish_sync_fault());
+        assert!(!clear_persistence_fault());
+        assert_eq!(fs::read(schema_path(&dir, &id)).unwrap(), standing_bytes);
+        assert_ne!(
+            read_meta_file(&dir, &id).schema_digest,
+            sidecar_before.schema_digest,
+            "the sidecar must stay as the refused PUT wrote it"
+        );
+
+        assert!(matches!(outcome, Err(PutSchemaError::Io(_))), "{outcome:?}");
+        let live = state.directory_entry("sake").unwrap();
+        assert_eq!(live.schema_mode.as_deref(), Some("warn"));
+        assert_eq!(live.revision.config, before.revision.config);
+
+        state.persist_usage();
+        drop(state);
+        let state = AppState::boot(dir.clone(), usize::MAX, None).unwrap();
+        let rebooted = state.directory_entry("sake").unwrap();
+        assert_eq!(rebooted.schema_mode.as_deref(), Some("warn"));
+        assert_eq!(rebooted.revision.config, before.revision.config);
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
