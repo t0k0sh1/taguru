@@ -316,7 +316,6 @@ async fn restored_contents(store: &dyn ObjectStore, tag: &str) -> DirContents {
 }
 
 struct RationedWriter {
-    dir: ScratchPath,
     bucket: Arc<InMemory>,
     writes_left: Arc<Mutex<usize>>,
     refused: Refusals,
@@ -327,6 +326,7 @@ struct RationedWriter {
     progress: Arc<ShipProgress>,
     shipper_store: Arc<dyn ObjectStore>,
     shipper: Shipper,
+    dir: ScratchPath,
 }
 
 impl RationedWriter {
@@ -1001,7 +1001,6 @@ pub(super) fn lag_of_sake(state: &AppState, id: &str, lane: &str) -> [u64; 2] {
 }
 
 struct LiveWriter {
-    dir: ScratchPath,
     state: AppState,
     id: String,
     store: Arc<dyn ObjectStore>,
@@ -1010,6 +1009,7 @@ struct LiveWriter {
     refused: Refusals,
     started: Arc<tokio::sync::Notify>,
     release: Arc<tokio::sync::Notify>,
+    dir: ScratchPath,
 }
 
 impl LiveWriter {
@@ -2924,11 +2924,11 @@ const PASSAGE_LOG: &str = "ctx_a.passages.wal.jsonl";
 const PASSAGE_SNAPSHOT: &str = "ctx_a.passages.bin";
 
 struct PassageWriter {
-    dir: ScratchPath,
     out_tag: String,
     bucket: Arc<InMemory>,
     shipper: Shipper,
     passages: crate::passages::PassageStore,
+    dir: ScratchPath,
 }
 
 impl PassageWriter {

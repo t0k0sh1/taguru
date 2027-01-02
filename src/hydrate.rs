@@ -4431,6 +4431,7 @@ mod tests {
             std::fs::create_dir_all(file.parent().unwrap()).unwrap();
             std::fs::write(&file, b"real data").unwrap();
             assert!(!essentially_empty(&dir).unwrap(), "{data}");
+            std::fs::remove_file(&file).unwrap();
         }
         std::fs::remove_dir_all(&lost_and_found).unwrap();
 
@@ -9943,10 +9944,10 @@ mod tests {
     }
 
     struct LiveWriter {
-        dir: ScratchPath,
-        bucket: ScratchPath,
         state: AppState,
         shipper: Shipper,
+        dir: ScratchPath,
+        bucket: ScratchPath,
     }
 
     impl LiveWriter {

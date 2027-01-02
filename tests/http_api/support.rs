@@ -388,15 +388,17 @@ impl Server {
         for (key, value) in extra_env {
             command.env(key, value);
         }
-        let mut child = command
-            .stdout(Stdio::piped())
-            .stderr(stderr)
-            .spawn()
-            .expect("router binary must spawn");
+        let mut child = KilledOnDrop(
+            command
+                .stdout(Stdio::piped())
+                .stderr(stderr)
+                .spawn()
+                .expect("router binary must spawn"),
+        );
         let stdout = child.stdout.take().expect("stdout must be piped");
         let addr = read_listen_line_and_drain(&format!("router '{tag}'"), stdout);
         Self {
-            child: KilledOnDrop(child),
+            child,
             base: format!("http://{addr}"),
             data_dir: dir,
         }
@@ -422,17 +424,19 @@ impl Server {
         for (key, value) in extra_env {
             command.env(key, value);
         }
-        let mut child = command
-            .stdout(Stdio::piped())
-            .stderr(stderr)
-            .spawn()
-            .expect("server binary must spawn");
+        let mut child = KilledOnDrop(
+            command
+                .stdout(Stdio::piped())
+                .stderr(stderr)
+                .spawn()
+                .expect("server binary must spawn"),
+        );
 
         let stdout = child.stdout.take().expect("stdout must be piped");
         let addr = read_listen_line_and_drain(&format!("server '{tag}'"), stdout);
 
         Self {
-            child: KilledOnDrop(child),
+            child,
             base: format!("http://{addr}"),
             data_dir,
         }

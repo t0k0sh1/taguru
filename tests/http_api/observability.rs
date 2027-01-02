@@ -161,16 +161,16 @@ fn the_access_log_carries_the_trace_id_when_export_is_configured() {
         .env("TAGURU_LOG_FORMAT", "json")
         .env("RUST_LOG", "info")
         .env("OTEL_EXPORTER_OTLP_ENDPOINT", "http://127.0.0.1:9");
-    let mut child = command
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .expect("server binary must spawn");
+    let mut child = KilledOnDrop(
+        command
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("server binary must spawn"),
+    );
 
     let stdout = child.stdout.take().expect("stdout must be piped");
     let stderr = child.stderr.take().expect("stderr must be piped");
-
-    let _server = KilledOnDrop(child);
 
     let (addr, _stdout_lines) = common::read_listen_line("server", stdout);
     let base = format!("http://{addr}");

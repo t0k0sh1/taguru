@@ -541,6 +541,7 @@ fn a_restore_racing_an_active_writer_is_refused_and_leaves_its_data_intact() {
     // restore's cleanup path.
     let (status, body) = writer.call("GET", &format!("/contexts/{}", writer.cx("precious")), None);
     assert_eq!(status, 200, "{body}");
+    let _ = writer.stop_gracefully();
 }
 
 /// A generation whose `complete` marker predates the shipping

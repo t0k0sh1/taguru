@@ -91,15 +91,17 @@ fn spawn_server(tag: &str) -> LiveServer {
     common::scrub_taguru_env(&mut command)
         .env("TAGURU_ADDR", "127.0.0.1:0")
         .env("TAGURU_DATA_DIR", dir.join("data"));
-    let mut child = command
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .spawn()
-        .expect("server must spawn");
+    let mut child = common::KilledOnDrop(
+        command
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("server must spawn"),
+    );
     let stdout = child.stdout.take().expect("stdout must be piped");
     let (addr, _) = common::read_listen_line("cli server", stdout);
     LiveServer {
-        _child: common::KilledOnDrop(child),
+        _child: child,
         addr,
         dir,
     }
