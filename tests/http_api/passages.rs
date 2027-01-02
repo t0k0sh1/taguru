@@ -943,7 +943,7 @@ fn a_tick_that_embeds_no_paragraph_reports_none() {
         Some(json!({"source_id": "b.md"})),
     );
     wait_for_rows(1);
-    server.stop_gracefully();
+    let data_dir = server.stop_gracefully();
 
     let log = std::fs::read_to_string(&log).unwrap();
     let embedded: Vec<Value> = log
@@ -954,4 +954,5 @@ fn a_tick_that_embeds_no_paragraph_reports_none() {
         .collect();
     assert_eq!(embedded, [2], "{log}");
     let _ = std::fs::remove_dir_all(&dir);
+    let _ = std::fs::remove_dir_all(&data_dir);
 }

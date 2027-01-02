@@ -4634,8 +4634,9 @@ mod tests {
 
     #[test]
     fn a_missing_directory_is_essentially_empty() {
-        let missing = scratch("essentially-empty-missing-parent").join("missing");
-        assert!(essentially_empty(&missing).unwrap());
+        let parent = scratch("essentially-empty-missing-parent");
+        assert!(essentially_empty(&parent.join("missing")).unwrap());
+        let _ = std::fs::remove_dir_all(&parent);
     }
 
     #[test]
