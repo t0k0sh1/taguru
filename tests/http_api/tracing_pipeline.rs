@@ -877,9 +877,8 @@ fn the_stdio_bridge_exports_its_tool_call_server_span() {
 
     let collector = FakeCollector::start();
     let server = Server::start("tracing-bridge-tool-call");
-    let mut bridge = Command::new(env!("CARGO_BIN_EXE_taguru-mcp"))
+    let mut bridge = common::scrub_taguru_env(&mut Command::new(env!("CARGO_BIN_EXE_taguru-mcp")))
         .env("TAGURU_URL", &server.base)
-        .env_remove("TAGURU_API_TOKEN")
         .env("OTEL_EXPORTER_OTLP_ENDPOINT", &collector.endpoint)
         .env("OTEL_EXPORTER_OTLP_PROTOCOL", "http/json")
         .env("OTEL_BSP_SCHEDULE_DELAY", "100")

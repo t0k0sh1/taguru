@@ -325,41 +325,6 @@ fn read_attempt_records(path: &std::path::Path) -> Vec<Value> {
         .collect()
 }
 
-/// Scrubs a developer shell's TAGURU_EXTRACT_*/TAGURU_CONFIG vars —
-/// shared by [`run_extract`] and the one test that spawns its own child
-/// to inspect mid-run state instead of going through it.
-fn scrub_extract_env(command: &mut Command) -> &mut Command {
-    command
-        .env_remove("TAGURU_EXTRACT_URL")
-        .env_remove("TAGURU_EXTRACT_MODEL")
-        .env_remove("TAGURU_EXTRACT_API_KEY")
-        .env_remove("TAGURU_EXTRACT_TIMEOUT_SECS")
-        .env_remove("TAGURU_EXTRACT_PARALLEL")
-        .env_remove("TAGURU_EXTRACT_FACT_BUDGET")
-        .env_remove("TAGURU_EXTRACT_MAX_ATTEMPTS")
-        .env_remove("TAGURU_EXTRACT_CORRECTIVE_REPLAY_BYTES")
-        .env_remove("TAGURU_EXTRACT_STRUCTURED_OUTPUT")
-        .env_remove("TAGURU_EXTRACT_MAX_OUTPUT_TOKENS")
-        .env_remove("TAGURU_EXTRACT_ESCALATION_FACTOR")
-        .env_remove("TAGURU_EXTRACT_CHUNK_BYTES")
-        .env_remove("TAGURU_EXTRACT_CHUNK_BRIEFING")
-        .env_remove("TAGURU_EXTRACT_CHUNK_CONTEXT")
-        .env_remove("TAGURU_EXTRACT_CORRECTIVE_CONTEXT_BYTES")
-        .env_remove("TAGURU_EXTRACT_LOSSY")
-        .env_remove("TAGURU_EXTRACT_CANDIDATES")
-        .env_remove("TAGURU_EXTRACT_REDACT")
-        .env_remove("TAGURU_EXTRACT_REDACT_RULES")
-        .env_remove("TAGURU_EXTRACT_VOCABULARY")
-        .env_remove("TAGURU_EXTRACT_COVERAGE")
-        .env_remove("TAGURU_EXTRACT_DIAGNOSTICS")
-        .env_remove("TAGURU_EXTRACT_TRACE_ATTEMPTS")
-        .env_remove("TAGURU_EXTRACT_DIAGNOSTICS_RAW_BYTES")
-        .env_remove("TAGURU_EXTRACT_SCHEMA")
-        .env_remove("TAGURU_EXTRACT_REPLAY")
-        .env_remove("TAGURU_EXTRACT_REPLAY_FROM")
-        .env_remove("TAGURU_CONFIG")
-}
-
 /// Runs `taguru extract`, hermetic like the other spawns: only the
 /// given TAGURU_EXTRACT_* values reach it.
 fn run_extract(
@@ -367,21 +332,9 @@ fn run_extract(
     env: &[(&str, &str)],
     args: &[&str],
 ) -> (i32, String, String) {
-    let mut command = Command::new(env!("CARGO_BIN_EXE_taguru"));
-    scrub_extract_env(&mut command).arg("extract");
-    for (key, value) in env {
-        command.env(key, value);
-    }
-    let output = command
-        .args(["--out", out_dir.to_str().unwrap()])
-        .args(args)
-        .output()
-        .expect("extract must run");
-    (
-        output.status.code().unwrap_or(-1),
-        String::from_utf8_lossy(&output.stdout).into_owned(),
-        String::from_utf8_lossy(&output.stderr).into_owned(),
-    )
+    let mut full_args = vec!["extract", "--out", out_dir.to_str().unwrap()];
+    full_args.extend_from_slice(args);
+    run_cli(&full_args, env)
 }
 
 #[test]
@@ -3740,7 +3693,7 @@ fn extract_persists_the_manifest_after_each_document_not_only_at_the_end() {
     let out = batch_dir("extract-manifest-durability-out");
     let manifest_path = out.join(".extract-manifest.json");
     let mut command = Command::new(env!("CARGO_BIN_EXE_taguru"));
-    scrub_extract_env(&mut command)
+    common::scrub_taguru_env(&mut command)
         .arg("extract")
         .env("TAGURU_EXTRACT_URL", &url)
         .env("TAGURU_EXTRACT_MODEL", "stub-model")
@@ -7590,7 +7543,7 @@ fn diagnostics_is_written_incrementally_and_survives_a_kill() {
     let diag_dir = batch_dir("extract-diag-kill-diag");
     let diag = diag_dir.join("diag.jsonl");
     let mut command = Command::new(env!("CARGO_BIN_EXE_taguru"));
-    scrub_extract_env(&mut command)
+    common::scrub_taguru_env(&mut command)
         .arg("extract")
         .env("TAGURU_EXTRACT_URL", &url)
         .env("TAGURU_EXTRACT_MODEL", "stub-model")
@@ -8444,7 +8397,7 @@ fn checkpoint_resumes_a_killed_multi_chunk_document_without_recalling_completed_
     });
 
     let mut command = Command::new(env!("CARGO_BIN_EXE_taguru"));
-    scrub_extract_env(&mut command)
+    common::scrub_taguru_env(&mut command)
         .arg("extract")
         .env("TAGURU_EXTRACT_URL", &url)
         .env("TAGURU_EXTRACT_MODEL", "stub-model")
@@ -8544,7 +8497,7 @@ fn checkpoint_resumes_the_not_yet_completed_sub_piece_after_a_kill_mid_split() {
     });
 
     let mut command = Command::new(env!("CARGO_BIN_EXE_taguru"));
-    scrub_extract_env(&mut command)
+    common::scrub_taguru_env(&mut command)
         .arg("extract")
         .env("TAGURU_EXTRACT_URL", &url)
         .env("TAGURU_EXTRACT_MODEL", "stub-model")
@@ -8755,7 +8708,7 @@ fn cooperative_sigint_stops_between_chunks_and_a_rerun_resumes() {
     });
 
     let mut command = Command::new(env!("CARGO_BIN_EXE_taguru"));
-    scrub_extract_env(&mut command)
+    common::scrub_taguru_env(&mut command)
         .arg("extract")
         .env("TAGURU_EXTRACT_URL", &url)
         .env("TAGURU_EXTRACT_MODEL", "stub-model")
@@ -8886,7 +8839,7 @@ fn a_second_sigint_forces_an_immediate_exit_even_while_permanently_blocked() {
     });
 
     let mut command = Command::new(env!("CARGO_BIN_EXE_taguru"));
-    scrub_extract_env(&mut command)
+    common::scrub_taguru_env(&mut command)
         .arg("extract")
         .env("TAGURU_EXTRACT_URL", &url)
         .env("TAGURU_EXTRACT_MODEL", "stub-model")
@@ -10093,7 +10046,7 @@ fn anchoring_command_rates_a_real_run_and_the_script_folds_it_in() {
     .unwrap();
 
     let report_path = docs.join("anchoring.json");
-    let output = Command::new(env!("CARGO_BIN_EXE_taguru"))
+    let output = common::scrub_taguru_env(&mut Command::new(env!("CARGO_BIN_EXE_taguru")))
         .args(["anchoring", out.to_str().unwrap()])
         .args(["--json", report_path.to_str().unwrap()])
         .output()
@@ -10195,7 +10148,7 @@ fn anchoring_command_rates_a_real_run_and_the_script_folds_it_in() {
 fn anchoring_cli_usage_vocabulary_and_skip_edges() {
     let dir = batch_dir("extract-anchoring-cli-docs");
     // Usage error: exit 2, the argument named, usage shown.
-    let bogus = Command::new(env!("CARGO_BIN_EXE_taguru"))
+    let bogus = common::scrub_taguru_env(&mut Command::new(env!("CARGO_BIN_EXE_taguru")))
         .args(["anchoring", "--bogus"])
         .output()
         .unwrap();
@@ -10230,7 +10183,7 @@ fn anchoring_cli_usage_vocabulary_and_skip_edges() {
 
     let run = |vocab: bool| -> (String, String) {
         let mut command = Command::new(env!("CARGO_BIN_EXE_taguru"));
-        command
+        common::scrub_taguru_env(&mut command)
             .arg("anchoring")
             .arg(dir.join("c.jsonl"))
             .arg(dir.join("nopassage.jsonl"));
@@ -10259,7 +10212,7 @@ fn anchoring_cli_usage_vocabulary_and_skip_edges() {
 
     // Every batch skipped: nothing to report, exit 1 (the module
     // doc's contract).
-    let empty = Command::new(env!("CARGO_BIN_EXE_taguru"))
+    let empty = common::scrub_taguru_env(&mut Command::new(env!("CARGO_BIN_EXE_taguru")))
         .arg("anchoring")
         .arg(dir.join("nopassage.jsonl"))
         .output()
@@ -10276,7 +10229,7 @@ fn anchoring_cli_usage_vocabulary_and_skip_edges() {
     let twin = dir.join("twin");
     std::fs::create_dir(&twin).unwrap();
     std::fs::copy(dir.join("c.jsonl"), twin.join("c.jsonl")).unwrap();
-    let doubled = Command::new(env!("CARGO_BIN_EXE_taguru"))
+    let doubled = common::scrub_taguru_env(&mut Command::new(env!("CARGO_BIN_EXE_taguru")))
         .arg("anchoring")
         .arg(dir.join("c.jsonl"))
         .arg(twin.join("c.jsonl"))
@@ -11561,7 +11514,7 @@ fn a_sigint_during_the_overview_pass_stops_it_between_chunks() {
     });
 
     let mut command = Command::new(env!("CARGO_BIN_EXE_taguru"));
-    scrub_extract_env(&mut command)
+    common::scrub_taguru_env(&mut command)
         .arg("extract")
         .env("TAGURU_EXTRACT_URL", &url)
         .env("TAGURU_EXTRACT_MODEL", "stub-model")
@@ -11613,17 +11566,9 @@ fn a_sigint_during_the_overview_pass_stops_it_between_chunks() {
 // =====================================================================
 
 fn run_inspect(args: &[&str]) -> (i32, String, String) {
-    let output = Command::new(env!("CARGO_BIN_EXE_taguru"))
-        .arg("inspect")
-        .args(args)
-        .env_remove("TAGURU_CONFIG")
-        .output()
-        .expect("inspect must run");
-    (
-        output.status.code().unwrap_or(-1),
-        String::from_utf8_lossy(&output.stdout).into_owned(),
-        String::from_utf8_lossy(&output.stderr).into_owned(),
-    )
+    let mut full_args = vec!["inspect"];
+    full_args.extend_from_slice(args);
+    run_cli(&full_args, &[])
 }
 
 /// A document that fails on a malformed answer: the attempts log
@@ -11915,7 +11860,7 @@ fn anchoring_skips_an_unparseable_file_and_still_reports_the_rest() {
     )
     .unwrap();
     let report_path = out.join("anchoring.json");
-    let output = Command::new(env!("CARGO_BIN_EXE_taguru"))
+    let output = common::scrub_taguru_env(&mut Command::new(env!("CARGO_BIN_EXE_taguru")))
         .args(["anchoring", out.to_str().unwrap(), "--list", "0"])
         .args(["--json", report_path.to_str().unwrap()])
         .output()
