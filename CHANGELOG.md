@@ -24,26 +24,29 @@ and `PROMPT_VERSION` are unchanged, and the SDKs change only in version.
 
 Before you upgrade:
 
+- Coming from 0.13.1 or older, read the 0.14.0 section first. It says
+  what to upgrade before the writer.
 - The manifests under `deploy/` in the `v0.14.1` tag still pin the 0.14.0
-  image. Set every `taguru` image to 0.14.1 before you apply them. Coming
-  from 0.13.1 or older with read replicas, also follow the upgrade order
-  in the 0.14.0 section.
+  image. Set every `taguru` image to 0.14.1, and replace any 0.14.0
+  digest, before you apply them.
 - **Replication: a writer started elsewhere can now be refused after a
-  graceful stop**, when the last shipping cycle failed or kept a change
-  back, or when the server was stopped before its hydration had finished.
-  As after a crash, this holds without `--take-over` until the stopped
-  server's last heartbeat is 300 seconds old. A writer started elsewhere
-  later, or with `--take-over`, serves without what was not shipped.
-  Where the stopped server's data directory still exists, start there
-  instead, and move the writer only once shipping works again and
-  `taguru_replication_lag_records` is 0.
-- **Replication: one case is still not refused.** A server that starts on
-  its own data takes writes before it has claimed the bucket, and keeps
-  retrying when the claim fails, for example because the bucket cannot be
-  reached or refuses writes. When it ends before a claim succeeds, the
-  bucket still shows the clean stop of the run before, and a writer
-  started elsewhere serves without those writes. Start again on the same
-  data directory first.
+  graceful stop** of a 0.14.1 server, when the last shipping cycle failed
+  or kept a change back, or when the server was stopped before its
+  hydration had finished. As after a crash, this holds without
+  `--take-over` until the stopped server's last heartbeat is 300 seconds
+  old. A writer started elsewhere later, or with `--take-over`, serves
+  without what was not shipped.
+- **Replication: one case is still not refused** (#1542). A server started
+  on an existing data directory can take writes before it has claimed the
+  bucket, and keeps retrying when the claim fails, for example because the
+  bucket cannot be reached or refuses writes. When it ends before a claim
+  succeeds, the bucket still shows the clean stop of the run before, and a
+  writer started elsewhere serves without those writes.
+
+In both cases, start again on the same data directory before you move the
+writer. Everything is in the bucket when that run logged `replication
+generation claimed` and its graceful stop did not warn that the
+generation was not marked retired.
 
 ### Fixed
 
