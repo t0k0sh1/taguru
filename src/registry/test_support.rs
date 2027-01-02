@@ -2,6 +2,8 @@ use std::sync::atomic::AtomicUsize;
 
 use super::*;
 
+pub(crate) use crate::scratch::{ScratchPath, scratch_dir, scratch_path};
+
 pub(crate) use super::passages::arm_before_index_fold_checkpoint;
 
 /// Log lines at `level` and above, captured on the calling thread for
@@ -44,10 +46,25 @@ pub(crate) fn capture_logs(level: tracing::Level) -> CapturedLogs {
     }
 }
 
-pub(crate) fn scratch_dir(tag: &str) -> PathBuf {
-    let dir = std::env::temp_dir().join(format!("taguru-registry-{tag}-{}", std::process::id()));
-    let _ = fs::remove_dir_all(&dir);
-    dir
+pub(crate) struct ScratchState {
+    state: AppState,
+    pub(crate) dir: ScratchPath,
+}
+
+pub(crate) fn scratch_state(tag: &str) -> ScratchState {
+    let dir = scratch_path(tag);
+    ScratchState {
+        state: AppState::boot(dir.clone(), usize::MAX, None).unwrap(),
+        dir,
+    }
+}
+
+impl std::ops::Deref for ScratchState {
+    type Target = AppState;
+
+    fn deref(&self) -> &AppState {
+        &self.state
+    }
 }
 
 pub(crate) fn rewrite_while_reload_waits<L, T: Send>(
@@ -221,8 +238,6 @@ pub(crate) fn assert_a_later_cache_use_evicts_the_context_used_before(
         second.cache_footprint() > 0,
         "{tag}: the context just used was evicted"
     );
-
-    let _ = fs::remove_dir_all(dir);
 }
 
 /// Deterministic provider: a text starting with a mapped key gets

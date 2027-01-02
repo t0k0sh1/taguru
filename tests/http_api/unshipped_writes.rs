@@ -1,11 +1,11 @@
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
 use serde_json::json;
 
-use crate::support::common::{context_stem, scratch_dir, scrub_taguru_env, try_context_stem};
-use crate::support::{Server, run_cli, run_import};
+use crate::support::common::{context_stem, scrub_taguru_env, try_context_stem};
+use crate::support::{ScratchPath, Server, run_cli, run_import, scratch_dir, scratch_path};
 
 fn wait_for(what: &str, mut check: impl FnMut() -> bool) {
     let deadline = Instant::now() + Duration::from_secs(60);
@@ -16,7 +16,7 @@ fn wait_for(what: &str, mut check: impl FnMut() -> bool) {
 }
 
 fn refusal_of(data_dir: &Path, bucket: &str, args: &[&str]) -> String {
-    let log = scratch_dir("unshipped-refusal-log");
+    let log = scratch_path("unshipped-refusal-log");
     let stderr = std::fs::File::create(&log).unwrap();
     let mut command = Command::new(env!("CARGO_BIN_EXE_taguru"));
     let mut child = scrub_taguru_env(&mut command)
@@ -41,12 +41,10 @@ fn refusal_of(data_dir: &Path, bucket: &str, args: &[&str]) -> String {
         std::thread::sleep(Duration::from_millis(50));
     };
     assert!(!status.success());
-    let refusal = std::fs::read_to_string(&log).unwrap();
-    std::fs::remove_file(log).unwrap();
-    refusal
+    std::fs::read_to_string(&log).unwrap()
 }
 
-fn former_replica(tag: &str, env: &[(&str, &str)]) -> PathBuf {
+fn former_replica(tag: &str, env: &[(&str, &str)]) -> ScratchPath {
     let as_replica = [env, &[("TAGURU_REPLICA", "1")]].concat();
     Server::start_with_env(tag, &as_replica).stop_gracefully()
 }
@@ -54,7 +52,6 @@ fn former_replica(tag: &str, env: &[(&str, &str)]) -> PathBuf {
 #[test]
 fn writes_taken_without_the_bucket_survive_until_they_are_exported_and_given_up() {
     let bucket = scratch_dir("unshipped-bucket");
-    std::fs::create_dir_all(&bucket).unwrap();
     let url = format!("file://{}", bucket.display());
     let env = [
         ("TAGURU_REPLICATE_URL", url.as_str()),
@@ -68,7 +65,7 @@ fn writes_taken_without_the_bucket_survive_until_they_are_exported_and_given_up(
     standalone.create_context("local");
     let served = standalone.stop_hard();
 
-    let batch = scratch_dir("unshipped-batch");
+    let batch = scratch_path("unshipped-batch");
     let header = json!({
         "type": "source",
         "id": "doc",
@@ -89,7 +86,7 @@ fn writes_taken_without_the_bucket_survive_until_they_are_exported_and_given_up(
         let complete = bucket.join("gen-00000000000000000001/complete");
         std::fs::read_to_string(complete).is_ok_and(|manifest| manifest.contains(".ctx"))
     });
-    let other = other.stop_gracefully();
+    let _ = other.stop_gracefully();
 
     for dir in [&served, &imported] {
         let refused = refusal_of(dir, &url, &["serve", "--replica"]);
@@ -104,10 +101,10 @@ fn writes_taken_without_the_bucket_survive_until_they_are_exported_and_given_up(
     let replica_env = [&env[..], &[("TAGURU_REPLICA", "1")]].concat();
     let replica = Server::start_on_with_env("unshipped-replica", only_read, &replica_env);
     replica.cx("shipped");
-    let only_read = replica.stop_gracefully();
+    let _ = replica.stop_gracefully();
 
     let local = context_stem(&served, "local");
-    let backup = scratch_dir("unshipped-backup");
+    let backup = scratch_path("unshipped-backup");
     let (code, stdout, stderr) = run_cli(
         &["export", "--out", backup.to_str().unwrap()],
         &[("TAGURU_DATA_DIR", served.to_str().unwrap())],
@@ -124,16 +121,5 @@ fn writes_taken_without_the_bucket_survive_until_they_are_exported_and_given_up(
     let page = restarted.ok("GET", "/contexts", None);
     assert_eq!(page["total"], json!(2), "{page}");
     assert_eq!(restarted.context_stem("local"), local);
-
-    std::fs::remove_file(batch).unwrap();
-    for dir in [
-        bucket,
-        other,
-        imported,
-        only_read,
-        backup,
-        restarted.stop_gracefully(),
-    ] {
-        let _ = std::fs::remove_dir_all(dir);
-    }
+    let _ = restarted.stop_gracefully();
 }

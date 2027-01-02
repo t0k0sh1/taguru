@@ -172,6 +172,7 @@ pub(crate) fn open_store(url: &str) -> io::Result<(Arc<dyn ObjectStore>, StorePa
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::scratch::scratch_path;
 
     /// A malformed/unrecognized URL is a usage mistake: `InvalidInput`.
     #[test]
@@ -209,8 +210,7 @@ mod tests {
     /// open: `NotFound`.
     #[test]
     fn a_missing_local_directory_is_not_found() {
-        let missing =
-            std::env::temp_dir().join(format!("taguru-open-store-missing-{}", std::process::id()));
+        let missing = scratch_path("open-store-missing");
         let error = open_store(&format!("file://{}", missing.display())).unwrap_err();
         assert_eq!(error.kind(), io::ErrorKind::NotFound, "{error}");
     }

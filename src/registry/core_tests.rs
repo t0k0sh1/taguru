@@ -151,7 +151,6 @@ mod tests {
             let watermark = watermark_pick.index(acknowledged.len() + 1);
 
             let dir = scratch_dir("wal-prefix-property");
-            fs::create_dir_all(&dir).unwrap();
             let path = dir.join("generated.wal.jsonl");
             wal::append_batch(&path, 1, &acknowledged).unwrap();
             let healthy_len = fs::metadata(&path).map(|meta| meta.len()).unwrap_or(0);
@@ -220,14 +219,12 @@ mod tests {
                 prop_assert_eq!(fs::metadata(&path).unwrap().len(), healthy_len);
             }
 
-            let _ = fs::remove_dir_all(dir);
         }
     }
 
     #[test]
     fn write_atomic_replaces_content_and_leaves_no_staging_file() {
         let dir = scratch_dir("atomic");
-        fs::create_dir_all(&dir).unwrap();
         let path = dir.join("file.bin");
 
         write_atomic(&path, b"first").unwrap();
@@ -247,8 +244,6 @@ mod tests {
             })
             .count();
         assert_eq!(leftovers, 0, "staging files must not survive a commit");
-
-        let _ = fs::remove_dir_all(dir);
     }
 
     /// The private variant owns its bytes from the first write: the
@@ -260,7 +255,6 @@ mod tests {
         use std::os::unix::fs::PermissionsExt;
 
         let dir = scratch_dir("atomic-private");
-        fs::create_dir_all(&dir).unwrap();
         let path = dir.join("secrets.json");
         write_atomic_private(&path, b"{}").unwrap();
         let mode = fs::metadata(&path).unwrap().permissions().mode() & 0o777;
@@ -269,8 +263,6 @@ mod tests {
         write_atomic_private(&path, b"{\"v\":2}").unwrap();
         let mode = fs::metadata(&path).unwrap().permissions().mode() & 0o777;
         assert_eq!(mode, 0o600, "mode {mode:o}");
-
-        let _ = fs::remove_dir_all(dir);
     }
 
     /// The STAGING file — not just the committed one — is owner-only
@@ -284,7 +276,6 @@ mod tests {
         use std::os::unix::fs::PermissionsExt;
 
         let dir = scratch_dir("atomic-private-staging");
-        fs::create_dir_all(&dir).unwrap();
         let path = dir.join("secrets.json");
         let staged = stage_bytes(&path, b"secret", true).unwrap();
         let mode = fs::metadata(&staged).unwrap().permissions().mode() & 0o777;
@@ -295,14 +286,11 @@ mod tests {
         // The non-private path stays world-default (no regression).
         let staged_plain = stage_bytes(&dir.join("plain.bin"), b"x", false).unwrap();
         assert!(fs::metadata(&staged_plain).is_ok());
-
-        let _ = fs::remove_dir_all(dir);
     }
 
     #[test]
     fn write_atomic_cleans_up_its_staging_file_when_the_commit_fails() {
         let dir = scratch_dir("atomic-commit-fail");
-        fs::create_dir_all(&dir).unwrap();
         let path = dir.join("file.bin");
         // Renaming a plain file onto a non-empty directory fails on
         // every platform this project targets — staging (a distinctly
@@ -333,8 +321,6 @@ mod tests {
             leftovers.is_empty(),
             "a failed commit must not leave its staging file behind: {leftovers:?}"
         );
-
-        let _ = fs::remove_dir_all(dir);
     }
 
     /// parking_lot locks don't poison: a panic while holding one just
@@ -369,8 +355,6 @@ mod tests {
             2,
             "the registry's own listing survives the panic too"
         );
-
-        let _ = fs::remove_dir_all(dir);
     }
 
     /// Issue #563 item 2: `!sources.is_empty()` used to be
@@ -451,8 +435,6 @@ mod tests {
             "an empty record with nothing live to tombstone either must not mark the \
              sidecar dirty"
         );
-
-        let _ = fs::remove_dir_all(dir);
     }
 
     /// `bump_config_revision`'s replica early-return has no test — its
@@ -499,8 +481,6 @@ mod tests {
             before, after_bytes,
             "a replica must never persist the sidecar for this bump"
         );
-
-        let _ = fs::remove_dir_all(dir);
     }
 
     /// `bump_config_revision`'s `write_meta` failure warn arm has no
@@ -531,8 +511,6 @@ mod tests {
             before_revision + 1,
             "the in-memory bump must land regardless of the sidecar outcome"
         );
-
-        let _ = fs::remove_dir_all(dir);
     }
 
     fn valid_schema_document() -> schema::SchemaDocument {
@@ -596,8 +574,6 @@ mod tests {
             }
             other => panic!("expected a Load error, got {other:?}"),
         }
-
-        let _ = fs::remove_dir_all(dir);
     }
 
     /// `ContextStats::dead_ratio`'s doc claims a hot `context` (recomputed
@@ -651,8 +627,6 @@ mod tests {
             "a hot context's live dead_ratio and its own cold cached \
              snapshot must agree exactly"
         );
-
-        let _ = fs::remove_dir_all(dir);
     }
 
     /// `name_of_stem` (request paths and replication labels) must not
@@ -681,7 +655,5 @@ mod tests {
             "no-such-stem",
             "an unregistered stem labels as itself"
         );
-
-        let _ = fs::remove_dir_all(dir);
     }
 }

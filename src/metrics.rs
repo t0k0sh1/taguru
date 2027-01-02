@@ -266,6 +266,7 @@ pub struct Metrics {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::registry::test_support::scratch_state;
 
     fn empty_gauges() -> GaugeSnapshot {
         GaugeSnapshot {
@@ -1149,12 +1150,7 @@ mod tests {
     /// sends, instead of the bare `"ok"` text an older server answers.
     #[tokio::test]
     async fn health_names_its_own_version_when_healthy() {
-        let dir = std::env::temp_dir().join(format!(
-            "taguru-metrics-health-version-{}",
-            std::process::id()
-        ));
-        let _ = std::fs::remove_dir_all(&dir);
-        let state = crate::registry::AppState::boot(dir.clone(), usize::MAX, None).unwrap();
+        let state = scratch_state("metrics-health-version");
 
         let response = health(State(state.clone())).await;
         assert_eq!(response.status().as_u16(), 200);
@@ -1164,8 +1160,6 @@ mod tests {
         let body: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
         assert_eq!(body["status"], "ok");
         assert_eq!(body["version"], env!("CARGO_PKG_VERSION"));
-
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// `GET /version` (ADR 0005 §6): bare JSON, every dimension named,
@@ -1209,12 +1203,7 @@ mod tests {
     /// instant the guard drops.
     #[tokio::test]
     async fn health_reports_maintenance_distinctly_from_a_flush_fault() {
-        let dir = std::env::temp_dir().join(format!(
-            "taguru-metrics-health-maintenance-{}",
-            std::process::id()
-        ));
-        let _ = std::fs::remove_dir_all(&dir);
-        let state = crate::registry::AppState::boot(dir.clone(), usize::MAX, None).unwrap();
+        let state = scratch_state("metrics-health-maintenance");
 
         assert_eq!(health(State(state.clone())).await.status().as_u16(), 200);
 
@@ -1234,8 +1223,6 @@ mod tests {
 
         drop(guard);
         assert_eq!(health(State(state.clone())).await.status().as_u16(), 200);
-
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// The flusher-panic reason must read differently from an ordinary
@@ -1245,12 +1232,7 @@ mod tests {
     /// thing.
     #[tokio::test]
     async fn health_reports_the_flusher_panic_reason_distinctly_from_a_flush_fault() {
-        let dir = std::env::temp_dir().join(format!(
-            "taguru-metrics-health-flusher-panic-{}",
-            std::process::id()
-        ));
-        let _ = std::fs::remove_dir_all(&dir);
-        let state = crate::registry::AppState::boot(dir.clone(), usize::MAX, None).unwrap();
+        let state = scratch_state("metrics-health-flusher-panic");
 
         assert_eq!(health(State(state.clone())).await.status().as_u16(), 200);
 
@@ -1271,8 +1253,6 @@ mod tests {
         // retry, not a latch an operator has to clear by hand.
         state.metrics().record_flusher_tick(true);
         assert_eq!(health(State(state.clone())).await.status().as_u16(), 200);
-
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

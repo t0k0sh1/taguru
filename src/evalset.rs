@@ -560,17 +560,7 @@ pub(crate) fn load_eval_file(path: &Path, mode: Extensions) -> Result<LoadedEval
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::path::PathBuf;
-
-    fn write_temp(tag: &str, text: &str) -> PathBuf {
-        let path = std::env::temp_dir().join(format!(
-            "taguru-evalset-test-{tag}-{}-{}",
-            std::process::id(),
-            line!()
-        ));
-        fs::write(&path, text).unwrap();
-        path
-    }
+    use crate::scratch::scratch_file;
 
     const CONSUMER: &str = "taguru benchmark search";
     const HEADER: &str = r#"{"type": "eval","name":"sake retrieval cases"}"#;
@@ -582,18 +572,17 @@ mod tests {
 
     #[test]
     fn a_well_formed_file_loads_its_name_and_one_case() {
-        let path = write_temp("ok", &format!("{HEADER}\n{CASE}\n"));
+        let path = scratch_file("ok", &format!("{HEADER}\n{CASE}\n"));
         let loaded = load_eval_file(&path, Extensions::Interpret).unwrap();
         assert_eq!(loaded.name.as_deref(), Some("sake retrieval cases"));
         assert_eq!(loaded.cases.len(), 1);
         assert!(loaded.warnings.is_empty());
         assert!(loaded.cases[0].has_expectations());
-        let _ = fs::remove_file(&path);
     }
 
     #[test]
     fn a_wrong_version_is_refused_by_equality_not_range() {
-        let path = write_temp(
+        let path = scratch_file(
             "version",
             "{\"type\":\"eval\",\"version\":\"2008-10-17\"}\n",
         );
@@ -605,7 +594,7 @@ mod tests {
 
         // The current date reads, beside the header that names none
         // (every other test in this module).
-        let path = write_temp(
+        let path = scratch_file(
             "version-current",
             &format!(
                 "{{\"type\":\"eval\",\"version\":\"{}\"}}\n{CASE}\n",
@@ -615,7 +604,7 @@ mod tests {
         load_eval_file(&path, Extensions::Interpret).unwrap();
 
         // An explicit null is a value, not the omission the header allows.
-        let path = write_temp(
+        let path = scratch_file(
             "version-null",
             &format!("{{\"type\":\"eval\",\"version\":null}}\n{CASE}\n"),
         );
@@ -623,37 +612,34 @@ mod tests {
         assert!(error.contains("not a valid eval header"), "{error}");
 
         // The spelling earlier releases wrote is not a header (ADR 0042).
-        let path = write_temp("old-header", &format!("{{\"eval\":1}}\n{CASE}\n"));
+        let path = scratch_file("old-header", &format!("{{\"eval\":1}}\n{CASE}\n"));
         let error = load_eval_file(&path, Extensions::Interpret).unwrap_err();
         assert!(error.contains("not a valid eval header"), "{error}");
-        let _ = fs::remove_file(&path);
     }
 
     #[test]
     fn a_typo_field_is_rejected_not_silently_ignored_under_interpret() {
-        let path = write_temp(
+        let path = scratch_file(
             "typo-interpret",
             &format!("{HEADER}\n{{\"case_id\":\"c1\",\"query\":\"q\",\"expcted_sources\":[]}}\n"),
         );
         let error = load_eval_file(&path, Extensions::Interpret).unwrap_err();
         assert!(error.contains("not a valid eval case"), "{error}");
-        let _ = fs::remove_file(&path);
     }
 
     #[test]
     fn a_typo_field_is_rejected_not_silently_ignored_under_carry_through() {
-        let path = write_temp(
+        let path = scratch_file(
             "typo-carry",
             &format!("{HEADER}\n{{\"case_id\":\"c1\",\"query\":\"q\",\"expcted_sources\":[]}}\n"),
         );
         let error = load_eval_file(&path, carry_through()).unwrap_err();
         assert!(error.contains("not a valid eval case"), "{error}");
-        let _ = fs::remove_file(&path);
     }
 
     #[test]
     fn a_215_only_field_is_accepted_and_warned_once_per_run_with_the_callers_verb_name() {
-        let path = write_temp(
+        let path = scratch_file(
             "215-fields",
             &format!(
                 "{HEADER}\n\
@@ -673,12 +659,11 @@ mod tests {
             loaded.cases[0].expected_labels.is_empty(),
             "CarryThrough must not populate typed extension fields"
         );
-        let _ = fs::remove_file(&path);
     }
 
     #[test]
     fn carry_through_accepts_malformed_extension_values() {
-        let path = write_temp(
+        let path = scratch_file(
             "carry-malformed",
             &format!(
                 "{HEADER}\n\
@@ -689,12 +674,11 @@ mod tests {
         let loaded = load_eval_file(&path, carry_through()).unwrap();
         assert_eq!(loaded.cases.len(), 1);
         assert_eq!(loaded.warnings.len(), 1);
-        let _ = fs::remove_file(&path);
     }
 
     #[test]
     fn interpret_reports_a_malformed_extension_value_as_a_parse_error() {
-        let path = write_temp(
+        let path = scratch_file(
             "interpret-malformed",
             &format!(
                 "{HEADER}\n\
@@ -703,12 +687,11 @@ mod tests {
         );
         let error = load_eval_file(&path, Extensions::Interpret).unwrap_err();
         assert!(error.contains("expected_citations"), "{error}");
-        let _ = fs::remove_file(&path);
     }
 
     #[test]
     fn interpret_never_warns() {
-        let path = write_temp(
+        let path = scratch_file(
             "interpret-no-warn",
             &format!(
                 "{HEADER}\n\
@@ -717,12 +700,11 @@ mod tests {
         );
         let loaded = load_eval_file(&path, Extensions::Interpret).unwrap();
         assert!(loaded.warnings.is_empty(), "{:?}", loaded.warnings);
-        let _ = fs::remove_file(&path);
     }
 
     #[test]
     fn interpret_types_expected_labels_associations_and_citations() {
-        let path = write_temp(
+        let path = scratch_file(
             "interpret-types",
             &format!(
                 "{HEADER}\n\
@@ -740,12 +722,11 @@ mod tests {
         assert_eq!(case.expected_associations[0].subject, "青嶺");
         assert_eq!(case.expected_citations.len(), 1);
         assert_eq!(case.expected_citations[0].paragraph, 3);
-        let _ = fs::remove_file(&path);
     }
 
     #[test]
     fn interpret_types_options_floor_tags_since_until() {
-        let path = write_temp(
+        let path = scratch_file(
             "interpret-options",
             &format!(
                 "{HEADER}\n\
@@ -760,12 +741,11 @@ mod tests {
         assert_eq!(options.tags, vec!["brand".to_string()]);
         assert_eq!(options.since, Some(100));
         assert_eq!(options.until, Some(200));
-        let _ = fs::remove_file(&path);
     }
 
     #[test]
     fn interpret_distinguishes_absent_null_and_present_section() {
-        let path = write_temp(
+        let path = scratch_file(
             "interpret-section",
             &format!(
                 "{HEADER}\n\
@@ -780,12 +760,11 @@ mod tests {
         assert_eq!(citations[0].section, None);
         assert_eq!(citations[1].section, Some(None));
         assert_eq!(citations[2].section, Some(Some("沿革".to_string())));
-        let _ = fs::remove_file(&path);
     }
 
     #[test]
     fn interpret_rejects_an_out_of_range_floor() {
-        let path = write_temp(
+        let path = scratch_file(
             "interpret-floor-range",
             &format!(
                 "{HEADER}\n\
@@ -794,12 +773,11 @@ mod tests {
         );
         let error = load_eval_file(&path, Extensions::Interpret).unwrap_err();
         assert!(error.contains("options.floor must be 0.0..=1.0"), "{error}");
-        let _ = fs::remove_file(&path);
     }
 
     #[test]
     fn interpret_rejects_an_empty_association_subject() {
-        let path = write_temp(
+        let path = scratch_file(
             "interpret-assoc-empty",
             &format!(
                 "{HEADER}\n\
@@ -812,12 +790,11 @@ mod tests {
             error.contains("subject/label/object must not be empty"),
             "{error}"
         );
-        let _ = fs::remove_file(&path);
     }
 
     #[test]
     fn options_sources_is_rejected_under_carry_through() {
-        let path = write_temp(
+        let path = scratch_file(
             "sources-carry",
             &format!(
                 "{HEADER}\n\
@@ -826,12 +803,11 @@ mod tests {
         );
         let error = load_eval_file(&path, carry_through()).unwrap_err();
         assert!(error.contains("not a valid eval case"), "{error}");
-        let _ = fs::remove_file(&path);
     }
 
     #[test]
     fn options_sources_is_rejected_under_interpret() {
-        let path = write_temp(
+        let path = scratch_file(
             "sources-interpret",
             &format!(
                 "{HEADER}\n\
@@ -840,12 +816,11 @@ mod tests {
         );
         let error = load_eval_file(&path, Extensions::Interpret).unwrap_err();
         assert!(error.contains("not a valid eval case"), "{error}");
-        let _ = fs::remove_file(&path);
     }
 
     #[test]
     fn an_existing_v1_file_without_tags_or_until_loads_unchanged_under_both_modes() {
-        let path = write_temp("v1-unchanged", &format!("{HEADER}\n{CASE}\n"));
+        let path = scratch_file("v1-unchanged", &format!("{HEADER}\n{CASE}\n"));
         let interpreted = load_eval_file(&path, Extensions::Interpret).unwrap();
         assert_eq!(interpreted.cases.len(), 1);
         assert!(interpreted.cases[0].options.tags.is_empty());
@@ -854,12 +829,11 @@ mod tests {
         let carried = load_eval_file(&path, carry_through()).unwrap();
         assert_eq!(carried.cases.len(), 1);
         assert!(carried.warnings.is_empty());
-        let _ = fs::remove_file(&path);
     }
 
     #[test]
     fn duplicate_case_ids_are_refused() {
-        let path = write_temp(
+        let path = scratch_file(
             "dup",
             &format!(
                 "{HEADER}\n\
@@ -869,29 +843,26 @@ mod tests {
         );
         let error = load_eval_file(&path, Extensions::Interpret).unwrap_err();
         assert!(error.contains("duplicate case_id 'c1'"), "{error}");
-        let _ = fs::remove_file(&path);
     }
 
     #[test]
     fn a_whitespace_only_case_id_is_refused_like_an_empty_one() {
-        let path = write_temp(
+        let path = scratch_file(
             "blank-case-id",
             &format!("{HEADER}\n{{\"case_id\":\"  \",\"query\":\"q\"}}\n"),
         );
         let error = load_eval_file(&path, Extensions::Interpret).unwrap_err();
         assert!(error.contains("case_id must not be empty"), "{error}");
-        let _ = fs::remove_file(&path);
     }
 
     #[test]
     fn an_empty_query_is_refused() {
-        let path = write_temp(
+        let path = scratch_file(
             "empty-query",
             &format!("{HEADER}\n{{\"case_id\":\"c1\",\"query\":\"  \"}}\n"),
         );
         let error = load_eval_file(&path, Extensions::Interpret).unwrap_err();
         assert!(error.contains("query must not be empty"), "{error}");
-        let _ = fs::remove_file(&path);
     }
 
     /// Regression: a blank `expected_concepts` entry loaded fine, then
@@ -902,7 +873,7 @@ mod tests {
     #[test]
     fn a_blank_expected_concept_is_refused_under_both_modes() {
         for (name, concept) in [("empty-concept", ""), ("blank-concept", "  ")] {
-            let path = write_temp(
+            let path = scratch_file(
                 name,
                 &format!(
                     "{HEADER}\n\
@@ -917,13 +888,12 @@ mod tests {
                     "{error}"
                 );
             }
-            let _ = fs::remove_file(&path);
         }
     }
 
     #[test]
     fn an_out_of_range_relevance_is_refused() {
-        let path = write_temp(
+        let path = scratch_file(
             "relevance",
             &format!(
                 "{HEADER}\n\
@@ -933,41 +903,36 @@ mod tests {
         );
         let error = load_eval_file(&path, Extensions::Interpret).unwrap_err();
         assert!(error.contains("relevance must be 0..=3"), "{error}");
-        let _ = fs::remove_file(&path);
     }
 
     #[test]
     fn a_file_with_no_cases_after_the_header_is_refused() {
-        let path = write_temp("no-cases", &format!("{HEADER}\n"));
+        let path = scratch_file("no-cases", &format!("{HEADER}\n"));
         let error = load_eval_file(&path, Extensions::Interpret).unwrap_err();
         assert!(error.contains("no cases"), "{error}");
-        let _ = fs::remove_file(&path);
     }
 
     #[test]
     fn an_empty_file_is_refused() {
-        let path = write_temp("empty", "");
+        let path = scratch_file("empty", "");
         let error = load_eval_file(&path, Extensions::Interpret).unwrap_err();
         assert!(error.contains("empty file"), "{error}");
-        let _ = fs::remove_file(&path);
     }
 
     #[test]
     fn blank_lines_are_skipped() {
-        let path = write_temp("blank", &format!("\n{HEADER}\n\n{CASE}\n\n"));
+        let path = scratch_file("blank", &format!("\n{HEADER}\n\n{CASE}\n\n"));
         let loaded = load_eval_file(&path, Extensions::Interpret).unwrap();
         assert_eq!(loaded.cases.len(), 1);
-        let _ = fs::remove_file(&path);
     }
 
     #[test]
     fn a_case_without_expectations_does_not_switch_on_recall() {
-        let path = write_temp(
+        let path = scratch_file(
             "no-expectations",
             &format!("{HEADER}\n{{\"case_id\":\"c1\",\"query\":\"q\"}}\n"),
         );
         let loaded = load_eval_file(&path, Extensions::Interpret).unwrap();
         assert!(!loaded.cases[0].has_expectations());
-        let _ = fs::remove_file(&path);
     }
 }

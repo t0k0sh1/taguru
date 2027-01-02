@@ -159,7 +159,7 @@ fn cross_context_search_answers_questions_that_straddle_the_split() {
         contexts.contains(&"brewery") && contexts.contains(&"region"),
         "{recalled}"
     );
-    let _ = std::fs::remove_dir_all(server.stop_gracefully());
+    let _ = server.stop_gracefully();
 }
 
 /// doc2query on a lexical-only server (no embedding provider — the
@@ -226,7 +226,7 @@ fn doc2query_questions_land_lexically_without_embeddings() {
         0,
         "without the question the wording matches nothing: {hits}"
     );
-    let _ = std::fs::remove_dir_all(server.stop_gracefully());
+    let _ = server.stop_gracefully();
 }
 
 /// The single-association retraction end to end: a write key
@@ -373,7 +373,7 @@ fn one_association_retracts_over_http_and_survives_a_hard_kill() {
         assert_eq!(matched["weight"], json!(0.0), "{queried}");
         assert_eq!(matched["count"], json!(0), "{queried}");
     }
-    let _ = std::fs::remove_dir_all(server.stop_gracefully());
+    let _ = server.stop_gracefully();
 }
 
 /// The operator verbs ride MCP too: flush names what it persisted and
@@ -429,7 +429,7 @@ fn flush_and_export_ride_the_mcp_transport() {
     let text = group["content"][0]["text"].as_str().unwrap();
     assert!(text.contains("\"type\":\"group\""), "{text}");
     assert!(text.contains("\"kura\""), "{text}");
-    let _ = std::fs::remove_dir_all(server.stop_gracefully());
+    let _ = server.stop_gracefully();
 }
 
 /// A tool result too big to buffer whole (export_context on a context
@@ -473,7 +473,7 @@ fn an_oversized_mcp_tool_result_is_capped_but_the_raw_export_route_is_not() {
     assert_eq!(status, 200, "{exported}");
     let stream = exported.as_str().expect("export body is JSONL");
     assert!(stream.contains("\"s199\""), "{stream}");
-    let _ = std::fs::remove_dir_all(server.stop_gracefully());
+    let _ = server.stop_gracefully();
 }
 
 /// The MCP operator verbs keep their routes' roles: the outer /mcp
@@ -507,7 +507,7 @@ fn the_mcp_flush_tool_stays_admin_gated() {
 
     let allowed = call("atok");
     assert!(allowed.get("isError").is_none(), "{allowed}");
-    let _ = std::fs::remove_dir_all(server.stop_gracefully());
+    let _ = server.stop_gracefully();
 }
 
 /// #62 item 3: `compact` is MCP-advertised but unlisted in
@@ -547,7 +547,7 @@ fn the_mcp_compact_tool_stays_admin_gated() {
 
     let allowed = call("atok");
     assert!(allowed.get("isError").is_none(), "{allowed}");
-    let _ = std::fs::remove_dir_all(server.stop_gracefully());
+    let _ = server.stop_gracefully();
 }
 
 /// #62 item 3: `get_context`/`get_group` round-trip through MCP to the
@@ -595,7 +595,7 @@ fn the_mcp_get_context_and_get_group_tools_return_the_http_rows() {
     assert_eq!(group["id"], json!(server.gx("breweries")));
     assert_eq!(group["name"], json!("breweries"));
     assert_eq!(group["context_ids"], server.cx_sorted(&["sake"]));
-    let _ = std::fs::remove_dir_all(server.stop_gracefully());
+    let _ = server.stop_gracefully();
 }
 
 /// #62 item 1: the `import` tool carries a multi-line NDJSON stream as
@@ -657,7 +657,7 @@ fn the_mcp_import_tool_applies_a_multi_line_stream() {
         server.try_cx("bunko").is_none(),
         "dry_run through the MCP tool must not write"
     );
-    let _ = std::fs::remove_dir_all(server.stop_gracefully());
+    let _ = server.stop_gracefully();
 }
 
 /// The search-explain decision tree (#75): one call names the first
@@ -1159,5 +1159,5 @@ fn the_mcp_retrieve_tool_runs_the_composed_loop_end_to_end() {
         "{fallback_envelope}"
     );
 
-    let _ = std::fs::remove_dir_all(server.stop_gracefully());
+    let _ = server.stop_gracefully();
 }

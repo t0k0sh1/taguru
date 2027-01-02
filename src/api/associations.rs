@@ -449,6 +449,7 @@ pub async fn retract_association(
 mod tests {
     use super::*;
     use crate::registry::ContextMeta;
+    use crate::scratch::scratch_path;
 
     /// A schema recorded in the sidecar but unreadable on disk must
     /// refuse the write with a verdict no correction fixes: nothing
@@ -459,11 +460,7 @@ mod tests {
     /// itself fail.
     #[tokio::test(flavor = "multi_thread")]
     async fn an_unreadable_schema_refuses_as_nothing_written_and_not_retryable() {
-        let dir = std::env::temp_dir().join(format!(
-            "taguru-api-associations-schema-unreadable-{}",
-            std::process::id()
-        ));
-        let _ = std::fs::remove_dir_all(&dir);
+        let dir = scratch_path("api-associations-schema-unreadable");
         let state = AppState::boot(dir.clone(), usize::MAX, None).unwrap();
         let id = state.create("sake", ContextMeta::default()).unwrap();
         let document = crate::schema::SchemaDocument {
@@ -503,7 +500,6 @@ mod tests {
         assert_eq!(body["code"], ErrorCode::Internal.as_str(), "{body}");
         assert_eq!(body["integrity"], "nothing_written", "{body}");
         assert_eq!(body["retryable_after_correction"], false, "{body}");
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// `export:empty` is refused as a `source_id` (export refuses to

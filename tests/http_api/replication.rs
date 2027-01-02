@@ -11,12 +11,10 @@ use std::time::{Duration, Instant};
 
 use serde_json::json;
 
-use crate::support::{Server, group_body};
+use crate::support::{ScratchPath, Server, group_body, scratch_dir};
 
-fn scratch(tag: &str) -> PathBuf {
-    let dir = crate::support::common::scratch_dir(&format!("repl-{tag}"));
-    std::fs::create_dir_all(&dir).unwrap();
-    dir
+fn scratch(tag: &str) -> ScratchPath {
+    scratch_dir(&format!("repl-{tag}"))
 }
 
 fn bucket_url(dir: &Path) -> String {
@@ -305,10 +303,6 @@ fn shipped_bucket_restores_to_an_equivalent_directory() {
         "{}",
         String::from_utf8_lossy(&refused.stderr)
     );
-
-    for dir in [bucket, data_dir, restored, export_source, export_restored] {
-        let _ = std::fs::remove_dir_all(dir);
-    }
 }
 
 /// A restore that fails partway through must not leave `--out` in a
@@ -335,7 +329,7 @@ fn a_restore_that_fails_partway_cleans_up_so_a_retry_succeeds() {
             .exists()
     });
     let sake_stem = server.context_stem("sake");
-    let data_dir = server.stop_gracefully();
+    let _ = server.stop_gracefully();
 
     // Corrupt the alphabetically LATER of the two published files
     // (`{stem}.ctx` < `{stem}.meta.json`, and the manifest walks a
@@ -392,10 +386,6 @@ fn a_restore_that_fails_partway_cleans_up_so_a_retry_succeeds() {
     );
     assert!(restored.join(format!("{sake_stem}.ctx")).exists());
     assert!(restored.join(format!("{sake_stem}.meta.json")).exists());
-
-    for dir in [bucket, data_dir, restored] {
-        let _ = std::fs::remove_dir_all(dir);
-    }
 }
 
 #[test]
@@ -418,7 +408,7 @@ fn a_failed_restore_removes_a_shipped_file_named_like_lost_and_found() {
             .join("complete")
             .exists()
     });
-    let source = server.stop_gracefully();
+    let _ = server.stop_gracefully();
     let notes = published_object(&bucket, 1, "notes");
     std::fs::write(&notes, b"not the bytes the manifest promised").unwrap();
 
@@ -428,10 +418,6 @@ fn a_failed_restore_removes_a_shipped_file_named_like_lost_and_found() {
     let stderr = String::from_utf8_lossy(&failed.stderr);
     assert!(stderr.contains("notes"), "{stderr}");
     assert!(!out.join("lost+found").exists());
-
-    for dir in [bucket, source, out] {
-        let _ = std::fs::remove_dir_all(dir);
-    }
 }
 
 #[test]
@@ -452,7 +438,7 @@ fn a_restore_into_a_fresh_ext4_volume_ignores_only_its_empty_lost_and_found() {
             .exists()
     });
     let stem = server.context_stem("sake");
-    let data_dir = server.stop_gracefully();
+    let _ = server.stop_gracefully();
 
     let volume = scratch("fresh-volume-out");
     let lost_and_found = volume.join("lost+found");
@@ -485,10 +471,6 @@ fn a_restore_into_a_fresh_ext4_volume_ignores_only_its_empty_lost_and_found() {
     let stderr = String::from_utf8_lossy(&restored.stderr);
     assert!(restored.status.success(), "{stderr}");
     assert!(volume.join(format!("{stem}.ctx")).exists());
-
-    for dir in [bucket, data_dir, volume] {
-        let _ = std::fs::remove_dir_all(dir);
-    }
 }
 
 /// The concurrency counterpart (a CodeRabbit review finding on #616's
@@ -517,14 +499,14 @@ fn a_restore_racing_an_active_writer_is_refused_and_leaves_its_data_intact() {
             .join("complete")
             .exists()
     });
-    let source_data_dir = source.stop_gracefully();
+    let _ = source.stop_gracefully();
 
     // A SEPARATE, unrelated writer already occupies the restore
     // target directory — boots fresh there and holds it for the whole
     // test, the same flock a real concurrent `taguru serve` or
     // `taguru restore` would hold.
     let target = scratch("racing-restore-target");
-    let writer = Server::start_on("repl-racing-target", target.clone());
+    let writer = Server::start_on("repl-racing-target", target);
     writer.ok(
         "POST",
         "/contexts",
@@ -538,7 +520,7 @@ fn a_restore_racing_an_active_writer_is_refused_and_leaves_its_data_intact() {
         &[
             "restore",
             "--out",
-            &target.display().to_string(),
+            &writer.data_dir.display().to_string(),
             &bucket_url(&bucket),
         ],
         &[],
@@ -559,12 +541,7 @@ fn a_restore_racing_an_active_writer_is_refused_and_leaves_its_data_intact() {
     // restore's cleanup path.
     let (status, body) = writer.call("GET", &format!("/contexts/{}", writer.cx("precious")), None);
     assert_eq!(status, 200, "{body}");
-
-    let target_data_dir = writer.stop_gracefully();
-    assert_eq!(target_data_dir, target);
-    for dir in [bucket, source_data_dir, target] {
-        let _ = std::fs::remove_dir_all(dir);
-    }
+    let _ = writer.stop_gracefully();
 }
 
 /// A generation whose `complete` marker predates the shipping
@@ -612,7 +589,7 @@ fn a_pre_manifest_generation_is_refused_not_silently_restored() {
     });
 
     // …and a SIGKILL leaves it in the bucket: no drain, no fold-away.
-    let data_dir = server.stop_hard();
+    let _ = server.stop_hard();
 
     // Rewind the marker to the pre-manifest shape (an empty
     // `complete`) — this is also what makes the test deterministic:
@@ -640,10 +617,6 @@ fn a_pre_manifest_generation_is_refused_not_silently_restored() {
         stderr.contains("predates the shipping manifest"),
         "{stderr}"
     );
-
-    for dir in [bucket, data_dir, restored] {
-        let _ = std::fs::remove_dir_all(dir);
-    }
 }
 
 /// The graph lane's housekeeping WAL reset consults the shipper and
@@ -715,10 +688,7 @@ fn assert_the_local_graph_wal_resets_once_shipped(tag: &str, replicate_interval_
             .unwrap_or(false)
     });
 
-    let data_dir = server.stop_gracefully();
-    for dir in [bucket, data_dir] {
-        let _ = std::fs::remove_dir_all(dir);
-    }
+    let _ = server.stop_gracefully();
 }
 
 #[test]
@@ -787,9 +757,8 @@ fn a_second_writer_fences_the_first_which_fail_stops_but_keeps_serving() {
         "a fenced writer must never write into its successor's generation"
     );
 
-    let _ = std::fs::remove_dir_all(first.stop_gracefully());
-    let _ = std::fs::remove_dir_all(second.stop_gracefully());
-    let _ = std::fs::remove_dir_all(bucket);
+    let _ = first.stop_gracefully();
+    let _ = second.stop_gracefully();
 }
 
 #[cfg(unix)]
@@ -814,7 +783,7 @@ fn a_superseded_writer_booted_during_an_outage_never_deposes_its_successor_unask
     let old_dir = old.stop_gracefully();
     let successor = Server::start_with_env("repl-outage-successor", &env);
     wait_for("the successor's baseline", || complete(2));
-    let successor_dir = successor.stop_gracefully();
+    let _ = successor.stop_gracefully();
 
     let fence = bucket.join("fence");
     std::fs::set_permissions(&fence, std::fs::Permissions::from_mode(0o000)).unwrap();
@@ -830,9 +799,7 @@ fn a_superseded_writer_booted_during_an_outage_never_deposes_its_successor_unask
     let old = Server::start_on_with_env("repl-outage-contest", old_dir, &contesting);
     wait_for("the stated takeover's baseline", || complete(3));
     old.cx("sake");
-    for dir in [old.stop_gracefully(), successor_dir, bucket] {
-        let _ = std::fs::remove_dir_all(dir);
-    }
+    let _ = old.stop_gracefully();
 }
 
 #[test]
@@ -991,10 +958,6 @@ fn an_empty_disk_boots_from_the_bucket_and_serves_the_lineage() {
         dir_contents(&export_second),
         "a bucket boot must serve exactly the lineage it inherited"
     );
-
-    for dir in [bucket, first_dir, second_dir, export_first, export_second] {
-        let _ = std::fs::remove_dir_all(dir);
-    }
 }
 
 #[test]
@@ -1036,7 +999,7 @@ fn a_restart_during_lazy_hydration_keeps_every_context_and_every_accepted_write(
         })
         .collect();
     wait_for("the source baseline", || complete(1));
-    let source_dir = source.stop_gracefully();
+    let _ = source.stop_gracefully();
 
     let assert_edges = |server: &Server| {
         for (name, total) in [("landed", 2), ("owed", 1)] {
@@ -1085,7 +1048,7 @@ fn a_restart_during_lazy_hydration_keeps_every_context_and_every_accepted_write(
     wait_for("the resumed generation to complete", || complete(4));
     assert_eq!(context_names(&third), expected);
     assert_edges(&third);
-    let target_dir = third.stop_gracefully();
+    let _ = third.stop_gracefully();
 
     let restored = scratch("resume-restored");
     let out = run_cli(
@@ -1100,11 +1063,7 @@ fn a_restart_during_lazy_hydration_keeps_every_context_and_every_accepted_write(
     let recovered = Server::start_on_with_env("repl-resume-restored", restored, &[]);
     assert_eq!(context_names(&recovered), expected);
     assert_edges(&recovered);
-    let restored = recovered.stop_gracefully();
-
-    for dir in [bucket, source_dir, target_dir, restored] {
-        let _ = std::fs::remove_dir_all(dir);
-    }
+    let _ = recovered.stop_gracefully();
 }
 
 #[cfg(unix)]
@@ -1137,7 +1096,7 @@ fn a_restart_before_the_first_claim_keeps_every_accepted_write() {
         associate(&source, &source.cx(name), "first");
     }
     wait_for("the source baseline", || complete(1));
-    let source_dir = source.stop_gracefully();
+    let _ = source.stop_gracefully();
 
     let fence = bucket.join("fence");
     std::fs::set_permissions(&fence, std::fs::Permissions::from_mode(0o555)).unwrap();
@@ -1170,7 +1129,7 @@ fn a_restart_before_the_first_claim_keeps_every_accepted_write() {
     let restarted = Server::start_on_with_env("repl-unclaimed-again", target_dir, &env);
     assert_everything(&restarted);
     wait_for("the generation claimed at last", || complete(2));
-    let target_dir = restarted.stop_gracefully();
+    let _ = restarted.stop_gracefully();
 
     let restored = scratch("unclaimed-restored");
     let out = run_cli(
@@ -1184,11 +1143,7 @@ fn a_restart_before_the_first_claim_keeps_every_accepted_write() {
     );
     let recovered = Server::start_on_with_env("repl-unclaimed-restored", restored, &[]);
     assert_everything(&recovered);
-    let restored = recovered.stop_gracefully();
-
-    for dir in [bucket, source_dir, target_dir, restored] {
-        let _ = std::fs::remove_dir_all(dir);
-    }
+    let _ = recovered.stop_gracefully();
 }
 
 #[test]
@@ -1224,7 +1179,7 @@ fn a_crash_between_claiming_and_recording_the_claim_keeps_every_accepted_write()
     let kept = source.cx("kept");
     associate(&source, &kept, "first");
     wait_for("the source baseline", || complete(1));
-    let source_dir = source.stop_gracefully();
+    let _ = source.stop_gracefully();
 
     let writer = Server::start_with_env("repl-unrecorded-target", &env);
     let record_path = writer.data_dir.join(".taguru.replication");
@@ -1256,11 +1211,7 @@ fn a_crash_between_claiming_and_recording_the_claim_keeps_every_accepted_write()
         Some(json!({"subject": "s"})),
     );
     assert_eq!(found["total"], json!(2), "{found}");
-    let target_dir = restarted.stop_gracefully();
-
-    for dir in [bucket, source_dir, target_dir] {
-        let _ = std::fs::remove_dir_all(dir);
-    }
+    let _ = restarted.stop_gracefully();
 }
 
 #[test]
@@ -1287,7 +1238,7 @@ fn a_first_passage_and_association_written_in_an_outage_survive_a_takeover() {
     seed.ok("POST", "/contexts", Some(json!({"name": "sake"})));
     let stem = seed.context_stem("sake");
     wait_for_image(1, &stem);
-    let seed_dir = seed.stop_gracefully();
+    let _ = seed.stop_gracefully();
 
     let writer = Server::start_with_env("repl-first-log-writer", &env);
     wait_for_image(2, &stem);
@@ -1310,7 +1261,7 @@ fn a_first_passage_and_association_written_in_an_outage_survive_a_takeover() {
 
     let successor = Server::start_with_env("repl-first-log-successor", &env);
     wait_for_image(3, &stem);
-    let successor_dir = successor.stop_gracefully();
+    let _ = successor.stop_gracefully();
 
     let returned = Server::start_on_with_env("repl-first-log-returned", writer_dir, &env);
     let passages = returned.ok(
@@ -1329,10 +1280,7 @@ fn a_first_passage_and_association_written_in_an_outage_survive_a_takeover() {
     );
     assert_eq!(associations["total"], json!(1), "{associations}");
 
-    let returned_dir = returned.stop_gracefully();
-    for dir in [bucket, seed_dir, successor_dir, returned_dir] {
-        let _ = std::fs::remove_dir_all(dir);
-    }
+    let _ = returned.stop_gracefully();
 }
 
 #[test]
@@ -1389,7 +1337,7 @@ fn deposing_a_live_writer_needs_stated_intent_but_a_retired_one_does_not() {
 
     // A clean stop retires the generation, and the same empty-disk
     // boot proceeds with no acknowledgment at all.
-    let first_dir = first.stop_gracefully();
+    let _ = first.stop_gracefully();
     let second = Server::start_with_env(
         "repl-intent-successor",
         &[
@@ -1403,10 +1351,7 @@ fn deposing_a_live_writer_needs_stated_intent_but_a_retired_one_does_not() {
         1,
         "the retired lineage hydrates freely: {page}"
     );
-
-    for dir in [bucket, refused_dir, first_dir, second.stop_gracefully()] {
-        let _ = std::fs::remove_dir_all(dir);
-    }
+    let _ = second.stop_gracefully();
 }
 
 /// The /metrics body as text (it is not JSON; the harness hands it
@@ -1739,11 +1684,8 @@ fn a_replica_serves_reads_tails_the_writer_and_refuses_writes() {
                 .exists()
     });
 
-    let writer_dir = writer.stop_gracefully();
-    let replica_dir = replica.stop_gracefully();
-    for dir in [bucket, writer_dir, replica_dir] {
-        let _ = std::fs::remove_dir_all(dir);
-    }
+    let _ = writer.stop_gracefully();
+    let _ = replica.stop_gracefully();
 }
 
 #[test]
@@ -1814,7 +1756,7 @@ fn promotion_rehearsal_the_standby_drains_flips_and_the_pool_follows() {
 
     // Runbook step 1 — the writer dies, uncleanly (no retired marker,
     // heartbeat fresh: the worst case the guard exists for).
-    let writer_dir = writer.stop_hard();
+    let _ = writer.stop_hard();
 
     // Step 2 — drain: the standby's lag reads zero against the bucket.
     wait_for("the standby to drain the shipped tail", || {
@@ -1913,9 +1855,6 @@ fn promotion_rehearsal_the_standby_drains_flips_and_the_pool_follows() {
     assert_eq!(status, 403, "{answer}");
     assert_eq!(answer["code"], "read_only_replica", "{answer}");
 
-    let promoted_dir = promoted.stop_gracefully();
-    let pool_dir = pool.stop_gracefully();
-    for dir in [bucket, writer_dir, promoted_dir, pool_dir] {
-        let _ = std::fs::remove_dir_all(dir);
-    }
+    let _ = promoted.stop_gracefully();
+    let _ = pool.stop_gracefully();
 }

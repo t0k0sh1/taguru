@@ -508,6 +508,7 @@ mod tests {
         MockEmbeddings, assoc_op, boot_for_passage_embedding, plain,
         registry_free_while_entry_locked, scratch_dir, test_id,
     };
+    use crate::scratch::ScratchPath;
     use crate::ship::REPLICATION_RECORD;
 
     /// A tailed sidecar as a writer of this build lands it: the stem's
@@ -566,7 +567,6 @@ mod tests {
         drop(being_loaded);
         let unknown = state.newest_acknowledged_seq("none", false, Some(3), now());
         assert_eq!(unknown, Ok(Some(3)));
-        let _ = fs::remove_dir_all(dir);
     }
 
     /// The retrieval cache's guard against a replica lineage switch: a
@@ -602,7 +602,6 @@ mod tests {
             before.targets[0].identity, after.targets[0].identity,
             "the identity is re-minted, so the old key can never hit again"
         );
-        let _ = fs::remove_dir_all(dir);
     }
 
     #[test]
@@ -623,7 +622,6 @@ mod tests {
         fs::write(image_path(&dir, &stem), [0u8; 4096]).unwrap();
         state.replica_refresh(&stem);
         assert_eq!(state.gauge_snapshot().per_context[0].disk_image_bytes, 4096);
-        let _ = fs::remove_dir_all(dir);
     }
 
     /// On a replica the WAL grows by tailed file copies, never through
@@ -683,7 +681,6 @@ mod tests {
             let inner = entry.inner.read();
             assert_eq!((inner.wal_bytes, inner.passages_wal_bytes), before);
         }
-        let _ = fs::remove_dir_all(dir);
     }
 
     /// A tailed refresh of a HOT entry drops the slot and bumps the
@@ -715,7 +712,6 @@ mod tests {
                 "one refresh of a hot entry, one generation"
             );
         }
-        let _ = fs::remove_dir_all(dir);
     }
 
     const KURA: &str = "00000000-0000-4000-9000-0000000000a1";
@@ -753,8 +749,6 @@ mod tests {
         assert_eq!(groups[0].id, KURA);
         assert_eq!(groups[0].name, "kura");
         assert_eq!(groups[0].record.context_ids.len(), 1);
-
-        let _ = fs::remove_dir_all(dir);
     }
 
     /// #617 item 2: a `group` naming a child that no longer has a
@@ -796,8 +790,6 @@ mod tests {
             "the dangling child reference must be dropped, not carried into \
              repair_nesting: {groups:?}"
         );
-
-        let _ = fs::remove_dir_all(dir);
     }
 
     /// #617 item 3: a `group` whose file fails to parse THE FIRST TIME
@@ -852,8 +844,6 @@ mod tests {
         let (_, groups) = state.group_page(None, None, usize::MAX);
         assert_eq!(groups.len(), 1, "{groups:?}");
         assert_eq!(groups[0].record.description, "蔵まとめ");
-
-        let _ = fs::remove_dir_all(dir);
     }
 
     /// #618: `replica_register` was never directly exercised — only
@@ -900,8 +890,6 @@ mod tests {
             std::sync::Arc::ptr_eq(&first, &second),
             "a repeat registration of an already-registered stem must not replace the entry"
         );
-
-        let _ = fs::remove_dir_all(dir);
     }
 
     /// Under ids there is no "undecodable" stem any more (nothing is
@@ -936,7 +924,6 @@ mod tests {
             "the stem registers even before its sidecar lands"
         );
         assert!(state.directory_entry(&stem).is_some());
-        let _ = fs::remove_dir_all(dir);
     }
 
     /// #618: `replica_deregister` was never directly exercised — only
@@ -968,8 +955,6 @@ mod tests {
 
         // A name never registered: a no-op, not a panic.
         state.replica_deregister("never-registered");
-
-        let _ = fs::remove_dir_all(dir);
     }
 
     /// An upstream rename reaches a replica as a meta change under an
@@ -1007,8 +992,6 @@ mod tests {
             .lookup_named("shochu")
             .expect("the new name must answer");
         assert_eq!(&entry.id, stem, "same entry, same id — nothing moved");
-
-        let _ = fs::remove_dir_all(dir);
     }
 
     /// A tailed family the boot scan would refuse is refused here too
@@ -1039,7 +1022,6 @@ mod tests {
         fs::write(meta_path(&dir, &pre_id), br#"{"name":"sake"}"#).unwrap();
         assert_eq!(state.replica_register(&pre_id), None, "a pre-id sidecar");
         assert_eq!(state.context_count(), 0, "nothing registered");
-        let _ = fs::remove_dir_all(dir);
     }
 
     /// The tailer's register (of an already-registered stem) and
@@ -1078,8 +1060,6 @@ mod tests {
             entry.lock_unless_deleted().is_none(),
             "and tombstoned the entry"
         );
-
-        let _ = fs::remove_dir_all(dir);
     }
 
     /// `tailed_rename` is what makes a tailed refresh a rename — and
@@ -1099,7 +1079,7 @@ mod tests {
     const RECORD_OF_AN_OLDER_VERSION: &str =
         r#"{"url":"file://bucket","claimed_generation":null,"hydrated_from":1}"#;
 
-    fn cache_with_one_context(tag: &str) -> PathBuf {
+    fn cache_with_one_context(tag: &str) -> ScratchPath {
         let dir = scratch_dir(tag);
         let state = AppState::boot(dir.clone(), usize::MAX, None).unwrap();
         state.create("sake", ContextMeta::default()).unwrap();
@@ -1249,7 +1229,6 @@ mod tests {
                 assert!(!holds_unshipped_writes(&dir), "{what}: too early");
                 assert!(write(&state, &state.id_of("sake")), "{what}");
                 assert!(holds_unshipped_writes(&dir), "{what}");
-                let _ = fs::remove_dir_all(dir);
             }
         }
     }
@@ -1269,8 +1248,6 @@ mod tests {
             let members = state.group(GROUP).map(|group| group.name);
             assert_eq!(members.as_deref(), Some("drinks"), "{what}");
             assert!(dir.join(format!("{sake}.ctx")).exists(), "{what}");
-
-            let _ = fs::remove_dir_all(dir);
         }
     }
 
@@ -1313,7 +1290,6 @@ mod tests {
 
         let record = fs::read_to_string(dir.join(REPLICATION_RECORD)).unwrap();
         assert_eq!(record, RECORD_OF_AN_OLDER_VERSION);
-        let _ = fs::remove_dir_all(dir);
     }
 
     #[test]
@@ -1330,7 +1306,6 @@ mod tests {
             state.create("beer", ContextMeta::default()).unwrap();
 
             assert_eq!(fs::read_to_string(&path).ok().as_deref(), record);
-            let _ = fs::remove_dir_all(dir);
         }
     }
 
@@ -1347,6 +1322,5 @@ mod tests {
         state.create("beer", ContextMeta::default()).unwrap();
 
         assert!(!holds_unshipped_writes(&dir));
-        let _ = fs::remove_dir_all(dir);
     }
 }

@@ -140,16 +140,12 @@ fn write_models_json(dir: &Path, entries: &[(&str, &str)]) -> PathBuf {
     path
 }
 
-fn corpus_dir(tag: &str, docs: &[(&str, &str)]) -> PathBuf {
+fn corpus_dir(tag: &str, docs: &[(&str, &str)]) -> ScratchPath {
     let dir = batch_dir(&format!("bench-corpus-{tag}"));
     for (name, text) in docs {
         std::fs::write(dir.join(name), text).unwrap();
     }
     dir
-}
-
-fn results_dir(tag: &str) -> PathBuf {
-    batch_dir(&format!("bench-results-{tag}"))
 }
 
 fn run_benchmark(args: &[&str]) -> (i32, String, String) {
@@ -165,7 +161,7 @@ fn a_happy_path_matrix_produces_the_full_layout_and_runs_kind_sequence() {
             .to_string(),
     ]);
     let corpus = corpus_dir("happy", &[("brewery.md", "青嶺酒造は1907年創業。")]);
-    let out = results_dir("happy");
+    let out = scratch_dir("happy");
     let models = write_models_json(&out, &[("stub-a", &url)]);
 
     let (code, stdout, stderr) = run_benchmark(&[
@@ -246,7 +242,7 @@ fn a_happy_path_matrix_produces_the_full_layout_and_runs_kind_sequence() {
 fn resuming_a_complete_matrix_makes_no_further_calls() {
     let (url, captured) = stub_provider(vec![r#"{"associations":[],"aliases":[]}"#.to_string()]);
     let corpus = corpus_dir("resume", &[("only.md", "内容だけの文書。")]);
-    let out = results_dir("resume");
+    let out = scratch_dir("resume");
     let models = write_models_json(&out, &[("stub-b", &url)]);
 
     let bench_args = [
@@ -286,7 +282,7 @@ fn resuming_with_a_wider_runs_count_adds_cells_and_widens_the_recorded_count() {
         r#"{"associations":[],"aliases":[]}"#.to_string(),
     ]);
     let corpus = corpus_dir("widerruns", &[("only.md", "内容だけの文書。")]);
-    let out = results_dir("widerruns");
+    let out = scratch_dir("widerruns");
     let models = write_models_json(&out, &[("stub-e", &url)]);
 
     let (code, stdout, stderr) = run_benchmark(&[
@@ -341,7 +337,7 @@ fn resuming_with_a_wider_runs_count_adds_cells_and_widens_the_recorded_count() {
 fn a_models_json_edited_after_the_fact_refuses_to_resume() {
     let (url, _captured) = stub_provider(vec![r#"{"associations":[],"aliases":[]}"#.to_string()]);
     let corpus = corpus_dir("driftedconfig", &[("only.md", "内容。")]);
-    let out = results_dir("driftedconfig");
+    let out = scratch_dir("driftedconfig");
     let models = write_models_json(&out, &[("stub-c", &url)]);
 
     let bench_args = [
@@ -395,7 +391,7 @@ fn a_cell_that_fails_every_segment_is_recorded_failed_with_a_synthesized_end() {
         }
     });
     let corpus = corpus_dir("failing", &[("only.md", "内容。")]);
-    let out = results_dir("failing");
+    let out = scratch_dir("failing");
     let models = write_models_json(&out, &[("stub-d", &url)]);
 
     let (code, stdout, stderr) = run_benchmark(&[
@@ -447,7 +443,7 @@ fn redact_is_forwarded_to_every_cell_and_never_inherited_from_the_shell() {
     );
 
     let (url, captured) = stub_provider(vec![]);
-    let out = results_dir("redact-on");
+    let out = scratch_dir("redact-on");
     let models = write_models_json(&out, &[("stub-a", &url)]);
     let (code, stdout, stderr) = run_benchmark(&[
         "--models",
@@ -480,7 +476,7 @@ fn redact_is_forwarded_to_every_cell_and_never_inherited_from_the_shell() {
 
     // Off, with the shell asking for redaction: the flag decides.
     let (url, captured) = stub_provider(vec![]);
-    let out = results_dir("redact-off");
+    let out = scratch_dir("redact-off");
     let models = write_models_json(&out, &[("stub-a", &url)]);
     let mut full = vec!["benchmark", "extract"];
     full.extend_from_slice(&[
@@ -549,7 +545,7 @@ fn redacted_attempt_rows_name_the_chunk_the_cell_sent() {
     let corpus = corpus_dir("redact-chunks", &[("creds.md", &text)]);
 
     let (url, _captured) = stub_provider(vec![]);
-    let out = results_dir("redact-chunks");
+    let out = scratch_dir("redact-chunks");
     let models = write_models_json(&out, &[("stub-a", &url)]);
     let (code, stdout, stderr) = run_benchmark(&[
         "--models",
@@ -589,7 +585,7 @@ fn attempt_rows_name_the_chunk_masked_by_the_runs_rules_file() {
         &[("brewery.md", "lager notes. code AOMINE-1907\n")],
     );
     let (url, captured) = stub_provider(vec![]);
-    let out = results_dir("redact-rules-chunks");
+    let out = scratch_dir("redact-rules-chunks");
     let models = write_models_json(&out, &[("stub-a", &url)]);
     let rules = out.join("rules.txt");
     std::fs::write(&rules, "brew_code\tAOMINE-[0-9]+\n").unwrap();
@@ -622,7 +618,7 @@ fn attempt_rows_name_the_chunk_masked_by_the_runs_rules_file() {
 fn a_rules_file_extract_would_refuse_is_refused_before_any_cell_runs() {
     let (url, captured) = stub_provider(vec![]);
     let corpus = corpus_dir("bad-rules", &[("brewery.md", "青嶺酒造は1907年創業。")]);
-    let out = results_dir("bad-rules");
+    let out = scratch_dir("bad-rules");
     let models = write_models_json(&out, &[("stub-a", &url)]);
     let rules = out.join("rules.txt");
     std::fs::write(&rules, "credential_assignment\tx\n").unwrap();
@@ -651,7 +647,7 @@ fn a_rules_file_extract_would_refuse_is_refused_before_any_cell_runs() {
 fn a_retired_extract_variable_is_refused_before_any_cell_runs() {
     let (url, captured) = stub_provider(vec![]);
     let corpus = corpus_dir("retired-var", &[("brewery.md", "青嶺酒造は1907年創業。")]);
-    let out = results_dir("retired-var");
+    let out = scratch_dir("retired-var");
     let models = write_models_json(&out, &[("stub-a", &url)]);
     let mut full = vec!["benchmark", "extract"];
     full.extend_from_slice(&[

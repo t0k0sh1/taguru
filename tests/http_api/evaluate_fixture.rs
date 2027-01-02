@@ -27,16 +27,6 @@ use serde_json::{Value, json};
 
 use crate::support::*;
 
-fn eval_dir(tag: &str) -> PathBuf {
-    let dir = std::env::temp_dir().join(format!(
-        "taguru-evaluate-fixture-{tag}-{}",
-        std::process::id()
-    ));
-    let _ = std::fs::remove_dir_all(&dir);
-    std::fs::create_dir_all(&dir).expect("eval scratch dir must be creatable");
-    dir
-}
-
 fn write_eval_file(dir: &Path, contents: &str) -> PathBuf {
     let path = dir.join("eval.jsonl");
     std::fs::write(&path, contents).unwrap();
@@ -330,7 +320,7 @@ fn evaluate_fixture_covers_graph_bm25_filter_known_miss_and_citation_paths() {
     // recall/activate/explore/describe" claim (checked at the bottom
     // of this test) — no separate harness needed for it.
     let (proxy_base, calls) = spawn_recording_proxy(server.base.clone());
-    let dir = eval_dir("offline");
+    let dir = scratch_dir("offline");
     let eval_path = write_offline_eval(&dir);
     let out_path = dir.join("evaluation.json");
 
@@ -500,8 +490,6 @@ fn evaluate_fixture_covers_graph_bm25_filter_known_miss_and_citation_paths() {
         paths.iter().any(|path| path.ends_with("/query")),
         "the graph-only case's association probe must call /query; saw {paths:?}"
     );
-
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 // ================================ Grouping boundary (3.4) ================================
@@ -542,7 +530,7 @@ fn evaluate_never_crosses_into_a_sibling_group_members_sources() {
         group_body("beverages", Some(json!({"description": "飲料", "context_ids": [server.cx("sake"), server.cx("beer")]}))),
     );
 
-    let dir = eval_dir("grouping");
+    let dir = scratch_dir("grouping");
     let eval_path = write_eval_file(
         &dir,
         r#"{"type": "eval","name":"grouping boundary"}
@@ -576,8 +564,6 @@ fn evaluate_never_crosses_into_a_sibling_group_members_sources() {
         hits.iter().all(|h| h["source"] != "corpus/hops.md"),
         "sibling group member's source leaked into a single-context run: {evaluation}"
     );
-
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// The same boundary from the preflight side: an `expected_sources`
@@ -613,7 +599,7 @@ fn evaluate_preflight_refuses_a_sibling_group_members_source() {
         group_body("beverages", Some(json!({"description": "飲料", "context_ids": [server.cx("sake"), server.cx("beer")]}))),
     );
 
-    let dir = eval_dir("grouping-preflight");
+    let dir = scratch_dir("grouping-preflight");
     let eval_path = write_eval_file(
         &dir,
         "{\"type\": \"eval\",\"name\":\"grouping preflight\"}\n\
@@ -640,8 +626,6 @@ fn evaluate_preflight_refuses_a_sibling_group_members_source() {
     assert!(stderr.contains(&server.cx("sake")), "{stderr}");
     assert!(stderr.contains("corpus/hops.md"), "{stderr}");
     assert!(!out_path.exists());
-
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 // ================================ Provider suite (3.3) ================================
@@ -724,7 +708,7 @@ fn evaluate_fixture_covers_fusion_and_semantic_paraphrase_under_a_provider() {
         None,
     );
 
-    let dir = eval_dir("provider");
+    let dir = scratch_dir("provider");
     let eval_path = write_eval_file(
         &dir,
         r#"{"type": "eval","name":"provider suite"}
@@ -790,8 +774,6 @@ fn evaluate_fixture_covers_fusion_and_semantic_paraphrase_under_a_provider() {
         evaluation["corpus"]["embeddings"]["provider_model"], MODEL,
         "{evaluation}"
     );
-
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// The offline mirror of the identity assertion above: `GET
@@ -814,7 +796,7 @@ fn evaluate_records_a_null_provider_model_when_no_provider_is_configured() {
         &format!("/contexts/{}/sources", server.cx("sake")),
         Some(json!({"passages": {"corpus/brewery.md": "青嶺は青嶺酒造が造る銘柄です。"}})),
     );
-    let dir = eval_dir("no-provider");
+    let dir = scratch_dir("no-provider");
     let eval_path = write_eval_file(
         &dir,
         "{\"type\": \"eval\",\"name\":\"no provider\"}\n\
@@ -853,8 +835,6 @@ fn evaluate_records_a_null_provider_model_when_no_provider_is_configured() {
         Value::Null,
         "{evaluation}"
     );
-
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 // ================================ stable:false (3.5) ================================
@@ -879,7 +859,7 @@ fn evaluate_fails_the_gate_when_a_write_lands_mid_run() {
     );
     let proxy_base = spawn_mutating_proxy(server.base.clone(), server.cx("watch"));
 
-    let dir = eval_dir("unstable");
+    let dir = scratch_dir("unstable");
     let eval_path = write_eval_file(
         &dir,
         "{\"type\": \"eval\",\"name\":\"mid-run write\"}\n\
@@ -929,8 +909,6 @@ fn evaluate_fails_the_gate_when_a_write_lands_mid_run() {
             .contains("allow_unstable_corpus"),
         "{violation}"
     );
-
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// `latency.*` is measured wall time, not a placeholder: with every
@@ -946,7 +924,7 @@ fn evaluate_records_the_passage_lanes_real_wall_time() {
         std::time::Duration::from_millis(DELAY_MS),
     );
 
-    let dir = eval_dir("latency");
+    let dir = scratch_dir("latency");
     let eval_path = write_eval_file(
         &dir,
         "{\"type\": \"eval\",\"name\":\"latency floor\"}\n\
@@ -982,6 +960,4 @@ fn evaluate_records_the_passage_lanes_real_wall_time() {
         latency_ms >= DELAY_MS,
         "{latency_ms} < {DELAY_MS}: {passage}"
     );
-
-    let _ = std::fs::remove_dir_all(&dir);
 }

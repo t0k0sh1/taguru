@@ -1084,7 +1084,7 @@ fn cross_context_search_respects_grants_without_an_existence_oracle() {
 /// "which context did this key delete" after the fact.
 #[test]
 fn the_access_log_names_the_context_and_destructive_ops_leave_audit_lines() {
-    let data_dir = common::scratch_dir("auditlog");
+    let data_dir = scratch_path("auditlog");
     let mut command = Command::new(env!("CARGO_BIN_EXE_taguru"));
     common::scrub_taguru_env(&mut command)
         .env("TAGURU_ADDR", "127.0.0.1:0")
@@ -1092,11 +1092,13 @@ fn the_access_log_names_the_context_and_destructive_ops_leave_audit_lines() {
         .env("TAGURU_LOG_FORMAT", "json")
         .env("TAGURU_API_TOKEN", "opskey")
         .env("RUST_LOG", "info");
-    let mut child = command
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .expect("server binary must spawn");
+    let mut child = KilledOnDrop(
+        command
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("server binary must spawn"),
+    );
 
     let stdout = child.stdout.take().expect("stdout must be piped");
     let (addr, _stdout_lines) = common::read_listen_line("server", stdout);
@@ -1251,6 +1253,4 @@ fn the_access_log_names_the_context_and_destructive_ops_leave_audit_lines() {
     let compacted = audit_line("context compacted");
     assert_eq!(compacted["fields"]["context"], json!(sake));
     assert_eq!(compacted["fields"]["key"], json!("default"));
-
-    let _ = std::fs::remove_dir_all(&data_dir);
 }

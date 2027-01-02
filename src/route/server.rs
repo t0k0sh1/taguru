@@ -582,6 +582,7 @@ pub(super) fn share_of_budget(deadline: Deadline, numerator: u32, denominator: u
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::scratch::{ScratchPath, scratch_dir};
 
     fn state() -> RouterState {
         RouterState {
@@ -641,9 +642,8 @@ mod tests {
 
     /// A map file under a fresh scratch dir holding `boot`, and the
     /// ledger boot would hand the reload tasks for it.
-    fn booted_map(tag: &str, boot: &str) -> (PathBuf, PathBuf, MapReloads) {
-        let dir = crate::registry::test_support::scratch_dir(tag);
-        std::fs::create_dir_all(&dir).unwrap();
+    fn booted_map(tag: &str, boot: &str) -> (ScratchPath, PathBuf, MapReloads) {
+        let dir = scratch_dir(tag);
         let path = dir.join("route-map");
         std::fs::write(&path, boot).unwrap();
         let reloads = MapReloads::new(path.clone(), crate::sha256::sha256_hex(boot.as_bytes()));
@@ -660,7 +660,7 @@ mod tests {
     /// map here is not a FIFO.
     #[test]
     fn every_map_reload_reads_the_file_while_holding_the_reload_lock() {
-        let (dir, path, reloads) =
+        let (_dir, path, reloads) =
             booted_map("route-reload-read-under-lock", "sake = http://a:1\n");
         let state = state();
 
@@ -686,8 +686,6 @@ mod tests {
                 "{trigger}: the map read ran outside the reload lock, so it armed a superseded map"
             );
         }
-
-        let _ = std::fs::remove_dir_all(dir);
     }
 
     /// The watch's change detector is shared with SIGHUP: content a
@@ -699,7 +697,7 @@ mod tests {
     #[test]
     fn a_map_reverted_after_a_sighup_reload_still_reads_as_a_change() {
         let boot = "sake = http://a:1\n";
-        let (dir, path, reloads) = booted_map("route-reload-revert", boot);
+        let (_dir, path, reloads) = booted_map("route-reload-revert", boot);
         let state = state();
 
         std::fs::write(&path, "sake = http://b:2\n").unwrap();
@@ -714,8 +712,6 @@ mod tests {
             "the reverted map must still read as a change"
         );
         assert_eq!(sake_url(&state), "http://a:1");
-
-        let _ = std::fs::remove_dir_all(dir);
     }
 
     /// The watch's change detector: boot's own bytes (#942) and content
@@ -727,7 +723,7 @@ mod tests {
     #[test]
     fn the_map_watch_judges_each_content_change_once() {
         let boot = "sake = http://a:1\n";
-        let (dir, path, reloads) = booted_map("route-reload-change-detection", boot);
+        let (_dir, path, reloads) = booted_map("route-reload-change-detection", boot);
         let state = state();
         assert_eq!(reloads.reload_if_changed(&state), None);
 
@@ -747,7 +743,5 @@ mod tests {
         assert_eq!(reloads.reload_if_changed(&state), None);
         assert_eq!(reloads.reload(&state), Some(false));
         assert_eq!(sake_url(&state), "http://b:2");
-
-        let _ = std::fs::remove_dir_all(dir);
     }
 }

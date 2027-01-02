@@ -1185,6 +1185,7 @@ pub async fn cross_query(
 mod tests {
     use super::*;
     use crate::registry::ContextMeta;
+    use crate::registry::test_support::scratch_state;
 
     /// The cross pool's trim predicate, pinned literally: any threshold
     /// at or above 1× keeps results identical (the trim preserves the
@@ -1195,17 +1196,6 @@ mod tests {
         assert!(cross_pool_needs_trim(10, 5));
         assert!(!cross_pool_needs_trim(9, 5));
         assert!(cross_pool_needs_trim(0, 0));
-    }
-
-    /// A fresh, on-disk-backed [`AppState`] — the same construction
-    /// `api::groups`'s own `scratch_state` uses, kept local for the
-    /// same reason its doc gives: `registry::test_support` is a
-    /// private module this file cannot name from outside `registry`.
-    fn scratch_state(tag: &str) -> AppState {
-        let dir =
-            std::env::temp_dir().join(format!("taguru-api-recall-{tag}-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        AppState::boot(dir, usize::MAX, None).unwrap()
     }
 
     /// A deadline that has already elapsed by the time it is checked —
@@ -1241,7 +1231,7 @@ mod tests {
         };
 
         let response = cross_recall(
-            State(state),
+            State(state.clone()),
             None,
             None,
             axum::Extension(deadline),
@@ -1282,7 +1272,7 @@ mod tests {
         };
 
         let response = cross_query(
-            State(state),
+            State(state.clone()),
             None,
             None,
             axum::Extension(deadline),

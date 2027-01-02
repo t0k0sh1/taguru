@@ -1,14 +1,8 @@
 use super::*;
 use crate::registry::test_support::capture_logs;
+use crate::scratch::{ScratchPath, scratch_dir};
 use crate::wal::{self, WalOp};
 use object_store::memory::InMemory;
-
-fn scratch_dir(tag: &str) -> PathBuf {
-    let dir = std::env::temp_dir().join(format!("taguru-ship-{tag}-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&dir);
-    std::fs::create_dir_all(&dir).unwrap();
-    dir
-}
 
 fn state_for(dir: &FsPath) -> AppState {
     AppState::boot(dir.to_path_buf(), 64 * 1024 * 1024, None).unwrap()
@@ -318,13 +312,10 @@ async fn restored_contents(store: &dyn ObjectStore, tag: &str) -> DirContents {
     restore_into(store, &StorePath::default(), &out)
         .await
         .unwrap_or_else(|error| panic!("{tag}: the newest generation must restore: {error}"));
-    let restored = contents(&out);
-    let _ = std::fs::remove_dir_all(&out);
-    restored
+    contents(&out)
 }
 
 struct RationedWriter {
-    dir: PathBuf,
     bucket: Arc<InMemory>,
     writes_left: Arc<Mutex<usize>>,
     refused: Refusals,
@@ -335,6 +326,7 @@ struct RationedWriter {
     progress: Arc<ShipProgress>,
     shipper_store: Arc<dyn ObjectStore>,
     shipper: Shipper,
+    dir: ScratchPath,
 }
 
 impl RationedWriter {
@@ -471,12 +463,6 @@ impl RationedWriter {
     }
 }
 
-impl Drop for RationedWriter {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.dir);
-    }
-}
-
 #[tokio::test]
 async fn a_writer_lost_after_any_write_of_a_cycle_leaves_a_restorable_generation() {
     let mut old_state_restored = 0;
@@ -596,7 +582,6 @@ async fn a_bucket_that_refuses_deletes_receives_every_change_and_is_asked_once_a
         );
     }
     assert_eq!(usize::MAX - *fail_deletes.lock(), 1);
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[tokio::test]
@@ -617,7 +602,6 @@ async fn a_rejected_upload_leaves_nothing_to_delete() {
     let error = shipper.cycle().await.unwrap_err();
     assert!(error.to_string().contains("ctx_a.ctx"), "{error}");
     assert_eq!(*fail_deletes.lock(), usize::MAX);
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[tokio::test]
@@ -659,7 +643,6 @@ async fn an_undeletable_object_does_not_keep_the_others() {
     assert_eq!(count_objects(&bucket, "ctx_a").await, 1);
     assert_eq!(count_objects(&bucket, "ctx_b").await, 0);
     assert_eq!(count_objects(&bucket, "ctx_c").await, 0);
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[tokio::test]
@@ -727,7 +710,6 @@ async fn an_image_refused_once_never_leaves_its_log_out_of_the_first_manifest() 
     shipper.cycle().await.unwrap();
     let restored = restored_contents(&bucket, "refused-once-out").await;
     assert_eq!(restored, contents(&dir));
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[tokio::test]
@@ -748,7 +730,6 @@ async fn a_first_manifest_with_a_lost_answer_does_not_freeze_the_next_ones() {
     shipper.cycle().await.unwrap_err();
     let restored = restored_contents(&bucket, "lost-first-manifest-out").await;
     assert_eq!(restored, expected);
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[tokio::test]
@@ -769,7 +750,6 @@ async fn a_refused_heartbeat_does_not_keep_other_refused_files_from_their_retry(
     }
     let restored = restored_contents(&bucket, "refused-heartbeat-out").await;
     assert_eq!(restored, contents(&dir));
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[tokio::test]
@@ -789,7 +769,6 @@ async fn a_schema_that_never_shipped_keeps_the_first_manifest_back() {
     replace_with_directory(&dir.join(SCHEMA));
     shipper.ship_scan(scan).await.unwrap_err();
     assert_eq!(count_objects(&bucket, "/complete").await, 0);
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[tokio::test]
@@ -953,7 +932,6 @@ async fn the_lag_grows_while_the_fence_check_waits_for_an_answer() {
     *listings_hang.lock() = false;
     shipper.cycle().await.unwrap();
     lag_reaches(0).await;
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[tokio::test]
@@ -999,7 +977,6 @@ async fn a_context_deleted_before_it_ever_shipped_takes_its_lag_along() {
     std::fs::remove_file(&log).unwrap();
     assert!(!shipper.cycle().await.unwrap());
     assert!(!lag_is_shown(&shipper));
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 fn associate_someone(state: &AppState, id: &str) {
@@ -1024,7 +1001,6 @@ pub(super) fn lag_of_sake(state: &AppState, id: &str, lane: &str) -> [u64; 2] {
 }
 
 struct LiveWriter {
-    dir: PathBuf,
     state: AppState,
     id: String,
     store: Arc<dyn ObjectStore>,
@@ -1033,6 +1009,7 @@ struct LiveWriter {
     refused: Refusals,
     started: Arc<tokio::sync::Notify>,
     release: Arc<tokio::sync::Notify>,
+    dir: ScratchPath,
 }
 
 impl LiveWriter {
@@ -1088,7 +1065,7 @@ impl LiveWriter {
 
     async fn restart(&mut self) {
         let progress = Arc::new(ShipProgress::new(crate::registry::DEFAULT_WAL_MAX_BYTES));
-        let elsewhere = self.dir.with_extension("restarting");
+        let elsewhere = scratch_dir("restarting");
         self.state = state_for(&elsewhere);
         let unused = Arc::new(InMemory::new());
         self.shipper = claimed_dyn(unused, &elsewhere, &self.state, &progress).await;
@@ -1096,7 +1073,6 @@ impl LiveWriter {
         self.state = state_for(&self.dir);
         let store = Arc::clone(&self.store);
         self.shipper = claimed_dyn(store, &self.dir, &self.state, &progress).await;
-        let _ = std::fs::remove_dir_all(&elsewhere);
     }
 
     fn save(&self) {
@@ -1128,12 +1104,6 @@ impl LiveWriter {
                 release.notify_one();
             }
         );
-    }
-}
-
-impl Drop for LiveWriter {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.dir);
     }
 }
 
@@ -1553,7 +1523,6 @@ async fn a_context_left_out_of_the_first_manifest_shows_what_the_bucket_lacks() 
             "{metrics}"
         );
     }
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[tokio::test]
@@ -1598,7 +1567,6 @@ async fn a_second_manifest_refused_in_a_cycle_does_not_undo_what_the_first_one_n
         let row = format!("{} {behind}\n", graph_lag(stem));
         assert!(metrics.contains(&row), "{metrics}");
     }
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[tokio::test]
@@ -1904,7 +1872,6 @@ async fn a_generation_missing_a_file_is_alive_but_not_restorable() {
     shipper.cycle().await.unwrap();
     let restored = restored_contents(&bucket, "damaged-baseline-out").await;
     assert_eq!(restored, contents(&dir));
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 async fn manifest_of(bucket: &Arc<InMemory>, generation: u64) -> Manifest {
@@ -2353,7 +2320,6 @@ async fn a_first_manifest_does_not_wait_for_a_refused_file_that_can_be_rebuilt()
     shipper.cycle().await.unwrap_err();
     let restored = restored_contents(&bucket, "refused-index-first-out").await;
     assert_eq!(restored, expected);
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[tokio::test]
@@ -2376,9 +2342,6 @@ async fn a_context_is_unnamed_once_its_shipped_sidecar_is_back() {
     std::fs::rename(aside.join(SIDECAR), dir.join(SIDECAR)).unwrap();
     shipper.cycle().await.unwrap();
     assert!(manifest_of(&bucket, 1).await.held_back.is_empty());
-    for dir in [dir, aside] {
-        let _ = std::fs::remove_dir_all(dir);
-    }
 }
 
 #[tokio::test]
@@ -2415,7 +2378,6 @@ async fn a_damaged_context_no_generation_holds_is_left_out_and_named() {
     assert_eq!(contents(&out), expected);
     assert_eq!(report.left_out, ["ctx_c"]);
     assert!(report.held_back.is_empty());
-    let _ = std::fs::remove_dir_all(&out);
 }
 
 #[tokio::test]
@@ -2492,7 +2454,6 @@ async fn a_generation_without_its_derived_sidecars_is_restorable() {
     }
     let restored = restored_contents(&bucket, "derived-sidecar-out").await;
     assert_eq!(restored, expected);
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[cfg(unix)]
@@ -2534,7 +2495,6 @@ async fn an_upload_that_landed_but_reported_failure_is_cleaned_up() {
         shipper.cycle().await.unwrap();
         assert_eq!(count_objects(&bucket, "ctx_a").await, 0, "{name}");
     }
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[tokio::test]
@@ -2571,7 +2531,6 @@ async fn a_manifest_that_landed_but_reported_failure_keeps_its_objects() {
         restored_contents(&bucket, "landed-manifest-out").await,
         named_by_the_landed_manifest
     );
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[tokio::test]
@@ -2603,9 +2562,6 @@ async fn a_generation_shipped_before_1277_still_restores() {
         .await
         .unwrap();
     assert_eq!(contents(&out), contents(&dir));
-    for dir in [dir, bucket, out] {
-        let _ = std::fs::remove_dir_all(dir);
-    }
 }
 
 /// Delegates everything to `inner` except reads of one specific key,
@@ -2797,7 +2753,6 @@ async fn claims_are_monotonic_and_a_race_converges_on_distinct_generations() {
     );
     assert_ne!(a.claim.generation, b.claim.generation);
     assert!(a.claim.generation > 2 && b.claim.generation > 2);
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[tokio::test]
@@ -2872,8 +2827,6 @@ async fn ships_files_and_lane_segments_and_restore_round_trips() {
         std::fs::read(restored_dir.join("ctx_a.ctx")).unwrap(),
         b"image-v1"
     );
-    let _ = std::fs::remove_dir_all(&dir);
-    let _ = std::fs::remove_dir_all(&restored_dir);
 }
 
 #[tokio::test]
@@ -2923,8 +2876,6 @@ async fn a_reset_lane_restarts_its_series_behind_a_fresh_parent_snapshot() {
         b"image-v2-covers-seq-2",
         "the parent snapshot must ship before (and so survive into) the new series"
     );
-    let _ = std::fs::remove_dir_all(&dir);
-    let _ = std::fs::remove_dir_all(&restored_dir);
 }
 
 #[tokio::test]
@@ -2967,19 +2918,17 @@ async fn a_rewritten_prefix_diverges_the_lane_and_restarts_its_series() {
         std::fs::read(&wal_path).unwrap(),
         "the restored lane must be the rewritten history, not the shipped-then-rolled-back one"
     );
-    let _ = std::fs::remove_dir_all(&dir);
-    let _ = std::fs::remove_dir_all(&restored_dir);
 }
 
 const PASSAGE_LOG: &str = "ctx_a.passages.wal.jsonl";
 const PASSAGE_SNAPSHOT: &str = "ctx_a.passages.bin";
 
 struct PassageWriter {
-    dir: PathBuf,
     out_tag: String,
     bucket: Arc<InMemory>,
     shipper: Shipper,
     passages: crate::passages::PassageStore,
+    dir: ScratchPath,
 }
 
 impl PassageWriter {
@@ -3014,15 +2963,7 @@ impl PassageWriter {
         restore_into(self.bucket.as_ref(), &StorePath::default(), &out)
             .await
             .unwrap();
-        let sources = Self::load(&out).source_ids();
-        let _ = std::fs::remove_dir_all(&out);
-        sources
-    }
-}
-
-impl Drop for PassageWriter {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.dir);
+        Self::load(&out).source_ids()
     }
 }
 
@@ -3101,7 +3042,6 @@ async fn a_log_scanned_before_its_image_waits_for_the_next_cycle() {
     shipper.cycle().await.unwrap();
     let restored = restored_contents(&bucket, "log-before-image-2").await;
     assert_eq!(restored, contents(&dir));
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[cfg(unix)]
@@ -3150,7 +3090,6 @@ async fn a_newer_claim_fences_the_shipper_on_its_next_dirty_cycle() {
             .collect::<Vec<_>>(),
         ["gen-00000000000000000001/files/ctx_a.ctx/0000000000"]
     );
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[tokio::test]
@@ -3203,7 +3142,6 @@ async fn a_lane_deleted_between_the_scan_and_its_own_turn_ships_nothing_not_an_e
         "a lane deleted between the directory scan and the lanes loop reaching its own \
          turn must ship as if nothing changed there, not fail the whole cycle: {result:?}"
     );
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[tokio::test]
@@ -3228,7 +3166,6 @@ async fn a_vanished_family_is_retired_remotely_including_its_segments() {
         !names.iter().any(|name| name.contains("ctx_a")),
         "every trace of the deleted family must leave the bucket: {names:?}"
     );
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// A retire whose remote delete fails transiently must leave the
@@ -3274,7 +3211,6 @@ async fn a_failed_retire_delete_is_retried_not_orphaned() {
         !names.iter().any(|name| name.contains("ctx_a")),
         "the retry must finish retiring the object: {names:?}"
     );
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[tokio::test]
@@ -3319,7 +3255,6 @@ async fn a_failed_lane_retire_delete_is_retried_not_orphaned() {
         !names.iter().any(|name| name.contains("ctx_a")),
         "the retry must finish retiring the lane: {names:?}"
     );
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// A `put_manifest` that fails on its own — every file/lane upload
@@ -3385,7 +3320,6 @@ async fn a_failed_manifest_put_is_retried_on_the_next_idle_cycle() {
             .any(|name| name.contains("ctx_a")),
         "once no manifest names the object, it must go"
     );
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// A deployment-shaped store failure (revoked credentials) must reach
@@ -3421,7 +3355,6 @@ async fn a_permission_denied_upload_classifies_as_a_permanent_ship_error() {
     // reverts to Io on retry).
     let error = shipper.cycle().await.unwrap_err();
     assert!(matches!(error, ShipError::Permanent(_)), "{error}");
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[tokio::test]
@@ -3457,8 +3390,6 @@ async fn restore_refuses_a_gapped_segment_run() {
     .await
     .expect_err("a hole in the segment run holds acknowledged writes — refuse");
     assert!(error.to_string().contains("segment"), "{error}");
-    let _ = std::fs::remove_dir_all(&dir);
-    let _ = std::fs::remove_dir_all(&restored_dir);
 }
 
 #[tokio::test]
@@ -3489,8 +3420,6 @@ async fn restore_picks_the_newest_complete_generation_not_the_newest_claim() {
         std::fs::read(restored_dir.join("ctx_a.ctx")).unwrap(),
         b"gen1-image"
     );
-    let _ = std::fs::remove_dir_all(&dir);
-    let _ = std::fs::remove_dir_all(&restored_dir);
 }
 
 /// The fail-loud counterpart to the test above (#616 item 5): a
@@ -3539,8 +3468,6 @@ async fn newest_complete_generation_fails_loudly_rather_than_falling_back_past_a
         error.to_string().contains("checking generation 2"),
         "{error}"
     );
-
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// `run`'s exit-code contract (#616 item 3): a usage mistake in the
@@ -3568,8 +3495,6 @@ fn run_maps_a_usage_mistake_and_a_rejected_store_to_different_exit_codes() {
         rejected_code, 1,
         "a well-formed URL the store refuses to open must be bucket-unusable, not a usage error"
     );
-
-    let _ = std::fs::remove_dir_all(&out);
 }
 
 /// #618: an unrecognized flag must refuse as a usage error naming the
@@ -3583,11 +3508,7 @@ fn run_maps_a_usage_mistake_and_a_rejected_store_to_different_exit_codes() {
 /// the buggy, later failure leaves it behind.
 #[test]
 fn run_refuses_an_unrecognized_flag_before_touching_out() {
-    let out = std::env::temp_dir().join(format!(
-        "taguru-run-unknown-flag-out-{}",
-        std::process::id()
-    ));
-    let _ = std::fs::remove_dir_all(&out);
+    let out = crate::scratch::scratch_path("run-unknown-flag-out");
     let code = run(&[
         "--out".to_string(),
         out.display().to_string(),
@@ -3599,7 +3520,6 @@ fn run_refuses_an_unrecognized_flag_before_touching_out() {
         "an unrecognized flag must be refused during argument parsing, before --out's \
          directory is created"
     );
-    let _ = std::fs::remove_dir_all(&out);
 }
 
 #[test]
@@ -3673,8 +3593,6 @@ async fn the_manifest_records_every_shipped_extent_and_restore_verifies_it() {
     .await
     .expect_err("bytes that contradict the manifest must refuse");
     assert!(error.to_string().contains("manifest"), "{error}");
-    let _ = std::fs::remove_dir_all(&dir);
-    let _ = std::fs::remove_dir_all(&restored_dir);
 }
 
 /// A manifest is bucket data, not the writer's own local state —
@@ -3719,12 +3637,10 @@ async fn restore_refuses_a_manifest_naming_a_path_outside_the_target_directory()
         .await
         .unwrap();
 
-    let restored_dir = scratch_dir("manifest-traversal-out");
-    let escape_target = restored_dir
-        .parent()
-        .expect("scratch dirs always have a parent")
-        .join("taguru-test-escaped-payload.txt");
-    let _ = std::fs::remove_file(&escape_target);
+    let scratch = scratch_dir("manifest-traversal-out");
+    let restored_dir = scratch.join("out");
+    std::fs::create_dir(&restored_dir).unwrap();
+    let escape_target = scratch.join("taguru-test-escaped-payload.txt");
     let error = restore_into(
         store.as_ref() as &dyn ObjectStore,
         &StorePath::default(),
@@ -3740,9 +3656,6 @@ async fn restore_refuses_a_manifest_naming_a_path_outside_the_target_directory()
         !escape_target.exists(),
         "the traversal name must never be written outside the restore target"
     );
-    let _ = std::fs::remove_dir_all(&dir);
-    let _ = std::fs::remove_dir_all(&restored_dir);
-    let _ = std::fs::remove_file(&escape_target);
 }
 
 /// A manifest naming the SAME entry as both a file and a lane must
@@ -3803,9 +3716,6 @@ async fn restore_refuses_a_manifest_naming_the_same_entry_as_a_file_and_a_lane()
         error.to_string().contains("both a file and a lane"),
         "{error}"
     );
-
-    let _ = std::fs::remove_dir_all(&dir);
-    let _ = std::fs::remove_dir_all(&restored_dir);
 }
 
 #[tokio::test]
@@ -3840,7 +3750,6 @@ async fn a_claim_is_recorded_locally_and_liveness_markers_land() {
             .await
             .contains(&"gen-00000000000000000001/retired".to_string())
     );
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]
@@ -3899,7 +3808,6 @@ fn a_corrupt_replication_record_is_an_error_not_a_missing_one() {
     let error = read_replication_record(&dir)
         .expect_err("a directory in place of the record must not read as 'never written'");
     assert_ne!(error.kind(), io::ErrorKind::NotFound, "{error}");
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// #618: `Shipper::claim`'s retry loop must land on a generation past
@@ -3956,7 +3864,6 @@ async fn a_claim_retries_past_a_generation_taken_between_its_check_and_its_write
         "a generation taken between the check and this claim's own write must be \
          retried past, not looped on forever"
     );
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// #618: the replication record's `hydrated_from` carries forward only
@@ -3998,7 +3905,6 @@ async fn a_claim_carries_hydrated_from_forward_only_for_the_same_bucket_url() {
         ManifestFile::of(b"as hydrated").sha256
     );
     assert!(record.hydration_landed);
-    let _ = std::fs::remove_dir_all(&dir);
 
     // The other half of the `record.url == url` filter: a directory
     // whose EXISTING record names a DIFFERENT bucket must not inherit
@@ -4030,7 +3936,6 @@ async fn a_claim_carries_hydrated_from_forward_only_for_the_same_bucket_url() {
     );
     assert_eq!(other_record.hydrated_manifest, None);
     assert!(!other_record.hydration_landed);
-    let _ = std::fs::remove_dir_all(&other_dir);
 }
 
 #[tokio::test]
@@ -4061,7 +3966,6 @@ async fn a_claim_remembers_since_when_no_other_writer_claimed_in_between() {
         .await
         .unwrap();
     assert_eq!(claims_since().await, (Some(5), Some(5)));
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[tokio::test]
@@ -4130,7 +4034,6 @@ async fn a_writer_overtaken_while_claiming_is_fenced_unless_told_to_take_over() 
         }
         let newest = newest_fence(&inner, &StorePath::default()).await.unwrap();
         assert_eq!(newest.unwrap().generation, if take_over { 3 } else { 2 });
-        let _ = std::fs::remove_dir_all(&dir);
     }
 }
 
@@ -4200,9 +4103,6 @@ async fn a_writer_does_not_supersede_one_that_reached_its_number_in_a_recreated_
     ));
     let other = bid(recreated, &other_dir, &state).await.unwrap();
     assert_eq!(other.claim.generation, 2);
-    for dir in [dir, other_dir] {
-        let _ = std::fs::remove_dir_all(&dir);
-    }
 }
 
 async fn empty(bucket: &Arc<InMemory>) {
@@ -4225,7 +4125,6 @@ async fn claimed_and_shipped_by_another_writer(bucket: &Arc<InMemory>, tag: &str
     let mut other = shipper_of(&dir, FlakyStore::over(bucket)).await;
     std::fs::write(dir.join("ctx_other.ctx"), b"other").unwrap();
     assert!(other.cycle().await.unwrap());
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[tokio::test]
@@ -4316,9 +4215,6 @@ async fn a_claim_lost_during_a_cycle_spares_the_other_writers_manifest_and_files
             "{pause_on}: {cycle:?}"
         );
         assert_eq!(read_object(&bucket, spared.as_ref()).await, left_there);
-        for dir in dirs {
-            let _ = std::fs::remove_dir_all(dir);
-        }
     }
 }
 
@@ -4341,7 +4237,6 @@ async fn a_writer_still_hydrating_ships_nothing_more_once_its_claim_is_gone() {
     let metrics = shipper.state.metrics().render_prometheus(&gauges);
     assert!(metrics.contains(&format!("{} 3\n", graph_lag("ctx_a"))));
     assert_eq!(object_names(&store).await, [""; 0]);
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[tokio::test]
@@ -4531,7 +4426,6 @@ async fn a_shutdown_before_the_generation_has_a_manifest_leaves_it_unretired() {
     assert_eq!(count("wal/ctx_a.wal.jsonl/").await, 1);
     assert_eq!(count(COMPLETE_MARKER).await, 0);
     assert_eq!(count(RETIRED_MARKER).await, 0);
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[tokio::test]
@@ -4549,7 +4443,6 @@ async fn a_shutdown_that_keeps_a_changed_sidecar_back_leaves_the_generation_unre
     stopped_at_once(shipper).await;
 
     assert_eq!(objects(&bucket).await, shipped);
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[tokio::test]
@@ -4567,7 +4460,6 @@ async fn a_shutdown_that_finds_nothing_left_of_a_file_kept_back_earlier_retires_
     stopped_at_once(shipper).await;
 
     assert_eq!(count_objects(&bucket, RETIRED_MARKER).await, 1);
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 fn losing_the_next_answer(bucket: &Arc<InMemory>) -> Arc<dyn ObjectStore> {
@@ -4614,7 +4506,6 @@ async fn a_claim_whose_answer_was_lost_does_not_fence_its_own_writer() {
             }
             Err(error) => panic!("{error}"),
         }
-        let _ = std::fs::remove_dir_all(&dir);
     }
 }
 
@@ -4631,7 +4522,6 @@ async fn a_claim_the_store_client_sent_twice_is_won_once() {
     assert_eq!(bid(store, &dir, &state).await.unwrap().claim.generation, 1);
     let newest = newest_fence(&(bucket as Arc<dyn ObjectStore>), &StorePath::default()).await;
     assert_eq!(newest.unwrap().unwrap().generation, 1);
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[tokio::test]
@@ -4654,7 +4544,6 @@ async fn a_take_over_that_cannot_read_the_record_makes_no_claim() {
     .await;
     assert!(matches!(claim, Err(ShipError::Io(_))));
     assert!(object_names(&bucket).await.is_empty());
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[cfg(unix)]
@@ -4673,7 +4562,6 @@ async fn a_directory_that_cannot_record_a_claim_makes_none() {
     assert!(object_names(&bucket).await.is_empty());
 
     assert_eq!(bid(store, &dir, &state).await.unwrap().claim.generation, 1);
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[tokio::test]
@@ -4714,7 +4602,6 @@ async fn an_unfinished_claim_leaves_what_the_record_said_before_in_place() {
         assert_eq!(record.claimed_generation, Some(2));
         assert_eq!(record.claims_since, Some(1));
         assert_eq!(record.hydrated_from, None);
-        let _ = std::fs::remove_dir_all(&dir);
     }
 }
 
@@ -4729,7 +4616,6 @@ async fn a_claim_leaves_a_record_it_cannot_read_untouched() {
     let shipper = claimed(&Arc::new(InMemory::new()), &dir, &state, &progress).await;
     assert_eq!(shipper.claim.generation, 1);
     assert_eq!(std::fs::read(&record).unwrap(), b"{ rotted");
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 fn append_hydrated_records(dir: &FsPath) {
@@ -4743,7 +4629,7 @@ fn append_hydrated_records(dir: &FsPath) {
 /// drained) would independently re-assert `shipped = true` is exactly
 /// the step this scenario skips, so the lane loop's own return value
 /// is what the caller actually sees.
-async fn shipper_with_undrained_hydration(tag: &str) -> (Arc<InMemory>, PathBuf, Shipper) {
+async fn shipper_with_undrained_hydration(tag: &str) -> (Arc<InMemory>, ScratchPath, Shipper) {
     // A separate, already-shipped bucket to hydrate FROM: a real
     // claimed generation with two context families, so `prepare`
     // returns a hydrator whose stems start `Pending` (undrained) and
@@ -4788,7 +4674,6 @@ async fn shipper_with_undrained_hydration(tag: &str) -> (Arc<InMemory>, PathBuf,
     .await
     .unwrap();
 
-    let _ = std::fs::remove_dir_all(&source_dir);
     (store, target_dir, shipper)
 }
 
@@ -4817,7 +4702,6 @@ async fn records_that_came_from_the_bucket_are_no_lag() {
     let root = StorePath::default();
     assert!(shipper.lag.read_baseline(store.as_ref(), &root).await);
     assert!(lag_is(&shipper, 3));
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[tokio::test]
@@ -4840,7 +4724,6 @@ async fn a_context_no_complete_generation_holds_while_hydration_is_undrained_sho
     std::fs::remove_dir(&sources).unwrap();
     shipper.cycle().await.unwrap();
     assert!(lag_is(&shipper, 1));
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[tokio::test]
@@ -4872,8 +4755,6 @@ async fn a_log_replaced_from_the_bucket_during_hydration_is_no_lag() {
     std::fs::write(&log, b"").unwrap();
     shipper.refresh_lag().await;
     assert_eq!(lag_of_sake(&shipper.state, &id, "graph")[0], 0);
-    let _ = std::fs::remove_dir_all(&origin);
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[tokio::test]
@@ -4906,7 +4787,6 @@ async fn a_file_replaced_while_hydration_is_undrained_leaves_one_object() {
         .filter(|name| name.contains("/files/0.group/"))
         .count();
     assert_eq!(objects, 1);
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[tokio::test]
@@ -4921,7 +4801,6 @@ async fn a_cycle_with_undrained_hydration_still_reports_a_shipped_lane() {
         "a lane that genuinely shipped something must report true even when hydration \
          has not drained and the manifest-publish step is skipped entirely"
     );
-    let _ = std::fs::remove_dir_all(&target_dir);
 }
 
 #[tokio::test]
@@ -4936,7 +4815,6 @@ async fn an_empty_directory_still_completes_its_generation() {
         .await
         .unwrap()
         .expect("nothing to upload is still a complete state");
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[tokio::test]
@@ -4990,8 +4868,6 @@ async fn a_family_landing_after_the_scan_waits_for_the_next_cycle_to_complete_th
         .unwrap()
         .unwrap();
     assert!(manifest.files.contains_key("ctx_a.ctx"));
-    let _ = std::fs::remove_dir_all(&source_dir);
-    let _ = std::fs::remove_dir_all(&target_dir);
 }
 
 /// #618: `fence_holder` was never directly exercised — only ever
@@ -5024,7 +4900,6 @@ async fn fence_holder_reads_back_the_claiming_holder() {
         .await
         .is_none()
     );
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// The restore-equivalence property, generated: any interleaving
@@ -5038,6 +4913,7 @@ async fn fence_holder_reads_back_the_claiming_holder() {
 /// replays a real image.
 mod proptests {
     use super::*;
+    use crate::scratch::scratch_dir;
     use proptest::prelude::*;
 
     proptest! {
@@ -5118,8 +4994,6 @@ mod proptests {
             );
             prop_assert_eq!(top, ops.len() as u64);
 
-            let _ = std::fs::remove_dir_all(&dir);
-            let _ = std::fs::remove_dir_all(&restored_dir);
         }
     }
 }
@@ -5281,8 +5155,6 @@ async fn a_schema_put_during_a_cycle_leaves_a_generation_that_boots() {
     let schema = restored.schema_of(&restored.id_of("sake"));
     let schema = schema.unwrap().unwrap().unwrap();
     assert_eq!(schema.document().mode.as_str(), "strict");
-    let _ = std::fs::remove_dir_all(&dir);
-    let _ = std::fs::remove_dir_all(&out);
 }
 
 #[tokio::test]
@@ -5453,7 +5325,6 @@ async fn a_withheld_manifest_does_not_count_as_a_replication_success() {
     std::fs::write(dir.join(SCHEMA), b"schema-v1").unwrap();
     shipper.cycle().await.unwrap();
     assert!(!never_succeeded());
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[tokio::test]
@@ -5515,7 +5386,6 @@ async fn a_claim_repeats_the_bid_it_may_have_landed_before_only_for_the_same_buc
         let shipper = bid(Arc::new(InMemory::new()), &dir, &state_for(&dir)).await;
 
         assert_eq!(shipper.unwrap().claim.id == "earlier", repeats, "{url}");
-        let _ = std::fs::remove_dir_all(&dir);
     }
 }
 
@@ -5537,7 +5407,6 @@ async fn a_failed_claim_of_a_running_server_records_that_it_serves_unclaimed() {
     assert!(claimed.is_err());
     let record = read_replication_record(&dir).unwrap().unwrap();
     assert!(record.has_served_unclaimed(url));
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]
@@ -5608,7 +5477,6 @@ fn run_refuses_a_repeated_option_before_touching_out_and_takes_a_single_one() {
         assert_eq!(run(&args), 2, "{args:?}");
         assert_eq!(first.exists() || second.exists(), starts, "{args:?}");
     }
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[tokio::test]
@@ -5665,7 +5533,6 @@ async fn restore_counts_files_and_refuses_a_segment_replaced_by_one_of_the_same_
 
     let error = refused.unwrap_err();
     assert_eq!(error.kind(), io::ErrorKind::InvalidData, "{error}");
-    let _ = std::fs::remove_dir_all(&out);
 }
 
 #[tokio::test]
@@ -5747,7 +5614,6 @@ async fn records_shipped_in_a_snapshot_before_their_context_was_loaded_are_no_la
     shipper.refresh_lag().await;
 
     assert_eq!(lag_of_sake(&shipper.state, &id, "graph")[0], 1);
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[tokio::test]
@@ -5840,7 +5706,6 @@ async fn records_saved_right_after_a_restart_show_as_lag_beyond_the_shipped_snap
 
     assert_eq!(lag_of_sake(&shipper.state, &id, "graph")[0], 2);
     assert_eq!(lag_of_sake(&shipper.state, &id, "passages")[0], 1);
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[tokio::test]
@@ -6119,7 +5984,7 @@ async fn a_context_created_again_shows_records_equal_to_what_the_deleted_one_shi
 
 #[tokio::test]
 async fn a_new_context_saved_before_any_manifest_was_read_shows_as_lag() {
-    let (_store, dir, shipper) = shipper_with_undrained_hydration("saved-unread").await;
+    let (_store, _dir, shipper) = shipper_with_undrained_hydration("saved-unread").await;
     let id = shipper.state.create("sake", Default::default()).unwrap();
     for source in ["first", "second"] {
         store_a_passage(&shipper.state, &id, source);
@@ -6129,7 +5994,6 @@ async fn a_new_context_saved_before_any_manifest_was_read_shows_as_lag() {
     shipper.refresh_lag().await;
 
     assert_eq!(lag_of_sake(&shipper.state, &id, "passages")[0], 2);
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[tokio::test]
@@ -6167,5 +6031,4 @@ async fn records_in_a_first_manifest_whose_answer_was_lost_show_as_lag_until_the
     shipper.cycle().await.unwrap();
 
     assert_eq!(lag_of_sake(&shipper.state, &id, "graph")[0], 0);
-    let _ = std::fs::remove_dir_all(&dir);
 }

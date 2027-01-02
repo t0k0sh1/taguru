@@ -2,6 +2,8 @@
 //! (formerly) monolithic `extract.rs` per the same-shaped submodules.
 
 use super::*;
+use crate::registry::test_support::scratch_state;
+use crate::scratch::{ScratchPath, scratch_dir, scratch_path};
 
 /// A [`ComputationInputs`] at the all-defaults run: each manifest test
 /// overrides the one field under test (struct-update syntax) instead
@@ -976,8 +978,7 @@ fn shell_quote_leaves_plain_paths_bare_and_quotes_the_rest() {
     assert_eq!(shell_quote("資料/a.jsonl"), "'資料/a.jsonl'");
     assert_eq!(shell_quote(""), "''");
     // The records hint quotes the command's path, not the display one.
-    let dir = std::env::temp_dir().join(format!("taguru quote hint {}", std::process::id()));
-    std::fs::create_dir_all(&dir).unwrap();
+    let dir = scratch_dir("quote hint");
     let log_path = dir.join("a.attempts.jsonl");
     let log = AttemptLog::open(log_path.clone(), false, "r1", "a.md", "d").unwrap();
     assert_eq!(
@@ -987,8 +988,6 @@ fn shell_quote_leaves_plain_paths_bare_and_quotes_the_rest() {
             p = log_path.display()
         )
     );
-    drop(log);
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// ADR 0037 §3.2: the records hint names the attempts log with the
@@ -996,8 +995,7 @@ fn shell_quote_leaves_plain_paths_bare_and_quotes_the_rest() {
 /// there is one, and nothing when neither exists.
 #[test]
 fn records_hint_points_at_the_log_and_the_sidecar_that_exist() {
-    let dir = std::env::temp_dir().join(format!("taguru-records-hint-{}", std::process::id()));
-    std::fs::create_dir_all(&dir).unwrap();
+    let dir = scratch_dir("records-hint");
     let log_path = dir.join("a.attempts.jsonl");
     let log = AttemptLog::open(log_path.clone(), false, "r1", "a.md", "d").unwrap();
     let sink_path = dir.join("diag.jsonl");
@@ -1023,9 +1021,6 @@ fn records_hint_points_at_the_log_and_the_sidecar_that_exist() {
         format!("nope — diagnostics: {}", sink_path.display())
     );
     assert_eq!(with_records_hint(None, None, "nope".to_string()), "nope");
-    drop(log);
-    drop(sink);
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// ADR 0037 (#850): `user_message_chunk` is `user_message`'s inverse
@@ -2002,9 +1997,7 @@ fn prune_uncorrected_aliases_removes_alias_issues_and_refuses_the_rest() {
 /// line prints.
 #[test]
 fn the_resume_hint_and_an_overview_change_count_the_checkpointed_pieces() {
-    let dir = std::env::temp_dir().join(format!("taguru-hint-{}", std::process::id()));
-    let _ = fs::remove_dir_all(&dir);
-    fs::create_dir_all(&dir).unwrap();
+    let dir = scratch_dir("hint");
     let fingerprint = CheckpointFingerprint {
         sha256: "h".to_string(),
         model: "m".to_string(),
@@ -2060,7 +2053,6 @@ fn the_resume_hint_and_an_overview_change_count_the_checkpointed_pieces() {
     store.record("doc.md", "h3".to_string(), piece("c"));
     assert_eq!(store.bind_overview("doc.md", "d1"), 0);
     assert_eq!(store.piece_count(), 1);
-    let _ = fs::remove_dir_all(&dir);
 }
 
 #[test]
@@ -2522,9 +2514,7 @@ fn vocabulary_flag_parses_once_and_rejects_a_duplicate() {
 /// emptiness refusal fires only when BOTH sets are empty.
 #[test]
 fn load_vocabulary_accepts_one_sided_streams() {
-    let dir = std::env::temp_dir().join(format!("taguru-vocab-sided-{}", std::process::id()));
-    let _ = fs::remove_dir_all(&dir);
-    fs::create_dir_all(&dir).unwrap();
+    let dir = scratch_dir("vocab-sided");
 
     fs::write(
         dir.join("concepts-only.jsonl"),
@@ -2553,8 +2543,6 @@ fn load_vocabulary_accepts_one_sided_streams() {
     let labels_only = load_vocabulary(&dir.join("labels-only.jsonl")).unwrap();
     assert!(labels_only.concepts.is_empty());
     assert!(labels_only.labels.contains("管理者"));
-
-    let _ = fs::remove_dir_all(&dir);
 }
 
 /// #805: a directory expands to its `*.jsonl` files only — the
@@ -2564,9 +2552,7 @@ fn load_vocabulary_accepts_one_sided_streams() {
 /// sidecar; a directory with no `.jsonl` at all is the hard error.
 #[test]
 fn load_vocabulary_reads_only_jsonl_files_from_a_directory() {
-    let dir = std::env::temp_dir().join(format!("taguru-vocab-jsonl-{}", std::process::id()));
-    let _ = fs::remove_dir_all(&dir);
-    fs::create_dir_all(&dir).unwrap();
+    let dir = scratch_dir("vocab-jsonl");
     fs::write(
         dir.join("a.md-0123.jsonl"),
         concat!(
@@ -2599,8 +2585,6 @@ fn load_vocabulary_reads_only_jsonl_files_from_a_directory() {
     };
     assert!(error.starts_with("no .jsonl files under "), "{error}");
     assert!(error.ends_with(&empty.display().to_string()), "{error}");
-
-    let _ = fs::remove_dir_all(&dir);
 }
 
 /// `vocabulary_digest` is the benchmark harness's view of the same
@@ -2608,9 +2592,7 @@ fn load_vocabulary_reads_only_jsonl_files_from_a_directory() {
 /// digest, and track content.
 #[test]
 fn vocabulary_digest_matches_the_load_and_tracks_content() {
-    let dir = std::env::temp_dir().join(format!("taguru-vocab-digest-{}", std::process::id()));
-    let _ = fs::remove_dir_all(&dir);
-    fs::create_dir_all(&dir).unwrap();
+    let dir = scratch_dir("vocab-digest");
     let path = dir.join("v.jsonl");
     fs::write(
         &path,
@@ -2639,14 +2621,11 @@ fn vocabulary_digest_matches_the_load_and_tracks_content() {
         digest,
         "a changed name set must change the digest"
     );
-    let _ = fs::remove_dir_all(&dir);
 }
 
 #[test]
 fn load_vocabulary_harvests_canonicals_and_labels_never_alias_spellings() {
-    let dir = std::env::temp_dir().join(format!("taguru-vocab-{}", std::process::id()));
-    let _ = fs::remove_dir_all(&dir);
-    fs::create_dir_all(&dir).unwrap();
+    let dir = scratch_dir("vocab");
     // Two batches in ONE stream — the shape a context export writes.
     fs::write(
         dir.join("export.jsonl"),
@@ -2710,8 +2689,6 @@ fn load_vocabulary_harvests_canonicals_and_labels_never_alias_spellings() {
     )
     .unwrap();
     assert!(load_vocabulary(&dir.join("empty.jsonl")).is_err());
-
-    let _ = fs::remove_dir_all(&dir);
 }
 
 #[test]
@@ -3654,16 +3631,6 @@ fn a_markdown_segment_is_read_with_its_tables_separated_and_a_text_one_as_is() {
         "前文\n\n| a | b |\n|---|---|\n| 1 | 2 |\n\n後文\n"
     );
     assert_eq!(read_segment(&plain).unwrap(), text);
-    let _ = fs::remove_dir_all(&dir);
-}
-
-/// A fresh directory under the system temp dir, unique to this process
-/// and `name`.
-fn scratch_dir(name: &str) -> PathBuf {
-    let dir = std::env::temp_dir().join(format!("taguru-tables-{name}-{}", std::process::id()));
-    let _ = fs::remove_dir_all(&dir);
-    fs::create_dir_all(&dir).unwrap();
-    dir
 }
 
 #[test]
@@ -3678,7 +3645,6 @@ fn a_markdown_segment_its_blank_lines_carry_over_the_cap_is_refused() {
     let fits = dir.join("fits.md");
     std::fs::write(&fits, format!("{}{table}", &filler[1..])).unwrap();
     assert_eq!(read_segment(&fits).unwrap().len(), MAX_PASSAGE_BYTES);
-    let _ = fs::remove_dir_all(&dir);
 }
 
 #[test]
@@ -3748,9 +3714,7 @@ fn a_paragraph_survives_extract_through_ingest_into_a_queried_attribution() {
     let batch = crate::ingest::parse_batch(Cursor::new(body.as_bytes()))
         .expect("extract must never emit what import refuses");
 
-    let dir = std::env::temp_dir().join(format!("taguru-extract-e2e-{}", std::process::id()));
-    let _ = fs::remove_dir_all(&dir);
-    let state = crate::registry::AppState::boot(dir, usize::MAX, None).unwrap();
+    let state = scratch_state("extract-e2e");
     if let Err(refusal) =
         crate::ingest::apply_batch(&state, &batch, taguru::deadline::Deadline::unbounded())
     {
@@ -3851,9 +3815,7 @@ fn manifests_skip_only_exact_recomputations() {
         .prompt_version = PROMPT_VERSION + 1;
     assert!(!manifest.matches("a.md", &base_inputs("hash-1", "model-1")));
 
-    let dir = std::env::temp_dir().join(format!("taguru-manifest-{}", std::process::id()));
-    let _ = fs::remove_dir_all(&dir);
-    fs::create_dir_all(&dir).unwrap();
+    let dir = scratch_dir("manifest");
     let path = dir.join(MANIFEST_NAME);
     assert!(Manifest::load(&path).segments.is_empty());
     let mut manifest = Manifest::default();
@@ -3914,7 +3876,6 @@ fn manifests_skip_only_exact_recomputations() {
             ..base_inputs("hash-1", "model-1")
         }
     ));
-    let _ = fs::remove_dir_all(&dir);
 }
 
 #[test]
@@ -4849,9 +4810,7 @@ fn evaluate_answer_reports_a_syntax_fault_before_any_validation() {
 
 #[test]
 fn read_segment_rejects_an_oversized_file_by_metadata_before_buffering_it() {
-    let dir = std::env::temp_dir().join(format!("taguru-read-segment-{}", std::process::id()));
-    let _ = fs::remove_dir_all(&dir);
-    fs::create_dir_all(&dir).unwrap();
+    let dir = scratch_dir("read-segment");
 
     let small = dir.join("small.md");
     fs::write(&small, "hello").unwrap();
@@ -4872,8 +4831,6 @@ fn read_segment_rejects_an_oversized_file_by_metadata_before_buffering_it() {
         error.contains(&(MAX_PASSAGE_BYTES + 1).to_string()),
         "{error}"
     );
-
-    let _ = fs::remove_dir_all(&dir);
 }
 
 /// `read_segment` caps the file as read, but `--redact` can grow it:
@@ -4924,15 +4881,11 @@ fn a_segment_that_redaction_grows_past_the_passage_cap_is_refused_up_front() {
 /// routinely stamp one onto every UTF-8 file they save.
 #[test]
 fn read_segment_strips_a_leading_bom() {
-    let dir = std::env::temp_dir().join(format!("taguru-read-segment-bom-{}", std::process::id()));
-    let _ = fs::remove_dir_all(&dir);
-    fs::create_dir_all(&dir).unwrap();
+    let dir = scratch_dir("read-segment-bom");
 
     let path = dir.join("bom.md");
     fs::write(&path, "\u{FEFF}青嶺酒造は1907年創業。").unwrap();
     assert_eq!(read_segment(&path).unwrap(), "青嶺酒造は1907年創業。");
-
-    let _ = fs::remove_dir_all(&dir);
 }
 
 // A FIFO's metadata length is always 0 regardless of what actually
@@ -4946,10 +4899,7 @@ fn read_segment_strips_a_leading_bom() {
 fn read_segment_rejects_a_stream_whose_metadata_never_reflected_its_size() {
     use std::io::Write;
 
-    let dir =
-        std::env::temp_dir().join(format!("taguru-read-segment-toctou-{}", std::process::id()));
-    let _ = fs::remove_dir_all(&dir);
-    fs::create_dir_all(&dir).unwrap();
+    let dir = scratch_dir("read-segment-toctou");
 
     let fifo = dir.join("fifo");
     let status = std::process::Command::new("mkfifo")
@@ -4971,7 +4921,6 @@ fn read_segment_rejects_a_stream_whose_metadata_never_reflected_its_size() {
     assert!(error.contains("exceeds"), "{error}");
 
     writer.join().unwrap();
-    let _ = fs::remove_dir_all(&dir);
 }
 
 // ---- coverage verification (ADR 0016, #496 S4) ----
@@ -5480,13 +5429,9 @@ fn drive_ladder_on(
     piece: &str,
     ladder: &LadderConfig,
 ) -> Result<Vec<ChunkOutput>, String> {
-    let dir = std::env::temp_dir().join(format!("taguru-ladder-{tag}-{}", std::process::id()));
-    let _ = fs::remove_dir_all(&dir);
-    fs::create_dir_all(&dir).unwrap();
+    let dir = scratch_dir(&format!("ladder-{tag}"));
     let checkpoints = CheckpointStore::empty(dir.join("unit.json"), ladder_fingerprint(ladder));
-    let outcome = drive_ladder_against(chat, piece, ladder, &checkpoints);
-    let _ = fs::remove_dir_all(&dir);
-    outcome
+    drive_ladder_against(chat, piece, ladder, &checkpoints)
 }
 
 /// The checkpoint fingerprint every ladder test runs under.
@@ -5557,10 +5502,7 @@ fn drive_ladder_against(
 /// re-asks the whole parent.
 #[test]
 fn ladder_a_resume_replays_a_checkpointed_split_without_re_asking_the_parent() {
-    let dir =
-        std::env::temp_dir().join(format!("taguru-ladder-split-resume-{}", std::process::id()));
-    let _ = fs::remove_dir_all(&dir);
-    fs::create_dir_all(&dir).unwrap();
+    let dir = scratch_dir("ladder-split-resume");
     let path = dir.join("unit.json");
     let ladder = LadderConfig::new(Rung::Prompted, false, Some(64), 2, DEFAULT_RUNAWAY_RATIO);
     let block_a = "あ".repeat(200);
@@ -5596,18 +5538,13 @@ fn ladder_a_resume_replays_a_checkpointed_split_without_re_asking_the_parent() {
         "{user}"
     );
     assert_eq!(requests[0]["max_tokens"], serde_json::json!(64));
-
-    let _ = fs::remove_dir_all(&dir);
 }
 
 /// A checkpoint written before splits were recorded (no `splits` key)
 /// still loads — its pieces are reused, it simply records no split.
 #[test]
 fn checkpoint_without_a_splits_field_still_loads_its_pieces() {
-    let dir =
-        std::env::temp_dir().join(format!("taguru-checkpoint-nosplits-{}", std::process::id()));
-    let _ = fs::remove_dir_all(&dir);
-    fs::create_dir_all(&dir).unwrap();
+    let dir = scratch_dir("checkpoint-nosplits");
     let path = dir.join("unit.json");
     let ladder = LadderConfig::new(Rung::Prompted, false, Some(64), 2, DEFAULT_RUNAWAY_RATIO);
     let chat = ScriptedChat::start(vec![chat_answer(VALID_ANSWER, "stop")]);
@@ -5620,8 +5557,6 @@ fn checkpoint_without_a_splits_field_still_loads_its_pieces() {
     let loaded = CheckpointStore::load(path.clone(), &ladder_fingerprint(&ladder));
     assert_eq!(loaded.piece_count(), 1);
     assert_eq!(loaded.split_cap("anything"), None);
-
-    let _ = fs::remove_dir_all(&dir);
 }
 
 const VALID_ANSWER: &str =
@@ -8496,9 +8431,7 @@ fn render_block_accounts_for_every_byte_of_the_cast_and_synopsis_lines() {
 
 #[test]
 fn load_vocabulary_harvests_each_names_strongest_relations() {
-    let dir = std::env::temp_dir().join(format!("taguru-vocab-known-{}", std::process::id()));
-    let _ = fs::remove_dir_all(&dir);
-    fs::create_dir_all(&dir).unwrap();
+    let dir = scratch_dir("vocab-known");
     fs::write(
         dir.join("export.jsonl"),
         concat!(
@@ -8564,7 +8497,6 @@ fn load_vocabulary_harvests_each_names_strongest_relations() {
     .unwrap();
     let changed = load_vocabulary(&dir.join("export.jsonl")).unwrap();
     assert_ne!(changed.known_digest, loaded.known_digest);
-    let _ = fs::remove_dir_all(&dir);
 }
 
 #[test]
@@ -9215,10 +9147,8 @@ fn replay_request_messages(turns: &[(&str, &str)]) -> Vec<serde_json::Value> {
         .collect()
 }
 
-fn replay_fixture_path(name: &str) -> PathBuf {
-    let dir = std::env::temp_dir().join(format!("taguru-replay-{}", std::process::id()));
-    fs::create_dir_all(&dir).unwrap();
-    dir.join(format!("{name}.attempts.jsonl"))
+fn replay_fixture_path(name: &str) -> ScratchPath {
+    scratch_path(&format!("replay-{name}"))
 }
 
 fn write_replay_log(path: &Path, records: &[serde_json::Value]) {

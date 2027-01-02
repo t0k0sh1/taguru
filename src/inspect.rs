@@ -1435,13 +1435,10 @@ mod tests {
 
     fn judged(tag: &str, sidecar: Option<&[u8]>) -> bool {
         let dir = scratch_dir(tag);
-        std::fs::create_dir_all(&dir).unwrap();
         if let Some(bytes) = sidecar {
             std::fs::write(meta_path(&dir, STEM), bytes).unwrap();
         }
-        let verdict = meta_will_reset(&dir, STEM, &read_scanned_meta(&dir, STEM));
-        let _ = std::fs::remove_dir_all(&dir);
-        verdict
+        meta_will_reset(&dir, STEM, &read_scanned_meta(&dir, STEM))
     }
 
     /// Valid JSON whose fields the server's typed parse rejects is
@@ -1472,7 +1469,6 @@ mod tests {
         // as a file — portable across uid 0, unlike a chmod.
         std::fs::create_dir_all(meta_path(&dir, STEM)).unwrap();
         let verdict = meta_will_reset(&dir, STEM, &read_scanned_meta(&dir, STEM));
-        let _ = std::fs::remove_dir_all(&dir);
         assert!(verdict);
     }
 
@@ -1492,7 +1488,6 @@ mod tests {
         std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o000)).unwrap();
         let verdict = meta_will_reset(&dir, STEM, &read_scanned_meta(&dir, STEM));
         std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o755)).unwrap();
-        let _ = std::fs::remove_dir_all(&dir);
         assert!(verdict);
     }
 }

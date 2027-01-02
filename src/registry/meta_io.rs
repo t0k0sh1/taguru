@@ -441,11 +441,9 @@ mod tests {
     #[test]
     fn a_missing_sidecar_reports_a_plain_zeroed_default() {
         let dir = scratch_dir("meta-io-missing");
-        fs::create_dir_all(&dir).unwrap();
         let meta = read_meta_file(&dir, "sake");
         assert_eq!(meta.revision, ContextRevision::default());
         assert_eq!(meta.schema_digest, None);
-        let _ = fs::remove_dir_all(&dir);
     }
 
     /// `save_files`' published-unsynced marker speaks for the IMAGE
@@ -459,7 +457,6 @@ mod tests {
     fn save_files_marks_published_only_when_the_image_itself_landed() {
         use crate::storage::{clear_publish_sync_fault, fail_publish_syncs_after};
         let dir = scratch_dir("meta-io-save-unsynced");
-        fs::create_dir_all(&dir).unwrap();
         let save = || {
             save_files(
                 &dir,
@@ -505,7 +502,6 @@ mod tests {
             "{image_error}"
         );
         assert!(image_path(&dir, "sake").exists(), "the image rename landed");
-        let _ = fs::remove_dir_all(&dir);
     }
 
     /// A sidecar that IS there but is not valid JSON (a torn write, a
@@ -517,7 +513,6 @@ mod tests {
     #[test]
     fn a_corrupt_sidecar_seeds_config_revision_from_the_clock_instead_of_zero() {
         let dir = scratch_dir("meta-io-corrupt");
-        fs::create_dir_all(&dir).unwrap();
         fs::write(meta_path(&dir, "sake"), b"not json").unwrap();
 
         let before = crate::clock::now_unix_secs();
@@ -534,7 +529,6 @@ mod tests {
             "config must be a fresh clock reading, not zero: {meta:?}"
         );
         assert_eq!(meta.schema_digest, None);
-        let _ = fs::remove_dir_all(&dir);
     }
 
     /// The other degraded case: the sidecar exists but `fs::read`
@@ -557,7 +551,6 @@ mod tests {
             (before..=after).contains(&meta.revision.config),
             "config must be a fresh clock reading, not zero: {meta:?}"
         );
-        let _ = fs::remove_dir_all(&dir);
     }
 
     /// A healthy sidecar's own recorded revision is never overridden —
@@ -565,7 +558,6 @@ mod tests {
     #[test]
     fn a_healthy_sidecar_reports_its_own_recorded_revision_unchanged() {
         let dir = scratch_dir("meta-io-healthy");
-        fs::create_dir_all(&dir).unwrap();
         write_meta(
             &dir,
             "sake",
@@ -591,7 +583,6 @@ mod tests {
                 config: 1
             }
         );
-        let _ = fs::remove_dir_all(&dir);
     }
 
     /// `read_scanned_meta`'s missing-sidecar arm is the SILENT default
@@ -604,7 +595,6 @@ mod tests {
     #[test]
     fn a_missing_sidecar_scans_as_a_plain_zeroed_default() {
         let dir = scratch_dir("scanned-meta-missing");
-        fs::create_dir_all(&dir).unwrap();
         match read_scanned_meta(&dir, &mint_context_id()) {
             ScannedMeta::Degraded(meta_file) => {
                 assert_eq!(
@@ -614,7 +604,6 @@ mod tests {
             }
             _ => panic!("a missing sidecar is the degraded-shape fallback"),
         }
-        let _ = fs::remove_dir_all(&dir);
     }
 
     /// A stem that is not a canonical context id is pre-id data
@@ -625,7 +614,6 @@ mod tests {
     #[test]
     fn a_non_id_stem_scans_as_not_an_id_unless_the_sidecar_says_more() {
         let dir = scratch_dir("scanned-meta-not-an-id");
-        fs::create_dir_all(&dir).unwrap();
         assert!(matches!(
             read_scanned_meta(&dir, "sake"),
             ScannedMeta::NotAnId
@@ -670,14 +658,12 @@ mod tests {
             ScannedMeta::ForeignId(recorded) if recorded == id
         ));
         assert_eq!(ScannedMeta::NotAnId.display_name("sake"), None);
-        let _ = fs::remove_dir_all(&dir);
     }
 
     #[cfg(unix)]
     #[test]
     fn an_unreadable_sidecar_scans_with_a_clock_seeded_config_revision() {
         let dir = scratch_dir("scanned-meta-unreadable");
-        fs::create_dir_all(&dir).unwrap();
         // A directory at the sidecar's path fails `fs::read` with
         // something other than NotFound, deterministically (root and
         // CAP_DAC_OVERRIDE ignore permission bits; they cannot read a
@@ -695,13 +681,11 @@ mod tests {
             }
             _ => panic!("an unreadable sidecar is the degraded-shape fallback"),
         }
-        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
     fn a_merged_sidecar_counts_past_both_revisions_and_settles() {
         let dir = scratch_dir("merged-revision");
-        fs::create_dir_all(&dir).unwrap();
         let sidecar = |description: &str, digest: &str, graph: u64, config: u64| {
             serde_json::json!({
                 "description": description,
@@ -729,6 +713,5 @@ mod tests {
             read_meta_file(&dir, "sake").schema_digest.as_deref(),
             Some("b")
         );
-        let _ = fs::remove_dir_all(dir);
     }
 }

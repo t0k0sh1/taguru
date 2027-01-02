@@ -289,19 +289,17 @@ fn split_nul(bytes: &[u8]) -> Result<Vec<String>, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::scratch::{ScratchPath, scratch_dir, scratch_file};
     use std::fs;
 
     /// A throwaway repo under the platform temp dir, cleaned on drop.
     struct TestRepo {
-        dir: PathBuf,
+        dir: ScratchPath,
     }
 
     impl TestRepo {
         fn new(tag: &str) -> TestRepo {
-            let dir =
-                std::env::temp_dir().join(format!("taguru-code-repo-{tag}-{}", std::process::id()));
-            let _ = fs::remove_dir_all(&dir);
-            fs::create_dir_all(&dir).unwrap();
+            let dir = scratch_dir(&format!("code-repo-{tag}"));
             let repo = TestRepo { dir };
             repo.git(&["init", "-q", "-b", "main"]);
             repo.git(&["config", "user.email", "test@example.com"]);
@@ -335,12 +333,6 @@ mod tests {
         }
     }
 
-    impl Drop for TestRepo {
-        fn drop(&mut self) {
-            let _ = fs::remove_dir_all(&self.dir);
-        }
-    }
-
     #[test]
     fn discover_finds_the_root_from_a_subdirectory_and_refuses_outside() {
         let repo = TestRepo::new("discover");
@@ -352,12 +344,8 @@ mod tests {
             repo.dir.canonicalize().unwrap()
         );
 
-        let outside =
-            std::env::temp_dir().join(format!("taguru-code-nonrepo-{}", std::process::id()));
-        let _ = fs::remove_dir_all(&outside);
-        fs::create_dir_all(&outside).unwrap();
+        let outside = scratch_dir("code-nonrepo");
         assert!(RepoWalk::discover(&outside).is_err());
-        let _ = fs::remove_dir_all(&outside);
     }
 
     /// `watch` polls `dirty_files` every tick; plain `git status`
@@ -470,11 +458,7 @@ mod tests {
 
         // The secret lives beside the repository, the way a checkout
         // sits next to the environment file of the service it builds.
-        let secret = repo.dir.parent().unwrap().join(format!(
-            "taguru-code-symlink-secret-{}.env",
-            std::process::id()
-        ));
-        fs::write(&secret, "TOKEN=super-secret\n").unwrap();
+        let secret = scratch_file("code-symlink-secret", "TOKEN=super-secret\n");
 
         std::os::unix::fs::symlink(&secret, repo.dir.join("src/escape.rs")).unwrap();
         std::os::unix::fs::symlink(repo.dir.join(".git/config"), repo.dir.join("src/dotgit.rs"))
@@ -514,8 +498,6 @@ mod tests {
             contents[3].1, None,
             "the same escape through a symlinked parent must not be read"
         );
-
-        let _ = fs::remove_file(&secret);
     }
 
     /// The guard is a boundary check, not a blanket refusal: the plain

@@ -417,7 +417,6 @@ mod tests {
         let state = AppState::boot(dir.clone(), usize::MAX, None).unwrap();
         let usage = state.directory_entry("sake").unwrap().usage;
         assert_eq!((usage.reads, usage.empty_reads, usage.writes), (2, 1, 1));
-        let _ = fs::remove_dir_all(&dir);
     }
 
     /// [`AppState::try_enter_maintenance`] is a one-shot CAS: a second
@@ -441,8 +440,6 @@ mod tests {
         let _second = state
             .try_enter_maintenance()
             .expect("reopened once the guard drops");
-
-        let _ = fs::remove_dir_all(dir);
     }
 
     /// `violations == 0` (the ordinary "OK" write) must bump only the
@@ -472,8 +469,6 @@ mod tests {
         );
         let text = rendered(&state);
         assert!(text.contains("taguru_schema_checks_total{outcome=\"warned\"} 1"));
-
-        let _ = fs::remove_dir_all(dir);
     }
 
     /// A delete racing the response leaves `name` unknown to `lookup` —
@@ -497,8 +492,6 @@ mod tests {
         );
         let text = rendered(&state);
         assert!(text.contains("taguru_schema_checks_total{outcome=\"refused\"} 1"));
-
-        let _ = fs::remove_dir_all(dir);
     }
 
     /// A replica's usage counters are its own ephemeral view (issue
@@ -549,8 +542,6 @@ mod tests {
             before, after,
             "a replica must never persist its own usage counters to the sidecar"
         );
-
-        let _ = fs::remove_dir_all(dir);
     }
 
     /// The write-failure re-mark (`gauges.rs:117-120`) exists so a
@@ -588,8 +579,6 @@ mod tests {
         );
         let usage = state.directory_entry("sake").unwrap().usage;
         assert_eq!(usage.writes, 1);
-
-        let _ = fs::remove_dir_all(dir);
     }
 
     /// `refresh_disk_usage`'s early return (`gauges.rs:147-149`) fires
@@ -639,8 +628,6 @@ mod tests {
             "with per-context metrics off and no storage quota declared, \
              the sweep must not run at all"
         );
-
-        let _ = fs::remove_dir_all(dir);
     }
 
     /// The flip side of the test above: a declared storage quota keeps
@@ -696,8 +683,6 @@ mod tests {
             "a declared storage quota must keep the disk sweep alive \
              even with per-context metrics off"
         );
-
-        let _ = fs::remove_dir_all(dir);
     }
 
     /// `gauge_snapshot`'s doc (`gauges.rs:202-217`) documents a
@@ -742,8 +727,6 @@ mod tests {
              budget — the documented gap between this gauge and the \
              budget's own notion of residency"
         );
-
-        let _ = fs::remove_dir_all(dir);
     }
 
     #[test]
@@ -826,8 +809,6 @@ mod tests {
         assert_eq!(cold.arena_slack_total, hot.arena_slack_total);
         assert_eq!(cold.unsourced_edges_total, hot.unsourced_edges_total);
         assert_eq!(cold.unsourced_weight_total, hot.unsourced_weight_total);
-
-        let _ = fs::remove_dir_all(dir);
     }
 
     /// The per-`context` rows (#137) measure disk at flush time — never
@@ -949,8 +930,6 @@ mod tests {
         assert_eq!(row.associations, 200, "cold counts read the sidecar");
         assert_eq!(row.resident_bytes, 0, "a cold context holds nothing");
         assert!(row.disk_image_bytes > 0, "the boot sweep seeded disk sizes");
-
-        let _ = fs::remove_dir_all(dir);
     }
 
     #[test]
@@ -974,8 +953,6 @@ mod tests {
             "resident passage text must count against the budget \
              (before {before}, after {after})"
         );
-
-        let _ = fs::remove_dir_all(dir);
     }
 
     #[test]
@@ -1012,8 +989,6 @@ mod tests {
             0,
             "eviction compacts the log, and the gauge must reflect that while cold"
         );
-
-        let _ = fs::remove_dir_all(dir);
     }
 
     /// The sidecar lane is the exact six-file sum — meta, sources,
@@ -1119,8 +1094,6 @@ mod tests {
             expected,
             "the sidecar lane must be the exact six-file sum"
         );
-
-        let _ = fs::remove_dir_all(dir);
     }
 
     /// #562 item 3: a schema document's bytes must count toward a
@@ -1203,7 +1176,6 @@ mod tests {
                 .len();
             (total - schema_len, schema_len)
         };
-        let _ = fs::remove_dir_all(&probe_dir);
         assert!(
             schema_len > 1,
             "sanity: the installed schema document must be more than a byte"
@@ -1262,8 +1234,6 @@ mod tests {
             "the schema file's bytes must be enough to cross a ceiling \
              set just above the pre-schema total"
         );
-
-        let _ = fs::remove_dir_all(dir);
     }
 
     /// #562 item 4: a stat failure other than "file absent" — a
@@ -1327,8 +1297,6 @@ mod tests {
             rendered(&state).contains("taguru_disk_stat_failures_total 1"),
             "a stat failure other than NotFound must be counted"
         );
-
-        let _ = fs::remove_dir_all(dir);
     }
 
     /// End-to-end wiring for issue #563 item 4's three signals, through
@@ -1432,8 +1400,6 @@ mod tests {
             body.contains("taguru_embed_slot_waiters 0"),
             "both calls have returned; nothing should still read as queued: {body}"
         );
-
-        let _ = fs::remove_dir_all(dir);
     }
 
     /// The scrape's residency numbers are exact sums — the fleet
@@ -1533,7 +1499,5 @@ mod tests {
             graph + cache,
             "the row repeats the same exact sum"
         );
-
-        let _ = fs::remove_dir_all(dir);
     }
 }

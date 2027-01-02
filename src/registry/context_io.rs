@@ -741,7 +741,6 @@ mod tests {
                 config: 1
             }
         );
-        let _ = fs::remove_dir_all(dir);
     }
 
     /// The guarantee ladder in [`ContextRevision`]'s doc: a clean
@@ -836,7 +835,6 @@ mod tests {
             live.passages,
             "every search path loads before computing, so a cache fill never keys on the stale seed"
         );
-        let _ = fs::remove_dir_all(dir);
     }
 
     /// With the WAL disabled `wal_seq` never moves — the revision has
@@ -881,7 +879,6 @@ mod tests {
             1,
             "the stale replay top (there is no log) must not regress the counter"
         );
-        let _ = fs::remove_dir_all(dir);
     }
 
     /// A rename carries the counters (same content, new name); a
@@ -916,7 +913,6 @@ mod tests {
             ContextRevision::default(),
             "a recreate is a new lineage"
         );
-        let _ = fs::remove_dir_all(dir);
     }
 
     /// `export_context`'s hot path (#585): a repeatedly-failing export
@@ -970,8 +966,6 @@ mod tests {
             before_budget_ops,
             "a failed hot-path export must not call enforce_budget either"
         );
-
-        let _ = fs::remove_dir_all(dir);
     }
 
     /// `compact_passages_if_worthwhile` (taguru-code's sync, issue #452)
@@ -1021,7 +1015,6 @@ mod tests {
             before,
             "a declined replica compaction must leave the log untouched"
         );
-        let _ = fs::remove_dir_all(dir);
     }
 
     /// An unknown `context` name is the second early return.
@@ -1030,7 +1023,6 @@ mod tests {
         let dir = scratch_dir("compact-worthwhile-unknown");
         let state = AppState::boot(dir.clone(), usize::MAX, None).unwrap();
         assert!(!state.compact_passages_if_worthwhile("no-such-context", 0));
-        let _ = fs::remove_dir_all(dir);
     }
 
     /// A deleted (tombstoned) `context` is the third early return —
@@ -1050,7 +1042,6 @@ mod tests {
         let entry = state.lookup_named("sake").expect("just created");
         entry.inner.write().slot = Slot::Deleted;
         assert!(!state.compact_passages_if_worthwhile("sake", 0));
-        let _ = fs::remove_dir_all(dir);
     }
 
     /// The watermark guard: a `context` whose passage log has never
@@ -1071,7 +1062,6 @@ mod tests {
             !passages_wal_path(&dir, &state.stem_of("sake").unwrap()).exists(),
             "a store that was never written to must never be touched on disk"
         );
-        let _ = fs::remove_dir_all(dir);
     }
 
     /// The one path where `compact_passages_if_worthwhile` actually
@@ -1122,8 +1112,6 @@ mod tests {
             passages.get("a.md").map(String::as_str),
             Some("蔵は1832年創業。")
         );
-
-        let _ = fs::remove_dir_all(dir);
     }
 
     /// Compaction sheds the dead weight retraction leaves behind,
@@ -1215,7 +1203,6 @@ mod tests {
                 .any(|(_, label, object, _)| label == "創業年" && object == "1907年"),
             "the post-compact write must replay: {after:?}"
         );
-        let _ = fs::remove_dir_all(&dir);
     }
 
     /// #586, as compaction publishes under its lock: when the rebuilt
@@ -1278,8 +1265,6 @@ mod tests {
         assert!(retried.image_persisted, "{retried:?}");
         assert_eq!(retried.dead_edges, 1, "{retried:?}");
         assert!(footprint(&state) < before);
-
-        let _ = fs::remove_dir_all(&dir);
     }
 
     /// The realistic full-disk shape: the publish's small sidecar lands
@@ -1325,7 +1310,6 @@ mod tests {
         let row = state.directory_entry("sake").unwrap();
         assert!(!row.loaded, "the row must come from the sidecar");
         assert_eq!(row.stats.dead_edges, 1, "{:?}", row.stats);
-        let _ = fs::remove_dir_all(&dir);
     }
 
     /// A write admitted right after a compaction whose publish failed
@@ -1399,7 +1383,6 @@ mod tests {
             live,
             "the replay must match the live write"
         );
-        let _ = fs::remove_dir_all(&dir);
     }
 
     /// The other publish failure: the compacted image's rename LANDED
@@ -1441,7 +1424,6 @@ mod tests {
             )
             .unwrap()
             .unwrap();
-        let _ = fs::remove_dir_all(&dir);
     }
 
     /// The fsync keeps failing: memory swaps to the compacted image the
@@ -1527,7 +1509,6 @@ mod tests {
             live,
             "the replay must match the live write"
         );
-        let _ = fs::remove_dir_all(&dir);
     }
 
     /// The warning line's own existence check, isolated from
@@ -1668,8 +1649,6 @@ mod tests {
                     assert_eq!(context.dice_floor(), expected_floor);
                 })
                 .unwrap();
-            drop(reloaded);
-            let _ = fs::remove_dir_all(dir);
         }
 
     }
@@ -1749,8 +1728,6 @@ mod tests {
         assert_eq!(names, vec!["rotten", "mild"], "{names:?}");
         assert_eq!(outcome.contexts[0].outcome.dead_edges, 1);
         assert_eq!(outcome.contexts[1].outcome.dead_edges, 1);
-
-        let _ = fs::remove_dir_all(dir);
     }
 
     /// A cold `context`'s dead ratio comes from its persisted stats
@@ -1799,8 +1776,6 @@ mod tests {
         assert_eq!(outcome.contexts[0].name, "rotten");
         assert_eq!(outcome.contexts[0].outcome.dead_edges, 1);
         assert!(!outcome.deadline_exceeded);
-
-        let _ = fs::remove_dir_all(dir);
     }
 
     /// [`AppState::auto_compact_candidate`] answers with the single
@@ -1914,8 +1889,6 @@ mod tests {
             None,
             "the compacted winners must not re-trigger, and mild stays under"
         );
-
-        let _ = fs::remove_dir_all(dir);
     }
 
     /// `auto_compact: None` (TAGURU_AUTO_COMPACT=0) is a hard off:
@@ -1955,8 +1928,6 @@ mod tests {
             .unwrap();
 
         assert_eq!(state.auto_compact_candidate(&HashSet::new()), None);
-
-        let _ = fs::remove_dir_all(dir);
     }
 
     /// A `Slot::Deleted` entry observed inside the sweep (the tombstone
@@ -1992,8 +1963,6 @@ mod tests {
         let outcome = state.run_maintenance_compaction(0.0, Deadline::unbounded());
         assert!(outcome.contexts.is_empty(), "{outcome:?}");
         assert!(!outcome.deadline_exceeded);
-
-        let _ = fs::remove_dir_all(dir);
     }
 
     /// #586: before this, a candidate the sweep selected but then
@@ -2061,8 +2030,6 @@ mod tests {
             outcome.skipped[0].error.contains("image unreadable"),
             "{outcome:?}"
         );
-
-        let _ = fs::remove_dir_all(dir);
     }
 
     #[test]
@@ -2097,8 +2064,6 @@ mod tests {
             .map_err(|_| "reload")
             .unwrap();
         assert_eq!(recalled, 1);
-
-        let _ = fs::remove_dir_all(dir);
     }
 
     #[test]
@@ -2126,8 +2091,6 @@ mod tests {
         assert_eq!(total, 2);
         let names: Vec<&str> = page.iter().map(|entry| entry.name.as_str()).collect();
         assert_eq!(names, vec!["banana", "cherry"]);
-
-        let _ = fs::remove_dir_all(dir);
     }
 
     #[test]
@@ -2158,7 +2121,5 @@ mod tests {
         assert_eq!(total, 2);
         let names: Vec<&str> = page.iter().map(|entry| entry.name.as_str()).collect();
         assert_eq!(names, vec!["banana"]);
-
-        let _ = fs::remove_dir_all(dir);
     }
 }

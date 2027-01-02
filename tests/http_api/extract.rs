@@ -469,7 +469,7 @@ fn extraction_turns_documents_into_batches_import_applies_and_the_server_serves(
 
     // Import applies what extract wrote; the server serves the facts,
     // the alias entry, the negative weight, and the original passage.
-    let data_dir = common::scratch_dir("http-extract");
+    let data_dir = scratch_path("http-extract");
     let (code, stdout, stderr) = run_import(&data_dir, &[out.to_str().unwrap()]);
     assert_eq!(code, 0, "stdout: {stdout}\nstderr: {stderr}");
     let server = Server::start_on("extract-serve", data_dir);
@@ -576,9 +576,6 @@ fn extraction_turns_documents_into_batches_import_applies_and_the_server_serves(
     assert!(!stdout.contains("unchanged, skipped"), "{stdout}");
     assert!(stdout.contains("2 written"), "{stdout}");
     assert_eq!(requests.join().unwrap().len(), 2);
-
-    let _ = std::fs::remove_dir_all(&docs);
-    let _ = std::fs::remove_dir_all(&out);
 }
 
 /// `--parallel N` must produce stdout — and the written batch file —
@@ -681,11 +678,6 @@ fn extract_parallel_output_matches_the_sequential_run_byte_for_byte() {
         seq_body, par_body,
         "the written batch files must match byte for byte too"
     );
-
-    let _ = std::fs::remove_dir_all(&docs);
-    let _ = std::fs::remove_dir_all(&probe);
-    let _ = std::fs::remove_dir_all(&seq_out);
-    let _ = std::fs::remove_dir_all(&par_out);
 }
 
 /// A bad `--parallel` flag value is refused before anything boots — no
@@ -725,9 +717,6 @@ fn extract_rejects_a_non_positive_parallel_flag() {
     );
     assert_eq!(code, 2, "{stderr}");
     assert!(stderr.contains("--parallel needs an integer"), "{stderr}");
-
-    let _ = std::fs::remove_dir_all(&docs);
-    let _ = std::fs::remove_dir_all(&out);
 }
 
 /// `TAGURU_EXTRACT_PARALLEL` is validated with the same strength as
@@ -761,9 +750,6 @@ fn extract_rejects_a_non_positive_parallel_env_var() {
             "{bad}: {stderr}"
         );
     }
-
-    let _ = std::fs::remove_dir_all(&docs);
-    let _ = std::fs::remove_dir_all(&out);
 }
 
 /// `--parallel` wins over `TAGURU_EXTRACT_PARALLEL` outright — the
@@ -798,9 +784,6 @@ fn extract_parallel_flag_overrides_the_environment_variable() {
     );
     assert_eq!(code, 0, "stdout: {stdout}\nstderr: {stderr}");
     assert!(stdout.contains("1 written"), "{stdout}");
-
-    let _ = std::fs::remove_dir_all(&docs);
-    let _ = std::fs::remove_dir_all(&out);
 }
 
 /// A chunk failure fails the whole document (no partial batch file —
@@ -914,9 +897,6 @@ fn a_failing_chunk_fails_the_document_without_dispatching_the_tail() {
          once it is recorded: saw claims at {stray_indexes:?} (failure at \
          {failing_index}, {workers} workers)"
     );
-
-    let _ = std::fs::remove_dir_all(&docs);
-    let _ = std::fs::remove_dir_all(&out);
 }
 
 /// #763: a document that fails on a later chunk keeps the earlier
@@ -978,9 +958,6 @@ fn a_late_chunk_failure_names_its_checkpoints_and_a_rerun_resumes_from_them() {
     let seen = captured.lock().unwrap();
     assert_eq!(seen.len(), 1, "only the failed chunk is re-asked: {seen:?}");
     assert_eq!(chunk_index_of(&seen[0]), 1);
-
-    let _ = std::fs::remove_dir_all(&docs);
-    let _ = std::fs::remove_dir_all(&out);
 }
 
 /// A transient 500 recovers on retry — RETRY_ATTEMPTS now covers more
@@ -1013,9 +990,6 @@ fn a_transient_five_hundred_recovers_on_retry() {
     );
     assert_eq!(code, 0, "stdout: {stdout}\nstderr: {stderr}");
     assert!(stdout.contains("1 written"), "{stdout}");
-
-    let _ = std::fs::remove_dir_all(&docs);
-    let _ = std::fs::remove_dir_all(&out);
 }
 
 /// A 429 carrying `Retry-After` uses that delay verbatim instead of
@@ -1058,9 +1032,6 @@ fn a_429_with_retry_after_is_honored_before_the_retry() {
         elapsed < std::time::Duration::from_secs(10),
         "the wait must not run away, took {elapsed:?}"
     );
-
-    let _ = std::fs::remove_dir_all(&docs);
-    let _ = std::fs::remove_dir_all(&out);
 }
 
 /// ADR 0014 (#496 S2): `--candidates` folds the document's own
@@ -1137,9 +1108,6 @@ fn extract_candidates_flag_folds_the_document_names_into_the_system_prompt() {
         "{}",
         requests[0]
     );
-
-    let _ = std::fs::remove_dir_all(&docs);
-    let _ = std::fs::remove_dir_all(&out);
 }
 
 /// ADR 0016 (#496 S4): `--coverage` reports every candidate-pair
@@ -1265,9 +1233,6 @@ fn extract_coverage_reports_uncovered_candidate_pair_sentences() {
     // associations — an empty or fabricated triple set would flag the
     // two covered sentences as well.
     assert_eq!(stderr.matches("uncovered:").count(), 1, "{stderr}");
-
-    let _ = std::fs::remove_dir_all(&docs);
-    let _ = std::fs::remove_dir_all(&out);
 }
 
 /// The `/{stem}` suffix can push a within-cap `--source-id` over the
@@ -1325,9 +1290,6 @@ fn extract_suffixed_source_ids_respect_the_name_cap() {
     );
     assert_eq!(code, 0, "stdout: {stdout}\nstderr: {stderr}");
     requests.join().unwrap();
-
-    let _ = std::fs::remove_dir_all(&docs);
-    let _ = std::fs::remove_dir_all(&out);
 }
 
 /// ADR 0060 (#1114): a `.md` segment's table becomes its own paragraph
@@ -1404,9 +1366,6 @@ fn a_markdown_table_is_separated_and_located_but_a_text_file_is_not() {
         plain.iter().all(|line| line.get("locator").is_none()),
         "{plain:?}"
     );
-
-    let _ = std::fs::remove_dir_all(&docs);
-    let _ = std::fs::remove_dir_all(&out);
 }
 
 /// ADR 0066 (#1190): the system prompt states the table rule for a
@@ -1454,9 +1413,6 @@ fn the_table_rule_is_prompted_only_for_a_segment_with_a_table() {
         "b.txt holds no table: {}",
         systems[1]
     );
-
-    let _ = std::fs::remove_dir_all(&docs);
-    let _ = std::fs::remove_dir_all(&out);
 }
 
 /// The `--source-id` usage errors name their actual cause: a
@@ -1494,7 +1450,6 @@ fn extract_source_id_usage_errors_name_their_cause() {
     );
     assert_eq!(code, 2, "{stderr}");
     assert!(stderr.contains("--source-id must not be empty"), "{stderr}");
-    let _ = std::fs::remove_dir_all(&out);
 }
 
 /// #466 S1 (ADR 0017): `--source-id`/`--date`/`--tag` bake the
@@ -1551,16 +1506,8 @@ fn extract_bakes_the_runbook_conventions_into_the_batch() {
         ("s1.md", "session:claude:abc/s1"),
         ("s2.md", "session:claude:abc/s2"),
     ] {
-        let batch_file = std::fs::read_dir(&out)
-            .unwrap()
-            .filter_map(Result::ok)
-            .map(|entry| entry.path())
-            .find(|path| {
-                path.file_name()
-                    .is_some_and(|name| name.to_string_lossy().contains(&file.replace(".md", "")))
-                    && path.extension().is_some_and(|ext| ext == "jsonl")
-            })
-            .unwrap_or_else(|| panic!("a batch file for {file}"));
+        let doc = docs.join(file);
+        let batch_file = out.join(flattened_hashed_name(doc.to_str().unwrap(), "jsonl"));
         let body = std::fs::read_to_string(&batch_file).unwrap();
         let header: Value = serde_json::from_str(body.lines().next().unwrap()).unwrap();
         assert_eq!(header["id"], expected_source, "{body}");
@@ -1659,10 +1606,6 @@ fn extract_bakes_the_runbook_conventions_into_the_batch() {
     assert_eq!(code, 1, "stdout: {stdout}\nstderr: {stderr}");
     assert!(stderr.contains("collides"), "{stderr}");
     requests.join().unwrap();
-
-    let _ = std::fs::remove_dir_all(&docs);
-    let _ = std::fs::remove_dir_all(&out);
-    let _ = std::fs::remove_dir_all(&collide_out);
 }
 
 /// TAGURU_EXTRACT_COVERAGE resolves like its boolean siblings: `1`
@@ -1759,9 +1702,6 @@ fn extract_coverage_env_resolves_like_its_boolean_siblings() {
         stderr.contains("TAGURU_EXTRACT_COVERAGE takes 1/true or 0/false"),
         "{stderr}"
     );
-
-    let _ = std::fs::remove_dir_all(&docs);
-    let _ = std::fs::remove_dir_all(&out);
 }
 
 /// ADR 0015 (#496 S3): `--vocabulary` loads an exported batch stream,
@@ -1878,9 +1818,6 @@ fn extract_vocabulary_steers_spellings_and_is_a_computation_input() {
     );
     assert_eq!(code, 1, "{stderr}");
     assert!(stderr.contains("--vocabulary"), "{stderr}");
-
-    let _ = std::fs::remove_dir_all(&docs);
-    let _ = std::fs::remove_dir_all(&out);
 }
 /// #805: an extract `--out` directory handed back as `--vocabulary`
 /// — steering a run toward its own previous output — loads the
@@ -1946,10 +1883,6 @@ fn extract_vocabulary_accepts_a_previous_extract_out_directory() {
         .nth(1)
         .unwrap_or_else(|| panic!("no context-names block: {system}"));
     assert!(block.contains("cargo-nextest"), "{block}");
-
-    let _ = std::fs::remove_dir_all(&docs);
-    let _ = std::fs::remove_dir_all(&prior);
-    let _ = std::fs::remove_dir_all(&out);
 }
 
 /// ADR 0033 (#782): `--chunk-briefing structure` prefixes every chunk
@@ -2183,9 +2116,6 @@ fn chunk_briefing_structure_prefixes_chunks_and_is_a_computation_input() {
         ),
         "{stderr}"
     );
-
-    let _ = std::fs::remove_dir_all(&docs);
-    let _ = std::fs::remove_dir_all(&out);
 }
 
 /// ADR 0033 §3.5: `--chunk-briefing overview` runs one overview call
@@ -2383,9 +2313,6 @@ fn chunk_briefing_overview_runs_a_pass_first_and_feeds_cast_and_synopsis() {
     );
     assert_eq!(code, 0, "stdout: {stdout}\nstderr: {stderr}");
     assert!(!stdout.contains("unchanged, skipped"), "{stdout}");
-
-    let _ = std::fs::remove_dir_all(&docs);
-    let _ = std::fs::remove_dir_all(&out);
 }
 
 /// ADR 0033 §3.5: a resumed document reuses the overview answers its
@@ -2501,9 +2428,6 @@ fn chunk_briefing_overview_is_checkpointed_and_a_cut_off_answer_is_skipped() {
     assert!(!stderr.contains("the overview changed"), "{stderr}");
     assert_eq!(requests.len(), 1, "chunk 1's extraction only: {requests:?}");
     assert!(stdout.contains("2 association(s)"), "{stdout}");
-
-    let _ = std::fs::remove_dir_all(&docs);
-    let _ = std::fs::remove_dir_all(&out);
 }
 
 /// ADR 0033 §3.2: `--chunk-briefing ingested` offers, for each cast
@@ -2693,9 +2617,6 @@ fn chunk_briefing_ingested_offers_the_exports_relations_for_the_cast() {
         stderr.contains("--chunk-briefing ingested needs --vocabulary"),
         "{stderr}"
     );
-
-    let _ = std::fs::remove_dir_all(&docs);
-    let _ = std::fs::remove_dir_all(&out);
 }
 
 /// ADR 0033 §3.6.2: a name the block states is the document's own —
@@ -2775,9 +2696,6 @@ fn chunk_briefing_names_pass_the_occurrence_check() {
         stderr.contains("does not appear in the segment text"),
         "{stderr}"
     );
-
-    let _ = std::fs::remove_dir_all(&docs);
-    let _ = std::fs::remove_dir_all(&out);
 }
 
 /// #1238
@@ -2862,9 +2780,6 @@ fn the_cross_chunk_correction_judges_occurrence_against_the_same_text_as_stage_o
     let batch = std::fs::read_to_string(out.join(&batches[0])).unwrap();
     assert!(batch.contains("\"subject\":\"電子署名法\""), "{batch}");
     assert!(!batch.contains("Ghost"), "{batch}");
-
-    let _ = std::fs::remove_dir_all(&docs);
-    let _ = std::fs::remove_dir_all(&out);
 }
 
 /// #758: document A settles on a concept spelling; document C offers
@@ -2942,7 +2857,7 @@ fn extract_prunes_an_alias_that_would_rewire_an_earlier_segments_concept() {
 
     // The whole directory imports — the 409 that motivated this never
     // fires.
-    let data_dir = common::scratch_dir("http-extract-claimed");
+    let data_dir = scratch_path("http-extract-claimed");
     let (code, stdout, stderr) = run_import(&data_dir, &[out.to_str().unwrap()]);
     assert_eq!(code, 0, "stdout: {stdout}\nstderr: {stderr}");
     assert!(!stderr.contains("already resolves"), "{stderr}");
@@ -2989,9 +2904,6 @@ fn extract_prunes_an_alias_that_would_rewire_an_earlier_segments_concept() {
         d.display()
     );
     assert!(stderr.contains(&expected), "{stderr}");
-
-    let _ = std::fs::remove_dir_all(&docs);
-    let _ = std::fs::remove_dir_all(&out);
 }
 
 /// ADR 0038 (#882): `--redact` masks the document before anything
@@ -3167,9 +3079,6 @@ fn extract_redact_masks_the_document_before_the_prompt_and_every_record() {
     assert!(requests[0].contains(key), "{}", requests[0]);
     assert!(!stdout.contains("redacted"), "{stdout}");
     assert!(!stderr.contains("redacted"), "{stderr}");
-
-    let _ = std::fs::remove_dir_all(&docs);
-    let _ = std::fs::remove_dir_all(&out);
 }
 
 /// ADR 0038 §3.3, the output side: a batch that carries what the
@@ -3253,9 +3162,6 @@ fn extract_redact_refuses_a_batch_carrying_sensitive_content_and_drops_placehold
     );
     assert!(stdout.contains("1 item(s) removed"), "{stdout}");
     assert_eq!(stray_batch_files(&out).len(), 1);
-
-    let _ = std::fs::remove_dir_all(&docs);
-    let _ = std::fs::remove_dir_all(&out);
 }
 
 /// TAGURU_EXTRACT_REDACT is the flag's default (a group name, or
@@ -3346,9 +3252,6 @@ fn extract_redact_env_var_dry_run_note_and_endpoint_notice() {
     );
     assert_eq!(code, 0, "{stderr}");
     assert!(!stderr.contains("--redact is off"), "{stderr}");
-
-    let _ = std::fs::remove_dir_all(&docs);
-    let _ = std::fs::remove_dir_all(&out);
 }
 
 /// ADR 0038 §3.1/§3.5 (#884): a rules file's rules mask after the
@@ -3499,9 +3402,6 @@ fn extract_redact_rules_file_extends_the_built_ins_and_joins_the_version() {
     );
     assert_eq!(code, 2, "{stderr}");
     assert!(stderr.contains("--redact-rules needs --redact"), "{stderr}");
-
-    let _ = std::fs::remove_dir_all(&docs);
-    let _ = std::fs::remove_dir_all(&out);
 }
 
 /// TAGURU_EXTRACT_CANDIDATES engages the block without the flag, and a
@@ -3553,9 +3453,6 @@ fn extract_candidates_env_var_enables_the_block_and_rejects_bad_values() {
         stderr.contains("TAGURU_EXTRACT_CANDIDATES takes 1/true or 0/false"),
         "{stderr}"
     );
-
-    let _ = std::fs::remove_dir_all(&docs);
-    let _ = std::fs::remove_dir_all(&out);
 }
 /// A non-retryable 4xx (anything but 429) fails on the first attempt
 /// without spending the retry budget.
@@ -3593,9 +3490,6 @@ fn a_non_retryable_four_hundred_fails_without_spending_the_retry_budget() {
         1,
         "a non-retryable failure must not be retried"
     );
-
-    let _ = std::fs::remove_dir_all(&docs);
-    let _ = std::fs::remove_dir_all(&out);
 }
 
 #[test]
@@ -3646,9 +3540,6 @@ fn the_extract_timeout_knob_bounds_a_stalled_provider() {
         "took {:?}",
         started.elapsed()
     );
-
-    let _ = std::fs::remove_dir_all(&docs);
-    let _ = std::fs::remove_dir_all(&out);
 }
 
 #[test]
@@ -3726,9 +3617,6 @@ fn extract_persists_the_manifest_after_each_document_not_only_at_the_end() {
         saved.contains(&fast_src),
         "manifest never recorded the completed document before the run was killed: {saved:?}"
     );
-
-    let _ = std::fs::remove_dir_all(&docs);
-    let _ = std::fs::remove_dir_all(&out);
 }
 
 #[test]
@@ -3762,9 +3650,6 @@ fn extract_fact_budget_flag_is_folded_into_the_system_prompt() {
         "{}",
         requests[0]
     );
-
-    let _ = std::fs::remove_dir_all(&docs);
-    let _ = std::fs::remove_dir_all(&out);
 }
 
 #[test]
@@ -3819,9 +3704,6 @@ fn extract_schema_flag_folds_the_type_and_relation_block_into_the_system_prompt(
         requests[0]
     );
     assert!(requests[0].contains("schema:type"), "{}", requests[0]);
-
-    let _ = std::fs::remove_dir_all(&docs);
-    let _ = std::fs::remove_dir_all(&out);
 }
 
 #[test]
@@ -3851,9 +3733,6 @@ fn extract_schema_flag_fails_the_run_at_startup_when_the_file_does_not_parse() {
     assert_eq!(code, 1, "stdout: {stdout}\nstderr: {stderr}");
     assert!(stderr.contains("broken.schema.json"), "{stderr}");
     assert!(!stdout.contains("would extract"), "{stdout}");
-
-    let _ = std::fs::remove_dir_all(&docs);
-    let _ = std::fs::remove_dir_all(&out);
 }
 
 #[test]
@@ -3879,9 +3758,6 @@ fn extract_schema_flag_fails_the_run_at_startup_when_the_file_does_not_exist() {
     assert_eq!(code, 1, "stdout: {stdout}\nstderr: {stderr}");
     assert!(stderr.contains("missing.schema.json"), "{stderr}");
     assert!(!stdout.contains("would extract"), "{stdout}");
-
-    let _ = std::fs::remove_dir_all(&docs);
-    let _ = std::fs::remove_dir_all(&out);
 }
 
 #[test]
@@ -3923,9 +3799,6 @@ fn extract_schema_flag_fails_the_run_at_startup_when_schema_install_refuses_the_
     assert_eq!(code, 1, "stdout: {stdout}\nstderr: {stderr}");
     assert!(stderr.contains("future.schema.json"), "{stderr}");
     assert!(!stdout.contains("would extract"), "{stdout}");
-
-    let _ = std::fs::remove_dir_all(&docs);
-    let _ = std::fs::remove_dir_all(&out);
 }
 
 #[test]
@@ -3950,9 +3823,6 @@ fn extract_schema_env_var_fails_the_run_at_startup_the_same_as_the_flag() {
     assert_eq!(code, 1, "stdout: {stdout}\nstderr: {stderr}");
     assert!(stderr.contains("broken.schema.json"), "{stderr}");
     assert!(!stdout.contains("would extract"), "{stdout}");
-
-    let _ = std::fs::remove_dir_all(&docs);
-    let _ = std::fs::remove_dir_all(&out);
 }
 
 /// `TAGURU_EXTRACT_MAX_ATTEMPTS` raised past the default lets a chunk
@@ -3987,9 +3857,6 @@ fn extract_max_attempts_env_var_extends_corrective_retries_past_the_default() {
     assert_eq!(code, 0, "stdout: {stdout}\nstderr: {stderr}");
     assert!(stdout.contains("1 written"), "{stdout}");
     assert_eq!(requests.join().unwrap().len(), 3);
-
-    let _ = std::fs::remove_dir_all(&docs);
-    let _ = std::fs::remove_dir_all(&out);
 }
 
 /// `TAGURU_EXTRACT_MAX_ATTEMPTS=1` means one attempt total — no
@@ -4026,9 +3893,6 @@ fn extract_max_attempts_of_one_skips_the_corrective_turn() {
         1,
         "max_attempts=1 must not send a corrective turn"
     );
-
-    let _ = std::fs::remove_dir_all(&docs);
-    let _ = std::fs::remove_dir_all(&out);
 }
 
 #[test]
@@ -4059,9 +3923,6 @@ fn extract_rejects_a_max_attempts_env_var_outside_its_range() {
             "{bad}: {stderr}"
         );
     }
-
-    let _ = std::fs::remove_dir_all(&docs);
-    let _ = std::fs::remove_dir_all(&out);
 }
 
 /// A byte cap truncates the corrective turn's replay of the model's own
@@ -4105,9 +3966,6 @@ fn extract_corrective_replay_bytes_caps_the_replayed_bad_answer() {
         "the full bad answer must not be replayed under a cap: {}",
         requests[1]
     );
-
-    let _ = std::fs::remove_dir_all(&docs);
-    let _ = std::fs::remove_dir_all(&out);
 }
 
 /// A zero byte cap omits the replay entirely, behind a placeholder —
@@ -4147,9 +4005,6 @@ fn extract_corrective_replay_bytes_of_zero_omits_the_bad_answer() {
         requests[1]
     );
     assert!(!requests[1].contains(bad_answer), "{}", requests[1]);
-
-    let _ = std::fs::remove_dir_all(&docs);
-    let _ = std::fs::remove_dir_all(&out);
 }
 
 #[test]
@@ -4180,9 +4035,6 @@ fn extract_rejects_a_corrective_replay_bytes_env_var_that_is_not_a_number() {
             "{bad}: {stderr}"
         );
     }
-
-    let _ = std::fs::remove_dir_all(&docs);
-    let _ = std::fs::remove_dir_all(&out);
 }
 
 /// #851: the names `--chunk-briefing`/`corrective_replay_bytes` retired
@@ -4229,9 +4081,6 @@ fn extract_refuses_the_retired_context_named_variables() {
             "{retired}: {stderr}"
         );
     }
-
-    let _ = std::fs::remove_dir_all(&docs);
-    let _ = std::fs::remove_dir_all(&out);
 }
 
 /// A `finish_reason: "length"` on the bad answer swaps the corrective
@@ -4285,9 +4134,6 @@ fn extract_a_length_limited_bad_answer_asks_for_shorter_and_names_the_fact_budge
         !corrective.contains("Answer again with only the JSON object."),
         "a length-limited correction must not repeat the plain ask verbatim: {corrective}"
     );
-
-    let _ = std::fs::remove_dir_all(&docs);
-    let _ = std::fs::remove_dir_all(&out);
 }
 
 /// With no new control engaged, the request body carries exactly the
@@ -4326,9 +4172,6 @@ fn extract_default_request_body_carries_exactly_the_base_keys() {
         top_level_keys(&requests[0]),
         ["messages", "model", "temperature"]
     );
-
-    let _ = std::fs::remove_dir_all(&docs);
-    let _ = std::fs::remove_dir_all(&out);
 }
 
 /// A pinned `--structured-output json-schema` sends the canonical
@@ -4383,9 +4226,6 @@ fn structured_output_json_schema_sends_the_canonical_schema_without_probing() {
         body.get("max_tokens").is_none(),
         "no budget was configured: {body}"
     );
-
-    let _ = std::fs::remove_dir_all(&docs);
-    let _ = std::fs::remove_dir_all(&out);
 }
 
 #[test]
@@ -4422,9 +4262,6 @@ fn structured_output_json_object_sends_json_mode_without_probing() {
         json_body_of(&requests[0])["response_format"],
         json!({"type": "json_object"})
     );
-
-    let _ = std::fs::remove_dir_all(&docs);
-    let _ = std::fs::remove_dir_all(&out);
 }
 
 /// `--max-output-tokens` alone engages the budget without any
@@ -4460,9 +4297,6 @@ fn structured_output_off_with_a_budget_sends_max_tokens_and_no_response_format()
     let body = json_body_of(&requests[0]);
     assert_eq!(body["max_tokens"], 512);
     assert!(body.get("response_format").is_none(), "{body}");
-
-    let _ = std::fs::remove_dir_all(&docs);
-    let _ = std::fs::remove_dir_all(&out);
 }
 
 #[test]
@@ -4513,9 +4347,6 @@ fn extract_rejects_a_bad_structured_output_value() {
         stderr.contains("TAGURU_EXTRACT_STRUCTURED_OUTPUT takes auto, json-schema"),
         "{stderr}"
     );
-
-    let _ = std::fs::remove_dir_all(&docs);
-    let _ = std::fs::remove_dir_all(&out);
 }
 
 #[test]
@@ -4564,9 +4395,6 @@ fn extract_rejects_a_bad_max_output_tokens_value() {
         stderr.contains("TAGURU_EXTRACT_MAX_OUTPUT_TOKENS needs an integer of at least 1"),
         "{stderr}"
     );
-
-    let _ = std::fs::remove_dir_all(&docs);
-    let _ = std::fs::remove_dir_all(&out);
 }
 
 /// With a budget engaged, a `length`-terminated answer escalates
@@ -4625,9 +4453,6 @@ fn length_limited_escalates_once_with_a_neutral_resend_when_a_budget_is_set() {
         requests[1]
     );
     assert!(!requests[1].contains("SHORTER"), "{}", requests[1]);
-
-    let _ = std::fs::remove_dir_all(&docs);
-    let _ = std::fs::remove_dir_all(&out);
 }
 
 #[test]
@@ -4659,9 +4484,6 @@ fn a_table_row_ending_exactly_at_the_chunk_cap_is_planned_without_a_panic() {
 
     assert_eq!(code, 0, "stdout: {stdout}\nstderr: {stderr}");
     assert_eq!(chunk_count_from_dry_run(&stdout), 2, "{stdout}");
-
-    let _ = std::fs::remove_dir_all(&docs);
-    let _ = std::fs::remove_dir_all(&out);
 }
 
 /// ADR 0020 (#762): `--chunk-bytes` / TAGURU_EXTRACT_CHUNK_BYTES set the
@@ -4723,9 +4545,6 @@ fn chunk_bytes_flag_and_env_set_the_chunk_cap() {
     let (code, stdout, _) = dry(&[("TAGURU_EXTRACT_CHUNK_BYTES", "512")], &[]);
     assert_eq!(code, 0, "{stdout}");
     assert_eq!(chunk_count_from_dry_run(&stdout), 4, "{stdout}");
-
-    let _ = std::fs::remove_dir_all(&docs);
-    let _ = std::fs::remove_dir_all(&out);
 }
 
 /// ADR 0020 (#762): under the ladder a timeout descends to the split
@@ -4831,9 +4650,6 @@ fn a_timeout_under_the_ladder_splits_instead_of_retrying_at_the_same_size() {
         "took {:?}",
         started.elapsed()
     );
-
-    let _ = std::fs::remove_dir_all(&docs);
-    let _ = std::fs::remove_dir_all(&out);
 }
 
 /// ADR 0019 (#761): TAGURU_EXTRACT_ESCALATION_FACTOR sets the escalated
@@ -4907,9 +4723,6 @@ fn escalation_factor_env_caps_the_resend_and_zero_uncaps_it() {
         stderr.contains("TAGURU_EXTRACT_ESCALATION_FACTOR needs an integer of at least 0"),
         "{stderr}"
     );
-
-    let _ = std::fs::remove_dir_all(&docs);
-    let _ = std::fs::remove_dir_all(&out);
 }
 
 /// The core regression from ADR 0001: `finish_reason: "length"` on an
@@ -4962,9 +4775,6 @@ fn a_length_terminated_answer_that_happens_to_parse_is_never_treated_as_success(
         !batch.contains("half_answer"),
         "a truncated answer's valid prefix must never import: {batch}"
     );
-
-    let _ = std::fs::remove_dir_all(&docs);
-    let _ = std::fs::remove_dir_all(&out);
 }
 
 /// Without a configured budget there is nothing to escalate: `length`
@@ -5016,9 +4826,6 @@ fn length_limited_without_a_configured_budget_splits_instead_of_escalating() {
     assert!(requests[1].contains("[0] a"), "{}", requests[1]);
     assert!(!requests[1].contains("[1] b"), "{}", requests[1]);
     assert!(requests[2].contains("[1] b"), "{}", requests[2]);
-
-    let _ = std::fs::remove_dir_all(&docs);
-    let _ = std::fs::remove_dir_all(&out);
 }
 
 /// Budget set, escalation exhausted: the piece splits, and each
@@ -5099,9 +4906,6 @@ fn length_limited_after_escalation_splits_the_piece_and_sub_pieces_restart_at_th
     assert_ne!(attempts[2]["piece_id"], moves[0]["piece_id"]);
     // A clean HTTP conversation: zero transport retries everywhere.
     assert!(attempts.iter().all(|a| a["transport_retries"] == 0));
-
-    let _ = std::fs::remove_dir_all(&docs);
-    let _ = std::fs::remove_dir_all(&out);
 }
 
 /// ADR 0035 (#854): a length-limited answer that outgrew its piece
@@ -5163,9 +4967,6 @@ fn a_runaway_answer_fails_the_source_after_one_round_with_the_move_recorded() {
     assert_eq!(attempts.len(), 1);
     assert_eq!(attempts[0]["state"], "length_limited");
     assert_eq!(attempts[0]["piece_id"], moves[0]["piece_id"]);
-
-    let _ = std::fs::remove_dir_all(&docs);
-    let _ = std::fs::remove_dir_all(&out);
 }
 
 /// TAGURU_EXTRACT_RUNAWAY_RATIO=0 restores the unjudged ladder for the
@@ -5213,9 +5014,6 @@ fn runaway_ratio_zero_keeps_the_pre_0035_path_end_to_end() {
             .any(|r| r["type"] == "move" && r["move"] == "runaway"),
         "ratio 0 records no runaway judgment"
     );
-
-    let _ = std::fs::remove_dir_all(&docs);
-    let _ = std::fs::remove_dir_all(&out);
 }
 
 /// ADR 0029 (#791): the transport-layer retries ADR 0001 §10 folds
@@ -5280,10 +5078,6 @@ stderr: {stderr}"
     let attempt = log.iter().find(|r| r["type"] == "attempt").unwrap();
     assert_eq!(attempt["transport_retries"], 2);
     assert!(!log.iter().any(|r| r["type"] == "move"), "no ladder move");
-
-    let _ = std::fs::remove_dir_all(&docs);
-    let _ = std::fs::remove_dir_all(&out);
-    let _ = std::fs::remove_dir_all(&diag_dir);
 }
 
 /// A piece too small to split that still overruns the escalated
@@ -5321,9 +5115,6 @@ fn a_minimum_unit_that_still_hits_length_after_escalation_fails_the_source() {
         "the budgeted ask and one escalation — then fail, no loop"
     );
     assert!(stray_batch_files(&out).is_empty());
-
-    let _ = std::fs::remove_dir_all(&docs);
-    let _ = std::fs::remove_dir_all(&out);
 }
 
 /// `finish_reason: "content_filter"` is terminal: no corrective turn
@@ -5361,9 +5152,6 @@ fn refusal_is_terminal_with_no_corrective_turn() {
     assert!(stderr.contains("content_filter"), "{stderr}");
     assert_eq!(captured.lock().unwrap().len(), 1);
     assert!(stray_batch_files(&out).is_empty());
-
-    let _ = std::fs::remove_dir_all(&docs);
-    let _ = std::fs::remove_dir_all(&out);
 }
 
 /// Under the ladder an empty answer gets exactly one corrective —
@@ -5396,9 +5184,6 @@ fn an_empty_answer_gets_exactly_one_corrective_however_high_max_attempts_is() {
     assert_eq!(code, 1, "stdout: {stdout}\nstderr: {stderr}");
     assert!(stderr.contains("the answer was empty"), "{stderr}");
     assert_eq!(captured.lock().unwrap().len(), 2);
-
-    let _ = std::fs::remove_dir_all(&docs);
-    let _ = std::fs::remove_dir_all(&out);
 }
 
 /// A malformed `stop` answer under the ladder still gets the ordinary
@@ -5447,9 +5232,6 @@ fn stop_malformed_still_runs_the_ordinary_corrective_loop_under_ladder_mode() {
         "{corrective}"
     );
     assert!(!corrective.contains("SHORTER"), "{corrective}");
-
-    let _ = std::fs::remove_dir_all(&docs);
-    let _ = std::fs::remove_dir_all(&out);
 }
 
 /// `auto` sends one startup probe carrying EXACTLY the extraction
@@ -5501,9 +5283,6 @@ fn auto_probe_resolves_to_json_schema_when_the_backend_honors_it() {
     let extraction = json_body_of(&requests[1]);
     assert_eq!(extraction["response_format"]["type"], "json_schema");
     assert!(extraction.get("max_tokens").is_none(), "{extraction}");
-
-    let _ = std::fs::remove_dir_all(&docs);
-    let _ = std::fs::remove_dir_all(&out);
 }
 
 /// ADR 0021 (#760): a probe-verified json_schema rung that loops on a
@@ -5581,19 +5360,12 @@ fn auto_demotes_json_schema_after_a_looping_piece_and_reports_it() {
     // a.md's attempts log, with the stderr line's reason and both
     // rungs — the restart under json_object then succeeds, so no
     // split record follows.
-    let a_batch = stray_batch_files(&out)
-        .into_iter()
-        .map(|entry| entry.to_string_lossy().into_owned())
-        .find(|name| name.contains("a.md"))
-        .unwrap();
-    let a_records: Vec<Value> = std::fs::read_to_string(out.join(".extract-trace").join(format!(
-        "{}.attempts.jsonl",
-        a_batch.trim_end_matches(".jsonl")
-    )))
-    .unwrap()
-    .lines()
-    .map(|line| serde_json::from_str::<Value>(line).unwrap())
-    .collect();
+    let a_log = flattened_hashed_name(docs.join("a.md").to_str().unwrap(), "attempts.jsonl");
+    let a_records: Vec<Value> = std::fs::read_to_string(out.join(".extract-trace").join(a_log))
+        .unwrap()
+        .lines()
+        .map(|line| serde_json::from_str::<Value>(line).unwrap())
+        .collect();
     let moves: Vec<&Value> = a_records
         .iter()
         .filter(|record| record["type"] == "move")
@@ -5632,9 +5404,6 @@ fn auto_demotes_json_schema_after_a_looping_piece_and_reports_it() {
     assert_eq!(settings["rung"], "json_schema", "{settings:?}");
     assert_eq!(settings["structured_output"], "auto");
     assert_eq!(settings["max_output_tokens"], 512);
-
-    let _ = std::fs::remove_dir_all(&docs);
-    let _ = std::fs::remove_dir_all(&out);
 }
 
 /// A prose answer to the json_schema probe fails that rung; JSON of
@@ -5693,9 +5462,6 @@ fn auto_probe_falls_back_to_json_object_when_json_schema_is_not_honored() {
         json_body_of(&requests[2])["response_format"],
         json!({"type": "json_object"})
     );
-
-    let _ = std::fs::remove_dir_all(&docs);
-    let _ = std::fs::remove_dir_all(&out);
 }
 
 /// Neither probe verified: extraction runs exactly as it always has —
@@ -5739,9 +5505,6 @@ fn auto_probe_falls_back_to_prompted_json_when_neither_probe_succeeds() {
         ["messages", "model", "temperature"],
         "an unverified endpoint gets exactly the request it always got"
     );
-
-    let _ = std::fs::remove_dir_all(&docs);
-    let _ = std::fs::remove_dir_all(&out);
 }
 
 /// `--dry-run` calls nothing, so it probes nothing — `auto` resolves
@@ -5768,9 +5531,6 @@ fn auto_probe_is_skipped_under_dry_run() {
     assert_eq!(code, 0, "stdout: {stdout}\nstderr: {stderr}");
     assert!(stdout.contains("would extract"), "{stdout}");
     assert!(!stderr.contains("structured output:"), "{stderr}");
-
-    let _ = std::fs::remove_dir_all(&docs);
-    let _ = std::fs::remove_dir_all(&out);
 }
 
 /// The requested mode is a manifest computation input: changing it
@@ -5830,9 +5590,6 @@ fn changing_structured_output_mode_forces_a_re_extraction() {
     let (code, stdout, _) = run_extract(&out, &provider, &mode_args);
     assert_eq!(code, 0, "{stdout}");
     assert!(stdout.contains("1 unchanged"), "{stdout}");
-
-    let _ = std::fs::remove_dir_all(&docs);
-    let _ = std::fs::remove_dir_all(&out);
 }
 
 #[test]
@@ -5881,9 +5638,6 @@ fn changing_the_create_block_forces_a_re_extraction() {
     extract(&["--name", "manuals"], true);
     extract(&["--name", "manuals", "--description", "d"], true);
     extract(&["--name", "manuals", "--description", "d"], false);
-
-    let _ = std::fs::remove_dir_all(&docs);
-    let _ = std::fs::remove_dir_all(&out);
 }
 
 #[test]
@@ -5937,9 +5691,6 @@ fn changing_max_output_tokens_forces_a_re_extraction() {
     let (code, stdout, _) = run_extract(&out, &provider, &budget_args);
     assert_eq!(code, 0, "{stdout}");
     assert!(stdout.contains("1 unchanged"), "{stdout}");
-
-    let _ = std::fs::remove_dir_all(&docs);
-    let _ = std::fs::remove_dir_all(&out);
 }
 
 // Issue #199: merge-level silent item drop replaced by path-addressed
@@ -6002,9 +5753,6 @@ fn strict_default_corrects_an_invalid_weight_and_keeps_every_item() {
         "{}",
         requests[1]
     );
-
-    let _ = std::fs::remove_dir_all(&docs);
-    let _ = std::fs::remove_dir_all(&out);
 }
 
 /// When the corrected answer is still invalid, the segment fails
@@ -6050,9 +5798,6 @@ fn strict_default_fails_the_source_when_the_corrected_answer_is_still_invalid() 
         "a failed source must not write a batch file"
     );
     assert_eq!(requests.join().unwrap().len(), 2);
-
-    let _ = std::fs::remove_dir_all(&docs);
-    let _ = std::fs::remove_dir_all(&out);
 }
 
 /// A failed re-extraction (`--force` against an always-invalid stub)
@@ -6121,9 +5866,6 @@ fn a_failed_reextraction_leaves_the_existing_batch_untouched() {
         original_bytes,
         "a failed re-extraction must not touch the existing batch"
     );
-
-    let _ = std::fs::remove_dir_all(&docs);
-    let _ = std::fs::remove_dir_all(&out);
 }
 
 /// Stage 2 (cross-chunk alias validation): a shadowing alias earns
@@ -6178,9 +5920,6 @@ fn a_shadowing_alias_earns_a_cross_chunk_corrective_turn() {
         "{}",
         requests[1]
     );
-
-    let _ = std::fs::remove_dir_all(&docs);
-    let _ = std::fs::remove_dir_all(&out);
 }
 
 /// ADR 0022 (#763): a shadowing alias the corrective turn does not fix
@@ -6240,9 +5979,6 @@ fn an_uncorrected_shadowing_alias_is_removed_and_the_document_still_lands() {
     let batch = std::fs::read_to_string(out.join(&batches[0])).unwrap();
     assert!(batch.contains("\"subject\":\"a\""), "{batch}");
     assert!(!batch.contains("\"alias\""), "{batch}");
-
-    let _ = std::fs::remove_dir_all(&docs);
-    let _ = std::fs::remove_dir_all(&out);
 }
 
 /// A Stage 2 issue names the item in the ANSWER the corrective turn
@@ -6305,9 +6041,6 @@ fn a_cross_chunk_corrective_turn_names_items_by_their_place_in_the_answer() {
         "{}",
         requests[1]
     );
-
-    let _ = std::fs::remove_dir_all(&docs);
-    let _ = std::fs::remove_dir_all(&out);
 }
 
 /// ADR 0022's removal of an alias the corrective turn left standing
@@ -6357,9 +6090,6 @@ fn an_uncorrected_alias_removal_names_its_place_in_the_answer() {
     );
     assert!(stderr.contains(&self_alias), "{stderr}");
     assert!(stderr.contains(&shadowing), "{stderr}");
-
-    let _ = std::fs::remove_dir_all(&docs);
-    let _ = std::fs::remove_dir_all(&out);
 }
 
 /// ADR 0032 (#811): a Stage 2 corrective answer that ends at the
@@ -6458,9 +6188,6 @@ fn a_cut_off_cross_chunk_correction_is_resent_once_at_the_escalated_budget() {
     assert_eq!(batches.len(), 1, "{batches:?}");
     let batch = std::fs::read_to_string(out.join(&batches[0])).unwrap();
     assert!(batch.contains("\"alias\":\"x\""), "{batch}");
-
-    let _ = std::fs::remove_dir_all(&docs);
-    let _ = std::fs::remove_dir_all(&out);
 }
 
 /// ADR 0032 (#811): a correction cut off even at the escalated budget
@@ -6547,9 +6274,6 @@ fn a_correction_cut_off_at_the_escalated_budget_leaves_its_alias_to_the_prune() 
     assert!(batch.contains("\"subject\":\"a\""), "{batch}");
     assert!(!batch.contains("\"alias\""), "{batch}");
     assert!(!batch.contains("truncated"), "{batch}");
-
-    let _ = std::fs::remove_dir_all(&docs);
-    let _ = std::fs::remove_dir_all(&out);
 }
 
 /// ADR 0032 (#811): with no budget configured there is no ladder and
@@ -6608,9 +6332,6 @@ fn a_cut_off_correction_without_a_budget_is_not_resent() {
         !records.iter().any(|r| r["type"] == "move"),
         "no ladder, no move: {records:?}"
     );
-
-    let _ = std::fs::remove_dir_all(&docs);
-    let _ = std::fs::remove_dir_all(&out);
 }
 
 /// ADR 0013 (#496 S1): a dangling canonical is no longer a corrective
@@ -6664,9 +6385,6 @@ fn a_dangling_alias_is_pruned_mechanically_with_zero_corrective_turns() {
         1,
         "a dangling canonical must not spend a corrective turn"
     );
-
-    let _ = std::fs::remove_dir_all(&docs);
-    let _ = std::fs::remove_dir_all(&out);
 }
 
 /// A `--questions` answer citing a paragraph out of the document's
@@ -6716,9 +6434,6 @@ fn an_out_of_range_question_paragraph_earns_a_corrective_turn() {
         "{}",
         requests[1]
     );
-
-    let _ = std::fs::remove_dir_all(&docs);
-    let _ = std::fs::remove_dir_all(&out);
 }
 
 /// An alias in an early chunk whose canonical only shows up in a later
@@ -6787,9 +6502,6 @@ fn a_chunk_1_alias_resolved_by_a_later_chunk_needs_no_corrective_turn() {
         total_chunks,
         "a canonical resolved by a later chunk must not trigger any corrective turn"
     );
-
-    let _ = std::fs::remove_dir_all(&docs);
-    let _ = std::fs::remove_dir_all(&out);
 }
 
 /// `--lossy` restores the pre-#199 drop-and-proceed behavior exactly:
@@ -6836,9 +6548,6 @@ fn lossy_flag_skips_correction_and_marks_the_drop_explicitly() {
         1,
         "--lossy must never spend a corrective turn on a validity issue"
     );
-
-    let _ = std::fs::remove_dir_all(&docs);
-    let _ = std::fs::remove_dir_all(&out);
 }
 
 /// `TAGURU_EXTRACT_MAX_ATTEMPTS=1` bounds Stage 1's validity corrective
@@ -6882,9 +6591,6 @@ fn strict_default_with_max_attempts_of_one_skips_the_validity_corrective_turn() 
         1,
         "max_attempts=1 must not send a corrective turn even for a validity issue"
     );
-
-    let _ = std::fs::remove_dir_all(&docs);
-    let _ = std::fs::remove_dir_all(&out);
 }
 
 #[test]
@@ -6913,9 +6619,6 @@ fn extract_rejects_a_bad_lossy_env_var_value() {
         stderr.contains("TAGURU_EXTRACT_LOSSY takes 1/true or 0/false"),
         "{stderr}"
     );
-
-    let _ = std::fs::remove_dir_all(&docs);
-    let _ = std::fs::remove_dir_all(&out);
 }
 
 /// TAGURU_EXTRACT_LOSSY alone (no `--lossy` flag) must engage lossy
@@ -6952,9 +6655,6 @@ fn extract_lossy_env_var_enables_lossy_mode_without_the_flag() {
     assert_eq!(code, 0, "stdout: {stdout}\nstderr: {stderr}");
     assert!(stdout.contains("(--lossy)"), "{stdout}");
     assert_eq!(requests.join().unwrap().len(), 1);
-
-    let _ = std::fs::remove_dir_all(&docs);
-    let _ = std::fs::remove_dir_all(&out);
 }
 
 // ---------------------------------------------------------------------
@@ -7028,10 +6728,6 @@ fn diagnostics_out_writes_one_record_per_attempt_with_the_shared_state_vocabular
     assert_eq!(records[1]["state"], "stop_valid");
     assert!(records[1]["parse_error"].is_null());
     assert!(records[1]["validation_issues"].is_null());
-
-    let _ = std::fs::remove_dir_all(&docs);
-    let _ = std::fs::remove_dir_all(&out);
-    let _ = std::fs::remove_dir_all(&diag_dir);
 }
 
 /// `--diagnostics-out` wins over a conflicting TAGURU_EXTRACT_DIAGNOSTICS
@@ -7070,11 +6766,6 @@ fn diagnostics_out_flag_wins_over_the_environment_variable() {
         !env_path.exists(),
         "the env var's path must be ignored once the flag is given: {env_path:?}"
     );
-
-    let _ = std::fs::remove_dir_all(&docs);
-    let _ = std::fs::remove_dir_all(&out);
-    let _ = std::fs::remove_dir_all(&env_dir);
-    let _ = std::fs::remove_dir_all(&flag_dir);
 }
 
 /// TAGURU_EXTRACT_DIAGNOSTICS alone (no flag) also opens the sidecar.
@@ -7104,10 +6795,6 @@ fn diagnostics_env_var_alone_opens_the_sidecar() {
     assert_eq!(code, 0, "stdout: {stdout}\nstderr: {stderr}");
     let records = read_attempt_records(&diag);
     assert_eq!(records.len(), 1, "{records:?}");
-
-    let _ = std::fs::remove_dir_all(&docs);
-    let _ = std::fs::remove_dir_all(&out);
-    let _ = std::fs::remove_dir_all(&diag_dir);
 }
 
 /// A non-numeric TAGURU_EXTRACT_DIAGNOSTICS_RAW_BYTES is a hard usage
@@ -7138,9 +6825,6 @@ fn diagnostics_raw_bytes_env_var_rejects_a_non_integer() {
         stderr.contains("TAGURU_EXTRACT_DIAGNOSTICS_RAW_BYTES"),
         "{stderr}"
     );
-
-    let _ = std::fs::remove_dir_all(&docs);
-    let _ = std::fs::remove_dir_all(&out);
 }
 
 /// The #188 acceptance criterion: a length-terminated attempt, an
@@ -7195,9 +6879,6 @@ fn diagnostics_distinguishes_length_limited_empty_and_refusal_states() {
             "escalation records the factored cap it resent at: {:?}",
             records[1]
         );
-
-        let _ = std::fs::remove_dir_all(&out);
-        let _ = std::fs::remove_dir_all(&diag_dir);
     }
 
     {
@@ -7233,9 +6914,6 @@ fn diagnostics_distinguishes_length_limited_empty_and_refusal_states() {
         assert_eq!(records.len(), 2, "{records:?}");
         assert_eq!(records[0]["state"], "empty");
         assert_eq!(records[1]["state"], "empty");
-
-        let _ = std::fs::remove_dir_all(&out);
-        let _ = std::fs::remove_dir_all(&diag_dir);
     }
 
     {
@@ -7272,12 +6950,7 @@ fn diagnostics_distinguishes_length_limited_empty_and_refusal_states() {
         assert_eq!(records.len(), 1, "{records:?}");
         assert_eq!(records[0]["state"], "refusal");
         assert!(!records[0]["parse_error"].is_null());
-
-        let _ = std::fs::remove_dir_all(&out);
-        let _ = std::fs::remove_dir_all(&diag_dir);
     }
-
-    let _ = std::fs::remove_dir_all(&docs);
 }
 
 /// A timeout is one attempt, not one per transport retry — the four
@@ -7333,10 +7006,6 @@ fn diagnostics_records_a_timeout_as_a_single_attempt_with_no_provider_metadata()
     assert_eq!(records[0]["state"], "timeout");
     assert!(records[0]["provider_metadata"].is_null());
     assert!(!records[0]["parse_error"].is_null());
-
-    let _ = std::fs::remove_dir_all(&docs);
-    let _ = std::fs::remove_dir_all(&out);
-    let _ = std::fs::remove_dir_all(&diag_dir);
 }
 
 /// A non-retryable 4xx is TRANSPORT, not TIMEOUT — the provider
@@ -7377,10 +7046,6 @@ fn diagnostics_records_a_non_retryable_http_error_as_transport() {
         "{:?}",
         records[0]
     );
-
-    let _ = std::fs::remove_dir_all(&docs);
-    let _ = std::fs::remove_dir_all(&out);
-    let _ = std::fs::remove_dir_all(&diag_dir);
 }
 
 /// Token counts the provider reports land in `provider_metadata`,
@@ -7418,10 +7083,6 @@ fn diagnostics_reports_provider_token_usage_when_present() {
     assert_eq!(metadata["input_tokens"], 123);
     assert_eq!(metadata["output_tokens"], 45);
     assert_eq!(metadata["total_tokens"], 168);
-
-    let _ = std::fs::remove_dir_all(&docs);
-    let _ = std::fs::remove_dir_all(&out);
-    let _ = std::fs::remove_dir_all(&diag_dir);
 }
 
 /// TAGURU_EXTRACT_DIAGNOSTICS_RAW_BYTES opts into a byte-capped raw
@@ -7463,10 +7124,6 @@ fn diagnostics_raw_bytes_attaches_a_capped_response_text() {
         .expect("response_text must be present when RAW_BYTES is set");
     assert!(text.starts_with("this rep"), "{text:?}");
     assert!(text.contains("[truncated to 8 bytes]"), "{text:?}");
-
-    let _ = std::fs::remove_dir_all(&docs);
-    let _ = std::fs::remove_dir_all(&out);
-    let _ = std::fs::remove_dir_all(&diag_dir);
 }
 
 /// Without TAGURU_EXTRACT_DIAGNOSTICS_RAW_BYTES, `response_text` never
@@ -7503,10 +7160,6 @@ fn diagnostics_omits_response_text_when_raw_bytes_is_unset() {
         "metadata-only by default: {:?}",
         records[0]
     );
-
-    let _ = std::fs::remove_dir_all(&docs);
-    let _ = std::fs::remove_dir_all(&out);
-    let _ = std::fs::remove_dir_all(&diag_dir);
 }
 
 /// A killed run keeps every diagnostics record already written — the
@@ -7608,10 +7261,6 @@ fn diagnostics_is_written_incrementally_and_survives_a_kill() {
         .expect("an attempt record must have landed");
     assert_eq!(record["state"], "stop_valid");
     assert_eq!(record["source"], fast_src.as_str());
-
-    let _ = std::fs::remove_dir_all(&docs);
-    let _ = std::fs::remove_dir_all(&out);
-    let _ = std::fs::remove_dir_all(&diag_dir);
 }
 
 /// Without `--diagnostics-out`/TAGURU_EXTRACT_DIAGNOSTICS, extract
@@ -7645,10 +7294,6 @@ fn extract_without_diagnostics_out_writes_no_sidecar() {
         "extract must never write a diagnostics sidecar without \
          --diagnostics-out/TAGURU_EXTRACT_DIAGNOSTICS"
     );
-
-    let _ = std::fs::remove_dir_all(&docs);
-    let _ = std::fs::remove_dir_all(&out);
-    let _ = std::fs::remove_dir_all(&diag_dir);
 }
 
 /// `--dry-run` calls nothing, so it opens no sidecar either (the usage
@@ -7679,10 +7324,6 @@ fn dry_run_opens_no_diagnostics_sidecar_and_no_trace() {
     assert!(stdout.contains("would extract"), "{stdout}");
     assert!(!diag.exists(), "--dry-run must not open the sidecar");
     assert!(!out.join(".extract-trace").exists());
-
-    let _ = std::fs::remove_dir_all(&docs);
-    let _ = std::fs::remove_dir_all(&out);
-    let _ = std::fs::remove_dir_all(&diag_dir);
 }
 
 /// Stage 2's cross-chunk alias correction earns its own diagnostics
@@ -7769,10 +7410,6 @@ fn diagnostics_records_the_stage_two_cross_chunk_correction() {
         .unwrap();
     assert_eq!(alias["alias"], "x");
     assert_eq!(alias["piece_id"], piece["piece_id"]);
-
-    let _ = std::fs::remove_dir_all(&docs);
-    let _ = std::fs::remove_dir_all(&out);
-    let _ = std::fs::remove_dir_all(&diag_dir);
 }
 
 /// `--parallel` dispatches chunk workers concurrently onto the same
@@ -7817,10 +7454,6 @@ fn diagnostics_records_every_chunk_attempt_under_parallel() {
         assert_eq!(record["state"], "stop_valid");
         assert_eq!(record["stage"], "item");
     }
-
-    let _ = std::fs::remove_dir_all(&docs);
-    let _ = std::fs::remove_dir_all(&out);
-    let _ = std::fs::remove_dir_all(&diag_dir);
 }
 
 /// Issue #262, ADR 0003 §7: one `type: "chunk"` record per chunk,
@@ -7905,10 +7538,6 @@ fn diagnostics_writes_one_chunk_record_per_chunk_before_any_attempt() {
             pair[0]
         );
     }
-
-    let _ = std::fs::remove_dir_all(&docs);
-    let _ = std::fs::remove_dir_all(&out);
-    let _ = std::fs::remove_dir_all(&diag_dir);
 }
 
 /// Issue #262, ADR 0003 §7: one `type: "segment"` record per document
@@ -7988,10 +7617,6 @@ fn diagnostics_writes_a_document_record_whose_counts_match_the_written_batch() {
         expected_path.display().to_string()
     );
     assert!(expected_path.is_file());
-
-    let _ = std::fs::remove_dir_all(&docs);
-    let _ = std::fs::remove_dir_all(&out);
-    let _ = std::fs::remove_dir_all(&diag_dir);
 }
 
 /// `--lossy` wins over a conflicting TAGURU_EXTRACT_LOSSY=false, the
@@ -8028,29 +7653,22 @@ fn extract_lossy_flag_overrides_the_environment_variable() {
     assert_eq!(code, 0, "stdout: {stdout}\nstderr: {stderr}");
     assert!(stdout.contains("(--lossy)"), "{stdout}");
     assert_eq!(requests.join().unwrap().len(), 1);
-
-    let _ = std::fs::remove_dir_all(&docs);
-    let _ = std::fs::remove_dir_all(&out);
 }
 
 // -- issue #179: durable chunk checkpoints, cooperative stop, and resume ------------------
 
-/// The on-disk path of one document's chunk checkpoint file — the
-/// flatten-then-hash-suffix naming scheme `extract.rs`'s private
-/// `checkpoint_file_name` uses, replicated here since an integration
-/// test only ever sees the compiled binary's filesystem effects. Every
-/// source gets the 16-hex-character hash suffix unconditionally
-/// (issue #227); the >120-byte truncation of the flattened prefix
-/// isn't replicated since every source used in these tests is short.
+/// `flattened_hashed_name` of `src/extract/manifest.rs` (issue #227).
+fn flattened_hashed_name(source: &str, extension: &str) -> String {
+    let mut name = source.replace(['/', '\\', ':'], "__");
+    if name.len() > 120 {
+        name.truncate(name.floor_char_boundary(96));
+    }
+    format!("{name}-{}.{extension}", &sha256_hex_of(source)[..16])
+}
+
 fn checkpoint_file_path(out: &std::path::Path, source: &str) -> std::path::PathBuf {
-    use sha2::{Digest, Sha256};
-    let name = source.replace(['/', '\\', ':'], "__");
-    let hash: String = Sha256::digest(source.as_bytes())
-        .iter()
-        .map(|byte| format!("{byte:02x}"))
-        .collect();
     out.join(".extract-checkpoints")
-        .join(format!("{name}-{}.json", &hash[..16]))
+        .join(flattened_hashed_name(source, "json"))
 }
 
 /// The number of pieces recorded in one document's checkpoint file, or
@@ -8069,12 +7687,10 @@ fn checkpoint_pieces_count(out: &std::path::Path, source: &str) -> usize {
 /// produces valid JSON — the document fails after chunk 1 exhausts its
 /// corrective attempts, but only after chunk 0 already landed
 /// durably in the checkpoint file. Confirms the 2-chunk shape via
-/// `--dry-run` first rather than assuming it. Returns the document path
-/// and its freshly created `--out` directory for the caller's own
-/// follow-up run(s).
+/// `--dry-run` first rather than assuming it.
 fn setup_one_checkpointed_chunk_and_one_failure(
     tag: &str,
-) -> (std::path::PathBuf, std::path::PathBuf) {
+) -> (ScratchPath, std::path::PathBuf, ScratchPath) {
     let docs = batch_dir(&format!("{tag}-docs"));
     let doc = docs.join("a.md");
     std::fs::write(&doc, multi_chunk_document(9)).unwrap();
@@ -8145,7 +7761,7 @@ fn setup_one_checkpointed_chunk_and_one_failure(
         "chunk 0's checkpoint must survive chunk 1's failure"
     );
 
-    (doc, out)
+    (docs, doc, out)
 }
 
 /// The checkpoint's whole point: a chunk that already succeeded is
@@ -8154,7 +7770,8 @@ fn setup_one_checkpointed_chunk_and_one_failure(
 /// one just fails outright on chunk 1, the ordinary way).
 #[test]
 fn checkpoint_reuses_a_completed_chunk_after_a_failed_document_without_recalling_the_model() {
-    let (doc, out) = setup_one_checkpointed_chunk_and_one_failure("extract-checkpoint-reuse");
+    let (_docs, doc, out) =
+        setup_one_checkpointed_chunk_and_one_failure("extract-checkpoint-reuse");
     let doc_src = doc.to_str().unwrap();
 
     // Only chunk 1 should ever connect — chunk 0 comes from its
@@ -8185,9 +7802,6 @@ fn checkpoint_reuses_a_completed_chunk_after_a_failed_document_without_recalling
         0,
         "the checkpoint file must be cleared once the batch lands"
     );
-
-    let _ = std::fs::remove_dir_all(doc.parent().unwrap());
-    let _ = std::fs::remove_dir_all(&out);
 }
 
 /// `--dry-run` (issue #179's requirement) reports a nonzero reusable
@@ -8195,7 +7809,8 @@ fn checkpoint_reuses_a_completed_chunk_after_a_failed_document_without_recalling
 /// model.
 #[test]
 fn dry_run_reports_a_reusable_count_from_a_prior_incomplete_run() {
-    let (doc, out) = setup_one_checkpointed_chunk_and_one_failure("extract-checkpoint-dryrun");
+    let (_docs, doc, out) =
+        setup_one_checkpointed_chunk_and_one_failure("extract-checkpoint-dryrun");
     let doc_src = doc.to_str().unwrap();
 
     // The checkpoint's fingerprint recorded "stub-model" (the setup
@@ -8217,9 +7832,6 @@ fn dry_run_reports_a_reusable_count_from_a_prior_incomplete_run() {
         stdout.contains("2 chunk(s), 1 reusable from checkpoint"),
         "{stdout}"
     );
-
-    let _ = std::fs::remove_dir_all(doc.parent().unwrap());
-    let _ = std::fs::remove_dir_all(&out);
 }
 
 /// `--force` extends its existing "redo this document" meaning one
@@ -8227,7 +7839,8 @@ fn dry_run_reports_a_reusable_count_from_a_prior_incomplete_run() {
 /// would otherwise be perfectly reusable.
 #[test]
 fn force_ignores_existing_checkpoints_and_recalls_every_chunk() {
-    let (doc, out) = setup_one_checkpointed_chunk_and_one_failure("extract-checkpoint-force");
+    let (_docs, doc, out) =
+        setup_one_checkpointed_chunk_and_one_failure("extract-checkpoint-force");
     let doc_src = doc.to_str().unwrap();
 
     // Both chunks must connect this time, in order — --force discards
@@ -8261,9 +7874,6 @@ fn force_ignores_existing_checkpoints_and_recalls_every_chunk() {
         2,
         "--force must re-call every chunk despite an existing, fingerprint-compatible checkpoint"
     );
-
-    let _ = std::fs::remove_dir_all(doc.parent().unwrap());
-    let _ = std::fs::remove_dir_all(&out);
 }
 
 /// `--resume-from read/plan/steer` (#822) extends `--force`'s "redo
@@ -8274,7 +7884,7 @@ fn force_ignores_existing_checkpoints_and_recalls_every_chunk() {
 #[test]
 fn resume_from_read_plan_steer_also_ignore_existing_checkpoints() {
     for step in ["read", "plan", "steer"] {
-        let (doc, out) = setup_one_checkpointed_chunk_and_one_failure(&format!(
+        let (_docs, doc, out) = setup_one_checkpointed_chunk_and_one_failure(&format!(
             "extract-resume-checkpoint-{step}"
         ));
         let doc_src = doc.to_str().unwrap();
@@ -8310,9 +7920,6 @@ fn resume_from_read_plan_steer_also_ignore_existing_checkpoints() {
             "{step}: --resume-from {step} must re-call every chunk despite an existing, \
              fingerprint-compatible checkpoint"
         );
-
-        let _ = std::fs::remove_dir_all(doc.parent().unwrap());
-        let _ = std::fs::remove_dir_all(&out);
     }
 }
 
@@ -8322,7 +7929,8 @@ fn resume_from_read_plan_steer_also_ignore_existing_checkpoints() {
 /// reuse of an output computed under different rules.
 #[test]
 fn a_changed_fact_budget_invalidates_checkpoints_even_though_content_is_unchanged() {
-    let (doc, out) = setup_one_checkpointed_chunk_and_one_failure("extract-checkpoint-factbudget");
+    let (_docs, doc, out) =
+        setup_one_checkpointed_chunk_and_one_failure("extract-checkpoint-factbudget");
     let doc_src = doc.to_str().unwrap();
 
     // Both chunks must connect this time, in order — the changed
@@ -8357,9 +7965,6 @@ fn a_changed_fact_budget_invalidates_checkpoints_even_though_content_is_unchange
         2,
         "a changed --fact-budget must invalidate chunk 0's checkpoint, not silently reuse it"
     );
-
-    let _ = std::fs::remove_dir_all(doc.parent().unwrap());
-    let _ = std::fs::remove_dir_all(&out);
 }
 
 /// Issue #179's core durability claim, the hard way: a chunk that
@@ -8452,9 +8057,6 @@ fn checkpoint_resumes_a_killed_multi_chunk_document_without_recalling_completed_
         1,
         "chunk 0 must not be re-requested after resuming from a killed run's checkpoint"
     );
-
-    let _ = std::fs::remove_dir_all(&docs);
-    let _ = std::fs::remove_dir_all(&out);
 }
 
 /// Issue #179's amendment: ADR 0001 §7's split rung (Option D) can
@@ -8567,9 +8169,6 @@ fn checkpoint_resumes_the_not_yet_completed_sub_piece_after_a_kill_mid_split() {
         "the one request must carry the second sub-piece alone"
     );
     drop(requests);
-
-    let _ = std::fs::remove_dir_all(&docs);
-    let _ = std::fs::remove_dir_all(&out);
 }
 
 /// Blocks until `stderr` prints the line `StopSignal::install()` emits
@@ -8773,9 +8372,6 @@ fn cooperative_sigint_stops_between_chunks_and_a_rerun_resumes() {
         1,
         "chunk 0 must not be re-requested on resume after the cooperative stop"
     );
-
-    let _ = std::fs::remove_dir_all(&docs);
-    let _ = std::fs::remove_dir_all(&out);
 }
 
 /// The escape hatch: a SECOND SIGINT forces an immediate exit even
@@ -8887,9 +8483,6 @@ fn a_second_sigint_forces_an_immediate_exit_even_while_permanently_blocked() {
         0,
         "the one chunk never completed, so nothing should be checkpointed"
     );
-
-    let _ = std::fs::remove_dir_all(&docs);
-    let _ = std::fs::remove_dir_all(&out);
 }
 
 // =====================================================================
@@ -9089,10 +8682,6 @@ fn trace_joins_every_batch_item_to_its_piece_and_the_sidecar_attempt() {
     assert_eq!(piece_of(shared), 0, "{shared:?}");
     let alias = items.iter().find(|item| item["item"] == "concept").unwrap();
     assert_eq!(piece_of(alias), 0, "{alias:?}");
-
-    let _ = std::fs::remove_dir_all(&docs);
-    let _ = std::fs::remove_dir_all(&out);
-    let _ = std::fs::remove_dir_all(&diag_dir);
 }
 
 /// ADR 0023 §3.5: a unit reused from a checkpoint keeps the attempt
@@ -9206,10 +8795,6 @@ fn trace_marks_a_checkpoint_reused_piece_with_the_producing_runs_attempt() {
     )
     .unwrap();
     assert_eq!(before, after);
-
-    let _ = std::fs::remove_dir_all(&docs);
-    let _ = std::fs::remove_dir_all(&out);
-    let _ = std::fs::remove_dir_all(&diag_dir);
 }
 
 /// #786 / ADR 0023 §3.7: every item the model wrote that the batch
@@ -9342,10 +8927,6 @@ fn trace_records_every_lost_item_with_its_original_text() {
             .iter()
             .all(|l| !l["text"].as_str().unwrap().is_empty())
     );
-
-    let _ = std::fs::remove_dir_all(&docs);
-    let _ = std::fs::remove_dir_all(&out);
-    let _ = std::fs::remove_dir_all(&diag_dir);
 }
 
 // =====================================================================
@@ -9518,10 +9099,6 @@ fn attempts_log_keeps_every_completions_full_prompt_and_answer() {
     assert_eq!(sidecar_second["corrects"]["run_id"], run_id);
     // The sidecar itself still carries no raw text without the opt-in.
     assert!(sidecar_second.get("response_text").is_none());
-
-    let _ = std::fs::remove_dir_all(&docs);
-    let _ = std::fs::remove_dir_all(&out);
-    let _ = std::fs::remove_dir_all(&diag_dir);
 }
 
 /// A document that fails keeps its attempts log (that is what the log
@@ -9643,9 +9220,6 @@ fn attempts_log_survives_a_failure_and_is_appended_to_on_resume() {
         1,
         "{after_force:?}"
     );
-
-    let _ = std::fs::remove_dir_all(&docs);
-    let _ = std::fs::remove_dir_all(&out);
 }
 
 /// `TAGURU_EXTRACT_TRACE_ATTEMPTS=off` is the opt-out: no attempts log,
@@ -9685,9 +9259,6 @@ fn attempts_log_can_be_switched_off() {
         })
         .count();
     assert_eq!(logs, 0);
-
-    let _ = std::fs::remove_dir_all(&docs);
-    let _ = std::fs::remove_dir_all(&out);
 }
 
 /// #789 / ADR 0027: the trace's `steering` record shows exactly what
@@ -9728,12 +9299,8 @@ fn trace_steering_record_carries_candidates_and_reuse_vocabulary() {
     );
     assert_eq!(code, 0, "stdout: {stdout}\nstderr: {stderr}");
 
-    let steering_of = |name: &str| -> Value {
-        let batch = stray_batch_files(&out)
-            .into_iter()
-            .map(|entry| entry.to_string_lossy().into_owned())
-            .find(|file| file.contains(name))
-            .unwrap();
+    let steering_of = |doc: &std::path::Path| -> Value {
+        let batch = flattened_hashed_name(doc.to_str().unwrap(), "jsonl");
         std::fs::read_to_string(out.join(".extract-trace").join(&batch))
             .unwrap()
             .lines()
@@ -9743,7 +9310,7 @@ fn trace_steering_record_carries_candidates_and_reuse_vocabulary() {
     };
     // Documents run in sorted order: a.md first, with an empty
     // vocabulary; b.md second, offered a.md's labels with counts.
-    let first_steering = steering_of("a.md");
+    let first_steering = steering_of(&first);
     assert_eq!(first_steering["chunk_index"], Value::Null);
     assert_eq!(first_steering["vocabulary"], json!([]));
     assert_eq!(first_steering["context_names"], json!([]));
@@ -9758,7 +9325,7 @@ fn trace_steering_record_carries_candidates_and_reuse_vocabulary() {
     assert!(candidates.contains(&"beta"), "{candidates:?}");
     assert!(!candidates.contains(&"gamma"), "a.md's own names only");
 
-    let second_steering = steering_of("b.md");
+    let second_steering = steering_of(&second);
     // a.md kept one association (the gamma one was mechanically
     // removed — its names never occur in a.md) — the reuse list b.md
     // saw says so, count and all.
@@ -9774,9 +9341,6 @@ fn trace_steering_record_carries_candidates_and_reuse_vocabulary() {
         .collect();
     assert!(candidates.contains(&"gamma"), "{candidates:?}");
     assert!(!candidates.contains(&"alpha"), "b.md's own names only");
-
-    let _ = std::fs::remove_dir_all(&docs);
-    let _ = std::fs::remove_dir_all(&out);
 }
 
 /// ADR 0027's `null` contract, regression for the empty-schema edge: a
@@ -9870,9 +9434,6 @@ fn trace_steering_schema_is_null_exactly_when_no_schema_block_was_prompted() {
         json!([]),
         "{steering}"
     );
-
-    let _ = std::fs::remove_dir_all(&docs);
-    let _ = std::fs::remove_dir_all(&out);
 }
 
 /// #792: `scripts/extract_metrics.py` aggregates the trace and
@@ -9993,9 +9554,6 @@ fn extract_metrics_script_aggregates_a_real_run() {
     assert!(compared.status.success(), "{text}");
     assert!(text.contains("Compared to baseline"), "{text}");
     assert!(text.contains("| assoc loss | 0 | 0 | 1 |"), "{text}");
-
-    let _ = std::fs::remove_dir_all(&docs);
-    let _ = std::fs::remove_dir_all(&out);
 }
 
 /// #793: `taguru anchoring` judges a real extract run's batches — the
@@ -10134,9 +9692,6 @@ fn anchoring_command_rates_a_real_run_and_the_script_folds_it_in() {
         "{text}"
     );
     assert!(warnings.contains("'b.md'"), "{warnings}");
-
-    let _ = std::fs::remove_dir_all(&docs);
-    let _ = std::fs::remove_dir_all(&out);
 }
 
 /// The anchoring CLI's edges: a usage error exits 2 with the unknown
@@ -10241,8 +9796,6 @@ fn anchoring_cli_usage_vocabulary_and_skip_edges() {
     assert!(stdout.contains("TOTAL\t2\t"), "both counted: {stdout}");
     assert!(stdout.contains("c.md (twin)"), "{stdout}");
     assert!(stderr.contains("source 'c.md' already judged"), "{stderr}");
-
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// ADR 0031: the two-machine scenario (§3.8) end to end — record with
@@ -10389,9 +9942,6 @@ fn replay_strict_reuses_a_recorded_run_with_no_model_endpoint_at_all() {
         original_attempt.get("replayed_from").is_none(),
         "the original, live attempt never names an origin: {original_attempt}"
     );
-
-    let _ = std::fs::remove_dir_all(&docs);
-    let _ = std::fs::remove_dir_all(&out);
 }
 
 /// `--replay auto`: a settings change that only touches the system
@@ -10463,9 +10013,6 @@ fn replay_auto_pins_the_system_prompt_across_a_settings_change_and_reports_both_
         stderr2.contains("the recorded system prompt differs from this run's"),
         "{stderr2}"
     );
-
-    let _ = std::fs::remove_dir_all(&docs);
-    let _ = std::fs::remove_dir_all(&out);
 }
 
 /// A genuine conversation change — the segment text itself, which
@@ -10518,10 +10065,6 @@ fn replay_strict_fails_on_a_changed_document_with_the_miss_reason_on_stderr() {
     assert_ne!(code2, 0, "stderr: {stderr2}");
     assert!(stderr2.contains("--replay strict"), "{stderr2}");
     assert!(stderr2.contains("recorded attempt"), "{stderr2}");
-
-    let _ = std::fs::remove_dir_all(&docs);
-    let _ = std::fs::remove_dir_all(&recorded_out);
-    let _ = std::fs::remove_dir_all(&strict_out);
 }
 
 /// ADR 0031 §3.6's core motivation: a multi-document run where only
@@ -10600,9 +10143,6 @@ fn replay_auto_pins_each_documents_own_system_prompt_independently() {
         2,
         "one report line per document: {stderr2}"
     );
-
-    let _ = std::fs::remove_dir_all(&docs);
-    let _ = std::fs::remove_dir_all(&out);
 }
 
 /// When a document's log names two distinct `system` records (here, by
@@ -10696,9 +10236,6 @@ fn replay_does_not_pin_when_the_log_names_two_distinct_system_prompts() {
         "{steering}"
     );
     assert!(steering.get("pinned_from").is_none(), "{steering}");
-
-    let _ = std::fs::remove_dir_all(&docs);
-    let _ = std::fs::remove_dir_all(&out);
 }
 
 /// ADR 0031 §3.2's `--parallel` determinism claim: two independent
@@ -10782,23 +10319,13 @@ fn replay_is_deterministic_under_parallel() {
         assert_eq!(code, 0, "stdout: {stdout}\nstderr: {stderr}");
         let (batch_name, _) = read_trace(&out);
         let batch = std::fs::read(out.join(&batch_name)).unwrap();
-        replayed_batches.push((out, batch));
+        replayed_batches.push(batch);
     }
+    assert_eq!(replayed_batches[0], recorded_batch, "replay a vs. recorded");
     assert_eq!(
-        replayed_batches[0].1, recorded_batch,
-        "replay a vs. recorded"
-    );
-    assert_eq!(
-        replayed_batches[0].1, replayed_batches[1].1,
+        replayed_batches[0], replayed_batches[1],
         "replay a vs. replay b"
     );
-
-    let _ = std::fs::remove_dir_all(&docs);
-    let _ = std::fs::remove_dir_all(&probe);
-    let _ = std::fs::remove_dir_all(&recorded_out);
-    for (out, _) in &replayed_batches {
-        let _ = std::fs::remove_dir_all(out);
-    }
 }
 
 /// `TAGURU_EXTRACT_REPLAY_FROM` (the env fallback, no `--replay-from`
@@ -10848,10 +10375,6 @@ fn replay_from_env_var_is_honored_with_no_flag() {
         stderr2.contains("replayed 1/1 completions (0 live)"),
         "{stderr2}"
     );
-
-    let _ = std::fs::remove_dir_all(&docs);
-    let _ = std::fs::remove_dir_all(&recorded_out);
-    let _ = std::fs::remove_dir_all(&strict_out);
 }
 
 /// #820: `--replay strict` relaxes `TAGURU_EXTRACT_URL`, never
@@ -10879,9 +10402,6 @@ fn replay_strict_still_requires_the_model_env_var() {
     );
     assert_eq!(code, 2, "stderr: {stderr}");
     assert!(stderr.contains("TAGURU_EXTRACT_MODEL"), "{stderr}");
-
-    let _ = std::fs::remove_dir_all(&docs);
-    let _ = std::fs::remove_dir_all(&out);
 }
 
 /// `--structured-output auto` needs a live probe by construction (ADR
@@ -10912,9 +10432,6 @@ fn replay_strict_with_structured_output_auto_and_no_url_is_a_usage_error() {
     assert_eq!(code, 2, "stderr: {stderr}");
     assert!(stderr.contains("--structured-output auto"), "{stderr}");
     assert!(stderr.contains("rung"), "{stderr}");
-
-    let _ = std::fs::remove_dir_all(&docs);
-    let _ = std::fs::remove_dir_all(&out);
 }
 
 /// #822: `--resume-from` names one of ADR 0030's step names and folds
@@ -10979,9 +10496,6 @@ fn resume_from_call_through_verify_all_fold_into_replay_auto() {
             stderr2.contains("replayed 1/1 completions (0 live)"),
             "{step}: {stderr2}"
         );
-
-        let _ = std::fs::remove_dir_all(&docs);
-        let _ = std::fs::remove_dir_all(&out);
     }
 }
 
@@ -11047,9 +10561,6 @@ fn resume_from_read_plan_steer_all_fold_into_an_unreplayed_run() {
             !stderr2.contains("replayed"),
             "{step}: no replay engaged at all: {stderr2}"
         );
-
-        let _ = std::fs::remove_dir_all(&docs);
-        let _ = std::fs::remove_dir_all(&out);
     }
 }
 
@@ -11114,9 +10625,6 @@ fn resume_from_prompt_disables_the_system_pin_so_a_settings_change_falls_through
         !stderr2.contains("the recorded system prompt differs from this run's"),
         "no pin was ever attempted, so there is nothing to report a mismatch about: {stderr2}"
     );
-
-    let _ = std::fs::remove_dir_all(&docs);
-    let _ = std::fs::remove_dir_all(&out);
 }
 
 /// An unknown step name is a usage error naming the closed vocabulary,
@@ -11149,9 +10657,6 @@ fn resume_from_rejects_an_unknown_step_name() {
         "must list every one of ADR 0030's step names (ADR 0033 added two), not just a \
          prefix: {stderr}"
     );
-
-    let _ = std::fs::remove_dir_all(&docs);
-    let _ = std::fs::remove_dir_all(&out);
 }
 
 /// The overview pass runs to completion before the first extraction
@@ -11269,9 +10774,6 @@ fn a_failed_overview_is_recorded_once_and_never_re_asked_on_resume() {
         json!("名1"),
         "the answered chunk keeps its cast across the resume: {overview:?}"
     );
-
-    let _ = std::fs::remove_dir_all(&docs);
-    let _ = std::fs::remove_dir_all(&out);
 }
 
 /// The live half of the same symmetry: a document that COMPLETES with
@@ -11318,9 +10820,6 @@ fn a_failed_overview_is_traced_as_an_empty_record_not_a_gap() {
     assert_eq!(overview[0]["chunk_index"], json!(0));
     assert_eq!(overview[0]["units"], json!([]), "{overview:?}");
     assert_eq!(overview[0]["cast"], json!([]), "{overview:?}");
-
-    let _ = std::fs::remove_dir_all(&docs);
-    let _ = std::fs::remove_dir_all(&out);
 }
 
 /// `--parallel N` is documented as "chunk completions to run
@@ -11451,10 +10950,6 @@ fn the_overview_pass_fans_out_under_parallel_and_matches_the_sequential_run() {
         seq_stdout.replace(seq_out.to_str().unwrap(), "OUT_DIR"),
         par_stdout.replace(par_out.to_str().unwrap(), "OUT_DIR"),
     );
-
-    let _ = std::fs::remove_dir_all(&docs);
-    let _ = std::fs::remove_dir_all(&seq_out);
-    let _ = std::fs::remove_dir_all(&par_out);
 }
 
 /// Issue #179's cooperative stop applies to the overview pass exactly
@@ -11555,9 +11050,6 @@ fn a_sigint_during_the_overview_pass_stops_it_between_chunks() {
         stray_batch_files(&out).is_empty(),
         "an interrupted document must not leave a batch file behind"
     );
-
-    let _ = std::fs::remove_dir_all(&docs);
-    let _ = std::fs::remove_dir_all(&out);
 }
 
 // =====================================================================
@@ -11712,9 +11204,6 @@ fn inspect_reads_a_failed_documents_attempts_log_down_to_the_piece_text() {
     let report: Value = serde_json::from_str(&json).unwrap();
     assert_eq!(report["attempts"][0]["answer"], "not json at all");
     assert_eq!(report["matched"], 1);
-
-    let _ = std::fs::remove_dir_all(&docs);
-    let _ = std::fs::remove_dir_all(&out);
 }
 
 /// ADR 0037 §3.4: a checkpoint file that cannot be read, or one
@@ -11835,9 +11324,6 @@ fn extract_says_when_a_checkpoint_is_unreadable_or_from_other_settings() {
         )),
         "{stderr}"
     );
-
-    let _ = std::fs::remove_dir_all(&docs);
-    let _ = std::fs::remove_dir_all(&out);
 }
 
 /// #864: a batch file that cannot be parsed no longer stops the run —

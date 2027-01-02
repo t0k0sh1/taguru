@@ -357,6 +357,7 @@ pub async fn enforce_rate_limit(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::registry::test_support::scratch_state;
     use axum::Router;
     use axum::body::Body;
     use axum::http::Request as HttpRequest;
@@ -416,9 +417,7 @@ mod tests {
     /// returns the moment the in-flight request finishes.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn the_inflight_ceiling_sheds_and_recovers() {
-        let dir = std::env::temp_dir().join(format!("taguru-limits-shed-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        let state = crate::registry::AppState::boot(dir.clone(), usize::MAX, None).unwrap();
+        let state = scratch_state("limits-shed");
         let entered = Arc::new(tokio::sync::Notify::new());
         let release = Arc::new(tokio::sync::Notify::new());
         let app = {
@@ -478,7 +477,6 @@ mod tests {
         // The drop-guard returned the permit: capacity is back.
         let after = app.clone().oneshot(request("/fast")).await.unwrap();
         assert_eq!(after.status(), 200);
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// The targeted semaphore is shared by both expensive routes, refuses
@@ -581,10 +579,7 @@ mod tests {
     /// guard drops — independent of any in-flight ceiling.
     #[tokio::test]
     async fn maintenance_mode_sheds_new_work_without_touching_the_shed_counter() {
-        let dir =
-            std::env::temp_dir().join(format!("taguru-limits-maintenance-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        let state = crate::registry::AppState::boot(dir.clone(), usize::MAX, None).unwrap();
+        let state = scratch_state("limits-maintenance");
         let app = Router::new()
             .route("/fast", get(|| async { "done" }))
             .route("/health", get(|| async { "ok" }))
@@ -621,7 +616,6 @@ mod tests {
         drop(guard);
         let after = app.clone().oneshot(request("/fast")).await.unwrap();
         assert_eq!(after.status(), 200);
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// The bucket allows a full-capacity burst, refills continuously,

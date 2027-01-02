@@ -16,11 +16,10 @@
 use std::time::{Duration, Instant};
 
 use crate::support::Server;
+use crate::support::{ScratchPath, scratch_dir};
 
-fn scratch(tag: &str) -> std::path::PathBuf {
-    let dir = crate::support::common::scratch_dir(&format!("reload-{tag}"));
-    std::fs::create_dir_all(&dir).unwrap();
-    dir
+fn scratch(tag: &str) -> ScratchPath {
+    scratch_dir(&format!("reload-{tag}"))
 }
 
 /// Polls until `check` passes or the budget elapses — reloads are

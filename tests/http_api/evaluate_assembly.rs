@@ -22,16 +22,6 @@ use serde_json::{Value, json};
 
 use crate::support::*;
 
-fn eval_dir(tag: &str) -> PathBuf {
-    let dir = std::env::temp_dir().join(format!(
-        "taguru-evaluate-assembly-{tag}-{}",
-        std::process::id()
-    ));
-    let _ = std::fs::remove_dir_all(&dir);
-    std::fs::create_dir_all(&dir).expect("eval scratch dir must be creatable");
-    dir
-}
-
 fn write_eval_file(dir: &Path, contents: &str) -> PathBuf {
     let path = dir.join("eval.jsonl");
     std::fs::write(&path, contents).unwrap();
@@ -147,7 +137,7 @@ fn case<'a>(evaluation: &'a Value, id: &str) -> &'a Value {
 fn equal_budget_baseline_and_assembly_record_the_same_limits() {
     let server = Server::start("evaluate-assembly-equal-budget");
     seed_assembly_corpus(&server, "sake");
-    let dir = eval_dir("equal-budget");
+    let dir = scratch_dir("equal-budget");
     let eval_path = write_shared_eval(&dir);
 
     let baseline_out = dir.join("baseline.json");
@@ -215,7 +205,7 @@ fn equal_budget_baseline_and_assembly_record_the_same_limits() {
 fn without_a_budget_flag_neither_mode_truncates_or_reports_a_budget_block() {
     let server = Server::start("evaluate-assembly-no-budget");
     seed_assembly_corpus(&server, "sake");
-    let dir = eval_dir("no-budget");
+    let dir = scratch_dir("no-budget");
     let eval_path = write_shared_eval(&dir);
 
     let baseline_out = dir.join("baseline.json");
@@ -258,7 +248,7 @@ fn without_a_budget_flag_neither_mode_truncates_or_reports_a_budget_block() {
 fn assembly_reaches_a_source_diversity_baseline_structurally_cannot() {
     let server = Server::start("evaluate-assembly-diversity");
     seed_assembly_corpus(&server, "sake");
-    let dir = eval_dir("diversity");
+    let dir = scratch_dir("diversity");
     let eval_path = write_shared_eval(&dir);
 
     let baseline_out = dir.join("baseline.json");
@@ -292,7 +282,7 @@ fn assembly_reaches_a_source_diversity_baseline_structurally_cannot() {
 fn assembly_passes_a_checked_in_recall_and_diversity_threshold() {
     let server = Server::start("evaluate-assembly-thresholds");
     seed_assembly_corpus(&server, "sake");
-    let dir = eval_dir("thresholds");
+    let dir = scratch_dir("thresholds");
     let eval_path = write_shared_eval(&dir);
     let thresholds_path = write_thresholds(
         &dir,
@@ -330,7 +320,7 @@ fn assembly_passes_a_checked_in_recall_and_diversity_threshold() {
 fn the_same_diversity_threshold_fails_the_gate_against_baseline() {
     let server = Server::start("evaluate-assembly-thresholds-baseline");
     seed_assembly_corpus(&server, "sake");
-    let dir = eval_dir("thresholds-baseline");
+    let dir = scratch_dir("thresholds-baseline");
     let eval_path = write_shared_eval(&dir);
     let thresholds_path = write_thresholds(
         &dir,
@@ -356,7 +346,7 @@ fn the_same_diversity_threshold_fails_the_gate_against_baseline() {
 fn assembly_is_reproducible_across_repeated_runs() {
     let server = Server::start("evaluate-assembly-reproducible");
     seed_assembly_corpus(&server, "sake");
-    let dir = eval_dir("reproducible");
+    let dir = scratch_dir("reproducible");
     let eval_path = write_shared_eval(&dir);
 
     let first_out = dir.join("first.json");
@@ -434,7 +424,7 @@ fn strip_latency(value: &mut Value) {
 fn a_tiny_budget_reports_every_omission_in_both_modes() {
     let server = Server::start("evaluate-assembly-tiny-budget");
     seed_assembly_corpus(&server, "sake");
-    let dir = eval_dir("tiny-budget");
+    let dir = scratch_dir("tiny-budget");
     let eval_path = write_shared_eval(&dir);
 
     let baseline_out = dir.join("baseline.json");
@@ -498,7 +488,7 @@ fn a_failing_reranker_degrades_and_the_degrade_rate_is_reported() {
         ],
     );
     seed_assembly_corpus(&server, "sake");
-    let dir = eval_dir("rerank-degrade");
+    let dir = scratch_dir("rerank-degrade");
     let eval_path = write_shared_eval(&dir);
 
     let out_path = dir.join("assembly.json");
@@ -530,7 +520,7 @@ fn a_failing_reranker_degrades_and_the_degrade_rate_is_reported() {
 fn an_offline_run_records_no_embedding_provider_and_no_reranker() {
     let server = Server::start("evaluate-assembly-offline");
     seed_assembly_corpus(&server, "sake");
-    let dir = eval_dir("offline");
+    let dir = scratch_dir("offline");
     let eval_path = write_shared_eval(&dir);
 
     let out_path = dir.join("assembly.json");
@@ -556,7 +546,7 @@ fn an_offline_run_records_no_embedding_provider_and_no_reranker() {
 fn assembly_warns_for_each_case_naming_tags_since_or_until_and_only_those() {
     let server = Server::start("evaluate-assembly-filter-warnings");
     seed_assembly_corpus(&server, "sake");
-    let dir = eval_dir("filter-warnings");
+    let dir = scratch_dir("filter-warnings");
     let lines = [
         r#"{"type": "eval","name":"filters not applied under --assembly"}"#,
         r#"{"case_id":"plain","query":"青嶺酒造","expected_sources":[]}"#,
@@ -603,7 +593,7 @@ fn assembly_warns_for_each_case_naming_tags_since_or_until_and_only_those() {
 fn compare_warns_when_the_two_runs_used_different_budgets() {
     let server = Server::start("evaluate-assembly-compare-budget-warn");
     seed_assembly_corpus(&server, "sake");
-    let dir = eval_dir("compare-budget-warn");
+    let dir = scratch_dir("compare-budget-warn");
     let eval_path = write_shared_eval(&dir);
 
     let base_out = dir.join("base.json");

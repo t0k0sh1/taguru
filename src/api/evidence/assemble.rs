@@ -671,16 +671,7 @@ fn resolve_citations(
 mod tests {
     use super::*;
     use crate::registry::ContextMeta;
-
-    fn scratch_state(tag: &str) -> (AppState, std::path::PathBuf) {
-        let dir = std::env::temp_dir().join(format!(
-            "taguru-api-evidence-assemble-{tag}-{}",
-            std::process::id()
-        ));
-        let _ = std::fs::remove_dir_all(&dir);
-        let state = AppState::boot(dir.clone(), usize::MAX, None).unwrap();
-        (state, dir)
-    }
+    use crate::registry::test_support::scratch_state;
 
     /// Forces `context`'s next passage read to fail with a genuine
     /// `io::Error` — the same trick `api::sources`'s own io-error
@@ -725,9 +716,9 @@ mod tests {
     /// `search_passages`'s io-error/deadline race tests.
     #[tokio::test(flavor = "multi_thread")]
     async fn assemble_evidence_reports_a_genuine_io_error_as_unreadable_not_timeout() {
-        let (state, dir) = scratch_state("io-error");
+        let state = scratch_state("io-error");
         state.create("sake", ContextMeta::default()).unwrap();
-        corrupt_passages_snapshot(&state, &dir, "sake");
+        corrupt_passages_snapshot(&state, &state.dir, "sake");
 
         let response = assemble_evidence(
             State(state.clone()),
@@ -752,9 +743,9 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread")]
     async fn assemble_evidence_reclassifies_an_io_error_as_timeout_once_the_budget_is_spent() {
-        let (state, dir) = scratch_state("io-error-timeout");
+        let state = scratch_state("io-error-timeout");
         state.create("sake", ContextMeta::default()).unwrap();
-        corrupt_passages_snapshot(&state, &dir, "sake");
+        corrupt_passages_snapshot(&state, &state.dir, "sake");
         crate::api::expire_deadline_race();
 
         let response = assemble_evidence(
@@ -790,11 +781,11 @@ mod tests {
     /// timeout asserted below.
     #[tokio::test(flavor = "multi_thread")]
     async fn assemble_evidence_refuses_an_already_expired_deadline_before_any_lane_runs() {
-        let (state, _dir) = scratch_state("expired-deadline");
+        let state = scratch_state("expired-deadline");
         let deadline = already_expired_deadline();
 
         let response = assemble_evidence(
-            State(state),
+            State(state.clone()),
             ContextIdPath("00000000-0000-4000-8000-000000000000".to_string()),
             None,
             axum::Extension(deadline),

@@ -549,19 +549,13 @@ pub(crate) fn resolve_legacy(
 mod tests {
     use super::super::model::{ParsedStream, parse_any_stream};
     use super::*;
+    use crate::registry::test_support::scratch_state;
 
     fn legacy(text: &str) -> LegacyStream {
         match parse_any_stream(std::io::Cursor::new(text)).unwrap() {
             ParsedStream::Legacy(stream) => stream,
             ParsedStream::Current(stream) => panic!("read as current: {stream:?}"),
         }
-    }
-
-    fn scratch_state(tag: &str) -> AppState {
-        let dir =
-            std::env::temp_dir().join(format!("taguru-ingest-legacy-{tag}-{}", std::process::id()));
-        let _ = fs::remove_dir_all(&dir);
-        AppState::boot(dir, usize::MAX, None).unwrap()
     }
 
     /// A v0.9.7 export of two contexts, a schema, and nested groups —

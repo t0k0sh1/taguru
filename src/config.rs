@@ -306,6 +306,7 @@ pub(crate) fn parse_config(text: &str) -> Result<Vec<(String, String)>, String> 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::scratch::scratch_file;
 
     /// Both vars are read by `registry/boot.rs` and documented in
     /// README/docs, but were missing from this list (issue #248 item 7)
@@ -400,16 +401,10 @@ mod tests {
     /// the culprit.
     #[test]
     fn load_config_lets_the_files_last_duplicate_key_win() {
-        let path = std::env::temp_dir().join(format!(
-            "taguru-cli-test-dup-key-{}-{}",
-            std::process::id(),
-            line!()
-        ));
-        std::fs::write(
-            &path,
+        let path = scratch_file(
+            "cli-test-dup-key",
             "TAGURU_CLI_TEST_DUP=first\nTAGURU_CLI_TEST_DUP=second\n",
-        )
-        .unwrap();
+        );
         // SAFETY: no other thread touches the environment during this test.
         unsafe { std::env::remove_var("TAGURU_CLI_TEST_DUP") };
 
@@ -423,7 +418,6 @@ mod tests {
 
         // SAFETY: no other thread touches the environment during this test.
         unsafe { std::env::remove_var("TAGURU_CLI_TEST_DUP") };
-        let _ = std::fs::remove_file(&path);
     }
 
     /// A real pre-existing environment variable must still beat the
@@ -431,12 +425,7 @@ mod tests {
     /// which keys the file is allowed to override.
     #[test]
     fn load_config_still_defers_to_a_real_pre_existing_environment_variable() {
-        let path = std::env::temp_dir().join(format!(
-            "taguru-cli-test-real-env-{}-{}",
-            std::process::id(),
-            line!()
-        ));
-        std::fs::write(&path, "TAGURU_CLI_TEST_REAL=from_file\n").unwrap();
+        let path = scratch_file("cli-test-real-env", "TAGURU_CLI_TEST_REAL=from_file\n");
         // SAFETY: no other thread touches the environment during this test.
         unsafe { std::env::set_var("TAGURU_CLI_TEST_REAL", "from_shell") };
 
@@ -450,7 +439,6 @@ mod tests {
 
         // SAFETY: no other thread touches the environment during this test.
         unsafe { std::env::remove_var("TAGURU_CLI_TEST_REAL") };
-        let _ = std::fs::remove_file(&path);
     }
 
     #[test]

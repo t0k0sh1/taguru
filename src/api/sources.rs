@@ -2733,18 +2733,7 @@ pub async fn store_passages(
 mod tests {
     use super::*;
     use crate::registry::ContextMeta;
-
-    /// A fresh, on-disk-backed [`AppState`], its data directory
-    /// alongside it so tests can reach into the on-disk shape directly
-    /// (the corruption trick below needs to write straight to a
-    /// passages snapshot file `AppState` has no API for).
-    fn scratch_state(tag: &str) -> (AppState, std::path::PathBuf) {
-        let dir =
-            std::env::temp_dir().join(format!("taguru-api-sources-{tag}-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        let state = AppState::boot(dir.clone(), usize::MAX, None).unwrap();
-        (state, dir)
-    }
+    use crate::registry::test_support::scratch_state;
 
     /// Forces `context`'s NEXT passage read to fail with a genuine
     /// `io::Error` (issue #620): writes bytes `PassageStore::load`
@@ -2769,9 +2758,9 @@ mod tests {
     /// should, without racing a real `Duration`.
     #[tokio::test(flavor = "multi_thread")]
     async fn search_passages_reports_a_genuine_io_error_as_unreadable_not_timeout() {
-        let (state, dir) = scratch_state("search-io-error");
+        let state = scratch_state("search-io-error");
         state.create("sake", ContextMeta::default()).unwrap();
-        corrupt_passages_snapshot(&state, &dir, "sake");
+        corrupt_passages_snapshot(&state, &state.dir, "sake");
 
         let request = SearchPassagesRequest {
             query: "AAA".to_string(),
@@ -2803,9 +2792,9 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread")]
     async fn search_passages_reclassifies_an_io_error_as_timeout_once_the_budget_is_spent() {
-        let (state, dir) = scratch_state("search-io-error-timeout");
+        let state = scratch_state("search-io-error-timeout");
         state.create("sake", ContextMeta::default()).unwrap();
-        corrupt_passages_snapshot(&state, &dir, "sake");
+        corrupt_passages_snapshot(&state, &state.dir, "sake");
         crate::api::expire_deadline_race();
 
         let request = SearchPassagesRequest {
@@ -2892,7 +2881,7 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread")]
     async fn a_page_cached_before_a_concurrent_store_was_indexed_is_not_served_after_it() {
-        let (state, dir) = scratch_state("search-cache-concurrent-store");
+        let state = scratch_state("search-cache-concurrent-store");
         state.create("sake", ContextMeta::default()).unwrap();
         let id = state.stem_of("sake").unwrap();
         store_one(&state, &id, "seed", "seed text");
@@ -2910,13 +2899,11 @@ mod tests {
         let mut after = searched_sources(&state, &id, "needle").await;
         after.sort();
         assert_eq!(after, ["early", "late"]);
-
-        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[tokio::test(flavor = "multi_thread")]
     async fn a_page_cached_before_a_concurrent_retraction_was_indexed_is_not_served_after_it() {
-        let (state, dir) = scratch_state("search-cache-concurrent-retract");
+        let state = scratch_state("search-cache-concurrent-retract");
         state.create("sake", ContextMeta::default()).unwrap();
         let id = state.stem_of("sake").unwrap();
         let crowd = vec!["needle"; 60].join("\n\n");
@@ -2949,17 +2936,15 @@ mod tests {
         retraction.join().unwrap();
 
         assert_eq!(searched_sources(&state, &id, "needle").await, ["survivor"]);
-
-        let _ = std::fs::remove_dir_all(dir);
     }
 
     /// issue #620 (所見3): `explain_search_passages`'s own twin of the
     /// two tests above.
     #[tokio::test(flavor = "multi_thread")]
     async fn explain_search_passages_reports_a_genuine_io_error_as_unreadable_not_timeout() {
-        let (state, dir) = scratch_state("explain-io-error");
+        let state = scratch_state("explain-io-error");
         state.create("sake", ContextMeta::default()).unwrap();
-        corrupt_passages_snapshot(&state, &dir, "sake");
+        corrupt_passages_snapshot(&state, &state.dir, "sake");
 
         let request = ExplainSearchRequest {
             query: "AAA".to_string(),
@@ -2989,9 +2974,9 @@ mod tests {
     #[tokio::test(flavor = "multi_thread")]
     async fn explain_search_passages_reclassifies_an_io_error_as_timeout_once_the_budget_is_spent()
     {
-        let (state, dir) = scratch_state("explain-io-error-timeout");
+        let state = scratch_state("explain-io-error-timeout");
         state.create("sake", ContextMeta::default()).unwrap();
-        corrupt_passages_snapshot(&state, &dir, "sake");
+        corrupt_passages_snapshot(&state, &state.dir, "sake");
         crate::api::expire_deadline_race();
 
         let request = ExplainSearchRequest {
@@ -3024,9 +3009,9 @@ mod tests {
     /// disk fault as a timeout.
     #[tokio::test(flavor = "multi_thread")]
     async fn cross_search_passages_reports_a_genuine_io_error_as_unreadable_not_timeout() {
-        let (state, dir) = scratch_state("cross-search-io-error");
+        let state = scratch_state("cross-search-io-error");
         state.create("sake", ContextMeta::default()).unwrap();
-        corrupt_passages_snapshot(&state, &dir, "sake");
+        corrupt_passages_snapshot(&state, &state.dir, "sake");
 
         let request = CrossSearchPassagesRequest {
             context_ids: vec![state.id_of("sake")],
@@ -3041,7 +3026,7 @@ mod tests {
             until: None,
         };
         let response = cross_search_passages(
-            State(state),
+            State(state.clone()),
             None,
             None,
             axum::Extension(Deadline::unbounded()),
@@ -3061,9 +3046,9 @@ mod tests {
     /// the budget is spent, same rule as the single-`context` handler.
     #[tokio::test(flavor = "multi_thread")]
     async fn cross_search_passages_reclassifies_an_io_error_as_timeout_once_the_budget_is_spent() {
-        let (state, dir) = scratch_state("cross-search-io-error-timeout");
+        let state = scratch_state("cross-search-io-error-timeout");
         state.create("sake", ContextMeta::default()).unwrap();
-        corrupt_passages_snapshot(&state, &dir, "sake");
+        corrupt_passages_snapshot(&state, &state.dir, "sake");
         crate::api::expire_deadline_race();
 
         let request = CrossSearchPassagesRequest {
@@ -3079,7 +3064,7 @@ mod tests {
             until: None,
         };
         let response = cross_search_passages(
-            State(state),
+            State(state.clone()),
             None,
             None,
             axum::Extension(Deadline::unbounded()),
@@ -3574,10 +3559,10 @@ mod tests {
     /// (issue #182's structured refusal detail).
     #[tokio::test]
     async fn a_shape_refused_store_reports_nothing_written_and_retryable_after_correction() {
-        let (state, _dir) = scratch_state("store-refusal-detail");
+        let state = scratch_state("store-refusal-detail");
         let id = state.create("sake", ContextMeta::default()).unwrap();
         let response = store_passages(
-            State(state),
+            State(state.clone()),
             ContextIdPath(id),
             axum::Extension(Deadline::unbounded()),
             AppJson(store_body(0, MAX_TAGS_PER_SOURCE + 1)),
@@ -3598,7 +3583,7 @@ mod tests {
     /// a 200 `not_stored` verdict about a source nothing could store.
     #[tokio::test(flavor = "multi_thread")]
     async fn explain_search_passages_refuses_an_empty_or_oversized_source_id() {
-        let (state, _dir) = scratch_state("explain-invalid-source");
+        let state = scratch_state("explain-invalid-source");
         let id = state.create("sake", ContextMeta::default()).unwrap();
         for source_id in [String::new(), "x".repeat(MAX_NAME_BYTES + 1)] {
             let request = ExplainSearchRequest {

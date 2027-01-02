@@ -663,6 +663,7 @@ pub(crate) fn scan_groups(dir: &Path) -> io::Result<BTreeMap<String, StoredGroup
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::scratch::scratch_dir;
 
     /// A stored map whose ids double as names — the nesting walks see
     /// only ids, so the tests can speak in short ones.
@@ -894,9 +895,7 @@ mod tests {
     /// is instead of being swallowed as "already satisfied".
     #[test]
     fn remove_group_file_swallows_only_not_found() {
-        let dir = std::env::temp_dir().join(format!("taguru-groups-remove-{}", std::process::id()));
-        let _ = fs::remove_dir_all(&dir);
-        fs::create_dir_all(&dir).unwrap();
+        let dir = scratch_dir("groups-remove");
 
         assert!(remove_group_file(&dir, "ghost").is_ok());
 
@@ -905,8 +904,6 @@ mod tests {
             remove_group_file(&dir, "blocked").is_err(),
             "a non-NotFound refusal must surface"
         );
-
-        let _ = fs::remove_dir_all(&dir);
     }
 
     const ID_A: &str = "00000000-0000-4000-9000-00000000000a";
@@ -969,9 +966,7 @@ mod tests {
 
     #[test]
     fn scan_groups_refuses_a_pre_id_directory_without_touching_it() {
-        let dir = std::env::temp_dir().join(format!("taguru-groups-pre-id-{}", std::process::id()));
-        let _ = fs::remove_dir_all(&dir);
-        fs::create_dir_all(&dir).unwrap();
+        let dir = scratch_dir("groups-pre-id");
         let pre_id = br#"{"description":"d","context_ids":[],"groups":[]}"#;
         fs::write(dir.join("drinks.group"), pre_id).unwrap();
         let error = scan_groups(&dir).unwrap_err();
@@ -1016,14 +1011,11 @@ mod tests {
             odd.as_bytes()
         );
         assert!(!dir.join(format!("{ID_B}.group.corrupt")).exists());
-        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
     fn scan_groups_keys_by_id_and_resets_a_mangled_record_under_its_stem() {
-        let dir = std::env::temp_dir().join(format!("taguru-groups-scan-{}", std::process::id()));
-        let _ = fs::remove_dir_all(&dir);
-        fs::create_dir_all(&dir).unwrap();
+        let dir = scratch_dir("groups-scan");
         write_group(&dir, &stored(ID_A, "drinks", &[ID_B])).unwrap();
         fs::write(dir.join(format!("{ID_B}.group")), b"{not json").unwrap();
         let groups = scan_groups(&dir).unwrap();
@@ -1037,7 +1029,6 @@ mod tests {
             fs::read(dir.join(format!("{ID_B}.group.corrupt"))).unwrap(),
             b"{not json"
         );
-        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]

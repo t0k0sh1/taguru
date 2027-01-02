@@ -288,7 +288,6 @@ mod tests {
     use std::sync::Arc;
 
     use super::*;
-    use std::fs;
 
     use crate::registry::test_support::{assoc_op, scratch_dir};
     use crate::registry::{AppState, ContextMeta};
@@ -704,7 +703,5 @@ mod tests {
             2,
             "two readers must be inside one hot context at the same time"
         );
-
-        let _ = fs::remove_dir_all(dir);
     }
 }

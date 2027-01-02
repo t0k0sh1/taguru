@@ -218,6 +218,7 @@ fn enforce_cap(dir: &Path, today: &str, cap: u64) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::scratch::scratch_dir;
 
     #[test]
     fn disable_dialect_accepts_off_and_the_boolean_convention() {
@@ -239,27 +240,13 @@ mod tests {
         assert_eq!(day_stamp("bogus"), "19700101"); // malformed → epoch, never a panic
     }
 
-    /// A throwaway directory per test, unique by counter like the e2e
-    /// suite's `Repo` (timestamps collide within clock resolution).
-    fn scratch_dir() -> PathBuf {
-        static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
-        let dir = std::env::temp_dir().join(format!(
-            "taguru-usage-log-{}-{}",
-            std::process::id(),
-            NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
-        ));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        dir
-    }
-
     fn plant(dir: &Path, day: &str, bytes: usize) {
         std::fs::write(dir.join(format!("usage-{day}.jsonl")), vec![b'x'; bytes]).unwrap();
     }
 
     #[test]
     fn enforce_cap_deletes_oldest_days_first() {
-        let dir = scratch_dir();
+        let dir = scratch_dir("usage-log");
         plant(&dir, "20260101", 100);
         plant(&dir, "20260102", 100);
         plant(&dir, "20260103", 100);
@@ -267,24 +254,22 @@ mod tests {
         assert!(!dir.join("usage-20260101.jsonl").exists(), "oldest goes");
         assert!(dir.join("usage-20260102.jsonl").exists());
         assert!(dir.join("usage-20260103.jsonl").exists());
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
     fn enforce_cap_never_deletes_todays_file() {
-        let dir = scratch_dir();
+        let dir = scratch_dir("usage-log");
         plant(&dir, "20260103", 1000);
         enforce_cap(&dir, "20260103", 10);
         assert!(
             dir.join("usage-20260103.jsonl").exists(),
             "today survives even alone over the cap"
         );
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
     fn enforce_cap_zero_is_uncapped_and_strangers_are_ignored() {
-        let dir = scratch_dir();
+        let dir = scratch_dir("usage-log");
         plant(&dir, "20260101", 1000);
         std::fs::write(dir.join("notes.txt"), vec![b'x'; 5000]).unwrap();
         enforce_cap(&dir, "20260102", 0);
@@ -295,6 +280,5 @@ mod tests {
             dir.join("notes.txt").exists(),
             "only usage-*.jsonl is counted or deleted"
         );
-        let _ = std::fs::remove_dir_all(&dir);
     }
 }

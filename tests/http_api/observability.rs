@@ -12,18 +12,20 @@ use crate::support::*;
 
 #[test]
 fn log_output_is_structured_when_json_format_is_requested() {
-    let data_dir = common::scratch_dir("jsonlog");
+    let data_dir = scratch_path("jsonlog");
     let mut command = Command::new(env!("CARGO_BIN_EXE_taguru"));
     common::scrub_taguru_env(&mut command)
         .env("TAGURU_ADDR", "127.0.0.1:0")
         .env("TAGURU_DATA_DIR", &data_dir)
         .env("TAGURU_LOG_FORMAT", "json")
         .env("RUST_LOG", "info");
-    let mut child = command
-        .stdout(Stdio::null())
-        .stderr(Stdio::piped())
-        .spawn()
-        .expect("server binary must spawn");
+    let mut child = KilledOnDrop(
+        command
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("server binary must spawn"),
+    );
 
     // The first stderr line is already a log record (boot logging runs
     // before the listener binds); it must be one JSON object with the
@@ -37,10 +39,6 @@ fn log_output_is_structured_when_json_format_is_requested() {
     let parsed: Value =
         serde_json::from_str(&line).unwrap_or_else(|_| panic!("stderr is not JSON: {line}"));
     assert!(parsed["level"].is_string(), "{parsed}");
-
-    let _ = child.kill();
-    let _ = child.wait();
-    let _ = std::fs::remove_dir_all(&data_dir);
 }
 
 #[test]
@@ -153,7 +151,7 @@ where
 
 #[test]
 fn the_access_log_carries_the_trace_id_when_export_is_configured() {
-    let data_dir = common::scratch_dir("tracelog");
+    let data_dir = scratch_path("tracelog");
     // The endpoint only needs to be configured, not alive: spans are
     // created (and the log correlated) regardless of delivery.
     let mut command = Command::new(env!("CARGO_BIN_EXE_taguru"));
@@ -163,27 +161,16 @@ fn the_access_log_carries_the_trace_id_when_export_is_configured() {
         .env("TAGURU_LOG_FORMAT", "json")
         .env("RUST_LOG", "info")
         .env("OTEL_EXPORTER_OTLP_ENDPOINT", "http://127.0.0.1:9");
-    let mut child = command
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .expect("server binary must spawn");
+    let mut child = KilledOnDrop(
+        command
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("server binary must spawn"),
+    );
 
     let stdout = child.stdout.take().expect("stdout must be piped");
     let stderr = child.stderr.take().expect("stderr must be piped");
-
-    // Kills the child and cleans the data dir on every exit path —
-    // success, an assertion failure, or a panic out of the bounded
-    // wait below — so a failing run never leaves an orphaned server.
-    struct KillOnDrop<'a>(&'a mut std::process::Child, &'a std::path::Path);
-    impl Drop for KillOnDrop<'_> {
-        fn drop(&mut self) {
-            let _ = self.0.kill();
-            let _ = self.0.wait();
-            let _ = std::fs::remove_dir_all(self.1);
-        }
-    }
-    let _cleanup = KillOnDrop(&mut child, &data_dir);
 
     let (addr, _stdout_lines) = common::read_listen_line("server", stdout);
     let base = format!("http://{addr}");

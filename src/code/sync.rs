@@ -840,27 +840,7 @@ fn sync(args: &SyncArgs) -> Result<i32, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    /// A scratch tree under the platform temp dir — deliberately the
-    /// UNcanonical spelling (`/var/…` on macOS), the shape a user's
-    /// `--data-dir` arrives in — removed on drop.
-    struct Scratch(PathBuf);
-
-    impl Scratch {
-        fn new(tag: &str) -> Scratch {
-            let dir =
-                std::env::temp_dir().join(format!("taguru-code-sync-{tag}-{}", std::process::id()));
-            let _ = std::fs::remove_dir_all(&dir);
-            std::fs::create_dir_all(dir.join("repo/sub")).unwrap();
-            Scratch(dir)
-        }
-    }
-
-    impl Drop for Scratch {
-        fn drop(&mut self) {
-            let _ = std::fs::remove_dir_all(&self.0);
-        }
-    }
+    use crate::scratch::scratch_dir;
 
     /// The self-exclusion compares against git's toplevel, which git
     /// reports canonical. A data dir spelled through `..`, through a
@@ -869,8 +849,9 @@ mod tests {
     /// forever.
     #[test]
     fn the_data_dir_exclusion_survives_dotdot_symlinks_and_absence() {
-        let scratch = Scratch::new("settle");
-        let repo = scratch.0.join("repo");
+        let scratch = scratch_dir("code-sync-settle");
+        let repo = scratch.join("repo");
+        std::fs::create_dir_all(repo.join("sub")).unwrap();
         // What `RepoWalk::discover` would hand over: git's toplevel.
         let root = repo.canonicalize().unwrap();
         std::fs::create_dir_all(repo.join(".taguru")).unwrap();
@@ -896,7 +877,7 @@ mod tests {
         // exclusion at the target and miss every listed path.
         #[cfg(unix)]
         {
-            let target = scratch.0.join("elsewhere");
+            let target = scratch.join("elsewhere");
             std::fs::create_dir_all(&target).unwrap();
             std::os::unix::fs::symlink(&target, repo.join(".linked")).unwrap();
             let linked = resolve_data_dir(Some(repo.join(".linked")), &root);

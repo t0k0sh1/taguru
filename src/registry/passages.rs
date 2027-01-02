@@ -607,8 +607,6 @@ mod tests {
         assert!(!sources_path(&dir, &stem).exists());
         assert!(!passages_path(&dir, &stem).exists());
         assert!(!passages_wal_path(&dir, &stem).exists());
-
-        let _ = fs::remove_dir_all(dir);
     }
 
     #[test]
@@ -645,8 +643,6 @@ mod tests {
             !passages_wal_path(&dir, &stem).exists(),
             "no passage file rose from the dead"
         );
-
-        let _ = fs::remove_dir_all(dir);
     }
 
     /// The passage store gets the same quarantine as the graph image:
@@ -701,7 +697,6 @@ mod tests {
             .unwrap();
         assert!(missing.is_empty());
         assert_eq!(passages["a.md"], "本文。");
-        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -736,8 +731,6 @@ mod tests {
             .unwrap();
         assert!(found["第1段落"].starts_with("仕込み水"));
         assert!(missing.is_empty());
-
-        let _ = fs::remove_dir_all(dir);
     }
 
     /// ADR 0011 §4 steps 1–2 at the registry seam: the passage store's
@@ -862,8 +855,6 @@ mod tests {
         assert_eq!(times.get("doc-new"), Some(&200));
         assert!(!times.contains_key("doc-undated"));
         assert!(state.source_effective_times(&state.id_of("nope")).is_none());
-
-        let _ = fs::remove_dir_all(dir);
     }
 
     /// #678: `store_passages`'s own comment explains why the
@@ -949,8 +940,6 @@ mod tests {
             "the admission lock must serialize the race so exactly one of two \
              concurrent first-writes past a one-byte ceiling lands: {outcomes:?}"
         );
-
-        let _ = fs::remove_dir_all(&dir);
     }
 
     /// #678: `citation`'s three ordinary answers — a resolvable
@@ -1041,8 +1030,6 @@ mod tests {
             state.citation(&state.id_of("nazo"), "doc", 0).is_none(),
             "an unknown context is the outer None"
         );
-
-        let _ = fs::remove_dir_all(&dir);
     }
 
     /// #678: `citation`'s load-failure arm — same corrupt-log
@@ -1075,8 +1062,6 @@ mod tests {
             state.citation(&state.id_of("sake"), "doc", 0),
             Some(Err(_))
         ));
-
-        let _ = fs::remove_dir_all(&dir);
     }
 
     /// #678: `resolve_markers`'s best-effort degrades — an empty key
@@ -1174,8 +1159,6 @@ mod tests {
                 value: "1".to_string(),
             })
         );
-
-        let _ = fs::remove_dir_all(&dir);
     }
 
     /// #678: `resolve_markers`'s load-failure degrade — an empty map,
@@ -1213,8 +1196,6 @@ mod tests {
                 )
                 .is_empty()
         );
-
-        let _ = fs::remove_dir_all(&dir);
     }
 
     /// #678: `passage_source_entries` — `passage_sources` with each
@@ -1291,8 +1272,6 @@ mod tests {
             state.passage_source_entries(&state.id_of("nazo")).is_none(),
             "an unknown context is the outer None"
         );
-
-        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -1381,8 +1360,6 @@ mod tests {
                 },
             ]
         );
-
-        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]

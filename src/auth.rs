@@ -1112,6 +1112,7 @@ mod tests {
     use axum::http::StatusCode;
 
     use super::*;
+    use crate::scratch::{ScratchPath, scratch_dir};
     use axum::Router;
     use axum::body::Body;
     use axum::http::Request as HttpRequest;
@@ -1391,9 +1392,7 @@ mod tests {
     /// document OAuth clients key their flow on.
     #[tokio::test]
     async fn oauth_tokens_open_mcp_only_and_401s_advertise_discovery() {
-        let dir = std::env::temp_dir().join(format!("taguru-authoauth-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
+        let dir = scratch_dir("authoauth");
         let oauth = Arc::new(crate::oauth::Oauth::open("https://memory.example", &dir));
         let client = oauth
             .register_client("claude", vec!["https://claude.ai/cb".to_string()])
@@ -1440,8 +1439,6 @@ mod tests {
             ),
             "{challenge}"
         );
-
-        let _ = std::fs::remove_dir_all(dir);
     }
 
     /// A key retired from `TAGURU_API_TOKENS` must retire every OAuth
@@ -1451,9 +1448,7 @@ mod tests {
     /// falling through `grant_of` to the default admin grant.
     #[tokio::test]
     async fn revoking_a_key_revokes_its_oauth_delegations_too() {
-        let dir = std::env::temp_dir().join(format!("taguru-authrevoke-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
+        let dir = scratch_dir("authrevoke");
         let oauth = Arc::new(crate::oauth::Oauth::open("https://memory.example", &dir));
         let client = oauth
             .register_client("claude", vec!["https://claude.ai/cb".to_string()])
@@ -1498,8 +1493,6 @@ mod tests {
             status_of(gate_app(pruned_keyring, Some(oauth)), "/mcp", Some(&bearer)).await,
             401
         );
-
-        let _ = std::fs::remove_dir_all(dir);
     }
 
     /// The diff a reload logs: names only, sorted, with `rotated`
@@ -1548,7 +1541,7 @@ mod tests {
     /// config here is not a FIFO.
     #[test]
     fn every_reload_reads_its_source_while_holding_the_reload_lock() {
-        let (dir, config, source) = watched_config("auth-reload-read-under-lock");
+        let (_dir, config, source) = watched_config("auth-reload-read-under-lock");
         let keyring = ring(None, Some("ci:tok-old"));
 
         let sighup = || Some(reload_keyring(&keyring, &source, "test"));
@@ -1581,15 +1574,12 @@ mod tests {
             );
         }
         assert!(keyring.load().authenticate("tok-old").is_none());
-
-        let _ = std::fs::remove_dir_all(dir);
     }
 
     /// A config file under a fresh scratch dir, and the reload source
     /// that follows it for every auth variable.
-    fn watched_config(tag: &str) -> (PathBuf, PathBuf, AuthSource) {
-        let dir = crate::registry::test_support::scratch_dir(tag);
-        std::fs::create_dir_all(&dir).unwrap();
+    fn watched_config(tag: &str) -> (ScratchPath, PathBuf, AuthSource) {
+        let dir = scratch_dir(tag);
         let config = dir.join("taguru.env");
         let source = AuthSource {
             config: Some(config.clone()),
@@ -1617,7 +1607,7 @@ mod tests {
     /// says it, with no digest change left to re-trigger.
     #[test]
     fn a_file_reverted_after_a_sighup_reload_still_reads_as_a_change() {
-        let (dir, config, source) = watched_config("auth-watch-revert");
+        let (_dir, config, source) = watched_config("auth-watch-revert");
         let boot = "TAGURU_API_TOKENS=ci:tok-a\n";
         std::fs::write(&config, boot).unwrap();
         let keyring = booted_ring("ci:tok-a", boot);
@@ -1639,8 +1629,6 @@ mod tests {
         let armed = keyring.load();
         assert_eq!(armed.authenticate("tok-a").as_deref(), Some("ci"));
         assert!(armed.authenticate("tok-b").is_none());
-
-        let _ = std::fs::remove_dir_all(dir);
     }
 
     /// The watch's change detector: boot's own bytes (#942) and
@@ -1652,7 +1640,7 @@ mod tests {
     /// last good table stays armed through every refusal.
     #[test]
     fn the_config_watch_judges_each_content_change_once() {
-        let (dir, config, source) = watched_config("auth-watch-change-detection");
+        let (_dir, config, source) = watched_config("auth-watch-change-detection");
         let boot = "TAGURU_API_TOKENS=ci:tok-a\n";
         std::fs::write(&config, boot).unwrap();
         let keyring = booted_ring("ci:tok-a", boot);
@@ -1692,8 +1680,6 @@ mod tests {
             );
             assert_eq!(keyring.load().authenticate("tok-b").as_deref(), Some("ci"));
         }
-
-        let _ = std::fs::remove_dir_all(dir);
     }
 
     /// One reload against a LIVE gate: the same `SharedKeyring` flips
@@ -1703,9 +1689,7 @@ mod tests {
     /// rebuilt router.
     #[tokio::test]
     async fn a_reload_swaps_the_live_gate_and_retires_removed_keys_delegations() {
-        let dir = std::env::temp_dir().join(format!("taguru-authreload-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
+        let dir = scratch_dir("authreload");
         let oauth = Arc::new(crate::oauth::Oauth::open("https://memory.example", &dir));
         let client = oauth
             .register_client("claude", vec!["https://claude.ai/cb".to_string()])
@@ -1767,8 +1751,6 @@ mod tests {
         // The delegation minted from "laptop" dies with its key — the
         // per-request `recognizes` check reads the swapped table.
         assert_eq!(status_of(app(), "/mcp", Some(&delegated)).await, 401);
-
-        let _ = std::fs::remove_dir_all(dir);
     }
 
     /// Every refusal path keeps the previous table armed: an
@@ -1780,10 +1762,7 @@ mod tests {
     /// exactly as `load_config` applies it at boot.
     #[tokio::test]
     async fn a_reload_fails_closed_and_never_disarms_authentication() {
-        let dir =
-            std::env::temp_dir().join(format!("taguru-authfailclosed-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
+        let dir = scratch_dir("authfailclosed");
         let config = dir.join("taguru.env");
         let source = AuthSource {
             config: Some(config.clone()),
@@ -1858,8 +1837,6 @@ mod tests {
             ReloadOutcome::Applied
         );
         assert!(!disabled.load().is_disabled());
-
-        let _ = std::fs::remove_dir_all(dir);
     }
 
     /// The pre-0.10.0 grants name (#959) refuses a reload like any
@@ -1869,9 +1846,7 @@ mod tests {
     /// name too, and with an empty value — presence is the signal.
     #[test]
     fn a_reload_carrying_the_retired_grants_name_keeps_the_previous_table() {
-        let dir = std::env::temp_dir().join(format!("taguru-authretired-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
+        let dir = scratch_dir("authretired");
         let config = dir.join("taguru.env");
         let source = AuthSource {
             config: Some(config.clone()),
@@ -1911,8 +1886,6 @@ mod tests {
             reload_keyring(&keyring, &source, "test"),
             ReloadOutcome::Unchanged
         );
-
-        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]
@@ -2197,7 +2170,7 @@ mod tests {
     /// grants (#966): the middleware judges the path's id as is.
     #[tokio::test]
     async fn granted_keys_are_held_to_role_and_context() {
-        let dir = crate::registry::test_support::scratch_dir("auth-grants");
+        let dir = scratch_dir("auth-grants");
         let state = crate::registry::AppState::boot(dir.clone(), usize::MAX, None).unwrap();
         let sake = state
             .create("sake", crate::registry::ContextMeta::default())
@@ -2303,7 +2276,6 @@ mod tests {
                 .status(),
             200
         );
-        let _ = std::fs::remove_dir_all(dir);
     }
 
     /// The scope check reads the path param through the same decoding
@@ -2313,7 +2285,7 @@ mod tests {
     /// still-encoded form.
     #[tokio::test]
     async fn scope_check_matches_a_percent_encoded_context_id() {
-        let dir = crate::registry::test_support::scratch_dir("auth-encoded-id");
+        let dir = scratch_dir("auth-encoded-id");
         let state = crate::registry::AppState::boot(dir.clone(), usize::MAX, None).unwrap();
         let sake = state
             .create("sake", crate::registry::ContextMeta::default())
@@ -2353,7 +2325,6 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(response.status(), 200);
-        let _ = std::fs::remove_dir_all(dir);
     }
 
     /// RFC 7230 §3.2.2: a repeated Authorization header is malformed. Rather

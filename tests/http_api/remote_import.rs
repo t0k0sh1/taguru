@@ -14,7 +14,9 @@ use std::path::Path;
 
 use serde_json::{Value, json};
 
-use crate::support::{Server, batch_dir, post_import, run_cli, run_import};
+use crate::support::{
+    ScratchPath, Server, batch_dir, post_import, run_cli, run_import, scratch_file,
+};
 
 /// Every file directly under `dir`, name → bytes — the same
 /// byte-identical comparison `remote_export.rs` uses to pin a remote
@@ -219,7 +221,6 @@ fn a_remote_import_never_sends_a_batch_the_sensitive_gate_refused() {
         !stdout.contains(mail) && !stderr.contains(mail),
         "{stdout}\n{stderr}"
     );
-    let _ = std::fs::remove_dir_all(&batches);
 }
 
 #[test]
@@ -283,8 +284,6 @@ fn a_full_remote_import_matches_the_local_import_of_the_same_stream() {
         dir_contents(&out_local),
         "a remote import must land the same content as the local import of the same stream"
     );
-
-    let _ = std::fs::remove_dir_all(&batches);
 }
 
 /// `--dry-run` sends every request with `?dry_run=true` and writes nothing
@@ -320,8 +319,6 @@ fn a_remote_dry_run_previews_every_chunk_and_writes_nothing() {
         server.try_cx("sake").is_none(),
         "a dry run must write nothing"
     );
-
-    let _ = std::fs::remove_dir_all(&batches);
 }
 
 /// `import --json --url` (issue #371) accumulates every chunk's
@@ -376,8 +373,6 @@ fn remote_json_matches_the_local_jsons_own_shape() {
         local["batches"][0], remote["batches"][0],
         "local and remote --json must report the same outcome for the same stream"
     );
-
-    let _ = std::fs::remove_dir_all(&batches);
 }
 
 /// `--dry-run --json --url` decodes every chunk's server-side preview
@@ -428,8 +423,6 @@ fn remote_dry_run_json_is_exact_because_the_server_previews_it() {
         server.try_cx("sake").is_none(),
         "a dry run must write nothing"
     );
-
-    let _ = std::fs::remove_dir_all(&batches);
 }
 
 /// A server whose body cap is far smaller than the client's starting
@@ -480,8 +473,6 @@ fn a_small_body_cap_forces_multiple_requests_and_the_import_still_lands() {
             "source s{i}.md must have landed: {export_text}"
         );
     }
-
-    let _ = std::fs::remove_dir_all(&batches);
 }
 
 /// A single batch that alone exceeds the server's (tiny) body cap is a
@@ -517,8 +508,6 @@ fn a_lone_batch_the_server_still_413s_is_a_hard_error_naming_both_remedies() {
         server.try_cx("sake").is_none(),
         "a refused lone batch must apply nothing"
     );
-
-    let _ = std::fs::remove_dir_all(&batches);
 }
 
 /// A `group` record in an earlier file, naming contexts a later
@@ -566,8 +555,6 @@ fn groups_ride_after_every_batch_chunk_and_restore_remotely() {
         group["result"]["context_ids"].as_array().map(Vec::len),
         Some(2)
     );
-
-    let _ = std::fs::remove_dir_all(&batches);
 }
 
 /// A batch naming a nonexistent context with no `create` block refuses
@@ -636,8 +623,6 @@ fn a_mid_stream_refusal_reports_the_prefix_and_what_was_never_sent() {
         server.try_cx("c").is_none(),
         "the batch after the refusal must never have been sent"
     );
-
-    let _ = std::fs::remove_dir_all(&batches);
 }
 
 /// The same mid-stream refusal as the test above, but with `--json`:
@@ -701,8 +686,6 @@ fn a_mid_stream_refusal_with_json_still_emits_one_document_with_an_error_field()
         vec!["ca978112-ca1b-4dca-bac2-31b39a23dc4d"],
         "{report}"
     );
-
-    let _ = std::fs::remove_dir_all(&batches);
 }
 
 /// ADR 0002 §5/§7: a bare `--url` with no value, and a URL carrying
@@ -732,8 +715,6 @@ fn a_userinfo_url_or_a_valueless_url_flag_is_a_usage_error() {
     );
     assert_eq!(code, 2, "{stderr}");
     assert!(stderr.contains("TAGURU_API_TOKEN"), "{stderr}");
-
-    let _ = std::fs::remove_dir_all(&batches);
 }
 
 /// A malformed `--url`, or one using a scheme `ureq` cannot speak
@@ -763,8 +744,6 @@ fn a_malformed_or_non_http_url_is_a_usage_error_not_a_transport_failure() {
         assert_eq!(code, 2, "{url}: {stderr}");
         assert!(stderr.contains(needle), "{url}: {stderr}");
     }
-
-    let _ = std::fs::remove_dir_all(&batches);
 }
 
 /// ADR 0002 §5: `--no-embed` only means something offline; combined
@@ -794,8 +773,6 @@ fn no_embed_combined_with_url_is_a_usage_error_before_any_request() {
     assert_eq!(code, 2, "{stderr}");
     assert!(stderr.contains("--no-embed"), "{stderr}");
     assert!(stderr.contains("--url"), "{stderr}");
-
-    let _ = std::fs::remove_dir_all(&batches);
 }
 
 /// The bearer rides the same environment variables the server reads
@@ -828,8 +805,6 @@ fn the_environment_token_authenticates_and_its_absence_is_the_servers_401() {
     );
     assert_eq!(code, 1, "{stderr}");
     assert!(stderr.contains("401"), "{stderr}");
-
-    let _ = std::fs::remove_dir_all(&batches);
 }
 
 /// A minimal stub answering exactly two requests in order: `GET
@@ -888,8 +863,6 @@ fn a_mismatched_server_version_prints_the_skew_warning_once() {
         "a version mismatch must warn exactly once: {stderr}"
     );
     assert!(stderr.contains("0.1.0"), "{stderr}");
-
-    let _ = std::fs::remove_dir_all(&batches);
 }
 
 /// A scripted stub: `GET /health` (matching version, no skew warning),
@@ -1079,8 +1052,6 @@ fn a_413_halves_at_the_batch_boundary_and_a_lost_connection_names_the_resume() {
         )),
         "{stderr}"
     );
-
-    let _ = std::fs::remove_dir_all(&batches);
 }
 
 /// A refusal that carries `issues[]` (a strict schema's domain
@@ -1234,7 +1205,6 @@ fn a_queued_chunk_over_the_halved_budget_is_split_before_sending() {
     // A run with no schema or group records prints no line for either.
     assert!(!stdout.contains("schema record(s)"), "{stdout}");
     assert!(!stdout.contains("group record(s)"), "{stdout}");
-    let _ = std::fs::remove_dir_all(&batches);
 }
 
 const SCHEMA_GROUP_STREAM: &str = "{\"type\": \"source\", \"context_id\": \"cef2e28b-43f0-4b6c-8201-abab0785399f\", \"id\": \"a.md\", \
@@ -1312,7 +1282,6 @@ fn a_remote_import_summarizes_its_schema_and_group_records() {
         Some(1),
         "{report}"
     );
-    let _ = std::fs::remove_dir_all(&batches);
 }
 
 /// A schema-less, group-less remote `--json` run omits both keys,
@@ -1337,7 +1306,6 @@ fn a_remote_json_without_schemas_or_groups_omits_both_keys() {
     let report: Value = serde_json::from_str(&stdout).unwrap();
     assert!(report.get("schemas").is_none(), "{report}");
     assert!(report.get("groups").is_none(), "{report}");
-    let _ = std::fs::remove_dir_all(&batches);
 }
 
 /// The client's pre-send budget is half the server's default body cap
@@ -1394,7 +1362,6 @@ fn the_pre_send_budget_admits_a_unit_exactly_at_it_and_refuses_one_byte_more() {
         !stderr.contains("import →"),
         "nothing may be sent: {stderr}"
     );
-    let _ = std::fs::remove_dir_all(&batches);
 }
 
 /// A file that exists but cannot be read refuses the whole remote run
@@ -1411,7 +1378,6 @@ fn an_unreadable_file_refuses_the_remote_run_during_validation() {
     std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o000)).unwrap();
     if std::fs::read(&locked).is_ok() {
         // Running as root: permissions cannot make a file unreadable.
-        let _ = std::fs::remove_dir_all(&batches);
         return;
     }
     let (code, _stdout, stderr) = run_cli(
@@ -1434,7 +1400,6 @@ fn an_unreadable_file_refuses_the_remote_run_during_validation() {
         "nothing may be sent: {stderr}"
     );
     std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o644)).unwrap();
-    let _ = std::fs::remove_dir_all(&batches);
 }
 
 const OVER_HALF_THE_REQUEST_BUDGET: usize = 2_500_000;
@@ -1533,8 +1498,6 @@ fn a_remote_dry_run_finds_the_context_an_earlier_request_of_the_run_creates() {
         ],
         "{applied}"
     );
-
-    let _ = std::fs::remove_dir_all(&batches);
 }
 
 #[test]
@@ -1565,8 +1528,6 @@ fn a_remote_dry_run_still_refuses_a_context_no_request_of_the_run_creates() {
         applied_stderr.contains("does not exist"),
         "{applied_stderr}"
     );
-
-    let _ = std::fs::remove_dir_all(&batches);
 }
 
 #[test]
@@ -1617,8 +1578,6 @@ fn a_remote_dry_run_agrees_with_the_import_about_a_type_stated_earlier_in_the_re
         issues_of(&applied).1.contains("got typed as [Person]"),
         "{applied}"
     );
-
-    let _ = std::fs::remove_dir_all(&batches);
 }
 
 fn source_of(context_id: &str, id: &str, create: bool, records: &[Value]) -> String {
@@ -2115,28 +2074,8 @@ fn restored_group_names(stdout: &str) -> Vec<&str> {
         .collect()
 }
 
-struct StreamFile(std::path::PathBuf);
-
-impl std::ops::Deref for StreamFile {
-    type Target = Path;
-
-    fn deref(&self) -> &Path {
-        &self.0
-    }
-}
-
-impl Drop for StreamFile {
-    fn drop(&mut self) {
-        if let Some(directory) = self.0.parent() {
-            let _ = std::fs::remove_dir_all(directory);
-        }
-    }
-}
-
-fn stream_file(tag: &str, content: &str) -> StreamFile {
-    let file = batch_dir(tag).join("seed.jsonl");
-    std::fs::write(&file, content).expect("fixture must be writable");
-    StreamFile(file)
+fn stream_file(tag: &str, content: &str) -> ScratchPath {
+    scratch_file(&format!("batches-{tag}.jsonl"), content)
 }
 
 #[test]

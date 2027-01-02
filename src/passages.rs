@@ -1852,14 +1852,7 @@ fn read_u64(bytes: &[u8], pos: &mut usize) -> Option<u64> {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    fn scratch_dir(tag: &str) -> PathBuf {
-        let dir =
-            std::env::temp_dir().join(format!("taguru-passages-{tag}-{}", std::process::id()));
-        let _ = fs::remove_dir_all(&dir);
-        fs::create_dir_all(&dir).unwrap();
-        dir
-    }
+    use crate::scratch::scratch_dir;
 
     fn open(dir: &Path) -> PassageStore {
         open_capped(dir, 0)
@@ -3582,9 +3575,11 @@ mod tests {
     /// stamp pinned.
     #[test]
     fn a_pinned_stored_at_appends_the_same_wal_bytes_in_every_store() {
-        let first = open(&scratch_dir("pinned-append-first"));
+        let first_dir = scratch_dir("pinned-append-first");
+        let first = open(&first_dir);
         first.store(pinned_batch(&[("a", "x")])).unwrap();
-        let second = open(&scratch_dir("pinned-append-second"));
+        let second_dir = scratch_dir("pinned-append-second");
+        let second = open(&second_dir);
         second.store(pinned_batch(&[("a", "x")])).unwrap();
         assert_eq!(first.pending_log_bytes(), second.pending_log_bytes());
         // And the size really does depend on the stamp: a different
@@ -3593,7 +3588,8 @@ mod tests {
         // produce which widths is the checksum's business, not ours.
         let base = first.pending_log_bytes();
         let differing = (1_700_000_001u64..1_700_000_400).find(|&stamp| {
-            let store = open(&scratch_dir("pinned-append-search"));
+            let dir = scratch_dir("pinned-append-search");
+            let store = open(&dir);
             let mut submissions = batch(&[("a", "x")]);
             for submission in submissions.values_mut() {
                 submission.meta.stored_at = Some(stamp);
@@ -3637,7 +3633,6 @@ mod tests {
         let compacting = store.inner.write();
         assert_eq!(store.watermark_unless_busy(Instant::now()), None);
         drop(compacting);
-        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]

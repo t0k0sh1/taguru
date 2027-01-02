@@ -535,5 +535,5 @@ fn compact_leaves_group_files_byte_for_byte() {
     let server = Server::start_on("compact-groups-reboot", data_dir);
     let row = server.ok("GET", &format!("/groups/{}", server.gx("kura")), None);
     assert_eq!(row["context_ids"], server.cx_sorted(&["sake"]), "{row}");
-    let _ = std::fs::remove_dir_all(server.stop_gracefully());
+    let _ = server.stop_gracefully();
 }

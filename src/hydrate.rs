@@ -3159,6 +3159,7 @@ impl Hydrator {
 mod tests {
     use super::*;
     use crate::registry::AppState;
+    use crate::scratch::{ScratchPath, scratch_dir, scratch_file, scratch_path};
     use crate::ship::test_support::{
         published_key, published_path, rewrite_as_a_pre_1277_generation,
     };
@@ -3211,18 +3212,15 @@ mod tests {
         format!(r#"{{"id":"{stem}","name":"{name}","description":"{description}","pinned":false}}"#)
     }
 
-    fn scratch(tag: &str) -> PathBuf {
-        let dir = std::env::temp_dir().join(format!("taguru-hydrate-{tag}-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        dir
+    fn scratch(tag: &str) -> ScratchPath {
+        scratch_dir(&format!("hydrate-{tag}"))
     }
 
     fn local_store(bucket: &FsPath) -> Arc<dyn ObjectStore> {
         Arc::new(object_store::local::LocalFileSystem::new_with_prefix(bucket).unwrap())
     }
 
-    fn unreachable_store(tag: &str) -> (Arc<dyn ObjectStore>, PathBuf) {
+    fn unreachable_store(tag: &str) -> (Arc<dyn ObjectStore>, ScratchPath) {
         let path = scratch(tag);
         let store = local_store(&path);
         std::fs::remove_dir_all(&path).unwrap();
@@ -3351,9 +3349,6 @@ mod tests {
             "a hydrate failure on the first passages touch must \
              surface as Err, not read as an empty context"
         );
-
-        let _ = std::fs::remove_dir_all(&bucket);
-        let _ = std::fs::remove_dir_all(&target);
     }
 
     /// `ensure_hot`'s own hydrate-on-first-load hook
@@ -3404,9 +3399,6 @@ mod tests {
             "a hydrate failure on first graph touch must surface as a \
              Load error, not read as an empty context: {error:?}"
         );
-
-        let _ = std::fs::remove_dir_all(&bucket);
-        let _ = std::fs::remove_dir_all(&target);
     }
 
     /// The boot-time hydrator manifest registration loop reads each
@@ -3479,9 +3471,6 @@ mod tests {
             "a stem with no sidecar yet registers under the stem as a display fallback"
         );
         assert_eq!(state.context_count(), 2);
-
-        let _ = std::fs::remove_dir_all(&bucket);
-        let _ = std::fs::remove_dir_all(&target);
     }
 
     /// Rewinds a bucket object's `last_modified` (LocalFileSystem
@@ -3498,13 +3487,17 @@ mod tests {
     /// Ships one hand-laid family into a fresh file:// bucket with the
     /// real shipper — generation 1, manifest written — optionally
     /// retiring the generation the way a graceful stop does.
-    async fn shipped_bucket(tag: &str, retire: bool) -> (PathBuf, PathBuf) {
+    async fn shipped_bucket(tag: &str, retire: bool) -> ScratchPath {
+        shipped_bucket_and_writer(tag, retire).await.0
+    }
+
+    async fn shipped_bucket_and_writer(tag: &str, retire: bool) -> (ScratchPath, ScratchPath) {
         let writer = scratch(&format!("{tag}-writer"));
         let bucket = ship_ctx_a(tag, &writer, retire).await;
         (bucket, writer)
     }
 
-    async fn ship_ctx_a(tag: &str, writer: &FsPath, retire: bool) -> PathBuf {
+    async fn ship_ctx_a(tag: &str, writer: &FsPath, retire: bool) -> ScratchPath {
         let bucket = scratch(&format!("{tag}-bucket"));
         std::fs::write(writer.join(format!("{CTX_A}.ctx")), b"image-v1").unwrap();
         std::fs::write(
@@ -3654,9 +3647,6 @@ mod tests {
             String::from_utf8_lossy(&lane).contains("\"b\""),
             "the healed lane carries cycle 2's records"
         );
-        let _ = std::fs::remove_dir_all(&bucket);
-        let _ = std::fs::remove_dir_all(&writer);
-        let _ = std::fs::remove_dir_all(&target);
     }
 
     /// The `ship::fetch` failure itself — not just a bytes/manifest
@@ -3674,7 +3664,7 @@ mod tests {
     /// retrying.
     #[tokio::test]
     async fn a_published_files_transient_not_found_heals_through_the_same_arbiter_as_a_lane() {
-        let (bucket, writer) = shipped_bucket("published-notfound", false).await;
+        let bucket = shipped_bucket("published-notfound", false).await;
         let store = local_store(&bucket);
         let root = ship::gen_root(&StorePath::default(), 1);
         let manifest = ship::read_manifest(store.as_ref(), &root)
@@ -3719,10 +3709,6 @@ mod tests {
             std::fs::read(target.join(format!("{CTX_A}.meta.json"))).unwrap(),
             original
         );
-
-        let _ = std::fs::remove_dir_all(&bucket);
-        let _ = std::fs::remove_dir_all(&writer);
-        let _ = std::fs::remove_dir_all(&target);
     }
 
     /// The refusal the retry must NOT soften: bytes disagreeing with a
@@ -3730,7 +3716,7 @@ mod tests {
     /// fetch after the re-read rounds expire.
     #[tokio::test]
     async fn true_rot_still_refuses_after_the_reread_rounds() {
-        let (bucket, writer) = shipped_bucket("rot-arbiter", true).await;
+        let bucket = shipped_bucket("rot-arbiter", true).await;
         let store = local_store(&bucket);
         let root = ship::gen_root(&StorePath::default(), 1);
         let manifest = ship::read_manifest(store.as_ref(), &root)
@@ -3759,9 +3745,6 @@ mod tests {
             error.to_string().contains("do not match"),
             "unexpected error: {error}"
         );
-        let _ = std::fs::remove_dir_all(&bucket);
-        let _ = std::fs::remove_dir_all(&writer);
-        let _ = std::fs::remove_dir_all(&target);
     }
 
     /// Delegates every call to `inner` except reads of one specific
@@ -3942,7 +3925,7 @@ mod tests {
     /// would still pass every existing test.
     #[tokio::test]
     async fn fetch_lane_if_stale_a_permanent_failure_is_not_spent_on_the_reread_arbiter() {
-        let (bucket, _writer) = shipped_bucket("lane-permanent-fail", false).await;
+        let bucket = shipped_bucket("lane-permanent-fail", false).await;
         let inner = local_store(&bucket);
         let root = ship::gen_root(&StorePath::default(), 1);
         let manifest = ship::read_manifest(inner.as_ref(), &root)
@@ -3984,9 +3967,6 @@ mod tests {
             1,
             "a non-retryable error kind must not be spent on the reread arbiter's rounds"
         );
-
-        let _ = std::fs::remove_dir_all(&bucket);
-        let _ = std::fs::remove_dir_all(&target);
     }
 
     /// Counts every `get_opts` call while otherwise behaving exactly
@@ -4078,7 +4058,7 @@ mod tests {
     /// asked is the one signal that does not coincide.
     #[tokio::test]
     async fn fetch_lane_if_stale_propagates_a_real_local_read_error_not_just_not_found() {
-        let (bucket, _writer) = shipped_bucket("lane-not-a-file", true).await;
+        let bucket = shipped_bucket("lane-not-a-file", true).await;
         let inner = local_store(&bucket);
         let root = ship::gen_root(&StorePath::default(), 1);
         let manifest = ship::read_manifest(inner.as_ref(), &root)
@@ -4116,9 +4096,6 @@ mod tests {
             0,
             "a real local read error must refuse before ever asking the store"
         );
-
-        let _ = std::fs::remove_dir_all(&bucket);
-        let _ = std::fs::remove_dir_all(&target);
     }
 
     /// A permanent fetch failure (a permission error, a collapsed
@@ -4135,7 +4112,7 @@ mod tests {
     /// attempt.
     #[tokio::test]
     async fn a_permanent_published_fetch_failure_is_not_spent_on_the_reread_arbiter() {
-        let (bucket, writer) = shipped_bucket("published-permanent-fail", false).await;
+        let bucket = shipped_bucket("published-permanent-fail", false).await;
         let inner = local_store(&bucket);
         let root = ship::gen_root(&StorePath::default(), 1);
         let manifest = ship::read_manifest(inner.as_ref(), &root)
@@ -4174,10 +4151,6 @@ mod tests {
             1,
             "a non-retryable error kind must not be spent on the reread arbiter's rounds"
         );
-
-        let _ = std::fs::remove_dir_all(&bucket);
-        let _ = std::fs::remove_dir_all(&writer);
-        let _ = std::fs::remove_dir_all(&target);
     }
 
     /// Every file under `dir`, recursively — the tests' tiny walker.
@@ -4203,7 +4176,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_generation_shipped_before_1277_still_hydrates() {
-        let (bucket, writer) = shipped_bucket("pre-1277", true).await;
+        let (bucket, writer) = shipped_bucket_and_writer("pre-1277", true).await;
         rewrite_as_a_pre_1277_generation(&bucket, 1);
         let target = scratch("pre-1277-target");
         let hydrator = prepared(&bucket, &target, "pre-1277").await.unwrap();
@@ -4215,14 +4188,11 @@ mod tests {
                 "{name}"
             );
         }
-        for dir in [bucket, writer, target] {
-            let _ = std::fs::remove_dir_all(dir);
-        }
     }
 
     #[tokio::test]
     async fn an_empty_directory_hydrates_shared_files_then_families_on_demand() {
-        let (bucket, _writer) = shipped_bucket("lazy", true).await;
+        let bucket = shipped_bucket("lazy", true).await;
         let target = scratch("lazy-target");
         let store = local_store(&bucket);
 
@@ -4270,8 +4240,6 @@ mod tests {
         hydrator.veto(CTX_A).unwrap();
         assert!(hydrator.drained());
         assert!(hydrator.context_stems().is_empty());
-        let _ = std::fs::remove_dir_all(&bucket);
-        let _ = std::fs::remove_dir_all(&target);
     }
 
     /// `spawn_background_fill` has exactly one caller in the whole
@@ -4281,7 +4249,7 @@ mod tests {
     /// body would leave every OTHER test green.
     #[tokio::test]
     async fn spawn_background_fill_drains_a_pending_family_on_its_own() {
-        let (bucket, _writer) = shipped_bucket("bgfill", true).await;
+        let bucket = shipped_bucket("bgfill", true).await;
         let target = scratch("bgfill-target");
         let store = local_store(&bucket);
 
@@ -4312,9 +4280,6 @@ mod tests {
             std::fs::read(target.join(format!("{CTX_A}.ctx"))).unwrap(),
             b"image-v1"
         );
-
-        let _ = std::fs::remove_dir_all(&bucket);
-        let _ = std::fs::remove_dir_all(&target);
     }
 
     /// `failed |= hydrator.ensure_context(&stem).is_err()` picks the
@@ -4392,15 +4357,11 @@ mod tests {
             );
             assert!(target.join(format!("{stem}.wal.jsonl")).exists(), "{stem}");
         }
-
-        let _ = std::fs::remove_dir_all(&bucket);
-        let _ = std::fs::remove_dir_all(&writer);
-        let _ = std::fs::remove_dir_all(&target);
     }
 
     #[tokio::test]
     async fn spawn_background_fill_backs_off_after_a_failed_attempt_not_every_200ms() {
-        let (bucket, writer) = shipped_bucket("bgfill-fail", false).await;
+        let bucket = shipped_bucket("bgfill-fail", false).await;
         let inner_store = local_store(&bucket);
         let root = ship::gen_root(&StorePath::default(), 1);
         let manifest = ship::read_manifest(inner_store.as_ref(), &root)
@@ -4434,10 +4395,6 @@ mod tests {
              200ms: {seen} attempts in 1.5s"
         );
         assert!(!hydrator.drained());
-
-        let _ = std::fs::remove_dir_all(&bucket);
-        let _ = std::fs::remove_dir_all(&writer);
-        let _ = std::fs::remove_dir_all(&target);
     }
 
     #[test]
@@ -4453,7 +4410,6 @@ mod tests {
 
         std::fs::write(dir.join("ctx_a.ctx"), b"real data").unwrap();
         assert!(!essentially_empty(&dir).unwrap());
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -4461,7 +4417,6 @@ mod tests {
         let dir = scratch("essentially-empty-staging-directory");
         std::fs::create_dir(dir.join("backup.tmp1-1")).unwrap();
         assert!(!essentially_empty(&dir).unwrap());
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -4486,7 +4441,6 @@ mod tests {
 
         std::fs::create_dir(dir.join("archive")).unwrap();
         assert!(!essentially_empty(&dir).unwrap());
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[cfg(unix)]
@@ -4494,7 +4448,7 @@ mod tests {
     async fn a_fresh_ext4_volume_hydrates_for_a_writer_and_a_replica() {
         use std::os::unix::fs::PermissionsExt;
         let tag = "fresh-ext4-volume";
-        let (bucket, _writer) = shipped_bucket(tag, true).await;
+        let bucket = shipped_bucket(tag, true).await;
         for (replica, mode) in [(false, 0o700), (false, 0o000), (true, 0o700), (true, 0o000)] {
             let target = scratch(&format!("{tag}-{replica}-{mode}"));
             let lost_and_found = target.join("lost+found");
@@ -4522,15 +4476,13 @@ mod tests {
                 "replica: {replica}, mode: {mode:o}"
             );
             set_mode(0o700);
-            let _ = std::fs::remove_dir_all(target);
         }
-        let _ = std::fs::remove_dir_all(bucket);
     }
 
     #[tokio::test]
     async fn files_a_repair_put_into_lost_and_found_are_data_for_a_writer_and_a_replica() {
         let tag = "repaired-ext4-volume";
-        let (bucket, _writer) = shipped_bucket(tag, true).await;
+        let bucket = shipped_bucket(tag, true).await;
         let target = scratch(&format!("{tag}-target"));
         let recovered = target.join("lost+found/#12");
         std::fs::create_dir(target.join("lost+found")).unwrap();
@@ -4542,15 +4494,12 @@ mod tests {
         assert!(error.to_string().contains("holds data"), "{error}");
         assert!(prepared(&bucket, &target, tag).await.is_none());
         assert_eq!(std::fs::read(&recovered).unwrap(), b"recovered");
-        for dir in [bucket, target] {
-            let _ = std::fs::remove_dir_all(dir);
-        }
     }
 
     #[tokio::test]
     async fn a_start_cut_off_before_its_first_record_still_hydrates() {
         let tag = "staged-first-record";
-        let (bucket, _writer) = shipped_bucket(tag, true).await;
+        let bucket = shipped_bucket(tag, true).await;
         for replica in [false, true] {
             let target = scratch(&format!("{tag}-{replica}"));
             std::fs::write(target.join(".taguru.tmp1-1"), b"").unwrap();
@@ -4567,9 +4516,7 @@ mod tests {
             };
 
             assert_eq!(hydrator.context_stems(), [CTX_A], "replica: {replica}");
-            let _ = std::fs::remove_dir_all(target);
         }
-        let _ = std::fs::remove_dir_all(bucket);
     }
 
     fn occupy_the_next_staging_names(dir: &FsPath) {
@@ -4586,7 +4533,7 @@ mod tests {
     #[tokio::test]
     async fn starts_cut_off_again_and_again_do_not_use_up_the_staging_names() {
         let tag = "staged-names-used-up";
-        let (shipped, _writer) = shipped_bucket(tag, true).await;
+        let shipped = shipped_bucket(tag, true).await;
         let virgin = scratch(&format!("{tag}-virgin"));
         for (bucket, contexts) in [(&shipped, vec![CTX_A.to_string()]), (&virgin, vec![])] {
             let store = local_store(bucket);
@@ -4602,12 +4549,6 @@ mod tests {
             occupy_the_next_staging_names(&replica);
             let (hydrator, _lock) = replica_at_boot(&store, &replica, tag).await.unwrap();
             assert_eq!(hydrator.context_stems(), contexts);
-            for dir in [writer, replica] {
-                let _ = std::fs::remove_dir_all(dir);
-            }
-        }
-        for dir in [shipped, virgin] {
-            let _ = std::fs::remove_dir_all(dir);
         }
     }
 
@@ -4627,16 +4568,12 @@ mod tests {
         drop(running);
         replica_at_boot(&store, &target, tag).await.unwrap();
         assert!(!staged.exists());
-        for dir in [virgin, target] {
-            let _ = std::fs::remove_dir_all(dir);
-        }
     }
 
     #[test]
     fn a_missing_directory_is_essentially_empty() {
         let parent = scratch("essentially-empty-missing-parent");
         assert!(essentially_empty(&parent.join("missing")).unwrap());
-        let _ = std::fs::remove_dir_all(&parent);
     }
 
     #[test]
@@ -4645,15 +4582,17 @@ mod tests {
         // `read_dir` error into "empty" — a path that exists but is
         // not a directory produces a non-`NotFound` error the correct
         // code must propagate instead.
-        let path = scratch("essentially-empty-not-a-dir-parent").join("not-a-dir");
-        std::fs::write(&path, b"a plain file, not a directory").unwrap();
+        let path = scratch_file(
+            "essentially-empty-not-a-dir",
+            "a plain file, not a directory",
+        );
         let error = essentially_empty(&path).expect_err("a file is not a directory");
         assert_ne!(error.kind(), io::ErrorKind::NotFound, "{error}");
     }
 
     #[tokio::test]
     async fn hydrate_shared_reports_fetched_then_reused_then_removed() {
-        let (bucket, _writer) = shipped_bucket("shared-counters", true).await;
+        let bucket = shipped_bucket("shared-counters", true).await;
         let store = local_store(&bucket);
         let root = ship::gen_root(&StorePath::default(), 1);
         let manifest = ship::read_manifest(store.as_ref(), &root)
@@ -4680,9 +4619,6 @@ mod tests {
         let third = hydrator.hydrate_shared().await.unwrap();
         assert_eq!((third.fetched, third.reused, third.removed), (0, 1, 1));
         assert!(!target.join("orphan.txt").exists());
-
-        let _ = std::fs::remove_dir_all(&bucket);
-        let _ = std::fs::remove_dir_all(&target);
     }
 
     /// The non-UTF-8-filename removal arm is a SEPARATE `report.removed
@@ -4703,11 +4639,10 @@ mod tests {
                 "skipping: this filesystem refuses a non-UTF-8 filename \
                  (expected on APFS/HFS+)"
             );
-            let _ = std::fs::remove_dir_all(&target);
             return;
         }
 
-        let (bucket, _writer) = shipped_bucket("shared-non-utf8", true).await;
+        let bucket = shipped_bucket("shared-non-utf8", true).await;
         let store = local_store(&bucket);
         let root = ship::gen_root(&StorePath::default(), 1);
         let manifest = ship::read_manifest(store.as_ref(), &root)
@@ -4726,14 +4661,11 @@ mod tests {
         let report = hydrator.hydrate_shared().await.unwrap();
         assert_eq!(report.removed, 1);
         assert!(!target.join(bogus_name).exists());
-
-        let _ = std::fs::remove_dir_all(&bucket);
-        let _ = std::fs::remove_dir_all(&target);
     }
 
     #[tokio::test]
     async fn hydrate_family_reports_fetched_then_reused() {
-        let (bucket, _writer) = shipped_bucket("family-counters", true).await;
+        let bucket = shipped_bucket("family-counters", true).await;
         let store = local_store(&bucket);
         let root = ship::gen_root(&StorePath::default(), 1);
         let manifest = ship::read_manifest(store.as_ref(), &root)
@@ -4756,9 +4688,6 @@ mod tests {
 
         let (fetched, reused) = hydrator.hydrate_family(CTX_A, &root, &sig).await.unwrap();
         assert_eq!((fetched, reused), (0, 2), "every file already matches");
-
-        let _ = std::fs::remove_dir_all(&bucket);
-        let _ = std::fs::remove_dir_all(&target);
     }
 
     fn image_of(object: &str) -> Vec<u8> {
@@ -4811,7 +4740,7 @@ mod tests {
         assert_ne!(ours, theirs);
         for digested in [true, false] {
             let tag = format!("equal-length-{digested}");
-            let (bucket, _writer) = shipped_bucket(&tag, true).await;
+            let bucket = shipped_bucket(&tag, true).await;
             let target = scratch(&format!("{tag}-target"));
             let local = target.join(format!("{CTX_A}.ctx"));
             std::fs::write(&local, &ours).unwrap();
@@ -4833,15 +4762,12 @@ mod tests {
                 ours,
                 "digested: {digested}, after an earlier check of the same file"
             );
-            for dir in [bucket, target] {
-                let _ = std::fs::remove_dir_all(dir);
-            }
         }
     }
 
     #[tokio::test]
     async fn an_unchanged_image_without_a_digest_is_downloaded_once() {
-        let (bucket, _writer) = shipped_bucket("undigested-once", true).await;
+        let bucket = shipped_bucket("undigested-once", true).await;
         let target = scratch("undigested-once-target");
         publish_image(&bucket, &image_of("red"), false);
         let (hydrator, root, sig) = family_hydrator(&bucket, &target).await;
@@ -4850,9 +4776,6 @@ mod tests {
         let second = hydrator.hydrate_family(CTX_A, &root, &sig).await.unwrap();
 
         assert_eq!((first, second), ((2, 0), (0, 2)));
-        for dir in [bucket, target] {
-            let _ = std::fs::remove_dir_all(dir);
-        }
     }
 
     #[tokio::test]
@@ -4863,7 +4786,7 @@ mod tests {
             (false, false, false),
         ] {
             let tag = format!("retarget-{digested}-{new_generation}");
-            let (bucket, _writer) = shipped_bucket(&tag, true).await;
+            let bucket = shipped_bucket(&tag, true).await;
             let target = scratch(&format!("{tag}-target"));
             publish_image(&bucket, &image_of("red"), digested);
             let (hydrator, root, _) = family_hydrator(&bucket, &target).await;
@@ -4881,15 +4804,12 @@ mod tests {
                 rechecked,
                 "{tag}"
             );
-            for dir in [bucket, target] {
-                let _ = std::fs::remove_dir_all(dir);
-            }
         }
     }
 
     #[tokio::test]
     async fn an_image_the_manifest_digest_confirms_is_reused_without_a_download() {
-        let (bucket, _writer) = shipped_bucket("digest-reuse", true).await;
+        let bucket = shipped_bucket("digest-reuse", true).await;
         let target = scratch("digest-reuse-target");
         let image = image_of("red");
         publish_image(&bucket, &image, true);
@@ -4899,9 +4819,6 @@ mod tests {
         let counts = hydrator.hydrate_family(CTX_A, &root, &sig).await.unwrap();
 
         assert_eq!(counts, (1, 1), "only the wal lane is fetched");
-        for dir in [bucket, target] {
-            let _ = std::fs::remove_dir_all(dir);
-        }
     }
 
     #[test]
@@ -4928,7 +4845,6 @@ mod tests {
         assert!(!sidecar_is_as_landed(&dir, CTX_A));
         std::fs::write(&marker, b"null").unwrap();
         assert!(sidecar_is_as_landed(&dir, CTX_A));
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[tokio::test]
@@ -4942,7 +4858,7 @@ mod tests {
         let target = scratch("prepare-local-truth-unreachable");
         std::fs::write(target.join("ctx_a.ctx"), b"pre-existing local data").unwrap();
 
-        let (unreachable, gone) = unreachable_store("prepare-local-truth-unreachable-bucket");
+        let (unreachable, _gone) = unreachable_store("prepare-local-truth-unreachable-bucket");
 
         let hydrator = prepare(
             &unreachable,
@@ -4957,9 +4873,6 @@ mod tests {
             hydrator.is_none(),
             "no cache posture is established when local truth wins"
         );
-
-        let _ = std::fs::remove_file(&gone);
-        let _ = std::fs::remove_dir_all(&target);
     }
 
     #[tokio::test]
@@ -4994,10 +4907,6 @@ mod tests {
             hydrator.is_none(),
             "nothing to hydrate from yet; start fresh from local disk"
         );
-
-        for dir in [bucket, writer, target] {
-            let _ = std::fs::remove_dir_all(dir);
-        }
     }
 
     /// The sibling of `prepare_starts_fresh_when_the_bucket_has_a_claim_but_no_complete_generation`:
@@ -5009,7 +4918,7 @@ mod tests {
     /// `newest_complete_generation` must be this one.
     #[tokio::test]
     async fn prepare_propagates_a_real_generation_check_failure_not_just_not_found() {
-        let (bucket, _writer) = shipped_bucket("generation-check-fail", true).await;
+        let bucket = shipped_bucket("generation-check-fail", true).await;
         let inner = local_store(&bucket);
         let store: Arc<dyn ObjectStore> = Arc::new(AlwaysFailsGetStore {
             inner,
@@ -5022,15 +4931,12 @@ mod tests {
             .await
             .expect_err("a real head() failure must propagate, not masquerade as nothing shipped");
         assert_ne!(error.kind(), io::ErrorKind::NotFound, "{error}");
-
-        let _ = std::fs::remove_dir_all(&bucket);
-        let _ = std::fs::remove_dir_all(&target);
     }
 
     /// The `prepare_replica` twin of the test above.
     #[tokio::test]
     async fn prepare_replica_propagates_a_real_generation_check_failure_not_just_not_found() {
-        let (bucket, _writer) = shipped_bucket("replica-generation-check-fail", true).await;
+        let bucket = shipped_bucket("replica-generation-check-fail", true).await;
         let inner = local_store(&bucket);
         let store: Arc<dyn ObjectStore> = Arc::new(AlwaysFailsGetStore {
             inner,
@@ -5043,9 +4949,6 @@ mod tests {
             .await
             .expect_err("a real head() failure must propagate, not masquerade as nothing shipped");
         assert_ne!(error.kind(), io::ErrorKind::NotFound, "{error}");
-
-        let _ = std::fs::remove_dir_all(&bucket);
-        let _ = std::fs::remove_dir_all(&target);
     }
 
     /// Regression for issue #561's item 10: boot's own `.deleted`
@@ -5056,7 +4959,7 @@ mod tests {
     /// just tore down, resurrecting it on disk.
     #[tokio::test]
     async fn an_unfinished_deletion_resume_vetoes_the_hydrator() {
-        let (bucket, writer) = shipped_bucket("delete-resume-veto", true).await;
+        let bucket = shipped_bucket("delete-resume-veto", true).await;
         let store = local_store(&bucket);
         let root = ship::gen_root(&StorePath::default(), 1);
         let manifest = ship::read_manifest(store.as_ref(), &root)
@@ -5095,10 +4998,6 @@ mod tests {
              ensure_context (the background fill, or any first touch) \
              re-fetches the family the deletion just tore down"
         );
-
-        let _ = std::fs::remove_dir_all(&bucket);
-        let _ = std::fs::remove_dir_all(&writer);
-        let _ = std::fs::remove_dir_all(&target);
     }
 
     type Passages = std::collections::BTreeMap<String, crate::passages::PassageSubmission>;
@@ -5144,7 +5043,7 @@ mod tests {
     /// A retired bucket holding one real context — an image, and bytes
     /// in both log lanes — and the smallest size the family has
     /// while a storage-quota gate empties the logs one after the other.
-    async fn real_family_bucket(tag: &str) -> (PathBuf, u64) {
+    async fn real_family_bucket(tag: &str) -> (ScratchPath, u64) {
         let bucket = scratch(&format!("{tag}-bucket"));
         let writer = scratch(&format!("{tag}-writer"));
         let state = AppState::boot(writer.clone(), 64 * 1024 * 1024, None).unwrap();
@@ -5193,8 +5092,6 @@ mod tests {
         let state = AppState::boot_with(writer.clone(), usize::MAX, None, options).unwrap();
         let (without_logs, _) = state.storage_quota_refusal(CTX_A).unwrap();
         let with_passage_log = without_logs - len_of("passages.bin") + passage_log;
-        drop(state);
-        let _ = std::fs::remove_dir_all(&writer);
         let smallest = with_both_logs.min(with_passage_log).min(without_logs);
         (bucket, smallest)
     }
@@ -5295,10 +5192,7 @@ mod tests {
                 Some((family_bytes(&target), ceiling)),
                 "{gate}"
             );
-            drop(state);
-            let _ = std::fs::remove_dir_all(&target);
         }
-        let _ = std::fs::remove_dir_all(&bucket);
     }
 
     /// A context with no ceiling has nothing to enforce, so the gate
@@ -5313,9 +5207,6 @@ mod tests {
         assert_eq!(state.storage_quota_refusal(CTX_A), None);
 
         assert!(!target.join(format!("{CTX_A}.ctx")).exists());
-        drop(state);
-        let _ = std::fs::remove_dir_all(&target);
-        let _ = std::fs::remove_dir_all(&bucket);
     }
 
     /// The bucket failing once must not open the gate: neither a write
@@ -5343,8 +5234,6 @@ mod tests {
             state.store_passages(CTX_A, one_passage("新しい記録。")),
             Some(Err(crate::registry::PassagesWriteError::Io(_)))
         ));
-        drop(state);
-        let _ = std::fs::remove_dir_all(&target);
 
         let target = scratch(&format!("{tag}-read"));
         let state = lazy_boot(tag, &bucket, &target, Some(1)).await;
@@ -5355,9 +5244,6 @@ mod tests {
             state.storage_quota_refusal(CTX_A),
             Some((family_bytes(&target), 1))
         );
-        drop(state);
-        let _ = std::fs::remove_dir_all(&target);
-        let _ = std::fs::remove_dir_all(&bucket);
     }
 
     /// Fails the first read after `outage` is set, and only once the test
@@ -5492,14 +5378,11 @@ mod tests {
             state.lookup_passages(CTX_A, &["a.md".to_string()]),
             Some(Ok(_))
         ));
-        drop(state);
-        let _ = std::fs::remove_dir_all(&target);
-        let _ = std::fs::remove_dir_all(&bucket);
     }
 
     #[tokio::test]
     async fn the_takeover_guard_demands_intent_only_while_the_writer_may_live() {
-        let (bucket, _writer) = shipped_bucket("guard", false).await;
+        let bucket = shipped_bucket("guard", false).await;
         let store = local_store(&bucket);
         let url = url_of("guard");
 
@@ -5534,7 +5417,7 @@ mod tests {
         assert!(aged.is_some(), "a stale generation is claimable freely");
 
         // A cleanly retired generation never guards at all.
-        let (retired_bucket, _writer) = shipped_bucket("guard-retired", true).await;
+        let retired_bucket = shipped_bucket("guard-retired", true).await;
         let retired_target = scratch("guard-retired-target");
         let retired = prepare(
             &local_store(&retired_bucket),
@@ -5546,16 +5429,12 @@ mod tests {
         .await
         .unwrap();
         assert!(retired.is_some());
-
-        for dir in [bucket, target, aged_target, retired_bucket, retired_target] {
-            let _ = std::fs::remove_dir_all(dir);
-        }
     }
 
     #[tokio::test]
     async fn a_writer_that_never_hydrated_contests_a_newer_claim_only_when_told_to() {
         let tag = "fenced-writer";
-        let (bucket, writer) = shipped_bucket(tag, false).await;
+        let (bucket, writer) = shipped_bucket_and_writer(tag, false).await;
         let successor = scratch("fenced-writer-successor");
         ship_generation_2(&bucket, &successor, tag).await;
         let unshipped = writer.join(format!("{CTX_B}.ctx"));
@@ -5582,16 +5461,12 @@ mod tests {
             std::fs::read(&unshipped).unwrap(),
             b"acknowledged here only"
         );
-
-        for dir in [bucket, writer, successor] {
-            let _ = std::fs::remove_dir_all(dir);
-        }
     }
 
     #[tokio::test]
     async fn an_unreachable_bucket_refuses_only_directories_that_cache_it() {
         let url = url_of("cache-unreachable");
-        let (unreachable, gone) = unreachable_store("cache-unreachable-bucket");
+        let (unreachable, _gone) = unreachable_store("cache-unreachable-bucket");
 
         for (claimed_generation, hydrated_from, boots) in [
             (Some(2), None, true),
@@ -5622,15 +5497,13 @@ mod tests {
                     "{case}: {error}"
                 ),
             }
-            let _ = std::fs::remove_dir_all(&target);
         }
-        let _ = std::fs::remove_file(&gone);
     }
 
     #[tokio::test]
     async fn an_emptied_writer_cut_off_while_hydrating_hydrates_again() {
         let tag = "emptied-writer";
-        let (bucket, writer) = shipped_bucket(tag, true).await;
+        let (bucket, writer) = shipped_bucket_and_writer(tag, true).await;
         let landed_first = "0.group";
         std::fs::write(writer.join(landed_first), b"{}").unwrap();
         ship_generation_2(&bucket, &writer, tag).await;
@@ -5654,10 +5527,6 @@ mod tests {
 
         let resumed = prepared(&bucket, &target, tag).await.unwrap();
         assert_eq!(resumed.context_stems(), [CTX_A]);
-
-        for dir in [bucket, writer, target] {
-            let _ = std::fs::remove_dir_all(dir);
-        }
     }
 
     /// A record that EXISTS but cannot be parsed must refuse the boot,
@@ -5667,7 +5536,7 @@ mod tests {
     /// the next claim.
     #[tokio::test]
     async fn a_corrupt_replication_record_refuses_the_boot() {
-        let (bucket, _writer) = shipped_bucket("corrupt-record", true).await;
+        let bucket = shipped_bucket("corrupt-record", true).await;
         let store = local_store(&bucket);
         let url = url_of("corrupt-record");
         let target = scratch("corrupt-record-target");
@@ -5683,15 +5552,11 @@ mod tests {
             .await
             .expect_err("a replica boot refuses the same corrupt record");
         assert!(error.to_string().contains("cannot be parsed"), "{error}");
-
-        for dir in [bucket, target] {
-            let _ = std::fs::remove_dir_all(dir);
-        }
     }
 
     #[tokio::test]
     async fn a_warm_restart_boots_local_and_a_moved_lineage_reverifies_the_cache() {
-        let (bucket, _writer) = shipped_bucket("warm", true).await;
+        let bucket = shipped_bucket("warm", true).await;
         let store = local_store(&bucket);
         let url = url_of("warm");
         let target = scratch("warm-target");
@@ -5740,9 +5605,6 @@ mod tests {
             reverify.is_some(),
             "a cache whose lineage moved on re-verifies instead of trusting local files"
         );
-
-        let _ = std::fs::remove_dir_all(&bucket);
-        let _ = std::fs::remove_dir_all(&target);
     }
 
     fn boot_hydrating(dir: &FsPath, hydrator: Arc<Hydrator>) -> io::Result<AppState> {
@@ -5759,7 +5621,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_rename_and_a_patch_made_before_the_family_landed_survive_its_hydration() {
-        let (bucket, _writer) = shipped_bucket("pending-edit", true).await;
+        let bucket = shipped_bucket("pending-edit", true).await;
         let target = scratch("pending-edit-target");
         let hydrator = prepare(
             &local_store(&bucket),
@@ -5786,10 +5648,6 @@ mod tests {
         .unwrap();
         assert_eq!(on_disk["name"], "renamed");
         assert_eq!(on_disk["description"], "patched");
-        drop(state);
-        for dir in [bucket, target] {
-            let _ = std::fs::remove_dir_all(dir);
-        }
     }
 
     fn plant_vectors(writer: &FsPath) {
@@ -5833,7 +5691,7 @@ mod tests {
         newer.files.get_mut(&format!("{CTX_A}.ctx")).unwrap().crc ^= 1;
         let report = hydrator.retarget(1, current.root.clone(), newer.clone());
         assert_eq!(report.stale, vec![CTX_A.to_string()]);
-        let out_of_reach = scratch("landed-vectors-outage").join("bucket");
+        let out_of_reach = scratch_path("landed-vectors-outage");
         std::fs::rename(&bucket, &out_of_reach).unwrap();
 
         let status = state.embeddings_status(CTX_A).unwrap();
@@ -5852,10 +5710,6 @@ mod tests {
         restarted.retarget(1, current.root, current.manifest);
         assert!(restarted.ensure_landed_once(CTX_A).is_ok());
         assert!(!restarted.is_settled(CTX_A));
-        drop(state);
-        for dir in [writer, target] {
-            let _ = std::fs::remove_dir_all(dir);
-        }
     }
 
     #[tokio::test]
@@ -5867,7 +5721,7 @@ mod tests {
         let target = scratch("status-first-target");
         let hydrator = prepared(&bucket, &target, "status-first").await.unwrap();
         let state = boot_hydrating(&target, Arc::clone(&hydrator)).unwrap();
-        let out_of_reach = scratch("status-first-outage").join("bucket");
+        let out_of_reach = scratch_path("status-first-outage");
         std::fs::rename(&bucket, &out_of_reach).unwrap();
         let unknown = state.embeddings_status(CTX_A).unwrap();
         assert!(unknown.glosses.is_none() && unknown.passages.is_none());
@@ -5878,10 +5732,6 @@ mod tests {
         let status = state.embeddings_status(CTX_A).unwrap();
         assert_eq!(status.glosses.map(|stored| stored.concepts), Some(1));
         assert_eq!(status.passages.map(|stored| stored.rows), Some(1));
-        drop(state);
-        for dir in [bucket, writer, target] {
-            let _ = std::fs::remove_dir_all(dir);
-        }
     }
 
     async fn try_prepared(
@@ -5933,7 +5783,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_restart_resumes_an_unfinished_hydration_and_keeps_local_work() {
-        let (bucket, writer) = shipped_bucket("resume", true).await;
+        let (bucket, writer) = shipped_bucket_and_writer("resume", true).await;
         let target = scratch("resume-target");
         prepared(&bucket, &target, "resume").await.unwrap();
         claim_generation(2, &bucket, &target, "resume", Some(1));
@@ -5971,15 +5821,12 @@ mod tests {
             prepared(&bucket, &target, "resume").await.is_none(),
             "nothing is owed any more: local disk is the whole truth"
         );
-        for dir in [bucket, target] {
-            let _ = std::fs::remove_dir_all(dir);
-        }
     }
 
     #[tokio::test]
     async fn a_restart_before_the_first_claim_keeps_local_work() {
         let tag = "unclaimed";
-        let (bucket, _writer) = shipped_bucket(tag, true).await;
+        let bucket = shipped_bucket(tag, true).await;
         let target = scratch("unclaimed-target");
         prepared(&bucket, &target, tag).await.unwrap();
         let meta = target.join(format!("{CTX_A}.meta.json"));
@@ -6001,9 +5848,6 @@ mod tests {
         assert_eq!(std::fs::read_to_string(&meta).unwrap(), renamed);
         assert_eq!(std::fs::read(&created).unwrap(), b"local only");
         assert_eq!(std::fs::read(&image).unwrap(), b"flushed since");
-        for dir in [bucket, target] {
-            let _ = std::fs::remove_dir_all(dir);
-        }
     }
 
     fn cut_off_claim(generation: u64, bucket: &FsPath, target: &FsPath, tag: &str) {
@@ -6051,7 +5895,7 @@ mod tests {
     async fn a_claim_cut_off_before_it_was_recorded_keeps_local_work() {
         for complete in [false, true] {
             let tag = format!("cut-off-claim-{complete}");
-            let (bucket, writer) = shipped_bucket(&tag, true).await;
+            let (bucket, writer) = shipped_bucket_and_writer(&tag, true).await;
             let target = scratch(&format!("{tag}-target"));
             let hydrator = prepared(&bucket, &target, &tag).await.unwrap();
             hydrator.ensure_context(CTX_A).unwrap();
@@ -6075,9 +5919,6 @@ mod tests {
             .unwrap_err();
             assert!(error.to_string().contains("newest writer"), "{error}");
             assert!(created.exists());
-            for dir in [bucket, writer, target] {
-                let _ = std::fs::remove_dir_all(dir);
-            }
         }
     }
 
@@ -6093,15 +5934,12 @@ mod tests {
 
         assert!(prepared(&bucket, &target, tag).await.is_none());
         assert_eq!(std::fs::read(&image).unwrap(), b"local only");
-        for dir in [bucket, target] {
-            let _ = std::fs::remove_dir_all(dir);
-        }
     }
 
     #[tokio::test]
     async fn an_unrecorded_claim_does_not_vouch_against_a_newer_writer() {
         let tag = "cut-off-overtaken";
-        let (bucket, _writer) = shipped_bucket(tag, true).await;
+        let bucket = shipped_bucket(tag, true).await;
         let target = scratch(&format!("{tag}-target"));
         prepared(&bucket, &target, tag).await.unwrap();
         cut_off_claim(3, &bucket, &target, tag);
@@ -6125,15 +5963,12 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(own.unwrap().claimed_generation, Some(3));
-        for dir in [bucket, target] {
-            let _ = std::fs::remove_dir_all(dir);
-        }
     }
 
     #[tokio::test]
     async fn an_unrecorded_first_claim_makes_a_former_replica_directory_a_writers_own() {
         let tag = "cut-off-former-replica";
-        let (bucket, writer) = shipped_bucket(tag, true).await;
+        let (bucket, writer) = shipped_bucket_and_writer(tag, true).await;
         ship_generation_2(&bucket, &writer, tag).await;
         let target = scratch(&format!("{tag}-target"));
         ship::write_replication_record(
@@ -6160,9 +5995,6 @@ mod tests {
             .await;
             assert_eq!(plan.is_ok(), boots);
             assert_eq!(std::fs::read(&created).unwrap(), b"local only");
-        }
-        for dir in [bucket, writer, target] {
-            let _ = std::fs::remove_dir_all(dir);
         }
     }
 
@@ -6392,13 +6224,14 @@ mod tests {
         target: &FsPath,
         tag: &str,
     ) -> Result<Shipper, ship::ShipError> {
+        let serving = scratch(&format!("{tag}-serving"));
         Shipper::claim(
             Arc::clone(store),
             StorePath::default(),
             url_of(tag),
             target.to_path_buf(),
             Arc::new(ShipProgress::new(crate::registry::DEFAULT_WAL_MAX_BYTES)),
-            AppState::boot(scratch(&format!("{tag}-serving")), usize::MAX, None).unwrap(),
+            AppState::boot(serving.clone(), usize::MAX, None).unwrap(),
             None,
             true,
         )
@@ -6428,7 +6261,7 @@ mod tests {
     #[tokio::test]
     async fn a_baseline_finished_before_the_claim_is_hydrated_too() {
         let tag = "displaced-baseline";
-        let (bucket, writer) = shipped_bucket(tag, true).await;
+        let (bucket, writer) = shipped_bucket_and_writer(tag, true).await;
         std::fs::write(writer.join(format!("{CTX_B}.ctx")), b"late").unwrap();
         ship_generation_2(&bucket, &writer, tag).await;
         let store = interrupting_claim(&bucket, 3, unfinish_baseline(&bucket, 2));
@@ -6449,15 +6282,12 @@ mod tests {
         assert_eq!(record.hydrated_from, Some(2));
         assert_eq!(record.pending_claim, None);
         assert_eq!(newest_fence_in(&bucket), 3);
-        for dir in [bucket, writer, target] {
-            let _ = std::fs::remove_dir_all(dir);
-        }
     }
 
     #[tokio::test]
     async fn the_first_baseline_finished_before_the_claim_is_not_replaced_by_an_empty_one() {
         let tag = "displaced-first-baseline";
-        let (bucket, writer) = shipped_bucket(tag, true).await;
+        let bucket = shipped_bucket(tag, true).await;
         let store = interrupting_claim(&bucket, 2, unfinish_baseline(&bucket, 1));
         let target = scratch(&format!("{tag}-target"));
 
@@ -6466,9 +6296,6 @@ mod tests {
         assert_eq!(claimed, Some(2));
         assert_eq!(hydrator.unwrap().context_stems(), [CTX_A]);
         assert_eq!(recorded(&target).hydrated_from, Some(1));
-        for dir in [bucket, writer, target] {
-            let _ = std::fs::remove_dir_all(dir);
-        }
     }
 
     #[tokio::test]
@@ -6499,15 +6326,12 @@ mod tests {
         assert!(target.join("0.group").exists());
         hydrator.unwrap().ensure_context(CTX_A).unwrap();
         assert_tail(&target, Lane::Graph, &tail, true, tag);
-        for dir in [bucket, target] {
-            let _ = std::fs::remove_dir_all(dir);
-        }
     }
 
     #[tokio::test]
     async fn a_second_hydration_cut_off_is_finished_by_the_next_start_without_a_take_over() {
         let tag = "displaced-cut-off";
-        let (bucket, writer) = shipped_bucket(tag, true).await;
+        let (bucket, writer) = shipped_bucket_and_writer(tag, true).await;
         std::fs::write(
             writer.join(format!("{CTX_B}.meta.json")),
             meta_json(CTX_B, "ctx_b", "d"),
@@ -6535,16 +6359,13 @@ mod tests {
         assert_eq!(claimed, Some(4));
         assert_eq!(hydrator.unwrap().context_stems(), [CTX_A, CTX_B]);
         assert_eq!(recorded(&target).hydrated_from, Some(2));
-        for dir in [bucket, writer, target] {
-            let _ = std::fs::remove_dir_all(dir);
-        }
     }
 
     #[tokio::test]
     async fn a_claim_cut_off_after_another_writer_shipped_is_no_warm_restart() {
         for empty in [false, true] {
             let tag = format!("displaced-unverified-{empty}");
-            let (bucket, writer) = shipped_bucket(&tag, true).await;
+            let (bucket, writer) = shipped_bucket_and_writer(&tag, true).await;
             let target = scratch(&format!("{tag}-target"));
             let mut claim = 2;
             if empty {
@@ -6561,16 +6382,13 @@ mod tests {
                 .expect("the bucket holds a state this directory never landed");
 
             assert_eq!(hydrator.generation(), Some(claim - 1));
-            for dir in [bucket, writer, target] {
-                let _ = std::fs::remove_dir_all(dir);
-            }
         }
     }
 
     #[tokio::test]
     async fn an_unrecorded_claim_that_shipped_is_recorded_and_keeps_local_work() {
         let tag = "displaced-own-generation";
-        let (bucket, writer) = shipped_bucket(tag, true).await;
+        let (bucket, writer) = shipped_bucket_and_writer(tag, true).await;
         let target = scratch(&format!("{tag}-target"));
         let hydrator = prepared(&bucket, &target, tag).await.unwrap();
         hydrator.ensure_context(CTX_A).unwrap();
@@ -6591,15 +6409,12 @@ mod tests {
         assert_eq!(std::fs::read(&created).unwrap(), b"local only");
         assert_eq!(recorded(&target).claims_since, Some(2));
         assert_eq!(recorded(&target).pending_claim, None);
-        for dir in [bucket, writer, target] {
-            let _ = std::fs::remove_dir_all(dir);
-        }
     }
 
     #[tokio::test]
     async fn only_a_boot_that_takes_its_state_from_the_bucket_claims() {
         let tag = "claims-once";
-        let (bucket, writer) = shipped_bucket(tag, true).await;
+        let (bucket, writer) = shipped_bucket_and_writer(tag, true).await;
         let store = local_store(&bucket);
         let target = scratch(&format!("{tag}-target"));
         let (hydrator, claimed) = claimed_at_boot(&store, &target, tag, false).await.unwrap();
@@ -6615,15 +6430,12 @@ mod tests {
         let (hydrator, claimed) = claimed_at_boot(&store, &writer, tag, true).await.unwrap();
         assert!(hydrator.is_none() && claimed.is_none());
         assert_eq!(newest_fence_in(&bucket), 2);
-        for dir in [bucket, writer, target] {
-            let _ = std::fs::remove_dir_all(dir);
-        }
     }
 
     #[tokio::test]
     async fn a_cache_with_an_older_claim_claims_before_it_serves() {
         let tag = "displaced-older-claim";
-        let (bucket, writer) = shipped_bucket(tag, true).await;
+        let (bucket, writer) = shipped_bucket_and_writer(tag, true).await;
         let target = scratch(&format!("{tag}-target"));
         prepared(&bucket, &target, tag).await.unwrap();
         claim_as_recorded(2, &bucket, &target, tag);
@@ -6635,15 +6447,12 @@ mod tests {
 
         assert_eq!(claimed, Some(4));
         assert_eq!(hydrator.unwrap().context_stems(), [CTX_A, CTX_B]);
-        for dir in [bucket, writer, target] {
-            let _ = std::fs::remove_dir_all(dir);
-        }
     }
 
     #[tokio::test]
     async fn a_hydration_that_could_not_boot_makes_no_claim() {
         let tag = "claims-unusable";
-        let (bucket, writer) = shipped_bucket(tag, true).await;
+        let (bucket, writer) = shipped_bucket_and_writer(tag, true).await;
         std::fs::write(writer.join(format!("{CTX_B}.ctx")), b"copied").unwrap();
         std::fs::write(
             writer.join(format!("{CTX_B}.meta.json")),
@@ -6659,15 +6468,12 @@ mod tests {
 
         assert!(error.to_string().contains("not its own stem"), "{error}");
         assert_eq!(newest_fence_in(&bucket), 2);
-        for dir in [bucket, writer, target] {
-            let _ = std::fs::remove_dir_all(dir);
-        }
     }
 
     #[tokio::test]
     async fn a_boot_claim_whose_answer_was_lost_is_verified_before_serving() {
         let tag = "displaced-lost-answer";
-        let (bucket, writer) = shipped_bucket(tag, true).await;
+        let (bucket, writer) = shipped_bucket_and_writer(tag, true).await;
         std::fs::write(writer.join(format!("{CTX_B}.ctx")), b"late").unwrap();
         ship_generation_2(&bucket, &writer, tag).await;
         let finish_baseline = unfinish_baseline(&bucket, 2);
@@ -6697,9 +6503,6 @@ mod tests {
 
         assert_eq!(claimed, Some(3));
         assert_eq!(hydrator.unwrap().context_stems(), [CTX_A, CTX_B]);
-        for dir in [bucket, writer, target] {
-            let _ = std::fs::remove_dir_all(dir);
-        }
     }
 
     fn unwritable_fence(bucket: &FsPath, generation: u64) -> Arc<dyn ObjectStore> {
@@ -6714,7 +6517,7 @@ mod tests {
     #[tokio::test]
     async fn an_empty_directory_does_not_serve_before_it_holds_a_claim() {
         let tag = "empty-unclaimed";
-        let (bucket, writer) = shipped_bucket(tag, true).await;
+        let bucket = shipped_bucket(tag, true).await;
         let finish_baseline = unfinish_baseline(&bucket, 1);
         let target = scratch(&format!("{tag}-target"));
 
@@ -6729,9 +6532,6 @@ mod tests {
             .unwrap();
         assert_eq!(claimed, Some(2));
         assert_eq!(hydrator.unwrap().context_stems(), [CTX_A]);
-        for dir in [bucket, writer, target] {
-            let _ = std::fs::remove_dir_all(dir);
-        }
     }
 
     #[tokio::test]
@@ -6751,15 +6551,12 @@ mod tests {
             .unwrap_err();
 
         assert!(error.to_string().contains("cannot claim"), "{error}");
-        for dir in [bucket, target] {
-            let _ = std::fs::remove_dir_all(dir);
-        }
     }
 
     #[tokio::test]
     async fn an_emptied_directory_with_an_older_claim_claims_before_it_serves() {
         let tag = "emptied-older-claim";
-        let (bucket, writer) = shipped_bucket(tag, true).await;
+        let (bucket, writer) = shipped_bucket_and_writer(tag, true).await;
         ship_generation_2(&bucket, &writer, tag).await;
         std::fs::remove_file(bucket.join(format!("gen-{:020}/complete", 1))).unwrap();
         let target = scratch(&format!("{tag}-target"));
@@ -6770,9 +6567,6 @@ mod tests {
 
         assert_eq!(claimed, Some(3));
         assert_eq!(hydrator.unwrap().context_stems(), [CTX_A]);
-        for dir in [bucket, writer, target] {
-            let _ = std::fs::remove_dir_all(dir);
-        }
     }
 
     #[tokio::test]
@@ -6784,7 +6578,7 @@ mod tests {
             ("former replica, claim landed", false, true, false),
         ] {
             let tag = format!("served-{hydrated}-{landed}-{older_claim}");
-            let (bucket, writer) = shipped_bucket(&tag, true).await;
+            let (bucket, writer) = shipped_bucket_and_writer(&tag, true).await;
             let target = scratch(&format!("{tag}-target"));
             if hydrated {
                 let store = unwritable_fence(&bucket, 2);
@@ -6832,9 +6626,6 @@ mod tests {
                 .await
                 .unwrap();
             assert_eq!(created.exists(), !hydrated, "{case}");
-            for dir in [bucket, writer, target] {
-                let _ = std::fs::remove_dir_all(dir);
-            }
         }
     }
 
@@ -6842,7 +6633,7 @@ mod tests {
     async fn a_warm_restart_overtaken_while_it_claims_keeps_its_writes() {
         for claims in [true, false] {
             let tag = format!("warm-overtaken-{claims}");
-            let (bucket, writer) = shipped_bucket(&tag, true).await;
+            let (bucket, writer) = shipped_bucket_and_writer(&tag, true).await;
             let store = local_store(&bucket);
             let target = scratch(&format!("{tag}-target"));
             let (hydrator, _) = claimed_at_boot(&store, &target, &tag, false).await.unwrap();
@@ -6879,16 +6670,13 @@ mod tests {
                 assert!(error.to_string().contains("--take-over"), "{error}");
             }
             assert_eq!(std::fs::read(&created).unwrap(), b"local only");
-            for dir in [bucket, writer, target] {
-                let _ = std::fs::remove_dir_all(dir);
-            }
         }
     }
 
     #[tokio::test]
     async fn a_warm_restart_overtaken_before_it_claims_keeps_its_writes_and_the_new_writers() {
         let tag = "warm-overtaken-early";
-        let (bucket, writer) = shipped_bucket(tag, true).await;
+        let (bucket, writer) = shipped_bucket_and_writer(tag, true).await;
         let target = scratch(&format!("{tag}-target"));
         prepared(&bucket, &target, tag).await.unwrap();
         claim_as_recorded(2, &bucket, &target, tag);
@@ -6914,15 +6702,12 @@ mod tests {
             .await
             .expect_err("a replica would delete the local writes");
         assert_eq!(std::fs::read(&created).unwrap(), b"local only");
-        for dir in [bucket, writer, target] {
-            let _ = std::fs::remove_dir_all(dir);
-        }
     }
 
     #[tokio::test]
     async fn a_restart_that_never_reached_the_bucket_is_recorded_as_serving_unclaimed() {
         let tag = "warm-outage";
-        let (bucket, writer) = shipped_bucket(tag, true).await;
+        let bucket = shipped_bucket(tag, true).await;
         let target = scratch(&format!("{tag}-target"));
         prepared(&bucket, &target, tag).await.unwrap();
         claim_as_recorded(2, &bucket, &target, tag);
@@ -6942,15 +6727,12 @@ mod tests {
             .map(drop)
             .unwrap();
         assert_eq!(recorded(&target).pending_claim, None);
-        for dir in [bucket, writer, target] {
-            let _ = std::fs::remove_dir_all(dir);
-        }
     }
 
     #[tokio::test]
     async fn opening_an_empty_directory_after_a_cut_off_boot_does_not_hide_the_bucket() {
         let tag = "offline-empty";
-        let (bucket, writer) = shipped_bucket(tag, true).await;
+        let bucket = shipped_bucket(tag, true).await;
         let target = scratch(&format!("{tag}-target"));
         cut_off_bid(2, &bucket, &target, tag, true);
         drop(AppState::boot(target.clone(), usize::MAX, None).unwrap());
@@ -6961,15 +6743,12 @@ mod tests {
 
         assert_eq!(hydrator.unwrap().context_stems(), [CTX_A]);
         assert_eq!(claimed, Some(3));
-        for dir in [bucket, writer, target] {
-            let _ = std::fs::remove_dir_all(dir);
-        }
     }
 
     #[tokio::test]
     async fn writes_accepted_without_a_bucket_after_a_cut_off_boot_are_not_dropped() {
         let tag = "offline-after-cut-off";
-        let (bucket, writer) = shipped_bucket(tag, true).await;
+        let (bucket, writer) = shipped_bucket_and_writer(tag, true).await;
         let target = scratch(&format!("{tag}-target"));
         prepared(&bucket, &target, tag).await.unwrap();
         std::fs::write(writer.join(format!("{CTX_B}.ctx")), b"late").unwrap();
@@ -6983,15 +6762,12 @@ mod tests {
 
         assert!(error.to_string().contains("--take-over"), "{error}");
         assert!(created.exists());
-        for dir in [bucket, writer, target] {
-            let _ = std::fs::remove_dir_all(dir);
-        }
     }
 
     #[tokio::test]
     async fn a_directory_only_read_from_after_a_cut_off_boot_starts_without_a_take_over() {
         let tag = "offline-read-after-cut-off";
-        let (bucket, writer) = shipped_bucket(tag, true).await;
+        let (bucket, writer) = shipped_bucket_and_writer(tag, true).await;
         let target = scratch(&format!("{tag}-target"));
         let hydrator = prepared(&bucket, &target, tag).await.unwrap();
         hydrator.ensure_context(CTX_A).unwrap();
@@ -7006,9 +6782,6 @@ mod tests {
 
         assert!(hydrator.is_some());
         assert_eq!(claimed, Some(4));
-        for dir in [bucket, writer, target] {
-            let _ = std::fs::remove_dir_all(dir);
-        }
     }
 
     fn created_without_the_bucket(target: &FsPath) -> PathBuf {
@@ -7035,7 +6808,7 @@ mod tests {
         role: FormerRole,
         tag: &str,
         retired: bool,
-    ) -> (PathBuf, PathBuf, PathBuf) {
+    ) -> (ScratchPath, ScratchPath) {
         let target = scratch(&format!("{tag}-target"));
         let root = StorePath::default();
         if role == FormerRole::ReplicaOfAnEmptyBucket {
@@ -7043,9 +6816,8 @@ mod tests {
             prepare_replica(&local_store(&empty), &root, &url_of(tag), &target)
                 .await
                 .unwrap();
-            std::fs::remove_dir_all(empty).unwrap();
         }
-        let (bucket, writer) = shipped_bucket(tag, retired).await;
+        let (bucket, writer) = shipped_bucket_and_writer(tag, retired).await;
         match role {
             FormerRole::ReplicaOfAnEmptyBucket => {}
             FormerRole::Replica => {
@@ -7063,7 +6835,7 @@ mod tests {
                 ship_generation_2(&bucket, &writer, tag).await;
             }
         }
-        (bucket, writer, target)
+        (bucket, target)
     }
 
     const FORMER_ROLES: [FormerRole; 3] = [
@@ -7076,7 +6848,7 @@ mod tests {
     async fn writes_a_former_cache_took_without_the_bucket_are_kept_until_a_take_over() {
         for role in FORMER_ROLES {
             let tag = format!("offline-writes-{role:?}");
-            let (bucket, writer, target) = directory_of_a_former(role, &tag, true).await;
+            let (bucket, target) = directory_of_a_former(role, &tag, true).await;
             let created = created_without_the_bucket(&target);
             let store = local_store(&bucket);
 
@@ -7100,9 +6872,6 @@ mod tests {
             claimed_at_boot(&store, &target, &tag, false)
                 .await
                 .expect("nothing is left to ask about");
-            for dir in [bucket, writer, target] {
-                let _ = std::fs::remove_dir_all(dir);
-            }
         }
     }
 
@@ -7110,7 +6879,7 @@ mod tests {
     async fn a_former_cache_only_read_from_without_the_bucket_starts_unasked() {
         for role in FORMER_ROLES {
             let tag = format!("offline-reads-{role:?}");
-            let (bucket, writer, target) = directory_of_a_former(role, &tag, true).await;
+            let (bucket, target) = directory_of_a_former(role, &tag, true).await;
             if role == FormerRole::ReplicaOfAnEmptyBucket {
                 drop(AppState::boot(target.clone(), usize::MAX, None).unwrap());
             } else {
@@ -7124,9 +6893,6 @@ mod tests {
             claimed_at_boot(&store, &target, &tag, false)
                 .await
                 .expect("the bucket replaces no write");
-            for dir in [bucket, writer, target] {
-                let _ = std::fs::remove_dir_all(dir);
-            }
         }
     }
 
@@ -7134,7 +6900,7 @@ mod tests {
     async fn a_live_writer_does_not_hide_that_a_take_over_drops_local_writes() {
         let tag = "offline-writes-live-writer";
         let role = FormerRole::Replica;
-        let (bucket, writer, target) = directory_of_a_former(role, tag, false).await;
+        let (bucket, target) = directory_of_a_former(role, tag, false).await;
         let store = local_store(&bucket);
         let refused = claimed_at_boot(&store, &target, tag, false).await;
         let refused = refused.unwrap_err().to_string();
@@ -7148,16 +6914,13 @@ mod tests {
             assert!(refused.contains(part), "{refused}");
         }
         assert!(created.exists());
-        for dir in [bucket, writer, target] {
-            let _ = std::fs::remove_dir_all(dir);
-        }
     }
 
     #[tokio::test]
     async fn writes_taken_while_another_bucket_did_not_answer_are_kept_until_a_take_over() {
         for bid_was_cut_off in [false, true] {
             let tag = format!("other-bucket-{bid_was_cut_off}");
-            let (bucket, writer) = shipped_bucket(&tag, true).await;
+            let (bucket, writer) = shipped_bucket_and_writer(&tag, true).await;
             let target = scratch(&format!("{tag}-target"));
             let hydrator = prepared(&bucket, &target, &tag).await.unwrap();
             hydrator.ensure_context(CTX_A).unwrap();
@@ -7166,7 +6929,7 @@ mod tests {
             if bid_was_cut_off {
                 cut_off_bid(3, &bucket, &target, &tag, true);
             }
-            let (silent, blocker) = unreachable_store(&format!("{tag}-silent"));
+            let (silent, _blocker) = unreachable_store(&format!("{tag}-silent"));
             claimed_at_boot(&silent, &target, "another-bucket", false)
                 .await
                 .expect("a directory of another bucket is its own truth");
@@ -7179,10 +6942,6 @@ mod tests {
 
             assert!(refused.to_string().contains("--take-over"), "{refused}");
             assert!(created.exists());
-            std::fs::remove_file(blocker).unwrap();
-            for dir in [bucket, writer, target] {
-                let _ = std::fs::remove_dir_all(dir);
-            }
         }
     }
 
@@ -7190,7 +6949,7 @@ mod tests {
     async fn writes_taken_without_the_bucket_ship_when_nobody_else_used_it() {
         for claimed_before in [false, true] {
             let tag = format!("offline-writes-unmoved-{claimed_before}");
-            let (bucket, writer) = shipped_bucket(&tag, true).await;
+            let bucket = shipped_bucket(&tag, true).await;
             let target = scratch(&format!("{tag}-target"));
             let hydrator = prepared(&bucket, &target, &tag).await.unwrap();
             hydrator.ensure_context(CTX_A).unwrap();
@@ -7208,16 +6967,13 @@ mod tests {
             shipper.map(drop).unwrap();
             assert!(created.exists());
             assert_eq!(recorded(&target).pending_claim, None);
-            for dir in [bucket, writer, target] {
-                let _ = std::fs::remove_dir_all(dir);
-            }
         }
     }
 
     #[tokio::test]
     async fn a_boot_that_fails_retires_only_a_generation_it_claimed() {
         let tag = "retire-on-failure";
-        let (bucket, writer) = shipped_bucket(tag, true).await;
+        let bucket = shipped_bucket(tag, true).await;
         let store = local_store(&bucket);
         let target = scratch(&format!("{tag}-target"));
         let root = StorePath::default();
@@ -7226,16 +6982,13 @@ mod tests {
             let to_retire = boot.unwrap().retire_on_failure;
             assert_eq!(to_retire.map(|claim| claim.generation), claimed);
         }
-        for dir in [bucket, writer, target] {
-            let _ = std::fs::remove_dir_all(dir);
-        }
     }
 
     #[tokio::test]
     async fn a_generation_claimed_over_unshipped_writes_is_never_retired() {
         for take_over in [false, true] {
             let tag = format!("retire-unshipped-{take_over}");
-            let (bucket, writer) = shipped_bucket(&tag, true).await;
+            let bucket = shipped_bucket(&tag, true).await;
             let target = scratch(&format!("{tag}-target"));
             let hydrator = prepared(&bucket, &target, &tag).await.unwrap();
             hydrator.ensure_context(CTX_A).unwrap();
@@ -7249,16 +7002,13 @@ mod tests {
             assert_eq!(claimed, take_over.then_some(2));
             assert_eq!(boot.retire_on_failure, None);
             assert!(created.exists());
-            for dir in [bucket, writer, target] {
-                let _ = std::fs::remove_dir_all(dir);
-            }
         }
     }
 
     #[tokio::test]
     async fn a_writer_that_cannot_look_up_its_claim_leaves_the_next_one_to_the_shipper() {
         let tag = "claim-lookup-lost";
-        let (bucket, writer) = shipped_bucket(tag, true).await;
+        let bucket = shipped_bucket(tag, true).await;
         let target = scratch(&format!("{tag}-target"));
         let (hydrator, claimed) = claimed_at_boot(&local_store(&bucket), &target, tag, false)
             .await
@@ -7290,15 +7040,12 @@ mod tests {
         assert_eq!(claimed, None);
         assert_eq!(newest_fence_in(&bucket), 2);
         assert_eq!(std::fs::read(&record).unwrap(), before);
-        for dir in [bucket, writer, target] {
-            let _ = std::fs::remove_dir_all(dir);
-        }
     }
 
     #[tokio::test]
     async fn a_bucket_that_stops_answering_after_the_claim_does_not_hold_up_the_boot() {
         let tag = "stalled-verification";
-        let (bucket, writer) = shipped_bucket(tag, true).await;
+        let bucket = shipped_bucket(tag, true).await;
         let target = scratch(&format!("{tag}-target"));
         let complete = ship::complete_key(&ship::gen_root(&StorePath::default(), 1));
         let stalled = Arc::new(StalledStore {
@@ -7325,15 +7072,12 @@ mod tests {
         assert!(hydrator.is_some() && claimed.is_none());
         assert!(recorded(&target).has_served_unclaimed(&url_of(tag)));
         assert_eq!(newest_fence_in(&bucket), 2);
-        for dir in [bucket, writer, target] {
-            let _ = std::fs::remove_dir_all(dir);
-        }
     }
 
     #[tokio::test]
     async fn an_empty_current_writer_restarts_without_the_fence() {
         let tag = "empty-current-writer";
-        let (bucket, writer) = shipped_bucket(tag, true).await;
+        let bucket = shipped_bucket(tag, true).await;
         let target = scratch(&format!("{tag}-target"));
         claim_generation(2, &bucket, &target, tag, None);
 
@@ -7341,15 +7085,12 @@ mod tests {
         let (_, claimed) = claimed_at_boot(&store, &target, tag, false).await.unwrap();
 
         assert_eq!(claimed, None);
-        for dir in [bucket, writer, target] {
-            let _ = std::fs::remove_dir_all(dir);
-        }
     }
 
     #[tokio::test]
     async fn a_bid_kept_from_before_a_rollback_still_finds_its_claim() {
         let tag = "rolled-back-bid";
-        let (bucket, writer) = shipped_bucket(tag, true).await;
+        let bucket = shipped_bucket(tag, true).await;
         let target = scratch(&format!("{tag}-target"));
         let kept = ship::ReplicationRecord {
             pending_claim: Some(ship::PendingClaim {
@@ -7370,15 +7111,12 @@ mod tests {
         let landed = ship::landed_claim(&store, &root, &url, &record, claimed);
 
         assert_eq!(landed.await.unwrap(), Some(2));
-        for dir in [bucket, writer, target] {
-            let _ = std::fs::remove_dir_all(dir);
-        }
     }
 
     #[tokio::test]
     async fn a_claim_from_before_a_rollback_proves_nothing_about_a_reused_generation() {
         let tag = "rolled-back-claim";
-        let (bucket, writer) = shipped_bucket(tag, true).await;
+        let (bucket, writer) = shipped_bucket_and_writer(tag, true).await;
         let target = scratch(&format!("{tag}-target"));
         prepared(&bucket, &target, tag).await.unwrap();
         let hydrated = recorded(&target);
@@ -7393,21 +7131,18 @@ mod tests {
                 newer_generation: 2
             })
         ));
-        for dir in [bucket, writer, target] {
-            let _ = std::fs::remove_dir_all(dir);
-        }
     }
 
     #[tokio::test]
     async fn a_replica_refuses_a_directory_that_served_unclaimed() {
         let tag = "replica-served-unclaimed";
-        let (bucket, writer) = shipped_bucket(tag, true).await;
+        let bucket = shipped_bucket(tag, true).await;
         let target = scratch(&format!("{tag}-target"));
         let store = unwritable_fence(&bucket, 2);
         claimed_at_boot(&store, &target, tag, false).await.unwrap();
         let created = target.join("created-since.ctx");
         std::fs::write(&created, b"local only").unwrap();
-        let (unreachable, gone) = unreachable_store("replica-served-unclaimed-gone");
+        let (unreachable, _gone) = unreachable_store("replica-served-unclaimed-gone");
 
         for store in [local_store(&bucket), unreachable] {
             let error = prepare_replica(&store, &StorePath::default(), &url_of(tag), &target)
@@ -7417,17 +7152,13 @@ mod tests {
         }
 
         assert_eq!(std::fs::read(&created).unwrap(), b"local only");
-        let _ = std::fs::remove_file(gone);
-        for dir in [bucket, writer, target] {
-            let _ = std::fs::remove_dir_all(dir);
-        }
     }
 
     #[tokio::test]
     async fn a_replica_refuses_a_writers_directory_until_the_bucket_shows_a_newer_writer() {
         for hydrated_from in [None, Some(1)] {
             let tag = format!("replica-writers-directory-{hydrated_from:?}");
-            let (bucket, writer) = shipped_bucket(&tag, true).await;
+            let bucket = shipped_bucket(&tag, true).await;
             let target = scratch(&format!("{tag}-target"));
             prepared(&bucket, &target, &tag).await.unwrap();
             claim_generation(2, &bucket, &target, &tag, hydrated_from);
@@ -7435,9 +7166,9 @@ mod tests {
             std::fs::write(&created, b"local only").unwrap();
             let record_file = target.join(ship::REPLICATION_RECORD);
             let record = std::fs::read(&record_file).unwrap();
-            let (unreachable, gone) = unreachable_store(&format!("{tag}-gone"));
+            let (unreachable, _gone) = unreachable_store(&format!("{tag}-gone"));
             let emptied = scratch(&format!("{tag}-emptied"));
-            let (rolled_back, other_writer) = shipped_bucket(&format!("{tag}-older"), true).await;
+            let rolled_back = shipped_bucket(&format!("{tag}-older"), true).await;
 
             for (store, reason) in [
                 (unreachable, "cannot reach the replication bucket"),
@@ -7459,15 +7190,10 @@ mod tests {
                 .await
                 .expect("a former writer's directory becomes a replica");
             assert_eq!(recorded(&target).claimed_generation, None);
-
-            let _ = std::fs::remove_file(gone);
-            for dir in [bucket, writer, target, emptied, rolled_back, other_writer] {
-                let _ = std::fs::remove_dir_all(dir);
-            }
         }
     }
 
-    async fn recreated_bucket(tag: &str, retire: bool) -> (PathBuf, PathBuf) {
+    async fn recreated_bucket(tag: &str, retire: bool) -> (ScratchPath, ScratchPath) {
         let writer = scratch(&format!("{tag}-writer"));
         std::fs::write(writer.join(format!("{CTX_B}.ctx")), b"other").unwrap();
         let bucket = ship_ctx_a(tag, &writer, retire).await;
@@ -7478,8 +7204,8 @@ mod tests {
     async fn a_hydrated_writer_beside_only_older_claims_keeps_its_data_until_a_take_over() {
         for retired in [true, false] {
             let tag = format!("writer-beside-older-claims-{retired}");
-            let (bucket, writer) = shipped_bucket(&tag, true).await;
-            let (recreated, other_writer) =
+            let bucket = shipped_bucket(&tag, true).await;
+            let (recreated, _other_writer) =
                 recreated_bucket(&format!("{tag}-recreated"), retired).await;
             let target = scratch(&format!("{tag}-target"));
             let hydrator = prepared(&bucket, &target, &tag).await.unwrap();
@@ -7511,18 +7237,14 @@ mod tests {
                 .expect("the operator gave up the local data");
             assert!(!created.exists());
             assert_eq!(recorded(&target).claimed_generation, Some(2));
-
-            for dir in [bucket, writer, recreated, other_writer, target] {
-                let _ = std::fs::remove_dir_all(dir);
-            }
         }
     }
 
     #[tokio::test]
     async fn a_writer_whose_data_the_bucket_cannot_replace_starts_beside_only_older_claims() {
         let tag = "writer-starts-beside-older-claims";
-        let (bucket, writer) = shipped_bucket(tag, true).await;
-        let (recreated, other_writer) = recreated_bucket(&format!("{tag}-recreated"), true).await;
+        let bucket = shipped_bucket(tag, true).await;
+        let (recreated, _other_writer) = recreated_bucket(&format!("{tag}-recreated"), true).await;
         let emptied = scratch(&format!("{tag}-emptied"));
         let hydrated = scratch(&format!("{tag}-hydrated"));
         let hydrator = prepared(&bucket, &hydrated, tag).await.unwrap();
@@ -7551,19 +7273,6 @@ mod tests {
             .await
             .expect("an emptied directory holds nothing to lose");
         assert!(hydrator.is_some());
-
-        for dir in [
-            bucket,
-            writer,
-            recreated,
-            other_writer,
-            emptied,
-            hydrated,
-            never_hydrated,
-            without_files,
-        ] {
-            let _ = std::fs::remove_dir_all(dir);
-        }
     }
 
     fn claimed_by_another_writer(bucket: &FsPath, generation: u64) {
@@ -7578,7 +7287,7 @@ mod tests {
         bucket: &FsPath,
         tag: &str,
         claims_before_serving: bool,
-    ) -> (PathBuf, PathBuf) {
+    ) -> (ScratchPath, PathBuf) {
         let store = local_store(bucket);
         let target = scratch(&format!("{tag}-target"));
         let hydrator = match claims_before_serving {
@@ -7606,7 +7315,7 @@ mod tests {
         for claims_before_serving in [true, false] {
             for newest in [2, 3] {
                 let tag = format!("number-reached-{newest}-{claims_before_serving}");
-                let (bucket, writer) = shipped_bucket(&tag, true).await;
+                let bucket = shipped_bucket(&tag, true).await;
                 let (target, created) =
                     writer_of_generation_2(&bucket, &tag, claims_before_serving).await;
                 let (recreated, other_writer) =
@@ -7642,10 +7351,6 @@ mod tests {
                 assert_eq!(hydrator.unwrap().context_stems(), [CTX_A, CTX_B]);
                 assert_eq!(claimed, Some(newest + 1));
                 assert!(!created.exists());
-
-                for dir in [bucket, writer, recreated, other_writer, target] {
-                    let _ = std::fs::remove_dir_all(dir);
-                }
             }
         }
     }
@@ -7653,7 +7358,7 @@ mod tests {
     #[tokio::test]
     async fn a_writer_whose_claim_object_was_deleted_is_refused_beside_a_newer_claim() {
         let tag = "claim-object-deleted";
-        let (bucket, writer) = shipped_bucket(tag, true).await;
+        let (bucket, writer) = shipped_bucket_and_writer(tag, true).await;
         let (target, created) = writer_of_generation_2(&bucket, tag, true).await;
         ship_generation_2(&bucket, &writer, tag).await;
         std::fs::remove_file(bucket.join("fence").join(format!("{:020}", 2))).unwrap();
@@ -7662,16 +7367,13 @@ mod tests {
 
         assert!(error.to_string().contains("under fence/"), "{error}");
         assert_eq!(std::fs::read(&created).unwrap(), b"local only");
-        for dir in [bucket, writer, target] {
-            let _ = std::fs::remove_dir_all(dir);
-        }
     }
 
     #[tokio::test]
     async fn a_writer_whose_claim_the_bucket_still_holds_starts_as_before() {
         for deposed in [false, true] {
             let tag = format!("claim-still-held-{deposed}");
-            let (bucket, writer) = shipped_bucket(&tag, true).await;
+            let (bucket, writer) = shipped_bucket_and_writer(&tag, true).await;
             let (target, created) = writer_of_generation_2(&bucket, &tag, true).await;
             if deposed {
                 ship_generation_2(&bucket, &writer, &tag).await;
@@ -7682,9 +7384,6 @@ mod tests {
                 .expect("the bucket holds this directory's claim");
 
             assert_eq!(created.exists(), !deposed);
-            for dir in [bucket, writer, target] {
-                let _ = std::fs::remove_dir_all(dir);
-            }
         }
     }
 
@@ -7692,7 +7391,7 @@ mod tests {
     async fn a_claim_recorded_without_its_id_is_judged_by_its_number() {
         for newest in [2, 3] {
             let tag = format!("claim-without-id-{newest}");
-            let (bucket, writer) = shipped_bucket(&tag, true).await;
+            let bucket = shipped_bucket(&tag, true).await;
             let (target, created) = writer_of_generation_2(&bucket, &tag, true).await;
             let record_file = target.join(ship::REPLICATION_RECORD);
             let mut record: serde_json::Value =
@@ -7712,9 +7411,6 @@ mod tests {
 
             let is_taken_for_the_newest_writer = newest == 2;
             assert_eq!(created.exists(), is_taken_for_the_newest_writer);
-            for dir in [bucket, writer, recreated, other_writer, target] {
-                let _ = std::fs::remove_dir_all(dir);
-            }
         }
     }
 
@@ -7722,7 +7418,7 @@ mod tests {
     async fn a_writer_whose_data_the_bucket_cannot_replace_starts_although_its_claim_is_lost() {
         for newest_generation_is_what_it_hydrated in [true, false] {
             let tag = format!("lost-claim-starts-{newest_generation_is_what_it_hydrated}");
-            let (bucket, writer) = shipped_bucket(&tag, true).await;
+            let bucket = shipped_bucket(&tag, true).await;
             let (target, created) = writer_of_generation_2(&bucket, &tag, true).await;
             claimed_by_another_writer(&bucket, 2);
             claimed_by_another_writer(&bucket, 3);
@@ -7735,17 +7431,14 @@ mod tests {
                 .expect("the bucket has nothing to put in place of the local data");
 
             assert_eq!(std::fs::read(&created).unwrap(), b"local only");
-            for dir in [bucket, writer, target] {
-                let _ = std::fs::remove_dir_all(dir);
-            }
         }
     }
 
     #[tokio::test]
     async fn a_never_hydrated_writer_does_not_replace_the_data_of_one_that_reached_its_number() {
         let tag = "own-truth-number-reached";
-        let (bucket, writer) = shipped_bucket(tag, true).await;
-        let (recreated, other_writer) = recreated_bucket(&format!("{tag}-recreated"), true).await;
+        let (_bucket, writer) = shipped_bucket_and_writer(tag, true).await;
+        let (recreated, _other_writer) = recreated_bucket(&format!("{tag}-recreated"), true).await;
         let store = local_store(&recreated);
 
         let error = claimed_at_boot(&store, &writer, tag, false)
@@ -7769,17 +7462,13 @@ mod tests {
             .expect("an emptied directory holds nothing to lose");
         assert!(hydrator.is_some());
         assert_eq!(claimed, Some(2));
-
-        for dir in [bucket, writer, recreated, other_writer] {
-            let _ = std::fs::remove_dir_all(dir);
-        }
     }
 
     #[tokio::test]
     async fn an_emptied_directory_whose_claim_is_lost_claims_before_it_serves() {
         for hydrated_from in [Some(1), None] {
             let tag = format!("emptied-claim-lost-{hydrated_from:?}");
-            let (bucket, writer) = shipped_bucket(&tag, true).await;
+            let bucket = shipped_bucket(&tag, true).await;
             let (target, _) = writer_of_generation_2(&bucket, &tag, true).await;
             let record = ship::ReplicationRecord {
                 hydrated_from,
@@ -7796,9 +7485,6 @@ mod tests {
                 .unwrap();
 
             assert_eq!(claimed, Some(3));
-            for dir in [bucket, writer, target] {
-                let _ = std::fs::remove_dir_all(dir);
-            }
         }
     }
 
@@ -7806,7 +7492,7 @@ mod tests {
     async fn a_claim_after_a_lost_one_does_not_count_the_lost_number_as_its_own() {
         for claims_before_serving in [true, false] {
             let tag = format!("claims-since-lost-{claims_before_serving}");
-            let (bucket, writer) = shipped_bucket(&tag, true).await;
+            let bucket = shipped_bucket(&tag, true).await;
             let (target, _) = writer_of_generation_2(&bucket, &tag, true).await;
             claimed_by_another_writer(&bucket, 2);
             let store = local_store(&bucket);
@@ -7819,16 +7505,13 @@ mod tests {
             let record = recorded(&target);
             assert_eq!(record.claimed_generation, Some(3));
             assert_eq!(record.claims_since, Some(3));
-            for dir in [bucket, writer, target] {
-                let _ = std::fs::remove_dir_all(dir);
-            }
         }
     }
 
     #[tokio::test]
     async fn a_boot_claim_overtaken_before_the_second_hydration_keeps_its_id() {
         let tag = "overtaken-boot-claim";
-        let (bucket, writer) = shipped_bucket(tag, true).await;
+        let (bucket, writer) = shipped_bucket_and_writer(tag, true).await;
         ship_generation_2(&bucket, &writer, tag).await;
         let finish_baseline = unfinish_baseline(&bucket, 2);
         let overtaken = bucket.clone();
@@ -7846,15 +7529,12 @@ mod tests {
         assert!(record.claim_id.is_some());
         let lost = ship::recorded_claim_is_lost(&store, &StorePath::default(), &record).await;
         assert!(!lost.unwrap());
-        for dir in [bucket, writer, target] {
-            let _ = std::fs::remove_dir_all(dir);
-        }
     }
 
     #[tokio::test]
     async fn a_higher_hydrated_number_does_not_vouch_after_the_claim_is_lost() {
         let tag = "higher-hydrated-number";
-        let (bucket, writer) = shipped_bucket(tag, true).await;
+        let (bucket, writer) = shipped_bucket_and_writer(tag, true).await;
         ship_generation_2(&bucket, &writer, tag).await;
         let target = scratch(&format!("{tag}-target"));
         claimed_at_boot(&local_store(&bucket), &target, tag, false)
@@ -7862,7 +7542,7 @@ mod tests {
             .unwrap();
         assert_eq!(recorded(&target).claimed_generation, Some(3));
         assert_eq!(recorded(&target).hydrated_from, Some(2));
-        let (recreated, other_writer) = recreated_bucket(&format!("{tag}-recreated"), true).await;
+        let (recreated, _other_writer) = recreated_bucket(&format!("{tag}-recreated"), true).await;
 
         let refused = claimed_while_serving(&local_store(&recreated), &target, tag).await;
 
@@ -7872,15 +7552,12 @@ mod tests {
                 newer_generation: 1
             })
         ));
-        for dir in [bucket, writer, recreated, other_writer, target] {
-            let _ = std::fs::remove_dir_all(dir);
-        }
     }
 
     #[tokio::test]
     async fn an_unreadable_claim_stops_only_a_start_that_depends_on_the_bucket() {
         let tag = "claim-unreadable";
-        let (bucket, writer) = shipped_bucket(tag, true).await;
+        let bucket = shipped_bucket(tag, true).await;
         let (target, created) = writer_of_generation_2(&bucket, tag, true).await;
         let own_truth = scratch(&format!("{tag}-own-truth"));
         std::fs::write(own_truth.join("created-since.ctx"), b"local only").unwrap();
@@ -7906,16 +7583,12 @@ mod tests {
         claimed_at_boot(&unreadable(), &own_truth, tag, false)
             .await
             .expect("local disk is its truth");
-
-        for dir in [bucket, writer, target, own_truth] {
-            let _ = std::fs::remove_dir_all(dir);
-        }
     }
 
     #[tokio::test]
     async fn a_claim_made_while_serving_does_not_displace_a_writer_that_reached_its_number() {
         let tag = "number-reached-while-serving";
-        let (bucket, writer) = shipped_bucket(tag, true).await;
+        let bucket = shipped_bucket(tag, true).await;
         let (target, _) = writer_of_generation_2(&bucket, tag, true).await;
         let (recreated, other_writer) = recreated_bucket(&format!("{tag}-recreated"), true).await;
         ship_generation_2(&recreated, &other_writer, tag).await;
@@ -7929,9 +7602,6 @@ mod tests {
             })
         ));
         assert_eq!(newest_fence_in(&recreated), 2);
-        for dir in [bucket, writer, recreated, other_writer, target] {
-            let _ = std::fs::remove_dir_all(dir);
-        }
     }
 
     #[tokio::test]
@@ -7949,15 +7619,12 @@ mod tests {
             .expect("an emptied directory holds nothing to lose");
 
         assert_eq!(recorded(&target).claimed_generation, None);
-        for dir in [bucket, target] {
-            let _ = std::fs::remove_dir_all(dir);
-        }
     }
 
     #[tokio::test]
     async fn a_recovered_claim_already_overtaken_does_not_hide_what_was_served() {
         let tag = "recovered-overtaken";
-        let (bucket, writer) = shipped_bucket(tag, true).await;
+        let (bucket, writer) = shipped_bucket_and_writer(tag, true).await;
         let target = scratch(&format!("{tag}-target"));
         prepared(&bucket, &target, tag).await.unwrap();
         cut_off_claim(2, &bucket, &target, tag);
@@ -7978,15 +7645,12 @@ mod tests {
             .await
             .unwrap_err();
         assert_eq!(std::fs::read(&created).unwrap(), b"local only");
-        for dir in [bucket, writer, target] {
-            let _ = std::fs::remove_dir_all(dir);
-        }
     }
 
     #[tokio::test]
     async fn a_directory_filled_after_a_refused_empty_start_is_its_own_truth() {
         let tag = "filled-after-refusal";
-        let (bucket, writer) = shipped_bucket(tag, true).await;
+        let bucket = shipped_bucket(tag, true).await;
         let finish_baseline = unfinish_baseline(&bucket, 1);
         let target = scratch(&format!("{tag}-target"));
         claimed_at_boot(&unwritable_fence(&bucket, 2), &target, tag, true)
@@ -7999,15 +7663,12 @@ mod tests {
         let (hydrator, claimed) = claimed_at_boot(&store, &target, tag, false).await.unwrap();
         assert!(hydrator.is_none() && claimed.is_none());
         assert!(claimed_while_serving(&store, &target, tag).await.is_ok());
-        for dir in [bucket, writer, target] {
-            let _ = std::fs::remove_dir_all(dir);
-        }
     }
 
     #[tokio::test]
     async fn writes_served_beside_another_bucket_are_not_dropped_on_the_way_back() {
         let tag = "served-beside-another-bucket";
-        let (bucket, writer) = shipped_bucket(tag, true).await;
+        let (bucket, writer) = shipped_bucket_and_writer(tag, true).await;
         let target = scratch(&format!("{tag}-target"));
         prepared(&bucket, &target, tag).await.unwrap();
         let record = recorded(&target);
@@ -8034,15 +7695,12 @@ mod tests {
 
         assert!(error.to_string().contains("--take-over"), "{error}");
         assert_eq!(std::fs::read(&created).unwrap(), b"local only");
-        for dir in [bucket, writer, target] {
-            let _ = std::fs::remove_dir_all(dir);
-        }
     }
 
     #[tokio::test]
     async fn a_current_writer_recorded_by_the_last_release_restarts_without_the_fence() {
         let tag = "last-release";
-        let (bucket, writer) = shipped_bucket(tag, true).await;
+        let bucket = shipped_bucket(tag, true).await;
         let target = scratch(&format!("{tag}-target"));
         let hydrator = prepared(&bucket, &target, tag).await.unwrap();
         hydrator.ensure_context(CTX_A).unwrap();
@@ -8052,15 +7710,12 @@ mod tests {
         let (_, claimed) = claimed_at_boot(&store, &target, tag, false).await.unwrap();
 
         assert_eq!(claimed, None);
-        for dir in [bucket, writer, target] {
-            let _ = std::fs::remove_dir_all(dir);
-        }
     }
 
     #[tokio::test]
     async fn a_taken_over_former_replica_ships_its_own_data() {
         let tag = "served-take-over";
-        let (bucket, writer) = shipped_bucket(tag, true).await;
+        let bucket = shipped_bucket(tag, true).await;
         let target = scratch(&format!("{tag}-target"));
         ship::write_replication_record(
             &target,
@@ -8080,15 +7735,12 @@ mod tests {
 
         assert!(shipper.is_ok());
         assert_eq!(recorded(&target).claimed_generation, Some(3));
-        for dir in [bucket, writer, target] {
-            let _ = std::fs::remove_dir_all(dir);
-        }
     }
 
     #[tokio::test]
     async fn an_outage_after_the_second_hydration_leaves_a_cache_that_a_take_over_hydrates() {
         let tag = "outage-after-claim";
-        let (bucket, writer) = shipped_bucket(tag, true).await;
+        let (bucket, writer) = shipped_bucket_and_writer(tag, true).await;
         let sidecar = published_key(&bucket, 1, &format!("{CTX_A}.meta.json"));
         let outage: Arc<Mutex<Option<Interruption>>> = Arc::default();
         let armed = Arc::clone(&outage);
@@ -8130,15 +7782,12 @@ mod tests {
         let (hydrator, claimed) = claimed_at_boot(&store, &target, tag, true).await.unwrap();
         assert_eq!(hydrator.unwrap().context_stems(), [CTX_A, CTX_B]);
         assert_eq!(claimed, Some(4));
-        for dir in [bucket, writer, target] {
-            let _ = std::fs::remove_dir_all(dir);
-        }
     }
 
     #[tokio::test]
     async fn a_replica_refuses_data_that_was_never_shipped() {
         let tag = "replica-unshipped";
-        let (bucket, writer) = shipped_bucket(tag, true).await;
+        let bucket = shipped_bucket(tag, true).await;
         let finish_baseline = unfinish_baseline(&bucket, 1);
         let target = scratch(&format!("{tag}-target"));
         let _ = claimed_at_boot(&unwritable_fence(&bucket, 2), &target, tag, true).await;
@@ -8153,15 +7802,12 @@ mod tests {
             .unwrap_err();
 
         assert_eq!(std::fs::read(&created).unwrap(), b"local only");
-        for dir in [bucket, writer, target] {
-            let _ = std::fs::remove_dir_all(dir);
-        }
     }
 
     #[tokio::test]
     async fn a_directory_hydrated_past_its_own_claim_can_claim_again() {
         let tag = "displaced-by-a-third";
-        let (bucket, writer) = shipped_bucket(tag, true).await;
+        let (bucket, writer) = shipped_bucket_and_writer(tag, true).await;
         ship_generation_2(&bucket, &writer, tag).await;
         ship_generation_2(&bucket, &writer, tag).await;
         let target = scratch(&format!("{tag}-target"));
@@ -8174,15 +7820,12 @@ mod tests {
             .unwrap();
         drop(shipper);
         assert_eq!(newest_fence_in(&bucket), 4);
-        for dir in [bucket, writer, target] {
-            let _ = std::fs::remove_dir_all(dir);
-        }
     }
 
     #[tokio::test]
     async fn a_directory_in_use_is_neither_changed_nor_claimed() {
         let tag = "claims-locked";
-        let (bucket, writer) = shipped_bucket(tag, true).await;
+        let bucket = shipped_bucket(tag, true).await;
         let target = scratch(&format!("{tag}-target"));
         let lock = crate::storage::lock_data_dir(&target).unwrap();
 
@@ -8193,15 +7836,12 @@ mod tests {
         assert_eq!(newest_fence_in(&bucket), 1);
         assert_eq!(std::fs::read_dir(&target).unwrap().count(), 1);
         drop(lock);
-        for dir in [bucket, writer, target] {
-            let _ = std::fs::remove_dir_all(dir);
-        }
     }
 
     #[tokio::test]
     async fn a_replica_start_changes_nothing_in_a_directory_in_use() {
         let tag = "replica-locked";
-        let (bucket, writer) = shipped_bucket(tag, true).await;
+        let bucket = shipped_bucket(tag, true).await;
         let target = scratch(&format!("{tag}-target"));
         let lock = crate::storage::lock_data_dir(&target).unwrap();
 
@@ -8218,15 +7858,12 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(hydrator.context_stems(), [CTX_A]);
-        for dir in [bucket, writer, target] {
-            let _ = std::fs::remove_dir_all(dir);
-        }
     }
 
     #[tokio::test]
     async fn a_refused_replica_start_removes_nothing_from_the_directory() {
         let tag = "replica-refused-keeps-files";
-        let (bucket, writer) = shipped_bucket(tag, true).await;
+        let bucket = shipped_bucket(tag, true).await;
         let target = scratch(&format!("{tag}-target"));
         let staged = target.join(".taguru.tmp1-1");
         std::fs::write(&staged, b"").unwrap();
@@ -8237,15 +7874,12 @@ mod tests {
             .unwrap_err();
 
         assert!(staged.exists());
-        for dir in [bucket, writer, target] {
-            let _ = std::fs::remove_dir_all(dir);
-        }
     }
 
     #[tokio::test]
     async fn a_start_creates_a_data_directory_that_does_not_exist() {
         let tag = "start-creates-directory";
-        let (bucket, writer) = shipped_bucket(tag, true).await;
+        let bucket = shipped_bucket(tag, true).await;
         let store = local_store(&bucket);
         let parent = scratch(&format!("{tag}-parent"));
 
@@ -8259,16 +7893,13 @@ mod tests {
             .unwrap();
         assert_eq!(hydrator.unwrap().context_stems(), [CTX_A]);
         assert_eq!(claimed, Some(2));
-        for dir in [bucket, writer, parent] {
-            let _ = std::fs::remove_dir_all(dir);
-        }
     }
 
     #[tokio::test]
     async fn a_claim_made_while_serving_never_displaces_what_another_writer_shipped() {
         for shipped_during_the_claim in [false, true] {
             let tag = format!("displaced-late-{shipped_during_the_claim}");
-            let (bucket, writer) = shipped_bucket(&tag, true).await;
+            let (bucket, writer) = shipped_bucket_and_writer(&tag, true).await;
             let target = scratch(&format!("{tag}-target"));
             let unwritable = interrupting_claim(&bucket, 2, || {
                 Err(object_store::Error::NotImplemented {
@@ -8305,9 +7936,6 @@ mod tests {
             let store = local_store(&bucket);
             let (hydrator, _) = claimed_at_boot(&store, &target, &tag, true).await.unwrap();
             assert_eq!(hydrator.unwrap().context_stems(), [CTX_A, CTX_B]);
-            for dir in [bucket, writer, target] {
-                let _ = std::fs::remove_dir_all(dir);
-            }
         }
     }
 
@@ -8315,7 +7943,7 @@ mod tests {
     async fn a_hydrated_writer_does_not_claim_past_a_newer_complete_generation() {
         for (claimed, refused) in [(1, true), (2, false)] {
             let tag = format!("displaced-warm-{claimed}");
-            let (bucket, writer) = shipped_bucket(&tag, true).await;
+            let (bucket, writer) = shipped_bucket_and_writer(&tag, true).await;
             ship_generation_2(&bucket, &writer, &tag).await;
             let target = scratch(&format!("{tag}-target"));
             claim_generation(claimed, &bucket, &target, &tag, Some(1));
@@ -8324,9 +7952,6 @@ mod tests {
 
             assert_eq!(claim.is_err(), refused, "claimed {claimed}");
             assert_eq!(newest_fence_in(&bucket), 3 - u64::from(refused));
-            for dir in [bucket, writer, target] {
-                let _ = std::fs::remove_dir_all(dir);
-            }
         }
     }
 
@@ -8339,7 +7964,7 @@ mod tests {
     #[tokio::test]
     async fn a_claim_that_cannot_be_looked_up_refuses_the_boot() {
         let tag = "cut-off-unreadable";
-        let (bucket, _writer) = shipped_bucket(tag, true).await;
+        let bucket = shipped_bucket(tag, true).await;
         let target = scratch(&format!("{tag}-target"));
         prepared(&bucket, &target, tag).await.unwrap();
         cut_off_claim(2, &bucket, &target, tag);
@@ -8354,16 +7979,13 @@ mod tests {
         for error in [writer.unwrap_err(), replica.unwrap_err()] {
             assert!(error.to_string().contains("newest claim"), "{error}");
         }
-        for dir in [bucket, target] {
-            let _ = std::fs::remove_dir_all(dir);
-        }
     }
 
     #[tokio::test]
     async fn an_unclaimed_directory_is_verified_again_once_the_lineage_moved() {
         for same_generation in [true, false] {
             let tag = format!("unclaimed-moved-{same_generation}");
-            let (bucket, writer) = shipped_bucket(&tag, true).await;
+            let (bucket, writer) = shipped_bucket_and_writer(&tag, true).await;
             let target = scratch(&format!("{tag}-target"));
             prepared(&bucket, &target, &tag).await.unwrap();
             let created = target.join("created-since.ctx");
@@ -8379,16 +8001,13 @@ mod tests {
             let hydrator = prepared(&bucket, &target, &tag).await.unwrap();
             assert_eq!(hydrator.generation(), Some(1 + u64::from(!same_generation)));
             assert!(!created.exists(), "same generation: {same_generation}");
-            for dir in [bucket, writer, target] {
-                let _ = std::fs::remove_dir_all(dir);
-            }
         }
     }
 
     #[tokio::test]
     async fn an_emptied_unclaimed_directory_hydrates_again_even_after_a_cut_off_attempt() {
         let tag = "unclaimed-emptied";
-        let (bucket, _writer) = shipped_bucket(tag, true).await;
+        let bucket = shipped_bucket(tag, true).await;
         let landed_first = "0.group";
         edit_manifest(&bucket, 1, |manifest| {
             let entry = ManifestFile::of(b"{}");
@@ -8424,9 +8043,6 @@ mod tests {
 
         let hydrator = prepared(&bucket, &target, tag).await.unwrap();
         assert_eq!(hydrator.context_stems(), [CTX_A]);
-        for dir in [bucket, target] {
-            let _ = std::fs::remove_dir_all(dir);
-        }
     }
 
     fn failing_sidecar(bucket: &FsPath) -> Arc<dyn ObjectStore> {
@@ -8440,7 +8056,7 @@ mod tests {
     #[tokio::test]
     async fn a_cut_off_hydration_is_not_trusted_when_the_bucket_returns_to_the_former_manifest() {
         let tag = "unclaimed-returned";
-        let (bucket, _writer) = shipped_bucket(tag, true).await;
+        let bucket = shipped_bucket(tag, true).await;
         let target = scratch("unclaimed-returned-target");
         prepared(&bucket, &target, tag).await.unwrap();
         std::fs::write(target.join(format!("{CTX_A}.meta.json")), b"patched").unwrap();
@@ -8460,19 +8076,16 @@ mod tests {
 
         let hydrator = prepared(&bucket, &target, tag).await.unwrap();
         assert_eq!(hydrator.context_stems(), [CTX_A]);
-        for dir in [bucket, target] {
-            let _ = std::fs::remove_dir_all(dir);
-        }
     }
 
     #[tokio::test]
     async fn a_directory_that_served_as_a_replica_in_an_outage_is_verified_again() {
         let tag = "unclaimed-degraded";
-        let (bucket, _writer) = shipped_bucket(tag, true).await;
+        let bucket = shipped_bucket(tag, true).await;
         let target = scratch("unclaimed-degraded-target");
         prepared(&bucket, &target, tag).await.unwrap();
         let changed = target.join("0.group");
-        let (unreachable, gone) = unreachable_store("unclaimed-degraded-gone");
+        let (unreachable, _gone) = unreachable_store("unclaimed-degraded-gone");
         prepare_replica(&unreachable, &StorePath::default(), &url_of(tag), &target)
             .await
             .expect("a cache boots degraded");
@@ -8480,16 +8093,12 @@ mod tests {
 
         prepared(&bucket, &target, tag).await.unwrap();
         assert!(!changed.exists());
-        let _ = std::fs::remove_file(&gone);
-        for dir in [bucket, target] {
-            let _ = std::fs::remove_dir_all(dir);
-        }
     }
 
     #[tokio::test]
     async fn a_replica_conversion_cut_off_midway_is_not_taken_for_the_writers_own_work() {
         let tag = "unclaimed-converted";
-        let (bucket, _writer) = shipped_bucket(tag, true).await;
+        let bucket = shipped_bucket(tag, true).await;
         let target = scratch("unclaimed-converted-target");
         let first = prepared(&bucket, &target, tag).await.unwrap();
         first.ensure_context(CTX_A).unwrap();
@@ -8507,9 +8116,6 @@ mod tests {
             .await
             .expect("a half-converted directory is verified against the bucket");
         assert_eq!(hydrator.context_stems(), [CTX_A]);
-        for dir in [bucket, target] {
-            let _ = std::fs::remove_dir_all(dir);
-        }
     }
 
     #[test]
@@ -8519,12 +8125,11 @@ mod tests {
         let file = dir.join("not-a-directory");
         std::fs::write(&file, b"").unwrap();
         hydrating_stems(&file).expect_err("unknown must not pass for none");
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[tokio::test]
     async fn a_restart_fetches_only_the_families_still_owed() {
-        let (bucket, writer) = shipped_bucket("resume-partial", true).await;
+        let (bucket, writer) = shipped_bucket_and_writer("resume-partial", true).await;
         const CTX_B: &str = "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb";
         std::fs::write(writer.join(format!("{CTX_B}.ctx")), b"image-b").unwrap();
         std::fs::write(
@@ -8548,27 +8153,21 @@ mod tests {
             b"flushed since",
             "a family that landed before the restart belongs to this writer"
         );
-        for dir in [bucket, writer, target] {
-            let _ = std::fs::remove_dir_all(dir);
-        }
     }
 
     #[tokio::test]
     async fn a_family_deleted_before_it_landed_stays_deleted_across_a_restart() {
-        let (bucket, _writer) = shipped_bucket("resume-veto", true).await;
+        let bucket = shipped_bucket("resume-veto", true).await;
         let target = scratch("resume-veto-target");
         let first = prepared(&bucket, &target, "resume-veto").await.unwrap();
         claim_generation(2, &bucket, &target, "resume-veto", Some(1));
         first.veto(CTX_A).unwrap();
         assert!(prepared(&bucket, &target, "resume-veto").await.is_none());
-        for dir in [bucket, target] {
-            let _ = std::fs::remove_dir_all(dir);
-        }
     }
 
     #[tokio::test]
     async fn a_marker_that_cannot_be_cleared_leaves_the_family_unsettled() {
-        let (bucket, _writer) = shipped_bucket("resume-stuck", true).await;
+        let bucket = shipped_bucket("resume-stuck", true).await;
         let target = scratch("resume-stuck-target");
         let hydrator = prepared(&bucket, &target, "resume-stuck").await.unwrap();
         let marker = hydrating_marker_path(&target, CTX_A);
@@ -8589,20 +8188,17 @@ mod tests {
         let state = boot_hydrating(&target, resumed).unwrap();
         assert!(!state.context_id_exists(CTX_A));
         assert!(deletion.exists(), "still unfinished, so still marked");
-
-        for dir in [bucket, target] {
-            let _ = std::fs::remove_dir_all(dir);
-        }
     }
 
     async fn ship_generation_2(bucket: &FsPath, writer: &FsPath, tag: &str) {
+        let state_dir = scratch(&format!("{tag}-state"));
         let mut shipper = Shipper::claim(
             local_store(bucket),
             StorePath::default(),
             url_of(tag),
             writer.to_path_buf(),
             Arc::new(ShipProgress::new(crate::registry::DEFAULT_WAL_MAX_BYTES)),
-            AppState::boot(scratch(&format!("{tag}-state")), usize::MAX, None).unwrap(),
+            AppState::boot(state_dir.clone(), usize::MAX, None).unwrap(),
             None,
             true,
         )
@@ -8614,7 +8210,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_family_cut_off_before_its_schema_landed_resumes_at_the_next_boot() {
-        let (bucket, writer) = shipped_bucket("resume-schema", true).await;
+        let (bucket, writer) = shipped_bucket_and_writer("resume-schema", true).await;
         let schema = format!("{CTX_A}.schema.json");
         std::fs::write(writer.join(&schema), b"{}").unwrap();
         std::fs::write(
@@ -8636,14 +8232,11 @@ mod tests {
         assert!(state.context_id_exists(CTX_A));
         resumed.ensure_context(CTX_A).unwrap();
         assert_eq!(std::fs::read(target.join(schema)).unwrap(), b"{}");
-        for dir in [bucket, writer, target] {
-            let _ = std::fs::remove_dir_all(dir);
-        }
     }
 
     #[tokio::test]
     async fn an_unfinished_import_stays_reported_while_its_context_is_pending() {
-        let (bucket, _writer) = shipped_bucket("pending-import", true).await;
+        let bucket = shipped_bucket("pending-import", true).await;
         let target = scratch("pending-import-target");
         let hydrator = prepared(&bucket, &target, "pending-import").await.unwrap();
         let marker = crate::registry::import_marker_path(&target, CTX_A, "doc-1");
@@ -8659,14 +8252,11 @@ mod tests {
             drop(boot_hydrating(&target, Arc::clone(&hydrator)).unwrap());
             assert!(marker.exists(), "image landed: {image_landed}");
         }
-        for dir in [bucket, target] {
-            let _ = std::fs::remove_dir_all(dir);
-        }
     }
 
     #[tokio::test]
     async fn a_resumed_family_follows_the_generation_unless_it_was_edited_here() {
-        let (bucket, _writer) = shipped_bucket("resume-moved", true).await;
+        let bucket = shipped_bucket("resume-moved", true).await;
         let meta = format!("{CTX_A}.meta.json");
         let lane = format!("{CTX_A}.wal.jsonl");
         let untouched = scratch("resume-moved-untouched");
@@ -8704,21 +8294,18 @@ mod tests {
                 assert!(!target.join(&lane).exists());
             }
         }
-        for dir in [bucket, untouched, edited] {
-            let _ = std::fs::remove_dir_all(dir);
-        }
     }
 
     #[tokio::test]
     async fn a_bucket_that_cannot_supply_the_owed_families_refuses_the_boot() {
-        let (bucket, _writer) = shipped_bucket("resume-elsewhere", true).await;
+        let bucket = shipped_bucket("resume-elsewhere", true).await;
         let target = scratch("resume-elsewhere-target");
         let first = prepared(&bucket, &target, "resume-elsewhere")
             .await
             .unwrap();
         claim_generation(2, &bucket, &target, "resume-elsewhere", Some(1));
         let empty = scratch("resume-elsewhere-empty");
-        let (other, _) = shipped_bucket("resume-elsewhere-other", true).await;
+        let other = shipped_bucket("resume-elsewhere-other", true).await;
         let configured = [
             (&empty, "resume-elsewhere"),
             (&empty, "another-bucket"),
@@ -8741,14 +8328,11 @@ mod tests {
         for (configured_bucket, tag) in configured {
             assert!(prepared(configured_bucket, &target, tag).await.is_none());
         }
-        for dir in [bucket, target, empty, other] {
-            let _ = std::fs::remove_dir_all(dir);
-        }
     }
 
     #[tokio::test]
     async fn a_deletion_is_recorded_before_the_hydration_it_cancels_is_forgotten() {
-        let (bucket, _writer) = shipped_bucket("delete-order", true).await;
+        let bucket = shipped_bucket("delete-order", true).await;
         let target = scratch("delete-order-target");
         let hydrator = prepared(&bucket, &target, "delete-order").await.unwrap();
         let state = boot_hydrating(&target, Arc::clone(&hydrator)).unwrap();
@@ -8775,9 +8359,6 @@ mod tests {
         });
         assert!(recorded, "a crash here must find the deletion on disk");
         assert!(!hydrating_marker_path(&target, CTX_A).exists());
-        for dir in [bucket, target] {
-            let _ = std::fs::remove_dir_all(dir);
-        }
     }
 
     fn boot_without_replication(dir: &FsPath) -> AppState {
@@ -8786,7 +8367,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_deletion_resumed_without_replication_stays_deleted_once_it_returns() {
-        let (bucket, _writer) = shipped_bucket("resume-unset", true).await;
+        let bucket = shipped_bucket("resume-unset", true).await;
         let target = scratch("resume-unset-target");
         prepared(&bucket, &target, "resume-unset").await.unwrap();
         claim_generation(2, &bucket, &target, "resume-unset", Some(1));
@@ -8804,14 +8385,11 @@ mod tests {
         drop(boot_without_replication(&target));
         assert!(!deletion.exists());
         assert!(prepared(&bucket, &target, "resume-unset").await.is_none());
-        for dir in [bucket, target] {
-            let _ = std::fs::remove_dir_all(dir);
-        }
     }
 
     #[tokio::test]
     async fn a_context_deleted_without_replication_stays_deleted_once_it_returns() {
-        let (bucket, _writer) = shipped_bucket("delete-unset", true).await;
+        let bucket = shipped_bucket("delete-unset", true).await;
         let target = scratch("delete-unset-target");
         let first = prepared(&bucket, &target, "delete-unset").await.unwrap();
         claim_generation(2, &bucket, &target, "delete-unset", Some(1));
@@ -8822,14 +8400,11 @@ mod tests {
         state.delete(CTX_A).unwrap().unwrap();
         drop(state);
         assert!(prepared(&bucket, &target, "delete-unset").await.is_none());
-        for dir in [bucket, target] {
-            let _ = std::fs::remove_dir_all(dir);
-        }
     }
 
     #[tokio::test]
     async fn a_restart_refuses_when_the_generation_it_still_needs_is_unavailable() {
-        let (bucket, _writer) = shipped_bucket("resume-gone", true).await;
+        let bucket = shipped_bucket("resume-gone", true).await;
         let target = scratch("resume-gone-target");
         prepared(&bucket, &target, "resume-gone").await.unwrap();
         let store = local_store(&bucket);
@@ -8866,14 +8441,11 @@ mod tests {
             hydrating_marker_path(&target, CTX_A).exists(),
             "a refused boot must still know what it is owed"
         );
-        for dir in [bucket, target] {
-            let _ = std::fs::remove_dir_all(dir);
-        }
     }
 
     #[tokio::test]
     async fn a_restart_stops_waiting_for_a_family_its_generation_no_longer_carries() {
-        let (bucket, _writer) = shipped_bucket("resume-dropped", true).await;
+        let bucket = shipped_bucket("resume-dropped", true).await;
         let target = scratch("resume-dropped-target");
         prepared(&bucket, &target, "resume-dropped").await.unwrap();
         claim_generation(2, &bucket, &target, "resume-dropped", Some(1));
@@ -8884,14 +8456,11 @@ mod tests {
         assert_eq!(resumed.context_stems(), [CTX_A.to_string()]);
         assert!(!dropped.exists());
         assert!(hydrating_marker_path(&target, CTX_A).exists());
-        for dir in [bucket, target] {
-            let _ = std::fs::remove_dir_all(dir);
-        }
     }
 
     #[tokio::test]
     async fn hydration_reuses_matching_bytes_keeps_a_matching_tail_and_replaces_divergence() {
-        let (bucket, writer) = shipped_bucket("reuse", true).await;
+        let (bucket, writer) = shipped_bucket_and_writer("reuse", true).await;
         let store = local_store(&bucket);
         let url = url_of("reuse");
         let target = scratch("reuse-target");
@@ -8980,10 +8549,6 @@ mod tests {
             shipped_wal,
             "a diverged log is replaced by the shipped stream"
         );
-
-        for dir in [bucket, target, diverged_target] {
-            let _ = std::fs::remove_dir_all(dir);
-        }
     }
 
     #[derive(Clone, Copy, Debug)]
@@ -9176,9 +8741,6 @@ mod tests {
                     lineage.map(|(history, watermark)| lane.snapshot_bytes(history, watermark)),
                     "{tag}: the snapshot is the lineage's"
                 );
-                for dir in [bucket, target] {
-                    let _ = std::fs::remove_dir_all(dir);
-                }
             }
         }
     }
@@ -9277,9 +8839,6 @@ mod tests {
                     lineage.map(|(history, watermark)| lane.snapshot_bytes(history, watermark)),
                     "{tag}: the snapshot is the lineage's"
                 );
-                for dir in [bucket, target] {
-                    let _ = std::fs::remove_dir_all(dir);
-                }
             }
         }
     }
@@ -9308,9 +8867,6 @@ mod tests {
             hydrator.ensure_context(CTX_A).unwrap();
 
             assert_tail(&target, Lane::Passages, &tail, kept, &tag);
-            for dir in [bucket, target] {
-                let _ = std::fs::remove_dir_all(dir);
-            }
         }
     }
 
@@ -9356,9 +8912,6 @@ mod tests {
             prepared(&bucket, &target, &tag).await.expect("hydrates");
 
             assert_tail(&target, written_here, &tail, false, &tag);
-            for dir in [bucket, target] {
-                let _ = std::fs::remove_dir_all(dir);
-            }
         }
     }
 
@@ -9390,9 +8943,6 @@ mod tests {
             prepared(&bucket, &target, &tag).await.expect("hydrates");
 
             assert_eq!(marker.exists(), kept, "{case}");
-            for dir in [bucket, target] {
-                let _ = std::fs::remove_dir_all(dir);
-            }
         }
     }
 
@@ -9437,9 +8987,6 @@ mod tests {
 
         assert_eq!(std::fs::read(target.join(&other_image)).unwrap(), bytes);
         assert_tail(&target, Lane::Graph, &tail, true, tag);
-        for dir in [bucket, target] {
-            let _ = std::fs::remove_dir_all(dir);
-        }
     }
 
     #[tokio::test]
@@ -9490,9 +9037,6 @@ mod tests {
         prepared(&bucket, &target, tag).await.expect("hydrates");
 
         assert_tail(&target, Lane::Graph, &tail, false, tag);
-        for dir in [bucket, target] {
-            let _ = std::fs::remove_dir_all(dir);
-        }
     }
 
     #[tokio::test]
@@ -9524,9 +9068,6 @@ mod tests {
             prepared(&bucket, &target, tag).await.is_some(),
             "generation 3 is another writer's, not this directory's own"
         );
-        for dir in [bucket, target] {
-            let _ = std::fs::remove_dir_all(dir);
-        }
     }
 
     #[tokio::test]
@@ -9550,9 +9091,6 @@ mod tests {
                 .expect("the operator gave up the local data");
 
             assert_tail(&target, Lane::Graph, &tail, kept, &tag);
-            for dir in [bucket, target] {
-                let _ = std::fs::remove_dir_all(dir);
-            }
         }
     }
 
@@ -9575,9 +9113,6 @@ mod tests {
         .expect("a former writer's directory converts");
 
         assert!(!target.join(Lane::Graph.log()).exists());
-        for dir in [bucket, target] {
-            let _ = std::fs::remove_dir_all(dir);
-        }
     }
 
     #[tokio::test]
@@ -9599,9 +9134,6 @@ mod tests {
             prepared(&bucket, &target, &tag).await.expect("hydrates");
 
             assert_tail(&target, Lane::Graph, &tail, true, &tag);
-            for dir in [bucket, target] {
-                let _ = std::fs::remove_dir_all(dir);
-            }
         }
     }
 
@@ -9628,9 +9160,6 @@ mod tests {
         prepared(&bucket, &target, tag).await.expect("hydrates");
 
         assert_tail(&target, Lane::Graph, &tail, false, tag);
-        for dir in [bucket, target] {
-            let _ = std::fs::remove_dir_all(dir);
-        }
     }
 
     #[tokio::test]
@@ -9701,9 +9230,6 @@ mod tests {
             prepared(&bucket, &target, &tag).await.expect("hydrates");
 
             assert_tail(&target, Lane::Graph, &tail, kept, case);
-            for dir in [bucket, target] {
-                let _ = std::fs::remove_dir_all(dir);
-            }
         }
     }
 
@@ -9734,15 +9260,12 @@ mod tests {
             hydrator.ensure_context(CTX_A).unwrap();
 
             assert_tail(&target, lane, &tail, false, &tag);
-            for dir in [bucket, target] {
-                let _ = std::fs::remove_dir_all(dir);
-            }
         }
     }
 
     #[tokio::test]
     async fn a_directory_holding_only_logs_set_aside_hydrates_like_an_empty_one() {
-        let (bucket, _writer) = shipped_bucket("only-set-aside", true).await;
+        let bucket = shipped_bucket("only-set-aside", true).await;
         let target = scratch("only-set-aside-target");
         std::fs::write(target.join("a.wal.jsonl"), b"kept").unwrap();
         set_log_aside(&target, "a.wal.jsonl").unwrap();
@@ -9752,9 +9275,6 @@ mod tests {
         assert!(hydrator.is_some(), "must not boot as an empty local truth");
         let kept = vec![("a.wal.jsonl".to_string(), b"kept".to_vec())];
         assert_eq!(set_aside(&target), kept);
-        for dir in [bucket, target] {
-            let _ = std::fs::remove_dir_all(dir);
-        }
     }
 
     #[tokio::test]
@@ -9791,9 +9311,6 @@ mod tests {
             prepared(&bucket, &target, &tag).await.expect("hydrates");
 
             assert_tail(&target, Lane::Passages, &tail, true, &tag);
-            for dir in [bucket, target] {
-                let _ = std::fs::remove_dir_all(dir);
-            }
         }
     }
 
@@ -9814,9 +9331,6 @@ mod tests {
         hydrator
             .ensure_context(CTX_A)
             .expect_err("only this context is unavailable");
-        for dir in [bucket, target] {
-            let _ = std::fs::remove_dir_all(dir);
-        }
     }
 
     #[tokio::test]
@@ -9864,9 +9378,6 @@ mod tests {
 
             hydrator.unwrap().expect("hydrates");
             assert_tail(&target, Lane::Graph, &tail, kept, case);
-            for dir in [bucket, target] {
-                let _ = std::fs::remove_dir_all(dir);
-            }
         }
     }
 
@@ -9899,9 +9410,6 @@ mod tests {
 
         prepared(&bucket, &target, tag).await.expect("hydrates");
         assert_tail(&target, Lane::Graph, &tail, false, "unreadable manifest");
-        for dir in [bucket, target, no_tail] {
-            let _ = std::fs::remove_dir_all(dir);
-        }
     }
 
     #[test]
@@ -9925,7 +9433,6 @@ mod tests {
         ] {
             assert_eq!(log_continues_from(bytes, watermark), continues, "{case}");
         }
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[tokio::test]
@@ -9935,7 +9442,7 @@ mod tests {
             ("behind", None, false),
         ] {
             let tag = format!("tail-replaced-{case}");
-            let (bucket, _writer) = shipped_bucket(&tag, true).await;
+            let bucket = shipped_bucket(&tag, true).await;
             let target = scratch(&format!("{tag}-target"));
             let log = target.join(Lane::Graph.log());
             match local {
@@ -9954,9 +9461,6 @@ mod tests {
                 false => Vec::new(),
             };
             assert_eq!(set_aside(&target), expected, "{case}");
-            for dir in [bucket, target] {
-                let _ = std::fs::remove_dir_all(dir);
-            }
         }
     }
 
@@ -9970,7 +9474,6 @@ mod tests {
         let mut kept: Vec<_> = set_aside(&dir).into_iter().map(|(_, log)| log[0]).collect();
         kept.sort_unstable();
         assert_eq!(kept, (0..20).collect::<Vec<u8>>());
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -9994,7 +9497,6 @@ mod tests {
             (before..=after).contains(&stamp),
             "{before} {stamp} {after}"
         );
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -10007,7 +9509,6 @@ mod tests {
         let free = first_free_name(&dir, 100, "a.wal.jsonl").unwrap();
 
         assert_eq!(free, dir.join("102-a.wal.jsonl"));
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[tokio::test]
@@ -10024,9 +9525,6 @@ mod tests {
             .expect_err("an unreadable snapshot is not proof the tail diverged");
 
         assert_eq!(std::fs::read(target.join(Lane::Graph.log())).unwrap(), tail);
-        for dir in [bucket, target] {
-            let _ = std::fs::remove_dir_all(dir);
-        }
     }
 
     #[test]
@@ -10053,7 +9551,6 @@ mod tests {
         hydrator
             .replays_over_local_snapshot(&snapshot, &log)
             .expect_err("an unreadable snapshot may hold anything");
-        let _ = std::fs::remove_dir_all(target);
     }
 
     #[tokio::test]
@@ -10079,9 +9576,6 @@ mod tests {
 
         assert!(refused.is_err(), "an outage is not a snapshot that moved");
         assert_tail(&target, Lane::Graph, &tail, true, tag);
-        for dir in [bucket, target] {
-            let _ = std::fs::remove_dir_all(dir);
-        }
     }
 
     #[tokio::test]
@@ -10099,14 +9593,11 @@ mod tests {
         hydrator.ensure_context(CTX_A).unwrap();
 
         assert_eq!(std::fs::read(target.join(Lane::Graph.log())).unwrap(), b"");
-        for dir in [bucket, target] {
-            let _ = std::fs::remove_dir_all(dir);
-        }
     }
 
     #[tokio::test]
     async fn a_replica_boot_is_always_a_cache_never_a_claimant_and_never_foreign_truth() {
-        let (bucket, writer) = shipped_bucket("replica-table", false).await;
+        let (bucket, writer) = shipped_bucket_and_writer("replica-table", false).await;
         let store = local_store(&bucket);
         let url = url_of("replica-table");
 
@@ -10150,15 +9641,11 @@ mod tests {
             record.claimed_generation, None,
             "the stale claim is dropped"
         );
-
-        for dir in [bucket, writer, foreign, target] {
-            let _ = std::fs::remove_dir_all(dir);
-        }
     }
 
     #[tokio::test]
     async fn a_replica_truncates_an_acked_tail_where_a_writer_cache_keeps_it() {
-        let (bucket, writer) = shipped_bucket("replica-tail", true).await;
+        let (bucket, writer) = shipped_bucket_and_writer("replica-tail", true).await;
         let store = local_store(&bucket);
         let url = url_of("replica-tail");
 
@@ -10197,10 +9684,6 @@ mod tests {
             shipped_wal,
             "a replica serves the shipped stream exactly: the tail is truncated away"
         );
-
-        for dir in [bucket, writer, target] {
-            let _ = std::fs::remove_dir_all(dir);
-        }
     }
 
     /// The exact-length boundary of the test above: a local tail that
@@ -10215,7 +9698,7 @@ mod tests {
     #[tokio::test]
     async fn fetch_lane_if_stale_does_not_touch_a_tail_that_exactly_matches_the_shipped_extent() {
         use std::os::unix::fs::PermissionsExt;
-        let (bucket, writer) = shipped_bucket("replica-tail-exact", true).await;
+        let (bucket, writer) = shipped_bucket_and_writer("replica-tail-exact", true).await;
         let store = local_store(&bucket);
         let url = url_of("replica-tail-exact");
 
@@ -10248,10 +9731,6 @@ mod tests {
             .expect("an exact-length match must never try to open the file for writing");
         std::fs::set_permissions(&wal_path, std::fs::Permissions::from_mode(0o644)).unwrap();
         assert_eq!(std::fs::read(&wal_path).unwrap(), shipped_wal);
-
-        for dir in [bucket, writer, target] {
-            let _ = std::fs::remove_dir_all(dir);
-        }
     }
 
     #[tokio::test]
@@ -10273,7 +9752,7 @@ mod tests {
         // (A merely-ABSENT local path lists as empty — i.e. virgin —
         // so "unreachable" here is the path turning into a file, which
         // errors every listing the way a dead endpoint would.)
-        let (unreachable, gone) = unreachable_store("replica-gone-bucket");
+        let (unreachable, _gone) = unreachable_store("replica-gone-bucket");
         let cache = scratch("replica-degraded-cache");
         std::fs::write(cache.join("ctx_a.ctx"), b"cached image").unwrap();
         ship::write_replication_record(
@@ -10332,16 +9811,11 @@ mod tests {
             error.to_string().contains("not yet a verified cache"),
             "{error}"
         );
-
-        let _ = std::fs::remove_file(&gone);
-        for dir in [empty_bucket, target, cache, empty, half] {
-            let _ = std::fs::remove_dir_all(dir);
-        }
     }
 
     #[tokio::test]
     async fn the_verified_watermark_advances_only_after_hydration_lands() {
-        let (bucket, writer) = shipped_bucket("two-phase", true).await;
+        let bucket = shipped_bucket("two-phase", true).await;
         let store = local_store(&bucket);
         let url = url_of("two-phase");
         let target = scratch("two-phase-target");
@@ -10377,15 +9851,11 @@ mod tests {
         assert_eq!(hydrator.generation(), Some(1));
         let record = ship::read_replication_record(&target).unwrap().unwrap();
         assert_eq!(record.hydrated_from, Some(1));
-
-        for dir in [bucket, writer, target] {
-            let _ = std::fs::remove_dir_all(dir);
-        }
     }
 
     #[tokio::test]
     async fn retarget_diffs_families_vetoes_vanished_and_revives_readded_ones() {
-        let (bucket, _writer) = shipped_bucket("retarget", true).await;
+        let bucket = shipped_bucket("retarget", true).await;
         let store = local_store(&bucket);
         let url = url_of("retarget");
         let target = scratch("retarget-target");
@@ -10429,10 +9899,6 @@ mod tests {
         assert_eq!(report.stale, [CTX_A], "{report:?}");
         hydrator.ensure_context(CTX_A).unwrap();
         assert!(hydrator.drained());
-
-        for dir in [bucket, target] {
-            let _ = std::fs::remove_dir_all(dir);
-        }
     }
 
     #[tokio::test]
@@ -10455,7 +9921,7 @@ mod tests {
         // hydrates — even when the bucket carries a foreign lineage —
         // though the guard still asks for intent while that lineage's
         // writer may be alive.
-        let (bucket, _writer) = shipped_bucket("conventional", true).await;
+        let bucket = shipped_bucket("conventional", true).await;
         let local = scratch("conventional-local");
         std::fs::write(local.join("mine.ctx"), b"local truth").unwrap();
         let plan = prepare(
@@ -10475,17 +9941,13 @@ mod tests {
             std::fs::read(local.join("mine.ctx")).unwrap(),
             b"local truth"
         );
-
-        for dir in [empty_bucket, target, bucket, local] {
-            let _ = std::fs::remove_dir_all(dir);
-        }
     }
 
     struct LiveWriter {
-        dir: PathBuf,
-        bucket: PathBuf,
         state: AppState,
         shipper: Shipper,
+        dir: ScratchPath,
+        bucket: ScratchPath,
     }
 
     impl LiveWriter {
@@ -10553,12 +10015,6 @@ mod tests {
                 assert!(!object.exists());
                 std::fs::create_dir_all(object.parent().unwrap()).unwrap();
                 std::fs::write(object, bytes).unwrap();
-            }
-        }
-
-        fn clean_up(self, target: &FsPath) {
-            for dir in [&self.dir, &self.bucket, target] {
-                let _ = std::fs::remove_dir_all(dir);
             }
         }
     }
@@ -10645,7 +10101,6 @@ mod tests {
             drop((state, hydrator));
             let restarted = AppState::boot(target.clone(), usize::MAX, None).unwrap();
             assert_eq!(installed_type(&restarted).as_deref(), Ok("B"), "{policy:?}");
-            writer.clean_up(&target);
         }
     }
 
@@ -10664,7 +10119,6 @@ mod tests {
             land_all(&hydrator, &state);
 
             assert_eq!(installed_type(&state).as_deref(), Ok("B"), "{policy:?}");
-            writer.clean_up(&target);
         }
     }
 
@@ -10686,7 +10140,6 @@ mod tests {
             let written = recorded_objects(&writer.state);
             assert_eq!(written.len(), 3);
             assert_eq!(recorded_objects(&state), written, "{policy:?}");
-            writer.clean_up(&target);
         }
     }
 
@@ -10717,7 +10170,6 @@ mod tests {
             assert_eq!(recorded_objects(&state), recorded_objects(&writer.state));
             assert!(!target.join(format!("{CTX_A}.vectors.bin")).exists());
             assert!(!target.join(SET_ASIDE_LOGS).exists(), "{policy:?}");
-            writer.clean_up(&target);
         }
     }
 
@@ -10741,7 +10193,6 @@ mod tests {
         assert_eq!(state.name_of_stem(CTX_A), "shochu");
         let unchanged = state.update_meta(CTX_A, None, None, None, None);
         assert_eq!(unchanged.unwrap().unwrap().description, "moved on");
-        writer.clean_up(&target);
     }
 
     #[tokio::test]
@@ -10780,7 +10231,6 @@ mod tests {
             assert_eq!(installed_type(&state).as_deref(), Ok("B"), "{restart}");
             let kept = state.update_meta(CTX_A, None, None, None, None);
             assert_eq!(kept.unwrap().unwrap().description, "patched", "{restart}");
-            writer.clean_up(&target);
         }
     }
 
@@ -10806,7 +10256,6 @@ mod tests {
 
         let second = hydrator.retarget(1, root, writer.manifest().await);
         assert!(second.stale.is_empty());
-        writer.clean_up(&target);
     }
 
     #[tokio::test]
@@ -10826,7 +10275,6 @@ mod tests {
         hydrator.ensure_context(CTX_A).unwrap();
 
         assert!(!target.join(&log).exists());
-        writer.clean_up(&target);
     }
 
     #[tokio::test]
@@ -10846,7 +10294,6 @@ mod tests {
 
         let landed = std::fs::read(target.join(marker.file_name().unwrap())).unwrap();
         assert_eq!(landed, b"{\"second\": 2}");
-        writer.clean_up(&target);
     }
 
     #[tokio::test]
@@ -10877,7 +10324,6 @@ mod tests {
         let served = served.unwrap().unwrap();
         assert_eq!(served.description, "patched");
         assert_eq!(served.dice_floor, Some(0.5));
-        writer.clean_up(&target);
     }
 
     #[tokio::test]
@@ -10907,7 +10353,6 @@ mod tests {
         assert_eq!(served.unwrap().unwrap().description, "patched");
         state.reread_moved_sidecar(CTX_A).unwrap();
         assert_eq!(recorded_objects(&state), recorded_objects(&writer.state));
-        writer.clean_up(&target);
     }
 
     #[tokio::test]
@@ -10938,7 +10383,6 @@ mod tests {
 
         let landed = std::fs::read(target.join(&lane)).unwrap();
         assert_eq!(landed, whole[..first_line]);
-        writer.clean_up(&target);
     }
 
     #[tokio::test]
@@ -10972,7 +10416,6 @@ mod tests {
             land_all(&hydrator, &state);
 
             assert_eq!(installed_type(&state).as_deref(), Ok("A"), "{policy:?}");
-            writer.clean_up(&target);
         }
     }
 
@@ -11003,7 +10446,6 @@ mod tests {
         state.reread_moved_sidecar(CTX_A).unwrap();
 
         assert_eq!(state.name_of_stem(CTX_A), "awamori");
-        writer.clean_up(&target);
     }
 
     #[tokio::test]
@@ -11020,7 +10462,6 @@ mod tests {
         std::fs::copy(&sidecar, crate::registry::meta_path(&target, CTX_A)).unwrap();
 
         assert_eq!(installed_type(&state).as_deref(), Ok("A"));
-        writer.clean_up(&target);
     }
 
     #[tokio::test]
@@ -11043,7 +10484,6 @@ mod tests {
         let status = state.embeddings_status(CTX_A).unwrap();
         assert_eq!(status.glosses.map(|stored| stored.concepts), Some(1));
         assert_eq!(status.passages.map(|stored| stored.rows), Some(1));
-        writer.clean_up(&target);
     }
 
     #[tokio::test]
@@ -11066,7 +10506,6 @@ mod tests {
         let logged = logs.text();
         assert!(logged.contains(CTX_A), "{logged}");
         assert!(logged.contains(&error.to_string()), "{logged}");
-        writer.clean_up(&target);
     }
 
     #[tokio::test]
@@ -11104,7 +10543,6 @@ mod tests {
         hydrator.ensure_context(CTX_A).unwrap();
 
         assert_eq!(std::fs::read(target.join(&image)).unwrap(), long);
-        writer.clean_up(&target);
     }
 
     #[test]
@@ -11179,20 +10617,18 @@ mod tests {
         assert_eq!(installed_type(&state).as_deref(), Ok("B"));
         let (used, _) = state.storage_quota_refusal(CTX_A).unwrap();
         assert_eq!(used, family_bytes(&target));
-        writer.clean_up(&target);
     }
 
     #[tokio::test]
     async fn a_pending_context_without_a_schema_says_so_during_an_outage() {
         let tag = "schema-free-outage";
-        let (bucket, _writer) = shipped_bucket(tag, true).await;
+        let bucket = shipped_bucket(tag, true).await;
         let target = scratch(&format!("{tag}-target"));
         let hydrator = prepared(&bucket, &target, tag).await.unwrap();
         let state = boot_hydrating(&target, hydrator).unwrap();
         std::fs::remove_dir_all(&bucket).unwrap();
 
         assert!(matches!(state.schema_of(CTX_A), Some(Ok(None))));
-        let _ = std::fs::remove_dir_all(target);
     }
 
     #[tokio::test]
@@ -11218,7 +10654,6 @@ mod tests {
         land_all(&hydrator, &state);
 
         assert!(!target.join(&log).exists());
-        writer.clean_up(&target);
     }
 
     #[tokio::test]
@@ -11248,7 +10683,6 @@ mod tests {
         assert!(matches!(state.schema_to_judge_by(CTX_A), Some(Err(_))));
         state.reread_moved_sidecar(CTX_A).unwrap();
         assert!(matches!(state.schema_to_judge_by(CTX_A), Some(Ok(Some(_)))));
-        writer.clean_up(&target);
     }
 
     #[tokio::test]
@@ -11286,7 +10720,6 @@ mod tests {
 
         assert!(!hydrator.is_settled(CTX_B));
         assert_eq!(installed_type(&state).as_deref(), Ok("B"));
-        writer.clean_up(&target);
     }
 
     #[tokio::test]
@@ -11313,7 +10746,6 @@ mod tests {
 
         assert_eq!(recorded_objects(&state), recorded_objects(&writer.state));
         assert!(target.join(SET_ASIDE_LOGS).exists());
-        writer.clean_up(&target);
     }
 
     #[tokio::test]
@@ -11354,7 +10786,6 @@ mod tests {
             assert_tail(&target, lane, &tail, kept, case);
             let shipped = std::fs::read(writer.dir.join(&image)).unwrap();
             assert_eq!(std::fs::read(target.join(&image)).unwrap(), shipped);
-            writer.clean_up(&target);
         }
     }
 
@@ -11377,7 +10808,6 @@ mod tests {
 
         assert!(crate::registry::test_support::loaded_map(&state)["sake"]);
         assert_eq!(installed_type(&state).as_deref(), Ok("B"));
-        writer.clean_up(&target);
     }
 
     #[tokio::test]
@@ -11402,7 +10832,6 @@ mod tests {
         }
 
         assert_eq!(installed_type(&state).as_deref(), Ok("B"));
-        writer.clean_up(&target);
     }
 
     #[tokio::test]
@@ -11417,7 +10846,7 @@ mod tests {
         let policy = LanePolicy::KeepAckedTail;
         let hydrator = reader_of(&writer, writer.manifest().await, &target, policy);
         land_shared(&hydrator).await;
-        let out_of_reach = scratch("pinned-outage-away").join("bucket");
+        let out_of_reach = scratch_path("pinned-outage-away");
         std::fs::rename(&writer.bucket, &out_of_reach).unwrap();
         let state = boot_hydrating(&target, Arc::clone(&hydrator)).unwrap();
         std::fs::rename(&out_of_reach, &writer.bucket).unwrap();
@@ -11427,7 +10856,6 @@ mod tests {
         land_all(&hydrator, &state);
 
         assert!(crate::registry::test_support::loaded_map(&state)["sake"]);
-        writer.clean_up(&target);
     }
 
     #[tokio::test]
@@ -11455,7 +10883,6 @@ mod tests {
             .map(|entry| std::fs::read(entry.unwrap().path()).unwrap())
             .collect();
         assert!(kept.contains(&b"never shipped".to_vec()));
-        writer.clean_up(&target);
     }
 
     #[tokio::test]
@@ -11480,7 +10907,6 @@ mod tests {
         assert!(target.join(&log).exists());
         install().unwrap();
         assert!(!target.join(&log).exists());
-        writer.clean_up(&target);
     }
 
     #[tokio::test]
@@ -11505,7 +10931,6 @@ mod tests {
 
         assert!(error.to_string().contains("panicked"), "{error}");
         hydrator.ensure_context(CTX_A).unwrap();
-        writer.clean_up(&target);
     }
 
     #[tokio::test]
@@ -11552,7 +10977,6 @@ mod tests {
                 .is_empty()
         );
         assert!(!target.join(SET_ASIDE_LOGS).exists());
-        writer.clean_up(&target);
     }
 
     #[tokio::test]
@@ -11568,9 +10992,6 @@ mod tests {
             .unwrap();
 
         assert_eq!(claimed, Some(2));
-        for dir in [bucket, target] {
-            let _ = std::fs::remove_dir_all(dir);
-        }
     }
 
     #[tokio::test]
@@ -11608,9 +11029,6 @@ mod tests {
 
             assert!(error.to_string().contains("the lookup failed"), "{error}");
             assert!(!recorded(&target).has_served_unclaimed(&url_of(&tag)));
-            for dir in [bucket, target] {
-                let _ = std::fs::remove_dir_all(dir);
-            }
         }
     }
 
@@ -11648,15 +11066,12 @@ mod tests {
         assert_eq!(recorded(&target).claim_id.as_deref(), Some("kept"));
         hydrator.unwrap().ensure_context(CTX_A).unwrap();
         assert_tail(&target, Lane::Graph, &tail, true, tag);
-        for dir in [bucket, target] {
-            let _ = std::fs::remove_dir_all(dir);
-        }
     }
 
     #[tokio::test]
     async fn a_claim_that_landed_before_this_boot_does_not_stand_in_for_a_failed_one() {
         let tag = "earlier-claim";
-        let (bucket, writer) = shipped_bucket(tag, true).await;
+        let bucket = shipped_bucket(tag, true).await;
         let target = scratch(&format!("{tag}-target"));
         cut_off_bid(2, &bucket, &target, tag, true);
         let store = unwritable_fence(&bucket, 3);
@@ -11665,15 +11080,12 @@ mod tests {
             claim_before_serving(&store, &StorePath::default(), &url_of(tag), &target, true).await;
 
         assert!(claimed.is_err(), "{:?}", claimed.unwrap());
-        for dir in [bucket, writer, target] {
-            let _ = std::fs::remove_dir_all(dir);
-        }
     }
 
     #[tokio::test]
     async fn a_take_over_that_replaced_unshipped_writes_no_longer_records_them() {
         let tag = "replaced-writes";
-        let (bucket, writer) = shipped_bucket(tag, true).await;
+        let (bucket, writer) = shipped_bucket_and_writer(tag, true).await;
         let target = scratch(&format!("{tag}-target"));
         prepared(&bucket, &target, tag).await.unwrap();
         ship_generation_2(&bucket, &writer, tag).await;
@@ -11685,15 +11097,12 @@ mod tests {
 
         assert_eq!(hydrator.unwrap().unwrap().generation(), Some(2));
         assert!(!recorded(&target).has_served_unclaimed(&url_of(tag)));
-        for dir in [bucket, writer, target] {
-            let _ = std::fs::remove_dir_all(dir);
-        }
     }
 
     #[tokio::test]
     async fn an_unrecorded_claim_that_shipped_past_another_writer_keeps_local_work() {
         let tag = "own-newest-shipment";
-        let (bucket, writer) = shipped_bucket(tag, true).await;
+        let (bucket, writer) = shipped_bucket_and_writer(tag, true).await;
         let target = scratch(&format!("{tag}-target"));
         let hydrator = prepared(&bucket, &target, tag).await.unwrap();
         hydrator.ensure_context(CTX_A).unwrap();
@@ -11708,9 +11117,6 @@ mod tests {
         assert!(prepared(&bucket, &target, tag).await.is_none());
 
         assert_eq!(std::fs::read(&created).unwrap(), b"local only");
-        for dir in [bucket, writer, target] {
-            let _ = std::fs::remove_dir_all(dir);
-        }
     }
 
     #[test]
@@ -11746,7 +11152,6 @@ mod tests {
         remove_if_present(&undeletable).unwrap_err();
 
         assert!(undeletable.exists());
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[tokio::test]
@@ -11770,7 +11175,6 @@ mod tests {
         for error in [fetched.unwrap_err(), waiting.unwrap_err()] {
             assert!(error.to_string().contains("newer files"), "{error}");
         }
-        writer.clean_up(&target);
     }
 
     #[tokio::test]
@@ -11796,12 +11200,11 @@ mod tests {
             std::fs::read(target.join(&schema)).unwrap(),
             std::fs::read(writer.dir.join(&schema)).unwrap()
         );
-        writer.clean_up(&target);
     }
 
     #[tokio::test]
     async fn a_moved_sidecar_the_store_refuses_is_asked_for_once() {
-        let (bucket, writer) = shipped_bucket("refused-sidecar", false).await;
+        let bucket = shipped_bucket("refused-sidecar", false).await;
         let root = ship::gen_root(&StorePath::default(), 1);
         let manifest = ship::read_manifest(local_store(&bucket).as_ref(), &root).await;
         let attempts = Arc::new(std::sync::atomic::AtomicUsize::new(0));
@@ -11823,9 +11226,6 @@ mod tests {
         assert!(hydrator.fetch_moved_sidecar(CTX_A).is_err());
 
         assert_eq!(attempts.load(std::sync::atomic::Ordering::SeqCst), 1);
-        for dir in [bucket, writer, target] {
-            let _ = std::fs::remove_dir_all(dir);
-        }
     }
 
     #[tokio::test]
@@ -11851,7 +11251,6 @@ mod tests {
             recorded.replacements,
             [std::fs::read_to_string(shipped).unwrap()]
         );
-        writer.clean_up(&target);
     }
 
     #[tokio::test]
@@ -11867,9 +11266,7 @@ mod tests {
             assert_eq!(hydrator.may_still_move(CTX_A), may_move, "{policy:?}");
             hydrator.ensure_context(CTX_A).unwrap();
             assert!(!hydrator.may_still_move(CTX_A), "{policy:?}");
-            let _ = std::fs::remove_dir_all(&target);
         }
-        writer.clean_up(&scratch("may-still-move"));
     }
 
     fn hydrator_of_an_empty_lineage(target: &FsPath) -> Hydrator {
@@ -11905,7 +11302,6 @@ mod tests {
 
         report.unwrap();
         assert_eq!(std::fs::read_dir(&target).unwrap().count(), 0);
-        let _ = std::fs::remove_dir_all(&target);
     }
 
     #[tokio::test]
@@ -11925,13 +11321,12 @@ mod tests {
         set_mode(0o700);
 
         assert_eq!(outcome.is_err(), permissions_apply);
-        let _ = std::fs::remove_dir_all(&target);
     }
 
     #[tokio::test]
     async fn a_sidecar_without_an_image_lands_without_becoming_a_context() {
         let tag = "lone-sidecar";
-        let (bucket, writer) = shipped_bucket(tag, true).await;
+        let bucket = shipped_bucket(tag, true).await;
         let name = sidecar_name(CTX_B);
         let bytes = meta_json(CTX_B, "ctx_b", "d");
         std::fs::write(
@@ -11949,9 +11344,6 @@ mod tests {
 
         assert_eq!(std::fs::read_to_string(target.join(&name)).unwrap(), bytes);
         assert_eq!(hydrator.context_stems(), [CTX_A]);
-        for dir in [bucket, writer, target] {
-            let _ = std::fs::remove_dir_all(dir);
-        }
     }
 
     #[tokio::test]
@@ -11968,9 +11360,6 @@ mod tests {
         hydrator.ensure_context(CTX_A).unwrap();
 
         assert_tail(&target, Lane::Graph, &tail, true, tag);
-        for dir in [bucket, target] {
-            let _ = std::fs::remove_dir_all(dir);
-        }
     }
 
     #[tokio::test]
@@ -11999,13 +11388,12 @@ mod tests {
             assert!(!fetched.unwrap());
             assert_eq!(std::fs::read(target.join(&name)).unwrap(), log);
         }
-        writer.clean_up(&target);
     }
 
     #[tokio::test]
     async fn a_log_segment_missing_for_a_moment_is_asked_for_again() {
         let tag = "segment-for-a-moment";
-        let (bucket, writer) = shipped_bucket(tag, true).await;
+        let (bucket, writer) = shipped_bucket_and_writer(tag, true).await;
         let name = format!("{CTX_A}.wal.jsonl");
         let segment = ship::gen_root(&StorePath::default(), 1)
             .join("wal")
@@ -12028,8 +11416,5 @@ mod tests {
             std::fs::read(target.join(&name)).unwrap(),
             std::fs::read(writer.join(&name)).unwrap()
         );
-        for dir in [bucket, writer, target] {
-            let _ = std::fs::remove_dir_all(dir);
-        }
     }
 }

@@ -3,7 +3,6 @@
 //! the offline-import helpers ([`run_import`], [`batch_dir`], [`post_import`])
 //! more than one cluster file needs.
 
-use std::path::PathBuf;
 use std::process::{Child, ChildStdout, Command, Stdio};
 
 use serde_json::{Value, json};
@@ -12,7 +11,9 @@ use serde_json::{Value, json};
 #[path = "../common/spawn.rs"]
 pub(crate) mod common;
 #[allow(unused_imports)]
-pub use common::context_stem;
+pub use common::{
+    KilledOnDrop, ScratchPath, context_stem, scratch_dir, scratch_file, scratch_path,
+};
 
 /// [`common::read_listen_line`], then spawns a thread draining whatever
 /// follows so the child never blocks writing to a full stdout pipe —
@@ -79,9 +80,9 @@ pub const NO_FLUSH: (&str, &str) = ("TAGURU_FLUSH_SECS", "3600");
 /// One running server on its own port and data directory, killed and
 /// cleaned up on drop.
 pub struct Server {
-    child: Child,
+    child: KilledOnDrop,
     pub base: String,
-    pub data_dir: PathBuf,
+    pub data_dir: ScratchPath,
 }
 
 impl Server {
@@ -90,18 +91,18 @@ impl Server {
     }
 
     pub fn start_with_env(tag: &str, extra_env: &[(&str, &str)]) -> Self {
-        let data_dir = common::scratch_dir(&format!("http-{tag}"));
+        let data_dir = scratch_path(&format!("http-{tag}"));
         Self::spawn(tag, data_dir, extra_env)
     }
 
-    pub fn start_on(tag: &str, data_dir: PathBuf) -> Self {
+    pub fn start_on(tag: &str, data_dir: ScratchPath) -> Self {
         Self::spawn(tag, data_dir, &[])
     }
 
     /// [`Server::start_on`] with extra environment — for reusing a
     /// directory whose meaning depends on flags (a replica's cache
     /// promoted to a writer, a takeover acknowledgment).
-    pub fn start_on_with_env(tag: &str, data_dir: PathBuf, extra_env: &[(&str, &str)]) -> Self {
+    pub fn start_on_with_env(tag: &str, data_dir: ScratchPath, extra_env: &[(&str, &str)]) -> Self {
         Self::spawn(tag, data_dir, extra_env)
     }
 
@@ -133,7 +134,7 @@ impl Server {
         stderr_to: &std::path::Path,
         extra_env: &[(&str, &str)],
     ) -> Self {
-        let data_dir = common::scratch_dir(&format!("http-{tag}"));
+        let data_dir = scratch_path(&format!("http-{tag}"));
         let stderr =
             std::fs::File::create(stderr_to).expect("stderr capture file must be creatable");
         Self::spawn_with_stderr(tag, data_dir, args, extra_env, Stdio::from(stderr))
@@ -335,9 +336,7 @@ impl Server {
     }
 
     /// Spawns `taguru router` over the given map contents (written to a
-    /// scratch file). The returned handle's `data_dir` is that scratch
-    /// directory — the router itself holds no data; the field only
-    /// keeps Drop's cleanup working.
+    /// scratch file).
     pub fn start_router(tag: &str, map_contents: &str, extra_env: &[(&str, &str)]) -> Self {
         Self::start_router_via(tag, map_contents, extra_env, "router")
     }
@@ -377,8 +376,7 @@ impl Server {
         subcommand: &str,
         stderr: Stdio,
     ) -> Self {
-        let dir = common::scratch_dir(&format!("router-{tag}"));
-        std::fs::create_dir_all(&dir).expect("router scratch dir must be creatable");
+        let dir = scratch_dir(&format!("router-{tag}"));
         let map_path = dir.join("route-map");
         std::fs::write(&map_path, map_contents).expect("route map must be writable");
 
@@ -390,11 +388,13 @@ impl Server {
         for (key, value) in extra_env {
             command.env(key, value);
         }
-        let mut child = command
-            .stdout(Stdio::piped())
-            .stderr(stderr)
-            .spawn()
-            .expect("router binary must spawn");
+        let mut child = KilledOnDrop(
+            command
+                .stdout(Stdio::piped())
+                .stderr(stderr)
+                .spawn()
+                .expect("router binary must spawn"),
+        );
         let stdout = child.stdout.take().expect("stdout must be piped");
         let addr = read_listen_line_and_drain(&format!("router '{tag}'"), stdout);
         Self {
@@ -404,13 +404,13 @@ impl Server {
         }
     }
 
-    fn spawn(tag: &str, data_dir: PathBuf, extra_env: &[(&str, &str)]) -> Self {
+    fn spawn(tag: &str, data_dir: ScratchPath, extra_env: &[(&str, &str)]) -> Self {
         Self::spawn_with_stderr(tag, data_dir, &[], extra_env, Stdio::inherit())
     }
 
     fn spawn_with_stderr(
         tag: &str,
-        data_dir: PathBuf,
+        data_dir: ScratchPath,
         args: &[&str],
         extra_env: &[(&str, &str)],
         stderr: Stdio,
@@ -424,11 +424,13 @@ impl Server {
         for (key, value) in extra_env {
             command.env(key, value);
         }
-        let mut child = command
-            .stdout(Stdio::piped())
-            .stderr(stderr)
-            .spawn()
-            .expect("server binary must spawn");
+        let mut child = KilledOnDrop(
+            command
+                .stdout(Stdio::piped())
+                .stderr(stderr)
+                .spawn()
+                .expect("server binary must spawn"),
+        );
 
         let stdout = child.stdout.take().expect("stdout must be piped");
         let addr = read_listen_line_and_drain(&format!("server '{tag}'"), stdout);
@@ -514,31 +516,19 @@ impl Server {
     }
 
     /// Graceful stop (SIGTERM), waiting for the shutdown flush.
-    pub fn stop_gracefully(self) -> PathBuf {
-        self.stop_with("-TERM")
+    pub fn stop_gracefully(self) -> ScratchPath {
+        let pid = self.child.id().to_string();
+        Command::new("kill")
+            .args(["-TERM", &pid])
+            .status()
+            .expect("kill must run");
+        self.reap_gracefully(&pid).data_dir
     }
 
     /// Hard kill (SIGKILL): no shutdown flush, no cleanup — whatever
     /// durability the server claims must come from the disk alone.
-    pub fn stop_hard(self) -> PathBuf {
-        self.stop_with("-KILL")
-    }
-
-    fn stop_with(mut self, signal: &str) -> PathBuf {
-        let pid = self.child.id().to_string();
-        Command::new("kill")
-            .args([signal, &pid])
-            .status()
-            .expect("kill must run");
-        if signal == "-TERM" {
-            self = self.reap_gracefully(&pid);
-        } else {
-            let _ = self.child.wait();
-        }
-        let data_dir = self.data_dir.clone();
-        // Drop must not re-kill or delete the directory we hand back.
-        std::mem::forget(self);
-        data_dir
+    pub fn stop_hard(self) -> ScratchPath {
+        self.data_dir
     }
 
     /// Bounded reap for the graceful path. Every step of a healthy
@@ -621,11 +611,8 @@ pub struct Run {
 pub fn run_until_exit_or_listening(binary: &str, args: &[&str], env: &[(&str, &[u8])]) -> Run {
     use std::io::{BufRead, BufReader, Read};
     use std::os::unix::ffi::OsStrExt;
-    use std::sync::atomic::{AtomicUsize, Ordering};
 
-    static RUNS: AtomicUsize = AtomicUsize::new(0);
-    let run = RUNS.fetch_add(1, Ordering::Relaxed);
-    let data_dir = batch_dir(&format!("run-data-{run}"));
+    let data_dir = batch_dir("run-data");
     let mut command = Command::new(binary);
     common::scrub_taguru_env(&mut command)
         .env("TAGURU_ADDR", "127.0.0.1:0")
@@ -655,7 +642,6 @@ pub fn run_until_exit_or_listening(binary: &str, args: &[&str], env: &[(&str, &[
         .read_to_end(&mut stderr)
         .unwrap();
     let status = child.wait().unwrap();
-    let _ = std::fs::remove_dir_all(&data_dir);
     Run {
         code: status.code(),
         stderr: String::from_utf8_lossy(&stderr).into_owned(),
@@ -741,14 +727,6 @@ pub fn finish(
     };
     let parsed = serde_json::from_str(&text).unwrap_or(Value::String(text));
     (status, parsed)
-}
-
-impl Drop for Server {
-    fn drop(&mut self) {
-        let _ = self.child.kill();
-        let _ = self.child.wait();
-        let _ = std::fs::remove_dir_all(&self.data_dir);
-    }
 }
 
 /// Runs `taguru import` against `data_dir`, hermetic the same way the
@@ -1096,10 +1074,8 @@ pub fn sha256_hex_of(text: &str) -> String {
 }
 
 /// A scratch directory for batch files, separate from any data dir.
-pub fn batch_dir(tag: &str) -> PathBuf {
-    let dir = common::scratch_dir(&format!("batches-{tag}"));
-    std::fs::create_dir_all(&dir).expect("batch dir must be creatable");
-    dir
+pub fn batch_dir(tag: &str) -> ScratchPath {
+    scratch_dir(&format!("batches-{tag}"))
 }
 
 /// POST /import with a raw JSONL body (the batch is not a JSON

@@ -1,13 +1,8 @@
 use super::*;
+use crate::scratch::{ScratchPath, scratch_dir};
 
-fn temp_dir(tag: &str) -> PathBuf {
-    let dir = std::env::temp_dir().join(format!(
-        "taguru-benchmark-compare-{tag}-{}",
-        std::process::id()
-    ));
-    let _ = fs::remove_dir_all(&dir);
-    fs::create_dir_all(&dir).unwrap();
-    dir
+fn temp_dir(tag: &str) -> ScratchPath {
+    scratch_dir(&format!("benchmark-compare-{tag}"))
 }
 
 // ============================== segment_id ==============================
@@ -95,7 +90,6 @@ fn no_banned_key_appears_anywhere_in_the_artifact() {
             );
         }
     }
-    let _ = fs::remove_dir_all(&dir);
 }
 
 /// The 12 metric names issue #258 adds. Kept as an explicit list (not
@@ -154,7 +148,6 @@ fn stability_lexicon_test_covers_every_new_metric_name() {
         emitted, expected,
         "STABILITY_METRIC_NAMES has drifted from what compute_measurements actually emits"
     );
-    let _ = fs::remove_dir_all(&dir);
 }
 
 #[test]
@@ -209,7 +202,6 @@ fn every_emitted_metric_keys_definitions_and_units_match_csv() {
         let expected = measurements.definitions.get(metric).unwrap().unit();
         assert_eq!(unit, expected, "unit mismatch for {metric}");
     }
-    let _ = fs::remove_dir_all(&dir);
 }
 
 #[test]
@@ -285,7 +277,6 @@ fn csv_is_an_exact_value_projection_of_the_json() {
         checked += 1;
     }
     assert!(checked > 0, "the synthetic fixture produced no CSV rows");
-    let _ = fs::remove_dir_all(&dir);
 }
 
 #[test]
@@ -344,7 +335,6 @@ fn csv_is_an_exact_value_projection_of_the_json_with_two_runs() {
         saw_stability_metric,
         "the multi-run fixture must exercise at least one stability.*/run.* row"
     );
-    let _ = fs::remove_dir_all(&dir);
 }
 
 // ============================== grouping from synthetic runs ==============================
@@ -713,7 +703,7 @@ fn parse_args_recognizes_with_text() {
 /// run, two documents (one written with a batch, one failed), enough
 /// to exercise every metric family without a real `taguru extract`
 /// child process.
-fn synthetic_results_dir(tag: &str) -> PathBuf {
+fn synthetic_results_dir(tag: &str) -> ScratchPath {
     let kind = "segment";
     let dir = temp_dir(tag);
     fs::create_dir_all(dir.join("runs")).unwrap();
@@ -858,7 +848,7 @@ fn synthetic_results_dir(tag: &str) -> PathBuf {
 ///   runs for the same document, and from every run-pair Jaccard
 ///   sample (no document is shared between the pair's two completed
 ///   sets).
-fn synthetic_multi_run_results_dir(tag: &str) -> PathBuf {
+fn synthetic_multi_run_results_dir(tag: &str) -> ScratchPath {
     let dir = temp_dir(tag);
     fs::create_dir_all(dir.join("runs")).unwrap();
     fs::create_dir_all(dir.join("cells/m/run01")).unwrap();
@@ -1201,8 +1191,6 @@ fn stability_metrics_over_two_runs_match_hand_computed_values() {
     assert_eq!(run_elapsed.n(), 2);
     assert_eq!(run_elapsed.min(), Some(9.0), "run01: 4.0 + 5.0");
     assert_eq!(run_elapsed.max(), Some(13.0), "run02: 6.0 + 7.0");
-
-    let _ = fs::remove_dir_all(&dir);
 }
 
 #[test]
@@ -1278,8 +1266,6 @@ fn compute_measurements_over_a_synthetic_results_directory() {
         "sake failed — no associations"
     );
     assert_eq!(sake_associations.n(), 0);
-
-    let _ = fs::remove_dir_all(&dir);
 }
 
 #[test]
@@ -1309,8 +1295,6 @@ fn a_reprocessed_documents_second_end_record_supersedes_the_first() {
         panic!()
     };
     assert_eq!(associations.value(), Some(5.0));
-
-    let _ = fs::remove_dir_all(&dir);
 }
 
 #[test]
@@ -1377,8 +1361,6 @@ fn stability_metrics_with_a_single_run_are_the_defined_zero_shape() {
         panic!()
     };
     assert_eq!(run_written.sum(), Some(1.0), "only brewery was written");
-
-    let _ = fs::remove_dir_all(&dir);
 }
 
 #[test]
@@ -1397,7 +1379,6 @@ fn compute_measurements_records_the_default_matching_block() {
             "weight_tolerance": 0.0,
         }),
     );
-    let _ = fs::remove_dir_all(&dir);
 }
 
 #[test]
@@ -1406,7 +1387,6 @@ fn compute_measurements_is_deterministic_across_two_runs() {
     let first = compute_measurements(&dir).expect("computes");
     let second = compute_measurements(&dir).expect("computes");
     assert_eq!(render_csv(&first), render_csv(&second));
-    let _ = fs::remove_dir_all(&dir);
 }
 
 #[test]
@@ -1419,7 +1399,6 @@ fn stability_metrics_are_deterministic_across_two_runs() {
     let first = compute_measurements(&dir).expect("computes");
     let second = compute_measurements(&dir).expect("computes");
     assert_eq!(render_csv(&first), render_csv(&second));
-    let _ = fs::remove_dir_all(&dir);
 }
 
 #[test]
@@ -1441,7 +1420,6 @@ fn a_manifest_naming_an_unreadable_runs_file_is_an_error() {
     .unwrap();
     let error = compute_measurements(&dir).unwrap_err();
     assert!(error.contains("m.run01"), "{error}");
-    let _ = fs::remove_dir_all(&dir);
 }
 
 // ============================== differences.jsonl (issue #259) ==============================
@@ -1487,7 +1465,7 @@ fn a_manifest_naming_an_unreadable_runs_file_is_an_error() {
 /// Document `sake` completes only for `alpha` (`beta` has no cell entry
 /// for it at all) — `segment_coverage` with `present_in: ["alpha"]`
 /// and no association-level records, the coverage-exclusion case.
-fn synthetic_two_model_results_dir(tag: &str) -> PathBuf {
+fn synthetic_two_model_results_dir(tag: &str) -> ScratchPath {
     let dir = temp_dir(tag);
     fs::create_dir_all(dir.join("runs")).unwrap();
     fs::create_dir_all(dir.join("cells/alpha/run01")).unwrap();
@@ -1800,7 +1778,6 @@ fn differences_header_matches_the_adr_shape() {
             "weight_tolerance": 0.0,
         }),
     );
-    let _ = fs::remove_dir_all(&dir);
 }
 
 #[test]
@@ -1839,8 +1816,6 @@ fn differences_segment_coverage_marks_a_document_only_one_side_completed() {
             assert_ne!(record["locator"]["segment_id"], "sake", "kind={kind}");
         }
     }
-
-    let _ = fs::remove_dir_all(&dir);
 }
 
 #[test]
@@ -1875,7 +1850,6 @@ fn differences_control_key_fires_nothing_but_association_shared() {
             "the control key must not fire {kind}"
         );
     }
-    let _ = fs::remove_dir_all(&dir);
 }
 
 #[test]
@@ -1892,7 +1866,6 @@ fn differences_polarity_difference_fires_only_on_disjoint_sign_sets() {
         record["sides"]["b"]["weight_signs"],
         serde_json::json!([-1])
     );
-    let _ = fs::remove_dir_all(&dir);
 }
 
 #[test]
@@ -1934,7 +1907,6 @@ fn differences_attribution_difference_treats_none_as_its_own_category() {
         attribution.iter().all(|r| r["key"]["subject"] != "library"),
         "library must not fire: {{None}} vs {{None}} are not disjoint"
     );
-    let _ = fs::remove_dir_all(&dir);
 }
 
 #[test]
@@ -1976,7 +1948,6 @@ fn differences_surface_form_variation_fires_on_shared_and_single_side_keys() {
         ]),
         "sorted (BTreeSet) order of the two raw spellings"
     );
-    let _ = fs::remove_dir_all(&dir);
 }
 
 #[test]
@@ -1994,7 +1965,6 @@ fn differences_association_single_side_has_a_null_absent_side() {
     );
     assert_eq!(record["sides"]["a"]["n_present"], 2);
     assert_eq!(record["sides"]["a"]["runs"], serde_json::json!([1, 2]));
-    let _ = fs::remove_dir_all(&dir);
 }
 
 #[test]
@@ -2020,7 +1990,6 @@ fn differences_alias_resolution_difference_requires_both_sides_and_disjoint_cano
     // Alias lines carry no paragraph locator of their own.
     assert!(record["locator"]["paragraph"].is_null());
     assert!(record["locator"]["chunk_index"].is_null());
-    let _ = fs::remove_dir_all(&dir);
 }
 
 #[test]
@@ -2056,8 +2025,6 @@ fn differences_locator_selects_the_minimum_paragraph_and_derives_its_chunk() {
     assert_eq!(town_hall["locator"]["paragraph"], 5);
     assert_eq!(town_hall["locator"]["chunk_index"], 1);
     assert_eq!(town_hall["locator"]["chunk_sha256"], "sha-chunk1");
-
-    let _ = fs::remove_dir_all(&dir);
 }
 
 #[test]
@@ -2106,7 +2073,6 @@ fn differences_lexicon_test_bans_the_adr_0003_9_4_vocabulary_everywhere() {
             walk_values(line, banned, &format!("differences.jsonl[{i}]"));
         }
     }
-    let _ = fs::remove_dir_all(&dir);
 }
 
 #[test]
@@ -2115,7 +2081,6 @@ fn differences_a_single_model_directory_yields_a_header_with_no_pairs() {
     let lines = compute_differences_lines(&dir, false).expect("computes");
     assert_eq!(lines.len(), 1, "header only — no pair to compare");
     assert_eq!(lines[0]["pairs"], serde_json::json!([]));
-    let _ = fs::remove_dir_all(&dir);
 }
 
 #[test]
@@ -2124,7 +2089,6 @@ fn compute_differences_is_deterministic_across_two_runs() {
     let first = compute_differences_lines(&dir, false).expect("computes");
     let second = compute_differences_lines(&dir, false).expect("computes");
     assert_eq!(first, second);
-    let _ = fs::remove_dir_all(&dir);
 }
 
 #[test]
@@ -2162,8 +2126,6 @@ fn with_text_embeds_the_exact_paragraph_bytes() {
     // paragraph 2 (0-indexed, blank-line separated) is "para2 is this one".
     assert_eq!(founded_in["locator"]["text"], "para2 is this one");
     assert_eq!(founded_in["locator"]["text_truncated"], false);
-
-    let _ = fs::remove_dir_all(&dir);
 }
 
 #[test]
@@ -2205,8 +2167,6 @@ fn with_text_truncates_at_the_cap_on_a_char_boundary() {
     assert!(text.len() <= 4096);
     assert!(text.chars().all(|c| c == 'あ'), "no partial character");
     assert_eq!(founded_in["locator"]["text_truncated"], true);
-
-    let _ = fs::remove_dir_all(&dir);
 }
 
 #[test]
@@ -2231,7 +2191,6 @@ fn with_text_refuses_a_segment_sha256_drift() {
     let error = compute_differences_lines(&dir, true).unwrap_err();
     assert!(error.contains("brewery.md"), "{error}");
     assert!(error.contains("sha-brewery"), "{error}");
-    let _ = fs::remove_dir_all(&dir);
 }
 
 #[test]
@@ -2250,7 +2209,6 @@ fn with_text_refuses_an_unreadable_corpus_file() {
 
     let error = compute_differences_lines(&dir, true).unwrap_err();
     assert!(error.contains("does-not-exist.md"), "{error}");
-    let _ = fs::remove_dir_all(&dir);
 }
 
 // ============================== atomic write cleanup ==============================
@@ -2288,8 +2246,6 @@ fn write_artifacts_cleans_up_staged_files_when_a_later_commit_fails() {
         leftover.is_empty(),
         "staged temp files were left behind: {leftover:?}"
     );
-
-    let _ = fs::remove_dir_all(&dir);
 }
 
 /// ADR 0003 §6 (issue #734): a model whose runs resolved DIFFERENT

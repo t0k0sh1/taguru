@@ -2119,7 +2119,7 @@ fn a_run_killed_while_judging_keeps_every_batch_it_imported() {
             reply_that_keeps_imports_small(call)
         }
     });
-    let stderr_path = batch_dir("consolidation-killed-stderr").join("stderr");
+    let stderr_path = scratch_path("consolidation-killed-stderr");
     let mut command = Command::new(env!("CARGO_BIN_EXE_taguru"));
     common::scrub_taguru_env(&mut command)
         .args(["consolidation", "--context", &id, "--checks", "staleness"])

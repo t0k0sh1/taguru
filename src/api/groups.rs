@@ -891,20 +891,9 @@ mod tests {
     use std::time::Duration;
 
     use crate::registry::ContextMeta;
+    use crate::registry::test_support::scratch_state;
 
     use super::*;
-
-    /// A fresh, on-disk-backed [`AppState`] — same construction
-    /// [`crate::api`]'s own `restore_refusal_frames_a_spent_budget_as_a_resumable_timeout`
-    /// test uses, kept local rather than reaching into
-    /// `crate::registry::test_support` (a private module of `registry`
-    /// that this file, outside that module tree, cannot name).
-    fn scratch_state(tag: &str) -> AppState {
-        let dir =
-            std::env::temp_dir().join(format!("taguru-api-groups-{tag}-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        AppState::boot(dir, usize::MAX, None).unwrap()
-    }
 
     /// A one-`context` `group`, ready for the deadline tests below.
     fn one_context_group(state: &AppState, group: &str, context: &str) {
@@ -1042,7 +1031,7 @@ mod tests {
 
         let id = state.group_named("kura").unwrap().id;
         let response = get_group(
-            State(state),
+            State(state.clone()),
             GroupIdPath(id),
             None,
             axum::Extension(deadline),
@@ -1082,7 +1071,7 @@ mod tests {
 
         expire_fingerprint_loop_after(1);
         let response = list_groups(
-            State(state),
+            State(state.clone()),
             None,
             axum::Extension(Deadline::unbounded()),
             AppQuery(ListGroupsQuery::default()),

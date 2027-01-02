@@ -409,8 +409,7 @@ fn a_cross_context_search_buys_one_query_embedding_while_every_context_awaits_a_
 fn a_replica_reaches_the_vectors_its_writer_embedded_at_a_new_width() {
     let width = Arc::new(AtomicUsize::new(3));
     let provider = spawn_width_embeddings(Arc::clone(&width));
-    let bucket = common::scratch_dir("width-change-bucket");
-    std::fs::create_dir_all(&bucket).unwrap();
+    let bucket = scratch_dir("width-change-bucket");
     let bucket_url = format!("file://{}", bucket.display());
     let env = [
         ("TAGURU_EMBED_URL", provider.as_str()),
@@ -467,5 +466,4 @@ fn a_replica_reaches_the_vectors_its_writer_embedded_at_a_new_width() {
     }
 
     assert!(replica_finds_it());
-    let _ = std::fs::remove_dir_all(bucket);
 }

@@ -613,9 +613,6 @@ mod tests {
                 "retry at step {failure} did not retract the passage"
             );
 
-            drop(state);
-            let _ = fs::remove_dir_all(&dir);
-
             if past_end {
                 exhausted = true;
                 break;
@@ -667,7 +664,6 @@ mod tests {
             import_marker_paths(&dir, &stem).is_empty(),
             "delete sweeps markers"
         );
-        let _ = fs::remove_dir_all(&dir);
     }
 
     /// CodeRabbit review on PR #681 (issue #676): a source the graph
@@ -727,8 +723,6 @@ mod tests {
 
             if past_end {
                 exhausted = true;
-                drop(state);
-                let _ = fs::remove_dir_all(&dir);
                 break;
             }
 
@@ -760,9 +754,6 @@ mod tests {
                     ChangesOutcome::Stale => panic!("the cursor must still be live"),
                 }
             }
-
-            drop(state);
-            let _ = fs::remove_dir_all(&dir);
         }
         assert!(exhausted, "the fault sweep never reached completion");
         assert!(
@@ -826,8 +817,6 @@ mod tests {
             }
             ChangesOutcome::Stale => panic!("the cursor must still be live"),
         }
-
-        let _ = fs::remove_dir_all(&dir);
     }
 
     /// The `retract_source`/`retract_source_unmarked` twin of
@@ -881,8 +870,6 @@ mod tests {
             }
             ChangesOutcome::Stale => panic!("the cursor must still be live"),
         }
-
-        let _ = fs::remove_dir_all(&dir);
     }
 
     /// The `Some(0)` half of the no-op contract above: a source the
@@ -938,8 +925,6 @@ mod tests {
             }
             ChangesOutcome::Stale => panic!("the cursor must still be live"),
         }
-
-        let _ = fs::remove_dir_all(&dir);
     }
 
     /// A source whose graph edges were already withdrawn but whose
@@ -1001,8 +986,6 @@ mod tests {
             }
             ChangesOutcome::Stale => panic!("the cursor must still be live"),
         }
-
-        let _ = fs::remove_dir_all(&dir);
     }
 
     /// #678: the graph half of the preview is load-bearing (its own
@@ -1062,8 +1045,6 @@ mod tests {
             (1, false),
             "a passage-store load failure degrades to no-passage, not an error"
         );
-
-        let _ = fs::remove_dir_all(&dir);
     }
 
     /// #678: `add_associations` itself, standalone — every other test
@@ -1105,8 +1086,6 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!(applied, 2, "a fully-applied batch reports its own op count");
-
-        let _ = fs::remove_dir_all(&dir);
     }
 
     /// #678: every early return in `clamp_out_of_range_paragraphs` is
@@ -1156,7 +1135,6 @@ mod tests {
             Some(99),
             "a deleted entry must not clamp anything"
         );
-        let _ = fs::remove_dir_all(&dir);
 
         // (c) A passage-store load failure: same corrupt-log technique
         // as `a_failed_passage_load_is_quarantined_like_the_image`.
@@ -1209,8 +1187,6 @@ mod tests {
             clamped[1].paragraph, None,
             "index 2 is past the store's two paragraphs"
         );
-
-        let _ = fs::remove_dir_all(&dir);
     }
 
     fn warnings_while(run: impl FnOnce()) -> String {
@@ -1362,8 +1338,6 @@ mod tests {
         assert_eq!(retractions_since(&state, &id, &cursor), ["doc"]);
         assert!(!passage_is_readable(&state, &id, "doc"));
         assert_eq!(sources_found_by_search(&state, &id), Vec::<String>::new());
-
-        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -1443,8 +1417,6 @@ mod tests {
         for announced in followed {
             assert_eq!(announced, sources, "one event per retraction, in order");
         }
-
-        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -1494,8 +1466,6 @@ mod tests {
             announced_by("never-stored", PassageOnRetract::Remove),
             ((0, false, false), Vec::new())
         );
-
-        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -1552,8 +1522,6 @@ mod tests {
                 }
             }
 
-            drop(state);
-            let _ = fs::remove_dir_all(&dir);
             if past_end {
                 break;
             }

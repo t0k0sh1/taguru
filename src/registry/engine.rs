@@ -1424,6 +1424,7 @@ mod tests {
     use crate::registry::test_support::{
         assoc_op, loaded_map, plain, rendered, scratch_dir, stem_on_disk, test_id,
     };
+    use crate::scratch::ScratchPath;
 
     #[test]
     fn ensure_hot_records_hits_and_loads() {
@@ -1454,8 +1455,6 @@ mod tests {
         // Gauges come from the registry itself.
         assert!(rendered(&state).contains("taguru_contexts_registered 1"));
         assert!(rendered(&state).contains("taguru_contexts_resident 1"));
-
-        let _ = fs::remove_dir_all(dir);
     }
 
     /// The `TAGURU_CONTEXT_QUOTAS` parser (issue #136) accepts the
@@ -1617,8 +1616,6 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!(state.storage_quota_refusal(&state.id_of("free")), None);
-
-        let _ = fs::remove_dir_all(dir);
     }
 
     /// #562 item 1: a quota refusal must still `touch`/`enforce_budget`
@@ -1680,8 +1677,6 @@ mod tests {
             touch_after_refusal > touch_after_success,
             "a quota refusal must still touch the entry: {touch_after_success} -> {touch_after_refusal}"
         );
-
-        let _ = fs::remove_dir_all(dir);
     }
 
     /// Same claim as
@@ -1733,8 +1728,6 @@ mod tests {
             touch_after > touch_before,
             "a WAL-cap refusal must still touch the entry: {touch_before} -> {touch_after}"
         );
-
-        let _ = fs::remove_dir_all(dir);
     }
 
     /// Both refusal tests above boot with `cache_bytes = usize::MAX`,
@@ -1794,8 +1787,6 @@ mod tests {
              under the finite ceiling, not the usize::MAX no-op #562's \
              existing tests are structurally limited to"
         );
-
-        let _ = fs::remove_dir_all(dir);
     }
 
     /// #562 item 8: `applied` is a caller-supplied closure with no
@@ -1832,8 +1823,6 @@ mod tests {
             revision, 1,
             "graph_revision must clamp to the batch length, not trust an over-report"
         );
-
-        let _ = fs::remove_dir_all(dir);
     }
 
     /// #562 item 2: a single `context` bigger than the whole cache must
@@ -1898,8 +1887,6 @@ mod tests {
             !state.budget_saturated(),
             "an empty sweep must clear the saturation flag"
         );
-
-        let _ = fs::remove_dir_all(dir);
     }
 
     /// CodeRabbit catch on #572: the gate's saturated arm must SKIP the
@@ -1967,8 +1954,6 @@ mod tests {
             stale,
             "an off-beat call while saturated must not re-sweep and correct the estimate"
         );
-
-        let _ = fs::remove_dir_all(dir);
     }
 
     /// The boundary `a_context_bigger_than_the_cache_...` above does
@@ -2031,8 +2016,6 @@ mod tests {
             loaded["b"],
             "b is except for the triggering read and must stay resident: {loaded:?}"
         );
-
-        let _ = fs::remove_dir_all(dir);
     }
 
     /// The cache ceiling's provability claim (issue #136): under
@@ -2107,8 +2090,6 @@ mod tests {
             "plain LRU would have evicted old — the ceiling reordered it: {loaded:?}"
         );
         assert!(loaded["fresh"], "{loaded:?}");
-
-        let _ = fs::remove_dir_all(dir);
     }
 
     /// The counterpart to the test above: a `context` with a
@@ -2185,8 +2166,6 @@ mod tests {
              silently prioritize this context for eviction: {loaded:?}"
         );
         assert!(loaded["fresh"], "{loaded:?}");
-
-        let _ = fs::remove_dir_all(dir);
     }
 
     /// `over_ceiling`'s own comment calls the check "strictly over"
@@ -2258,8 +2237,6 @@ mod tests {
              for eviction: {loaded:?}"
         );
         assert!(loaded["fresh"], "{loaded:?}");
-
-        let _ = fs::remove_dir_all(dir);
     }
 
     /// A `context` whose load failed answers the remembered refusal
@@ -2323,7 +2300,6 @@ mod tests {
             .map_err(|_| "read")
             .unwrap();
         assert_eq!(count, 1);
-        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -2370,8 +2346,6 @@ mod tests {
             rendered(&state).contains("taguru_flush_total{outcome=\"ok\"} 2"),
             "a flushed dirty context must count"
         );
-
-        let _ = fs::remove_dir_all(dir);
     }
 
     #[test]
@@ -2414,8 +2388,6 @@ mod tests {
             1,
             "attributions ride the WAL too"
         );
-
-        let _ = fs::remove_dir_all(dir);
     }
 
     #[test]
@@ -2493,7 +2465,6 @@ mod tests {
                 .any(|(alias, canonical)| alias == "aomine" && canonical == "青嶺酒造"),
             "the acknowledged alias must survive the crash: {aliases:?}"
         );
-        let _ = fs::remove_dir_all(dir);
     }
 
     #[test]
@@ -2581,7 +2552,6 @@ mod tests {
             !aliases.iter().any(|(alias, _)| alias == "mine"),
             "an op the caller was told failed must not replay into existence: {aliases:?}"
         );
-        let _ = fs::remove_dir_all(dir);
     }
 
     #[test]
@@ -2645,8 +2615,6 @@ mod tests {
             0,
             "the deleted context re-registered on boot"
         );
-
-        let _ = fs::remove_dir_all(dir);
     }
 
     #[test]
@@ -2732,9 +2700,6 @@ mod tests {
             matches!(refused, Err(AccessError::Unpersisted(_))),
             "over the cap the write must be refused: {refused:?}"
         );
-
-        let _ = fs::remove_dir_all(dir);
-        let _ = fs::remove_dir_all(capped_dir);
     }
 
     #[test]
@@ -2781,8 +2746,6 @@ mod tests {
         fs::set_permissions(&dir, fs::Permissions::from_mode(0o755)).unwrap();
         assert_eq!(state.flush_dirty(), vec!["sake".to_string()]);
         assert!(state.metrics().flush_is_healthy());
-
-        let _ = fs::remove_dir_all(dir);
     }
 
     /// Makes `id`'s image un-publishable without touching any other
@@ -2837,7 +2800,6 @@ mod tests {
 
         assert_eq!(state.flush_dirty(), vec!["sake".to_string()]);
         assert!(state.metrics().flush_is_healthy());
-        let _ = fs::remove_dir_all(dir);
     }
 
     /// The post-write recovery flush and the periodic flusher must key
@@ -2862,7 +2824,6 @@ mod tests {
             state.metrics().flush_is_healthy(),
             "the periodic success must heal the recovery-path failure"
         );
-        let _ = fs::remove_dir_all(dir);
     }
 
     /// A deleted `context` never flushes again, so its unhealed failure
@@ -2883,7 +2844,6 @@ mod tests {
             state.metrics().flush_is_healthy(),
             "deleting the failing context must clear the degradation"
         );
-        let _ = fs::remove_dir_all(dir);
     }
 
     /// Names are not unique: one same-named `context`'s success must not
@@ -2907,7 +2867,6 @@ mod tests {
             "the other same-named context is still failing"
         );
         unblock_image(&dir, &failing);
-        let _ = fs::remove_dir_all(dir);
     }
 
     /// #562 item 9: `flush_entry`'s early back-off for a rival flush
@@ -2954,8 +2913,6 @@ mod tests {
             state.metrics().flush_is_healthy(),
             "a skipped flush must not degrade /health"
         );
-
-        let _ = fs::remove_dir_all(dir);
     }
 
     #[test]
@@ -3002,8 +2959,6 @@ mod tests {
             .map_err(|_| "read")
             .unwrap();
         assert_eq!(count, 100, "every acknowledged write must survive");
-
-        let _ = fs::remove_dir_all(dir);
     }
 
     #[test]
@@ -3040,8 +2995,6 @@ mod tests {
 
         state.delete(&state.id_of("sake")).unwrap().unwrap();
         assert_eq!(state.0.resident_estimate.load(Ordering::Relaxed), 0);
-
-        let _ = fs::remove_dir_all(dir);
     }
 
     /// #562 item 11: `evict_entry`'s own zeroing of the freed entry's
@@ -3078,8 +3031,6 @@ mod tests {
             "an eviction called directly, outside enforce_budget's own absolute \
              store, must still bring the global estimate down to zero"
         );
-
-        let _ = fs::remove_dir_all(dir);
     }
 
     #[test]
@@ -3087,8 +3038,8 @@ mod tests {
         use std::thread;
         use std::time::Duration;
 
-        let dir = scratch_dir("delete-mid-flush");
         for round in 0..12 {
+            let dir = scratch_dir("delete-mid-flush");
             let state = AppState::boot(dir.clone(), usize::MAX, None).unwrap();
             for name in ["decoy", "victim"] {
                 state
@@ -3149,7 +3100,6 @@ mod tests {
                 1,
                 "round {round}: only the decoy may remain"
             );
-            let _ = fs::remove_dir_all(&dir);
         }
     }
 
@@ -3197,7 +3147,6 @@ mod tests {
             .map_err(|_| "read")
             .unwrap();
         assert_eq!(aliases, 0, "the un-flushed removal must replay");
-        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -3246,8 +3195,6 @@ mod tests {
         // prevent.
         assert_eq!(weight, 1.0);
         assert_eq!(count, 1);
-
-        let _ = fs::remove_dir_all(dir);
     }
 
     #[test]
@@ -3294,8 +3241,6 @@ mod tests {
             .unwrap();
         assert_eq!(matches.len(), 1, "the alias entry point must replay");
         assert_eq!(matches[0].weight, 1.0, "the retraction must replay");
-
-        let _ = fs::remove_dir_all(dir);
     }
 
     /// `apply_in_order` stops at the first rejection, but durability
@@ -3381,8 +3326,6 @@ mod tests {
             removed.is_empty(),
             "the removal that did apply live must still hold after replay"
         );
-
-        let _ = fs::remove_dir_all(dir);
     }
 
     #[test]
@@ -3409,8 +3352,6 @@ mod tests {
             .map_err(|_| "read")
             .unwrap();
         assert_eq!(count, 0);
-
-        let _ = fs::remove_dir_all(dir);
     }
 
     /// A failed append can itself leak complete bytes: the write
@@ -3480,8 +3421,6 @@ mod tests {
             1,
             "the acknowledged write must survive the flush"
         );
-
-        let _ = fs::remove_dir_all(dir);
     }
 
     /// The same double fault with the rollback retry ALSO failing —
@@ -3541,8 +3480,6 @@ mod tests {
             1,
             "the acknowledged write must survive the fallback flush"
         );
-
-        let _ = fs::remove_dir_all(dir);
     }
 
     #[test]
@@ -3585,8 +3522,6 @@ mod tests {
             .map_err(|_| "read")
             .unwrap();
         assert_eq!(count, 0);
-
-        let _ = fs::remove_dir_all(dir);
     }
 
     /// With the WAL off, an entry's image is its ONLY durable home. A
@@ -3655,8 +3590,6 @@ mod tests {
                 .unwrap();
             assert_eq!(count, WRITES, "context '{name}' lost writes to the race");
         }
-
-        let _ = fs::remove_dir_all(dir);
     }
 
     /// With the WAL on, a flush that staged its image before an eviction
@@ -3787,8 +3720,6 @@ mod tests {
             "a stale flush (published: {published}) regressed the image past \
              what the eviction had already made durable"
         );
-
-        let _ = fs::remove_dir_all(dir);
     }
 
     fn change_every_sidecar_setting(state: &AppState, id: &str) {
@@ -3851,7 +3782,6 @@ mod tests {
 
         drop((state, entry));
         assert_every_sidecar_setting_survives_a_restart(&dir, &id);
-        let _ = fs::remove_dir_all(dir);
     }
 
     #[test]
@@ -3878,7 +3808,6 @@ mod tests {
 
         drop((state, entry));
         assert_every_sidecar_setting_survives_a_restart(&dir, &id);
-        let _ = fs::remove_dir_all(dir);
     }
 
     #[test]
@@ -3901,7 +3830,6 @@ mod tests {
         drop((state, entry));
         let reborn = AppState::boot(dir.clone(), usize::MAX, None).unwrap();
         assert_eq!(objects(&reborn, &id), ["佐藤", "高瀬"]);
-        let _ = fs::remove_dir_all(dir);
     }
 
     /// With the WAL off, a write landing between `flush_entry`'s
@@ -4002,9 +3930,6 @@ mod tests {
              state can never earn the credit the sidecar hands it",
             sidecar.revision.graph,
         );
-
-        drop(state);
-        let _ = fs::remove_dir_all(dir);
     }
 
     #[test]
@@ -4080,8 +4005,6 @@ mod tests {
             evictor.join().unwrap(),
             "the seeded write must have been evictable"
         );
-
-        let _ = fs::remove_dir_all(dir);
     }
 
     #[test]
@@ -4155,8 +4078,6 @@ mod tests {
             recovered, expected,
             "the race lost associations from the image"
         );
-
-        let _ = fs::remove_dir_all(dir);
     }
 
     /// A flush has image stage/commit, sidecar stage/commit, and a WAL
@@ -4198,8 +4119,6 @@ mod tests {
                 1,
                 "flush failure at step {failure} lost or duplicated the write"
             );
-            drop(state);
-            let _ = fs::remove_dir_all(&dir);
 
             if past_end {
                 exhausted = true;
@@ -4276,8 +4195,6 @@ mod tests {
             1,
             "WAL replay must reconstruct what the ahead-of-image sidecar already claimed"
         );
-
-        let _ = fs::remove_dir_all(dir);
     }
 
     #[test]
@@ -4316,8 +4233,6 @@ mod tests {
             .map_err(|_| "reload")
             .unwrap();
         assert_eq!(recalled, 1);
-
-        let _ = fs::remove_dir_all(dir);
     }
 
     #[test]
@@ -4350,8 +4265,6 @@ mod tests {
             !state.evict_entry("sake", &entry),
             "a repeat eviction must not claim a second freeing"
         );
-
-        let _ = fs::remove_dir_all(dir);
     }
 
     /// Unlike `write_context` above, `logged_write` appends the whole
@@ -4414,8 +4327,6 @@ mod tests {
         );
         let objects: BTreeSet<&str> = recalled.iter().map(|fact| fact.object.as_str()).collect();
         assert_eq!(objects, BTreeSet::from(["1907年", "灘"]));
-
-        let _ = fs::remove_dir_all(dir);
     }
 
     fn boot_capped(dir: &std::path::Path, wal_max_bytes: usize) -> AppState {
@@ -4471,7 +4382,6 @@ mod tests {
             state.retract_source(&id, "absent.md").is_ok(),
             "a retraction must be taken too"
         );
-        let _ = fs::remove_dir_all(dir);
     }
 
     #[test]
@@ -4503,7 +4413,6 @@ mod tests {
             assert!(state.metrics().flush_is_healthy());
             dirty_write(&state, &id, "佐藤");
             assert_eq!(objects(&state, &id), ["佐藤", "高瀬"]);
-            let _ = fs::remove_dir_all(dir);
         }
     }
 
@@ -4540,7 +4449,6 @@ mod tests {
             .map_err(|_| "read")
             .unwrap();
         assert_eq!(count, 1);
-        let _ = fs::remove_dir_all(dir);
     }
 
     /// A WAL reset that fails after the file already shrank (its
@@ -4583,8 +4491,6 @@ mod tests {
             "the injected reset failure must have fired"
         );
         assert_eq!(inner.wal_bytes, fs::metadata(&path).unwrap().len());
-        drop(inner);
-        let _ = fs::remove_dir_all(dir);
     }
 
     /// The partial-apply re-append must leave the WAL bookkeeping
@@ -4694,8 +4600,6 @@ mod tests {
             1,
             "the write after the partial batch must not collide with its seqs"
         );
-
-        let _ = fs::remove_dir_all(dir);
     }
 
     /// The storage-quota "used" is the exact five-lane sum — image,
@@ -4820,8 +4724,6 @@ mod tests {
             "the gauge row's independently-summed five-lane total must \
              agree with the quota gate's"
         );
-
-        let _ = fs::remove_dir_all(dir);
     }
 
     fn boot_with_storage_ceiling(dir: &Path, storage_bytes: u64) -> AppState {
@@ -4935,7 +4837,6 @@ mod tests {
                 objects(&state, &id).contains(&"高瀬".to_string()),
                 "{gate}: the emptied log's writes must be in the image"
             );
-            let _ = fs::remove_dir_all(dir);
         }
     }
 
@@ -4970,7 +4871,6 @@ mod tests {
                 .unwrap();
             assert_eq!(found["a.md"], "蔵の記録。", "{gate}");
             assert!(missing.is_empty(), "{gate}");
-            let _ = fs::remove_dir_all(dir);
         }
     }
 
@@ -4986,7 +4886,6 @@ mod tests {
             .unwrap();
 
         assert_eq!(file_len(passages_wal_path(&dir, &id)), ceiling);
-        let _ = fs::remove_dir_all(dir);
     }
 
     #[test]
@@ -5005,7 +4904,6 @@ mod tests {
 
         let entry = state.lookup_id(&id).unwrap();
         assert_eq!(entry.passages_footprint(), 0);
-        let _ = fs::remove_dir_all(dir);
     }
 
     #[test]
@@ -5021,7 +4919,6 @@ mod tests {
 
         assert!(refusal.is_some());
         assert_eq!(file_len(passages_wal_path(&dir, &id)), ceiling);
-        let _ = fs::remove_dir_all(dir);
     }
 
     #[test]
@@ -5046,7 +4943,6 @@ mod tests {
             assert_eq!(state.flush_dirty(), ["sake"]);
             assert!(state.metrics().flush_is_healthy());
             dirty_write(&state, &id, "佐藤");
-            let _ = fs::remove_dir_all(dir);
         }
     }
 
@@ -5085,7 +4981,6 @@ mod tests {
         dirty_write(&state, &id, "佐藤");
         assert!(image() != image_before);
         assert!(file_len(wal) < ceiling);
-        let _ = fs::remove_dir_all(dir);
     }
 
     #[test]
@@ -5109,7 +5004,6 @@ mod tests {
         dirty_write(&state, &id, "鈴木");
         assert!(file_len(wal) < ceiling);
         assert_eq!(objects(&state, &id), ["佐藤", "鈴木", "高瀬", "高瀬"]);
-        let _ = fs::remove_dir_all(dir);
     }
 
     #[test]
@@ -5130,7 +5024,6 @@ mod tests {
             .sum();
         assert_eq!(refusal, Some((family, 1)));
         assert_eq!(state.flush_dirty(), Vec::<String>::new());
-        let _ = fs::remove_dir_all(dir);
     }
 
     fn used_storage(state: &AppState) -> u64 {
@@ -5166,7 +5059,6 @@ mod tests {
             ),
             Err(AccessError::QuotaExceeded(_))
         ));
-        let _ = fs::remove_dir_all(dir);
     }
 
     #[test]
@@ -5186,7 +5078,6 @@ mod tests {
         let image = file_len(image_path(&dir, &stem));
         assert!(image > 0);
         assert_eq!(used_storage(&state), image);
-        let _ = fs::remove_dir_all(dir);
     }
 
     #[test]
@@ -5212,7 +5103,6 @@ mod tests {
         assert!(state.flush_entry("sake", &entry));
         assert_eq!(file_len(wal_path(&dir, &stem)), 0);
         assert!(used_storage(&state) >= file_len(image));
-        let _ = fs::remove_dir_all(dir);
     }
 
     #[test]
@@ -5247,7 +5137,6 @@ mod tests {
                 file_len(image_path(&dir, &stem)) + file_len(meta_path(&dir, &stem)),
                 "{tag}"
             );
-            let _ = fs::remove_dir_all(dir);
         }
     }
 
@@ -5294,7 +5183,6 @@ mod tests {
         assert_eq!(file_len(passages_wal_path(&dir, &stem)), 0);
         assert!(snapshot() > before);
         assert_eq!(used_storage(&state), snapshot(), "evicted store");
-        let _ = fs::remove_dir_all(dir);
     }
 
     /// A failed append that never created the log file has leaked
@@ -5338,8 +5226,6 @@ mod tests {
             flushes_before, flushes_after,
             "a leak-free refusal must not spend a recovery flush"
         );
-
-        let _ = fs::remove_dir_all(dir);
     }
 
     /// The eviction-save watermark is `wal_seq - 1` — the last seq the
@@ -5395,8 +5281,6 @@ mod tests {
             1,
             "the post-eviction write must replay; an over-claimed watermark eats it"
         );
-
-        let _ = fs::remove_dir_all(dir);
     }
 
     /// `evict_entry`'s pinned re-check under its own lock (`inner.meta.pinned`,
@@ -5435,8 +5319,6 @@ mod tests {
             state.directory_entry("sake").unwrap().loaded,
             "the re-checked pin must leave the context resident"
         );
-
-        let _ = fs::remove_dir_all(dir);
     }
 
     /// `evict_entry`'s lock-held fallback save (reached when a rival
@@ -5488,8 +5370,6 @@ mod tests {
             rendered(&state).contains("taguru_cache_evictions_total{outcome=\"failed\"} 1"),
             "the failure must be counted"
         );
-
-        let _ = fs::remove_dir_all(dir);
     }
 
     /// On a replica the tailer owns every on-disk file: an eviction
@@ -5547,8 +5427,6 @@ mod tests {
             !bm25_path(&dir, &state.stem_of("sake").unwrap()).exists(),
             "a replica must never write the sidecar the manifest owns"
         );
-
-        let _ = fs::remove_dir_all(dir);
     }
 
     #[test]
@@ -5572,7 +5450,6 @@ mod tests {
         state.flush_dirty();
 
         assert!(!vectors_path(&dir, &id).exists());
-        let _ = fs::remove_dir_all(dir);
     }
 
     /// The budget gate's cheap path: off the 64th operation, an
@@ -5598,8 +5475,6 @@ mod tests {
             -42,
             "the off-beat under-budget call must not run the sweep"
         );
-
-        let _ = fs::remove_dir_all(dir);
     }
 
     /// The sweep's residency total is the exact five-term sum — hot
@@ -5685,8 +5560,6 @@ mod tests {
             expected as i64,
             "the reconciled estimate must be the exact five-term sum"
         );
-
-        let _ = fs::remove_dir_all(dir);
     }
 
     /// Evicting a passage store with NOTHING pending must not compact:
@@ -5734,8 +5607,6 @@ mod tests {
             inode,
             "a clean store's eviction rewrote its snapshot"
         );
-
-        let _ = fs::remove_dir_all(dir);
     }
 
     /// The documented defaults and small helpers, pinned by value: a
@@ -5908,8 +5779,6 @@ mod tests {
             clock_after,
             "the stamp is the advanced value, not the pre-increment one"
         );
-
-        let _ = fs::remove_dir_all(dir);
     }
 
     /// An in-place index update (a store landing on a resident,
@@ -5958,8 +5827,6 @@ mod tests {
             entry.bm25_dirty.load(Ordering::Relaxed),
             "an in-place update must re-dirty the sidecar"
         );
-
-        let _ = fs::remove_dir_all(dir);
     }
 
     /// `flush_bm25`'s `None` arm (`Dropped since (eviction): its own
@@ -5990,8 +5857,6 @@ mod tests {
             !bm25_path(&dir, &state.stem_of("sake").unwrap()).exists(),
             "nothing must be written when there is no index to persist"
         );
-
-        let _ = fs::remove_dir_all(dir);
     }
 
     /// `flush_bm25`'s tombstone fence (`read_unless_deleted`) has no
@@ -6046,8 +5911,6 @@ mod tests {
             "the fence must stop a stale handle from resurrecting a \
              deleted context's sidecar"
         );
-
-        let _ = fs::remove_dir_all(dir);
     }
 
     /// `truncate_wal`'s `ship_progress` deferral (`engine.rs:254-258`)
@@ -6113,13 +5976,16 @@ mod tests {
              reset, not truncate a log the shipped stream has not \
              caught up to"
         );
-
-        let _ = fs::remove_dir_all(dir);
     }
 
     fn leave_a_reset_waiting_for_the_shipper(
         tag: &str,
-    ) -> (PathBuf, AppState, Arc<crate::ship::ShipProgress>, String) {
+    ) -> (
+        ScratchPath,
+        AppState,
+        Arc<crate::ship::ShipProgress>,
+        String,
+    ) {
         let dir = scratch_dir(tag);
         let (state, ship_progress) = boot_shipping_with_storage_ceiling(&dir, u64::MAX);
         let id = state.create("sake", ContextMeta::default()).unwrap();
@@ -6161,7 +6027,6 @@ mod tests {
         assert_eq!(entry.inner.read().wal_bytes, 0);
         assert_eq!(fs::read(image_path(&dir, &id)).unwrap(), image);
         assert_eq!(objects_after_a_restart(&dir, state, &id), ["佐藤", "高瀬"]);
-        let _ = fs::remove_dir_all(dir);
     }
 
     #[test]
@@ -6179,7 +6044,6 @@ mod tests {
         assert_eq!(state.flush_dirty(), ["sake"]);
 
         assert_eq!(fs::read(&wal).unwrap(), log);
-        let _ = fs::remove_dir_all(dir);
     }
 
     #[test]
@@ -6196,7 +6060,6 @@ mod tests {
         assert_eq!(file_len(wal), 0);
         assert!(matches!(entry.inner.read().slot, Slot::Cold));
         assert_eq!(objects_after_a_restart(&dir, state, &id), ["佐藤", "高瀬"]);
-        let _ = fs::remove_dir_all(dir);
     }
 
     #[test]
@@ -6229,7 +6092,6 @@ mod tests {
             objects_after_a_restart(&dir, state, &id),
             ["佐藤", "鈴木", "高瀬"]
         );
-        let _ = fs::remove_dir_all(dir);
     }
 
     #[test]
@@ -6244,7 +6106,6 @@ mod tests {
         state.flush_dirty();
 
         assert_eq!(file_len(wal), 0);
-        let _ = fs::remove_dir_all(dir);
     }
 
     #[test]
@@ -6264,7 +6125,6 @@ mod tests {
         ship_progress.note_shipped(&wal, state.incarnation_of(&id), 3);
         state.flush_dirty();
         assert_eq!(file_len(wal), 0);
-        let _ = fs::remove_dir_all(dir);
     }
 
     #[test]
@@ -6289,7 +6149,6 @@ mod tests {
                 objects_after_a_restart(&dir, state, &id),
                 ["佐藤", "鈴木", "高瀬"]
             );
-            let _ = fs::remove_dir_all(dir);
         }
     }
 
@@ -6314,7 +6173,6 @@ mod tests {
         assert_eq!(objects(&state, &id), ["佐藤", "高瀬"]);
         state.flush_dirty();
         assert_eq!(file_len(wal), 0);
-        let _ = fs::remove_dir_all(dir);
     }
 
     #[test]
@@ -6345,7 +6203,6 @@ mod tests {
             objects_after_a_restart(&dir, state, &id),
             ["佐藤", "鈴木", "高瀬"]
         );
-        let _ = fs::remove_dir_all(dir);
     }
 
     #[test]
@@ -6366,7 +6223,6 @@ mod tests {
         state.settle_owed_log_reset("sake", &deleted);
 
         assert_eq!(fs::read(&wal).unwrap(), log);
-        let _ = fs::remove_dir_all(dir);
     }
 
     #[test]
@@ -6383,7 +6239,6 @@ mod tests {
 
         state.flush_dirty();
         assert_eq!(file_len(wal), 0);
-        let _ = fs::remove_dir_all(dir);
     }
 
     /// count_source_edges answers the REAL per-source count — the
@@ -6426,7 +6281,6 @@ mod tests {
                 .unwrap(),
             0
         );
-        let _ = fs::remove_dir_all(dir);
     }
 
     /// A compaction bumps the image generation by exactly one — the
@@ -6458,7 +6312,6 @@ mod tests {
             generation + 1,
             "one compaction, one generation"
         );
-        let _ = fs::remove_dir_all(dir);
     }
 
     #[test]
@@ -6536,8 +6389,6 @@ mod tests {
             Some(passages + bm25 + vectors),
             "a store evicted and loaded again since the snapshot is charged in full"
         );
-
-        let _ = fs::remove_dir_all(dir);
     }
 
     #[test]
@@ -6583,8 +6434,6 @@ mod tests {
             before + plain_entry.passages_footprint() as i64,
             "an unpinned one is charged what it loaded"
         );
-
-        let _ = fs::remove_dir_all(dir);
     }
 
     #[test]
@@ -6619,8 +6468,6 @@ mod tests {
             in_time
         });
         assert_eq!(in_time, Ok(1));
-
-        let _ = fs::remove_dir_all(dir);
     }
 
     #[test]
@@ -6656,7 +6503,5 @@ mod tests {
                 .is_err()
         );
         assert_eq!(entry.last_touch.load(Ordering::Relaxed), stamp);
-
-        let _ = fs::remove_dir_all(dir);
     }
 }

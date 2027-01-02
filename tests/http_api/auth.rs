@@ -262,8 +262,7 @@ fn refresh_oauth_grant(server: &Server, client_id: &str, grant: &Value) -> Value
 
 #[test]
 fn oauth_grants_survive_failovers_onto_empty_directories() {
-    let bucket = common::scratch_dir("oauth-failover-bucket");
-    std::fs::create_dir_all(&bucket).unwrap();
+    let bucket = scratch_dir("oauth-failover-bucket");
     let url = format!("file://{}", bucket.display());
     let start = |tag: &str| {
         Server::start_with_env(
@@ -280,7 +279,7 @@ fn oauth_grants_survive_failovers_onto_empty_directories() {
     let first = start("oauth-failover-first");
     let client = register_oauth_client(&first);
     let grant = approve_oauth_client(&first, &client, "tok-op");
-    let first_dir = first.stop_gracefully();
+    let _ = first.stop_gracefully();
 
     let second = start("oauth-failover-second");
     let newcomer = register_oauth_client(&second);
@@ -289,17 +288,12 @@ fn oauth_grants_survive_failovers_onto_empty_directories() {
     let (status, answer) =
         second.call_with_token("POST", "/mcp", Some(ping), grant["access_token"].as_str());
     assert_eq!(status, 200, "{answer}");
-    let second_dir = second.stop_gracefully();
+    let _ = second.stop_gracefully();
 
     let third = start("oauth-failover-third");
     refresh_oauth_grant(&third, &client, &grant);
     approve_oauth_client(&third, &newcomer, "tok-op");
     approve_oauth_client(&third, &client, "tok-op");
-
-    drop(third);
-    for dir in [first_dir, second_dir, bucket] {
-        let _ = std::fs::remove_dir_all(dir);
-    }
 }
 
 const BROWSER_ACCEPT: &str = "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8";

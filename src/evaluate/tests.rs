@@ -2,6 +2,7 @@ use axum::http::Method;
 
 use super::*;
 use crate::api::evidence::select::REASON_BUDGET_EXCEEDED;
+use crate::scratch::scratch_dir;
 
 #[test]
 fn every_usage_variable_is_a_known_key() {
@@ -2321,8 +2322,7 @@ fn validate_limits_refuses_a_limit_the_evidence_endpoint_would_clamp() {
 /// object sits on — so a check made after loading can name it.
 #[test]
 fn loaded_cases_carry_their_line() {
-    let dir = std::env::temp_dir().join(format!("taguru-evaluate-lines-{}", std::process::id()));
-    std::fs::create_dir_all(&dir).unwrap();
+    let dir = scratch_dir("evaluate-lines");
     let path = dir.join("eval.jsonl");
     std::fs::write(
         &path,
@@ -2339,7 +2339,6 @@ fn loaded_cases_carry_their_line() {
         .map(|case| (case.case_id.clone(), case.line))
         .collect();
     assert_eq!(lines, vec![("a".to_string(), 2), ("b".to_string(), 4)]);
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 // ========================= list_all_sources: keyset walk =========================

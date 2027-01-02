@@ -85,7 +85,6 @@ fn the_router_refuses_the_variables_it_cannot_honor() {
         let blank = taguru(&["router"], &[("TAGURU_ROUTE_MAP", map), (variable, b" ")]);
         assert_eq!(blank.code, None, "{variable}: {}", blank.stderr);
     }
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]
@@ -109,7 +108,6 @@ fn remote_verbs_refuse_before_sending_a_request() {
     .assert_refused(2, "TAGURU_API_TOKEN");
     taguru(&export, &[("TAGURU_API_TOKENS", NOT_UTF8)]).assert_refused(2, "TAGURU_API_TOKENS");
     assert_eq!(server.requests().len(), 0);
-    let _ = std::fs::remove_dir_all(&out);
 }
 
 #[test]
@@ -207,7 +205,6 @@ fn extract_refuses_its_key_and_redaction_settings() {
     );
     assert_eq!(rules.code, Some(2), "{}", rules.stderr);
     assert!(rules.stderr.contains("/no-such-dir/"), "{}", rules.stderr);
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]
@@ -238,5 +235,4 @@ fn benchmark_refuses_a_models_file_naming_the_variable() {
         &[("BENCH_KEY", NOT_UTF8)],
     )
     .assert_refused(2, "BENCH_KEY");
-    let _ = std::fs::remove_dir_all(&dir);
 }

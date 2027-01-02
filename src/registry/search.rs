@@ -1177,6 +1177,7 @@ mod tests {
     use crate::registry::test_support::{
         MockEmbeddings, boot_for_passage_embedding, plain, scratch_dir,
     };
+    use crate::scratch::ScratchPath;
 
     #[test]
     fn passage_search_ranks_the_answering_text_first() {
@@ -1249,8 +1250,6 @@ mod tests {
                 )
                 .is_none()
         );
-
-        let _ = fs::remove_dir_all(dir);
     }
 
     #[test]
@@ -1305,8 +1304,6 @@ mod tests {
             hits.len() < 2 || hits[0].score > hits[1].score,
             "the containing passage must win decisively, not by tie-break"
         );
-
-        let _ = fs::remove_dir_all(dir);
     }
 
     #[test]
@@ -1348,8 +1345,6 @@ mod tests {
                 "a piece of a camelCase identifier must reach its passage (query {query:?})"
             );
         }
-
-        let _ = fs::remove_dir_all(dir);
     }
 
     #[test]
@@ -1392,8 +1387,6 @@ mod tests {
             hits[0].text, "原料米には山田錦を使い、精米歩合は50パーセントまで磨く。",
             "the text is the answering paragraph alone"
         );
-
-        let _ = fs::remove_dir_all(dir);
     }
 
     #[test]
@@ -1473,8 +1466,6 @@ mod tests {
                 .all(|hit| hit.source != "第2章"),
             "a retracted source must leave the index too"
         );
-
-        let _ = fs::remove_dir_all(dir);
     }
 
     #[test]
@@ -1528,8 +1519,6 @@ mod tests {
             !entry.bm25_dirty.load(Ordering::Relaxed),
             "a clean sidecar loads as-is — nothing drifted, nothing re-tokenized"
         );
-
-        let _ = fs::remove_dir_all(dir);
     }
 
     #[test]
@@ -1590,8 +1579,6 @@ mod tests {
             !entry.bm25_dirty.load(Ordering::Relaxed),
             "a whitespace-only source must not read as drifted on a clean sidecar"
         );
-
-        let _ = fs::remove_dir_all(dir);
     }
 
     #[test]
@@ -1655,8 +1642,6 @@ mod tests {
             entry.bm25_dirty.load(Ordering::Relaxed),
             "a repair leaves the sidecar stale until the next tick"
         );
-
-        let _ = fs::remove_dir_all(dir);
     }
 
     #[test]
@@ -1697,8 +1682,6 @@ mod tests {
             crate::bm25::Bm25Index::load(&bm25_path(&dir, &stem)).is_some(),
             "the tick replaces the corpse with a valid sidecar"
         );
-
-        let _ = fs::remove_dir_all(dir);
     }
 
     #[test]
@@ -1757,8 +1740,6 @@ mod tests {
             "第1章",
             "the next search rebuilds and still answers"
         );
-
-        let _ = fs::remove_dir_all(dir);
     }
 
     /// The fix for the reachable panic #600 item 1 documents: the read
@@ -1825,8 +1806,6 @@ mod tests {
             );
             drop(guard);
         }
-
-        let _ = fs::remove_dir_all(dir);
     }
 
     /// The fast-path check (`is_some_and(|index| !index.needs_reclaim())`)
@@ -1879,8 +1858,6 @@ mod tests {
             "a stale resident index must be reclaimed on the next call, \
              not handed back exactly as it was"
         );
-
-        let _ = fs::remove_dir_all(dir);
     }
 
     /// [`AppState::bm25_index`]'s `Err(DeadlineExceeded)` path — the one
@@ -1925,8 +1902,6 @@ mod tests {
             entry.bm25.try_write().is_some(),
             "a refused build must release entry.bm25, not strand the write lock"
         );
-
-        let _ = fs::remove_dir_all(dir);
     }
 
     /// A regression for a false-negative `limit_to_reach`: a raw semantic
@@ -2046,8 +2021,6 @@ mod tests {
             hits.iter().any(|hit| hit.source == "target-doc"),
             "limit_to_reach must actually reach it: {hits:?}"
         );
-
-        let _ = fs::remove_dir_all(dir);
     }
 
     /// A false-negative twin of the regression above, this time from a
@@ -2181,8 +2154,6 @@ mod tests {
             hits.iter().any(|hit| hit.source == "target-doc"),
             "limit_to_reach must actually reach it: {hits:?}"
         );
-
-        let _ = fs::remove_dir_all(dir);
     }
 
     #[test]
@@ -2244,8 +2215,6 @@ mod tests {
         let (rank, cosine) = hits[0].vector.expect("found via the question row");
         assert_eq!(rank, 1);
         assert!(cosine > 0.99, "{cosine}");
-
-        let _ = fs::remove_dir_all(dir);
     }
 
     #[test]
@@ -2298,8 +2267,6 @@ mod tests {
             "one lane at rank 1 fuses to 1/(60+1), got {}",
             hits[0].score
         );
-
-        let _ = fs::remove_dir_all(dir);
     }
 
     #[test]
@@ -2345,8 +2312,6 @@ mod tests {
             "two lanes at rank 1 fuse to 2/(60+1), got {}",
             hits[0].score
         );
-
-        let _ = fs::remove_dir_all(dir);
     }
 
     #[test]
@@ -2414,8 +2379,6 @@ mod tests {
             "the fused score counts surviving lanes only, got {}",
             hits[0].score
         );
-
-        let _ = fs::remove_dir_all(dir);
     }
 
     #[test]
@@ -2488,8 +2451,6 @@ mod tests {
             hits[0].score, bm25_score,
             "with no semantic lane the score stays the raw BM25 number"
         );
-
-        let _ = fs::remove_dir_all(dir);
     }
 
     #[test]
@@ -2524,8 +2485,6 @@ mod tests {
         assert_eq!(rank, 1);
         assert_eq!(hits[0].score, bm25_score);
         assert!(hits[0].score > 0.1, "raw BM25, not a tiny RRF quotient");
-
-        let _ = fs::remove_dir_all(dir);
     }
 
     #[test]
@@ -2569,8 +2528,6 @@ mod tests {
             hits.is_empty(),
             "cosine 0.28 sits under the default floor: {hits:?}"
         );
-
-        let _ = fs::remove_dir_all(dir);
     }
 
     #[test]
@@ -2620,8 +2577,6 @@ mod tests {
         let (rank, cosine) = hits[0].vector.expect("cleared the lowered floor");
         assert_eq!(rank, 1);
         assert!((cosine - 0.28).abs() < 1e-6, "{cosine}");
-
-        let _ = fs::remove_dir_all(dir);
     }
 
     #[test]
@@ -2693,8 +2648,6 @@ mod tests {
             hits.is_empty(),
             "an override above the cosine drops it even under a context floor lowered below it: {hits:?}"
         );
-
-        let _ = fs::remove_dir_all(dir);
     }
 
     #[test]
@@ -2767,8 +2720,6 @@ mod tests {
             "RRF scale (~1/61), not raw BM25: {}",
             hits[0].score
         );
-
-        let _ = fs::remove_dir_all(dir);
     }
 
     #[test]
@@ -2824,8 +2775,6 @@ mod tests {
             explanation.fused,
             "the lane ran, even though its one candidate sat under the floor"
         );
-
-        let _ = fs::remove_dir_all(dir);
     }
 
     #[test]
@@ -2890,8 +2839,6 @@ mod tests {
         let report = found.filter.expect("a filter was requested");
         assert_eq!(report.eligible, 1, "only doc-a carries the tag");
         assert_eq!(report.total, 2);
-
-        let _ = fs::remove_dir_all(dir);
     }
 
     #[test]
@@ -2956,8 +2903,6 @@ mod tests {
         let report = found.filter.expect("a filter was requested");
         assert_eq!(report.eligible, 1, "only doc-a carries the tag");
         assert_eq!(report.total, 2);
-
-        let _ = fs::remove_dir_all(dir);
     }
 
     #[test]
@@ -3007,8 +2952,6 @@ mod tests {
         assert!((floor - 0.2).abs() < 1e-6, "{floor}");
         let cosine = cosine.expect("the target's cosine is scored, not filtered");
         assert!((cosine - 0.28).abs() < 1e-6, "{cosine}");
-
-        let _ = fs::remove_dir_all(dir);
     }
 
     #[test]
@@ -3087,8 +3030,6 @@ mod tests {
             !explanation.fused,
             "a width mismatch never runs the lane; the ranking must stay raw BM25"
         );
-
-        let _ = fs::remove_dir_all(dir);
     }
 
     #[test]
@@ -3202,8 +3143,6 @@ mod tests {
             explanation.served,
             "the aligned target must clear the ANN-narrowed pool and the floor: {explanation:?}"
         );
-
-        let _ = fs::remove_dir_all(dir);
     }
 
     #[test]
@@ -3255,8 +3194,6 @@ mod tests {
             .unwrap();
         let entry = state.lookup_named("sake").unwrap();
         assert!(!entry.bm25_dirty.load(Ordering::Relaxed));
-
-        let _ = fs::remove_dir_all(dir);
     }
 
     /// With no paragraph named, the explained paragraph is the
@@ -3310,8 +3247,6 @@ mod tests {
             explanation.paragraph_terms.is_none(),
             "an overlapping target needs no 表記ゆれ table"
         );
-
-        let _ = fs::remove_dir_all(dir);
     }
 
     /// A target sharing NOTHING with the query falls back to its
@@ -3392,8 +3327,6 @@ mod tests {
             !terms.iter().any(|term| term == "の質"),
             "a sibling paragraph's question must not: {terms:?}"
         );
-
-        let _ = fs::remove_dir_all(dir);
     }
 
     /// The vector verdict's cosine is the TARGET row's own score —
@@ -3463,8 +3396,6 @@ mod tests {
             explain(&state, "doc-x").is_none(),
             "a stale row must read as not-yet-re-embedded"
         );
-
-        let _ = fs::remove_dir_all(dir);
     }
 
     /// `limit_to_reach` starts its verification at rank + 1 exactly:
@@ -3515,8 +3446,6 @@ mod tests {
             LimitToReach::At(3),
             "rank 2 serves at limit 3, and the probe must start there"
         );
-
-        let _ = fs::remove_dir_all(dir);
     }
 
     #[test]
@@ -3596,8 +3525,6 @@ mod tests {
             "an expired deadline must stop the probe before it ever tries \
              candidate 3, which an unbounded deadline reaches: {explanation:?}"
         );
-
-        let _ = fs::remove_dir_all(dir);
     }
 
     #[test]
@@ -3752,8 +3679,6 @@ mod tests {
             hits.is_empty(),
             "the retracted source's rows must not survive the sidecar reload: {hits:?}"
         );
-
-        let _ = fs::remove_dir_all(dir);
     }
 
     #[test]
@@ -3854,7 +3779,7 @@ mod tests {
         });
     }
 
-    fn three_searchable_contexts_with_room_for_two(tag: &str) -> (std::path::PathBuf, AppState) {
+    fn three_searchable_contexts_with_room_for_two(tag: &str) -> (ScratchPath, AppState) {
         let dir = scratch_dir(tag);
         let one_context = {
             let state = AppState::boot(dir.clone(), usize::MAX, None).unwrap();
@@ -3899,7 +3824,7 @@ mod tests {
 
     #[test]
     fn a_search_marks_its_context_as_recently_used_for_eviction() {
-        let (dir, state) = three_searchable_contexts_with_room_for_two("search-lru");
+        let (_dir, state) = three_searchable_contexts_with_room_for_two("search-lru");
         let [a, b, c] = ["a", "b", "c"].map(|name| state.lookup_named(name).unwrap());
 
         search_for_the_festival(&state, "a");
@@ -3911,8 +3836,6 @@ mod tests {
         assert_eq!(b.cache_footprint(), 0, "the least recently searched goes");
         assert!(a.cache_footprint() > 0, "searched after b, so it stays");
         assert!(c.cache_footprint() > 0);
-
-        let _ = fs::remove_dir_all(dir);
     }
 
     #[test]
@@ -3965,7 +3888,5 @@ mod tests {
             assert_eq!(missing, Vec::<String>::new(), "{name}");
             assert_eq!(found.len(), ROUNDS, "{name}");
         }
-
-        let _ = fs::remove_dir_all(dir);
     }
 }
