@@ -3881,6 +3881,29 @@ mod tests {
         let _ = fs::remove_dir_all(dir);
     }
 
+    #[test]
+    fn a_context_compacted_while_a_flush_stages_its_image_keeps_the_compacted_image() {
+        let dir = scratch_dir("flush-compaction-race");
+        let state = AppState::boot(dir.clone(), usize::MAX, None).unwrap();
+        let id = state.create("sake", ContextMeta::default()).unwrap();
+        dirty_write(&state, &id, "高瀬");
+        let entry = state.lookup_id(&id).unwrap();
+
+        arm_flush_staged_checkpoint({
+            let (state, id) = (state.clone(), id.clone());
+            move || {
+                dirty_write(&state, &id, "佐藤");
+                state.compact_context(&id, Deadline::unbounded()).unwrap();
+            }
+        });
+        assert!(!state.flush_entry("sake", &entry));
+
+        drop((state, entry));
+        let reborn = AppState::boot(dir.clone(), usize::MAX, None).unwrap();
+        assert_eq!(objects(&reborn, &id), ["佐藤", "高瀬"]);
+        let _ = fs::remove_dir_all(dir);
+    }
+
     /// With the WAL off, a write landing between `flush_entry`'s
     /// staging snapshot and its publish used to make the sidecar's
     /// persisted `graph_revision` claim more than the published image
@@ -4952,6 +4975,40 @@ mod tests {
     }
 
     #[test]
+    fn a_retraction_over_the_storage_quota_leaves_the_passage_log_alone() {
+        let dir = scratch_dir("quota-passage-log-retraction");
+        let ceiling = leave_a_passage_log_larger_than_its_passages(&dir);
+        let state = boot_with_storage_ceiling(&dir, ceiling);
+        let id = state.id_of("sake");
+
+        state
+            .retract_association(&id, "蔵", "杜氏", "高瀬")
+            .unwrap();
+
+        assert_eq!(file_len(passages_wal_path(&dir, &id)), ceiling);
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_refusal_without_a_passage_log_to_compact_does_not_load_the_passages() {
+        let dir = scratch_dir("quota-no-passage-log");
+        leave_a_passage_log_larger_than_its_passages(&dir);
+        {
+            let state = boot_with_storage_ceiling(&dir, 1);
+            assert!(state.storage_quota_refusal(&state.id_of("sake")).is_some());
+        }
+        let state = boot_with_storage_ceiling(&dir, 1);
+        let id = state.id_of("sake");
+        assert_eq!(file_len(passages_wal_path(&dir, &id)), 0);
+
+        assert!(state.storage_quota_refusal(&id).is_some());
+
+        let entry = state.lookup_id(&id).unwrap();
+        assert_eq!(entry.passages_footprint(), 0);
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
     fn a_passage_log_over_the_storage_quota_that_cannot_be_compacted_refuses_growth() {
         let dir = scratch_dir("quota-passage-log-failing");
         let ceiling = leave_a_passage_log_larger_than_its_passages(&dir);
@@ -5491,6 +5548,30 @@ mod tests {
             "a replica must never write the sidecar the manifest owns"
         );
 
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_replica_flush_does_not_write_vectors_it_still_owes_the_disk() {
+        let dir = scratch_dir("replica-owed-vectors");
+        let options = BootOptions {
+            replica: Some(Arc::new(crate::replica::ReplicaInfo::new(None))),
+            ..BootOptions::default()
+        };
+        let state = AppState::boot_with(dir.clone(), usize::MAX, None, options).unwrap();
+        let id = state.create("sake", ContextMeta::default()).unwrap();
+        let entry = state.lookup_id(&id).unwrap();
+        entry
+            .vectors_save
+            .publish(&entry.vectors, VectorStore::default(), true, |_| {
+                Err(io::Error::other("disk full"))
+            })
+            .unwrap_err();
+        assert!(entry.vectors_save.is_owed());
+
+        state.flush_dirty();
+
+        assert!(!vectors_path(&dir, &id).exists());
         let _ = fs::remove_dir_all(dir);
     }
 

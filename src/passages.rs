@@ -3417,6 +3417,20 @@ mod tests {
     }
 
     #[test]
+    fn a_snapshot_of_exactly_the_floor_is_rewritten_for_every_pending_log() {
+        let dir = scratch_dir("pending-log-floor-snapshot");
+        let store = open(&dir);
+        store.store(batch(&[("a", "本文A")])).unwrap();
+        store.compact_pending_log();
+        assert_eq!(store.pending_log_bytes(), 0);
+
+        store.inner.write().snapshot_bytes = COMPACT_FLOOR_BYTES;
+        store.store(batch(&[("b", "本文B")])).unwrap();
+        store.compact_pending_log();
+        assert_eq!(store.pending_log_bytes(), 0);
+    }
+
+    #[test]
     fn the_log_backstop_refuses_growth_but_not_retracts_while_compaction_fails() {
         let dir = scratch_dir("backstop");
         leave_an_uncompacted_log(&dir);

@@ -4633,6 +4633,13 @@ mod tests {
     }
 
     #[test]
+    fn a_missing_directory_is_essentially_empty() {
+        let parent = scratch("essentially-empty-missing-parent");
+        assert!(essentially_empty(&parent.join("missing")).unwrap());
+        let _ = std::fs::remove_dir_all(&parent);
+    }
+
+    #[test]
     fn essentially_empty_propagates_a_real_io_error_not_just_not_found() {
         // The `NotFound` guard's `with true` mutant folds EVERY
         // `read_dir` error into "empty" — a path that exists but is
@@ -5343,6 +5350,11 @@ mod tests {
         let state = lazy_boot(tag, &bucket, &target, Some(1)).await;
         outage(&|| assert!(state.read_context(CTX_A, |_| ()).is_err()));
         assert!(passage_refused_by_quota(&state));
+        assert!(target.join(format!("{CTX_A}.ctx")).exists());
+        assert_eq!(
+            state.storage_quota_refusal(CTX_A),
+            Some((family_bytes(&target), 1))
+        );
         drop(state);
         let _ = std::fs::remove_dir_all(&target);
         let _ = std::fs::remove_dir_all(&bucket);

@@ -1,6 +1,6 @@
 //! Passage storage, citation, and paragraph-level search.
 
-use serde_json::json;
+use serde_json::{Value, json};
 
 use crate::support::*;
 
@@ -899,4 +899,60 @@ fn passages_stay_unembedded_on_the_tick_without_auto_embed() {
         status.get("passages").is_none() && status.get("glosses").is_none(),
         "the tick embedded without TAGURU_EMBED_AUTO: {status}"
     );
+}
+
+#[test]
+fn a_tick_that_embeds_no_paragraph_reports_none() {
+    let provider = spawn_fruity_embeddings();
+    let dir = batch_dir("auto-embed-log");
+    let log = dir.join("stderr");
+    let server = Server::start_logging_to(
+        "auto-embed-log",
+        &log,
+        &[
+            ("TAGURU_LOG_FORMAT", "json"),
+            ("TAGURU_EMBED_URL", provider.as_str()),
+            ("TAGURU_EMBED_MODEL", "fruity-model"),
+            ("TAGURU_EMBED_PASSAGES", "1"),
+            ("TAGURU_EMBED_AUTO", "1"),
+            ("TAGURU_FLUSH_SECS", "1"),
+        ],
+    );
+    let id = server.create_context("fruit");
+    let wait_for_rows = |rows: u64| {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        loop {
+            let status = server.ok("GET", &format!("/contexts/{id}/embeddings"), None);
+            if status["passages"]["rows"] == rows {
+                break;
+            }
+            assert!(std::time::Instant::now() < deadline, "{rows}: {status}");
+            std::thread::sleep(std::time::Duration::from_millis(100));
+        }
+    };
+    server.ok(
+        "POST",
+        &format!("/contexts/{id}/sources"),
+        Some(json!({"passages": {"a.md": "りんごは赤い。", "b.md": "みかんは甘い。"}})),
+    );
+    wait_for_rows(2);
+
+    server.ok(
+        "POST",
+        &format!("/contexts/{id}/sources/retract"),
+        Some(json!({"source_id": "b.md"})),
+    );
+    wait_for_rows(1);
+    let data_dir = server.stop_gracefully();
+
+    let log = std::fs::read_to_string(&log).unwrap();
+    let embedded: Vec<Value> = log
+        .lines()
+        .map(|line| serde_json::from_str::<Value>(line).unwrap())
+        .filter(|line| line["fields"]["message"] == "auto-embedded paragraphs")
+        .map(|line| line["fields"]["embedded"].clone())
+        .collect();
+    assert_eq!(embedded, [2], "{log}");
+    let _ = std::fs::remove_dir_all(&dir);
+    let _ = std::fs::remove_dir_all(&data_dir);
 }

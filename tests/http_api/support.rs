@@ -115,30 +115,28 @@ impl Server {
         stderr_to: &std::path::Path,
         extra_env: &[(&str, &str)],
     ) -> Self {
+        let config = config.to_str().expect("config path must be UTF-8");
+        Self::spawn_logging_to(tag, &["--config", config], stderr_to, extra_env)
+    }
+
+    pub fn start_logging_to(
+        tag: &str,
+        stderr_to: &std::path::Path,
+        extra_env: &[(&str, &str)],
+    ) -> Self {
+        Self::spawn_logging_to(tag, &[], stderr_to, extra_env)
+    }
+
+    fn spawn_logging_to(
+        tag: &str,
+        args: &[&str],
+        stderr_to: &std::path::Path,
+        extra_env: &[(&str, &str)],
+    ) -> Self {
         let data_dir = common::scratch_dir(&format!("http-{tag}"));
-        let mut command = Command::new(env!("CARGO_BIN_EXE_taguru"));
-        command.arg("--config").arg(config);
-        common::scrub_taguru_env(&mut command)
-            .env("TAGURU_ADDR", "127.0.0.1:0")
-            .env("TAGURU_DATA_DIR", &data_dir)
-            .env("TAGURU_FLUSH_SECS", "1");
-        for (key, value) in extra_env {
-            command.env(key, value);
-        }
         let stderr =
             std::fs::File::create(stderr_to).expect("stderr capture file must be creatable");
-        let mut child = command
-            .stdout(Stdio::piped())
-            .stderr(Stdio::from(stderr))
-            .spawn()
-            .expect("server binary must spawn");
-        let stdout = child.stdout.take().expect("stdout must be piped");
-        let addr = read_listen_line_and_drain(&format!("server '{tag}'"), stdout);
-        Self {
-            child,
-            base: format!("http://{addr}"),
-            data_dir,
-        }
+        Self::spawn_with_stderr(tag, data_dir, args, extra_env, Stdio::from(stderr))
     }
 
     /// The OS process id, for tests that inspect the running child
@@ -407,8 +405,19 @@ impl Server {
     }
 
     fn spawn(tag: &str, data_dir: PathBuf, extra_env: &[(&str, &str)]) -> Self {
+        Self::spawn_with_stderr(tag, data_dir, &[], extra_env, Stdio::inherit())
+    }
+
+    fn spawn_with_stderr(
+        tag: &str,
+        data_dir: PathBuf,
+        args: &[&str],
+        extra_env: &[(&str, &str)],
+        stderr: Stdio,
+    ) -> Self {
         let mut command = Command::new(env!("CARGO_BIN_EXE_taguru"));
         common::scrub_taguru_env(&mut command)
+            .args(args)
             .env("TAGURU_ADDR", "127.0.0.1:0")
             .env("TAGURU_DATA_DIR", &data_dir)
             .env("TAGURU_FLUSH_SECS", "1");
@@ -417,7 +426,7 @@ impl Server {
         }
         let mut child = command
             .stdout(Stdio::piped())
-            .stderr(Stdio::inherit())
+            .stderr(stderr)
             .spawn()
             .expect("server binary must spawn");
 
@@ -599,6 +608,57 @@ impl Server {
             "server (pid {pid}) is still unreaped {SECOND_TERM_DEADLINE:?} after \
              SIGKILL — stuck in an uninterruptible kernel sleep; leaving it to the OS"
         );
+    }
+}
+
+#[cfg(unix)]
+pub struct Run {
+    pub code: Option<i32>,
+    pub stderr: String,
+}
+
+#[cfg(unix)]
+pub fn run_until_exit_or_listening(binary: &str, args: &[&str], env: &[(&str, &[u8])]) -> Run {
+    use std::io::{BufRead, BufReader, Read};
+    use std::os::unix::ffi::OsStrExt;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    static RUNS: AtomicUsize = AtomicUsize::new(0);
+    let run = RUNS.fetch_add(1, Ordering::Relaxed);
+    let data_dir = batch_dir(&format!("run-data-{run}"));
+    let mut command = Command::new(binary);
+    common::scrub_taguru_env(&mut command)
+        .env("TAGURU_ADDR", "127.0.0.1:0")
+        .env("TAGURU_DATA_DIR", &data_dir)
+        .args(args);
+    for (key, value) in env {
+        command.env(key, std::ffi::OsStr::from_bytes(value));
+    }
+    let mut child = command
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("binary must spawn");
+    let listening = BufReader::new(child.stdout.take().unwrap())
+        .lines()
+        .map_while(Result::ok)
+        .any(|line| line.starts_with("listening on "));
+    if listening {
+        child.kill().unwrap();
+    }
+    let mut stderr = Vec::new();
+    child
+        .stderr
+        .take()
+        .unwrap()
+        .read_to_end(&mut stderr)
+        .unwrap();
+    let status = child.wait().unwrap();
+    let _ = std::fs::remove_dir_all(&data_dir);
+    Run {
+        code: status.code(),
+        stderr: String::from_utf8_lossy(&stderr).into_owned(),
     }
 }
 

@@ -1744,6 +1744,11 @@ mod tests {
         oversized[88..96].copy_from_slice(&(u32::MAX as u64 + 1).to_le_bytes());
         let error = Context::from_bytes(&resealed(oversized)).unwrap_err();
         assert!(error.to_string().contains("4 GiB"), "{error}");
+
+        let mut largest_addressable = context.to_bytes();
+        largest_addressable[88..96].copy_from_slice(&u64::from(u32::MAX).to_le_bytes());
+        let error = Context::from_bytes(&resealed(largest_addressable)).unwrap_err();
+        assert!(error.to_string().contains("ends mid-section"), "{error}");
     }
 
     #[test]
@@ -1915,9 +1920,13 @@ mod tests {
     #[test]
     fn from_bytes_rejects_an_edge_chain_that_disagrees_with_its_owner() {
         type Tamper = fn(&mut Context);
-        let cases: [(&str, Tamper); 5] = [
+        let cases: [(&str, Tamper); 6] = [
             ("overruns its stored count", |context| {
                 context.edges[1].next_outgoing = 0;
+            }),
+            ("overruns its stored count", |context| {
+                let owner = context.edges[0].subject as usize;
+                context.concepts[owner].outgoing_count = 1;
             }),
             ("link is out of range", |context| {
                 context.edges[0].next_outgoing = 99;
@@ -1946,6 +1955,122 @@ mod tests {
             let error = Context::from_bytes(&context.to_bytes()).unwrap_err();
             assert!(error.to_string().contains(reason), "{reason}: {error}");
         }
+    }
+
+    fn refusal_of_one_edge_after(tamper: fn(&mut Context)) -> String {
+        let mut context = Context::default();
+        context.associate("私", "好き", "りんご", 1.0).unwrap();
+        tamper(&mut context);
+        Context::from_bytes(&context.to_bytes())
+            .unwrap_err()
+            .to_string()
+    }
+
+    #[test]
+    fn from_bytes_rejects_an_edge_whose_subject_object_or_label_is_unknown() {
+        type Tamper = fn(&mut Context);
+        let cases: [(&str, Tamper); 3] = [
+            ("subject", |context| context.edges[0].subject = 99),
+            ("object", |context| context.edges[0].object = 99),
+            ("label", |context| context.edges[0].label = 99),
+        ];
+        for (field, tamper) in cases {
+            let refusal = refusal_of_one_edge_after(tamper);
+            assert!(
+                refusal.contains("unknown concept or label"),
+                "{field}: {refusal}"
+            );
+        }
+    }
+
+    #[test]
+    fn from_bytes_rejects_an_edge_that_one_kind_of_chain_does_not_reach() {
+        type Tamper = fn(&mut Context);
+        let cases: [(&str, Tamper); 3] = [
+            ("outgoing", |context| {
+                let subject = context.edges[0].subject as usize;
+                let record = &mut context.concepts[subject];
+                (record.first_outgoing, record.last_outgoing) = (NIL, NIL);
+                record.outgoing_count = 0;
+            }),
+            ("incoming", |context| {
+                let object = context.edges[0].object as usize;
+                let record = &mut context.concepts[object];
+                (record.first_incoming, record.last_incoming) = (NIL, NIL);
+                record.incoming_count = 0;
+            }),
+            ("labeled", |context| {
+                let label = context.edges[0].label as usize;
+                let record = &mut context.labels[label];
+                (record.first_edge, record.last_edge) = (NIL, NIL);
+                record.edge_count = 0;
+            }),
+        ];
+        for (kind, tamper) in cases {
+            let refusal = refusal_of_one_edge_after(tamper);
+            assert!(
+                refusal.contains("do not cover the edge table"),
+                "{kind}: {refusal}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_table_may_fill_the_rest_of_the_image_but_not_claim_one_record_more() {
+        let records = [7, 8].map(|target| AliasRecord {
+            name_offset: 0,
+            name_len: 0,
+            target,
+        });
+        let mut image = Vec::new();
+        store_table(&records, &mut image);
+        let load = |bytes: &[u8]| load_table::<AliasRecord>(&mut Reader { bytes, pos: 0 });
+
+        let targets: Vec<u32> = load(&image).unwrap().iter().map(|it| it.target).collect();
+        assert_eq!(targets, [7, 8]);
+
+        image[..8].copy_from_slice(&3u64.to_le_bytes());
+        let error = load(&image).map(|_| ()).unwrap_err();
+        assert!(error.to_string().contains("table is truncated"), "{error}");
+    }
+
+    #[test]
+    fn from_bytes_rejects_a_legacy_attribution_chain_that_cycles() {
+        let mut context = Context::default();
+        context
+            .associate_from("私", "好き", "りんご", 1.0, "文書1", None)
+            .unwrap();
+        context.attributions[0].next = 0;
+        let image = context.to_bytes_as_version(4);
+        let (answer, loaded) = std::sync::mpsc::channel();
+        std::thread::spawn(move || answer.send(Context::from_bytes(&image).map(|_| ())));
+        let error = loaded
+            .recv_timeout(std::time::Duration::from_secs(10))
+            .expect("the load must end")
+            .unwrap_err();
+        assert!(error.to_string().contains("cycles"), "{error}");
+    }
+
+    #[test]
+    fn a_legacy_edge_whose_sources_cancel_out_keeps_both_attributions() {
+        let mut context = Context::default();
+        for (weight, source) in [(1.0, "文書1"), (-1.0, "文書2")] {
+            context
+                .associate_from("私", "好き", "りんご", weight, source, None)
+                .unwrap();
+        }
+        let loaded = Context::from_bytes(&context.to_bytes_as_version(4)).unwrap();
+        assert_eq!(loaded.recall("私")[0].attributions.len(), 2);
+    }
+
+    #[test]
+    fn a_live_alias_is_no_arena_slack_after_a_reload() {
+        let mut context = Context::default();
+        context.associate("私", "好き", "りんご", 1.0).unwrap();
+        context.add_concept_alias("わたし", "私").unwrap();
+        context.add_label_alias("好む", "好き").unwrap();
+        let loaded = Context::from_bytes(&context.to_bytes()).unwrap();
+        assert_eq!(loaded.arena_slack(), 0);
     }
 
     #[test]
