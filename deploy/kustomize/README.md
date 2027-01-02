@@ -28,7 +28,7 @@ so its reads fail and it refuses to restart until it is upgraded too.
 
 ```sh
 kubectl -n taguru set image deployment/taguru-replicas \
-  taguru=ghcr.io/t0k0sh1/taguru:0.14.0
+  taguru=ghcr.io/t0k0sh1/taguru:0.14.1
 kubectl -n taguru rollout status deployment/taguru-replicas
 kubectl -n taguru apply -k deploy/kustomize/overlays/replicas
 ```
@@ -87,7 +87,7 @@ images:
     # Upgrading from 0.9.7? 0.10.0 refuses a data directory (or bucket)
     # 0.9.7 wrote: export and re-import first - ../README.md, "Upgrading
     # from 0.9.7".
-    newTag: "0.14.0"                # releases move the in-repo pin; you can too
+    newTag: "0.14.1"                # releases move the in-repo pin; you can too
     # digest: "sha256:…"           # from `cosign verify` — a digest pin is a
     #                              # guarantee where a tag pin is a convention
     #                              # (../README.md has the how and the why)
