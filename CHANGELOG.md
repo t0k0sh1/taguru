@@ -9,24 +9,30 @@ Entries that change an on-disk format or a response shape say so.
 
 ## [0.14.1] - 2027-01-02
 
-A patch release of seven fixes, six of them for replication. A writer
-started elsewhere against the bucket no longer begins without the
-acknowledged writes that a graceful stop had failed to ship (#1323), and
-a context deleted and created again under the same id no longer mixes
-with the deleted one in the bucket (#1519). `serve --replica` started on
-a directory that another process uses leaves it as it is (#1322), and
-`taguru_replication_lag_records` no longer reads too low in the cases
-below (#1516, #1523). Without replication, a failed fsync after a schema
-PUT no longer leaves a data directory that the next start refuses
-(#1319). The on-disk and bucket formats, the HTTP response shapes and
-`PROMPT_VERSION` are unchanged, and the SDKs change only in version.
+A patch release of seven fixes, six of them for replication. After a
+graceful stop that left acknowledged writes unshipped, a writer started
+elsewhere against the bucket is now refused as after a crash, instead of
+serving without them (#1323). A context deleted and created again under
+the same id no longer mixes with the deleted one in the bucket (#1519).
+`serve --replica` started on a directory that another process uses leaves
+it as it is (#1322), and `taguru_replication_lag_records` no longer reads
+too low in the cases below (#1516, #1523). With or without replication, a
+single failed fsync after a schema PUT no longer leaves a data directory
+that the next start refuses (#1319). The on-disk and bucket formats, the
+HTTP response shapes and `PROMPT_VERSION` are unchanged, and the SDKs
+change only in version.
 
-After a graceful stop whose last shipping cycle failed, a writer started
-elsewhere against the bucket without `--take-over` is now refused until
-the stopped server's last heartbeat is 300 seconds old, as after a crash.
-Start again on the same data directory instead, which ships what is
-missing; a takeover would serve without it. The manifests under `deploy/`
-in the `v0.14.1` tag still pin the 0.14.0 image.
+Before you upgrade a server that replicates:
+
+- **A writer started elsewhere can now be refused after a graceful stop**:
+  when the last shipping cycle failed or kept a change back, or when the
+  server was stopped before its hydration had finished. As after a crash,
+  this holds without `--take-over` until the stopped server's last
+  heartbeat is 300 seconds old. Where its data directory still exists,
+  start there instead, which ships what is missing; a writer started
+  elsewhere later, or with `--take-over`, serves without it.
+- The manifests under `deploy/` in the `v0.14.1` tag still pin the 0.14.0
+  image. Set every `taguru` image to 0.14.1 before you apply them.
 
 ### Fixed
 
