@@ -5944,7 +5944,7 @@ async fn a_cycle_uploads_nothing_of_a_context_whose_deletion_is_under_way() {
 #[tokio::test]
 async fn a_file_read_while_its_context_is_created_again_is_not_uploaded() {
     use std::io::Write;
-    use std::os::unix::fs::FileTypeExt;
+    use std::os::fd::AsRawFd;
     let mut writer = LiveWriter::with_one_shipped_record("recreated-mid-read", "none").await;
     let before = writer.restored().await;
     let images = async |store: &dyn ObjectStore| {
@@ -5958,22 +5958,20 @@ async fn a_file_read_while_its_context_is_created_again_is_not_uploaded() {
     std::fs::write(&image, b"image of the deleted context").unwrap();
     let scan = writer.shipper.scan().unwrap();
     std::fs::remove_file(&image).unwrap();
-    let made = std::process::Command::new("mkfifo").arg(&image).status();
-    assert!(made.unwrap().success());
-    let (state, id, fifo) = (writer.state.clone(), writer.id.clone(), image.clone());
+    let (read_end, mut being_read) = std::io::pipe().unwrap();
+    let opens_the_pipe = format!("/dev/fd/{}", read_end.as_raw_fd());
+    std::os::unix::fs::symlink(opens_the_pipe, &image).unwrap();
+    let (state, id) = (writer.state.clone(), writer.id.clone());
     let created_again = std::thread::spawn(move || {
-        let mut being_read = std::fs::File::options().write(true).open(&fifo).unwrap();
+        let more_than_a_pipe_holds = vec![b'x'; 2 << 20];
+        being_read.write_all(&more_than_a_pipe_holds).unwrap();
         state.delete(&id).unwrap().unwrap();
         let created = state.create_if_absent(&id, "sake", Default::default());
         assert!(created.unwrap());
-        being_read
-            .write_all(b"image of the deleted context")
-            .unwrap();
     });
     writer.shipper.ship_scan(scan).await.unwrap();
-    let not_deleted = std::fs::metadata(&image).is_ok_and(|file| file.file_type().is_fifo());
     assert!(
-        !not_deleted,
+        !image.is_symlink(),
         "the shipper never opened the image, or deleting its context failed"
     );
     created_again.join().unwrap();
