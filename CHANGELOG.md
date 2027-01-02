@@ -9,30 +9,36 @@ Entries that change an on-disk format or a response shape say so.
 
 ## [0.14.1] - 2027-01-02
 
-A patch release of seven fixes, six of them for replication. After a
-graceful stop that left acknowledged writes unshipped, a writer started
-elsewhere against the bucket is now refused as after a crash, instead of
-serving without them (#1323). A context deleted and created again under
-the same id no longer mixes with the deleted one in the bucket (#1519).
-`serve --replica` started on a directory that another process uses leaves
-it as it is (#1322), and `taguru_replication_lag_records` no longer reads
-too low in the cases below (#1516, #1523). With or without replication, a
-single failed fsync after a schema PUT no longer leaves a data directory
-that the next start refuses (#1319). The on-disk and bucket formats, the
-HTTP response shapes and `PROMPT_VERSION` are unchanged, and the SDKs
-change only in version.
+A patch release of seven fixes, six of them for replication. When the
+last shipping cycle of a graceful stop failed, a writer started elsewhere
+against the bucket is now refused as after a crash, instead of serving
+without the writes that were not shipped (#1323). A context deleted and
+created again under the same id no longer mixes with the deleted one in
+the bucket (#1519). `serve --replica` started on a directory that another
+process uses leaves it as it is (#1322), and
+`taguru_replication_lag_records` no longer reads too low in the cases
+below (#1516, #1523). With or without replication, a single failed fsync
+after a schema PUT no longer leaves a data directory that the next start
+refuses (#1319). The on-disk and bucket formats, the HTTP response shapes
+and `PROMPT_VERSION` are unchanged, and the SDKs change only in version.
 
-Before you upgrade a server that replicates:
+Before you upgrade:
 
-- **A writer started elsewhere can now be refused after a graceful stop**:
-  when the last shipping cycle failed or kept a change back, or when the
-  server was stopped before its hydration had finished. As after a crash,
-  this holds without `--take-over` until the stopped server's last
-  heartbeat is 300 seconds old. Where its data directory still exists,
-  start there instead, which ships what is missing; a writer started
-  elsewhere later, or with `--take-over`, serves without it.
 - The manifests under `deploy/` in the `v0.14.1` tag still pin the 0.14.0
   image. Set every `taguru` image to 0.14.1 before you apply them.
+- **Replication: a writer started elsewhere can now be refused after a
+  graceful stop**, when the last shipping cycle failed or kept a change
+  back, or when the server was stopped before its hydration had finished.
+  As after a crash, this holds without `--take-over` until the stopped
+  server's last heartbeat is 300 seconds old. Where its data directory
+  still exists, start there instead, which ships what is missing; a
+  writer started elsewhere later, or with `--take-over`, serves without
+  it.
+- **Replication: one case is still not refused.** A server that starts
+  while the bucket cannot be reached takes writes before it has claimed
+  the bucket. When it ends before that, the bucket still shows the clean
+  stop of the run before, and a writer started elsewhere serves without
+  those writes. Start again on the same data directory first.
 
 ### Fixed
 
