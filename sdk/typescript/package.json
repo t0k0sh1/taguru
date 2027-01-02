@@ -1,6 +1,6 @@
 {
   "name": "taguru",
-  "version": "0.14.0",
+  "version": "0.14.1",
   "description": "TypeScript/JavaScript client SDK for the Taguru long-term semantic memory server",
   "license": "MIT",
   "repository": {

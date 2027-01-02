@@ -7,6 +7,49 @@ Entries that change an on-disk format or a response shape say so.
 
 ## [Unreleased]
 
+## [0.14.1] - 2027-01-02
+
+A patch release of seven fixes, six of them for replication. When the
+last shipping cycle of a graceful stop failed, a writer started elsewhere
+against the bucket is now refused as after a crash, instead of serving
+without the writes that were not shipped (#1323). A context deleted and
+created again under the same id no longer mixes with the deleted one in
+the bucket (#1519). `serve --replica` started on a directory that another
+process uses leaves it as it is (#1322), and
+`taguru_replication_lag_records` no longer reads too low in the cases
+below (#1516, #1523). With or without replication, a single failed fsync
+after a schema PUT no longer leaves a data directory that the next start
+refuses (#1319). The on-disk and bucket formats, the HTTP response shapes
+and `PROMPT_VERSION` are unchanged, and the SDKs change only in version.
+
+Before you upgrade:
+
+- Coming from 0.13.1 or older, read the 0.14.0 section first. It says
+  what to upgrade before the writer.
+- The manifests under `deploy/` in the `v0.14.1` tag still pin the 0.14.0
+  image. Set every `taguru` image to 0.14.1, and replace any 0.14.0
+  digest, before you apply them.
+- **Replication: a writer started elsewhere can now be refused after a
+  graceful stop** of a 0.14.1 server, when the last shipping cycle failed
+  or kept a change back, or when the server was stopped before its
+  hydration had finished. As after a crash, this holds without
+  `--take-over` until the stopped server's last heartbeat is 300 seconds
+  old. A writer started elsewhere later, or with `--take-over`, serves
+  without what was not shipped.
+- **Replication: one case is still not refused** (#1542). A server can
+  take writes before it has claimed the bucket, and keeps retrying when
+  the claim fails, for example because the bucket cannot be reached or
+  refuses writes. When it ends before a claim succeeds, the bucket still
+  shows the clean stop of the run before, and a writer started elsewhere
+  serves without those writes.
+
+In both cases, start again on the same data directory, wait until the
+server has shipped, and stop it gracefully before you move the writer.
+Everything is in the bucket once `gen-<number>/retired` exists under
+`TAGURU_REPLICATE_URL`, where the number is the one in the last
+`replication generation claimed` line of that run, zero-padded to 20
+digits. Without that line or that object, do not move the writer yet.
+
 ### Fixed
 
 - `taguru_replication_lag_records` no longer leaves out records that were
@@ -7444,7 +7487,8 @@ OTLP tracing, OAuth for remote MCP), the MCP stdio bridge, and the
 offline tooling (`import`, `extract`, `inspect`, `estimate`).
 Published to crates.io and GHCR.
 
-[Unreleased]: https://github.com/t0k0sh1/taguru/compare/v0.14.0...HEAD
+[Unreleased]: https://github.com/t0k0sh1/taguru/compare/v0.14.1...HEAD
+[0.14.1]: https://github.com/t0k0sh1/taguru/compare/v0.14.0...v0.14.1
 [0.14.0]: https://github.com/t0k0sh1/taguru/compare/v0.13.1...v0.14.0
 [0.13.1]: https://github.com/t0k0sh1/taguru/compare/v0.13.0...v0.13.1
 [0.13.0]: https://github.com/t0k0sh1/taguru/compare/v0.12.1...v0.13.0
