@@ -36,17 +36,18 @@ Before you upgrade:
   `--take-over` until the stopped server's last heartbeat is 300 seconds
   old. A writer started elsewhere later, or with `--take-over`, serves
   without what was not shipped.
-- **Replication: one case is still not refused** (#1542). A server started
-  on an existing data directory can take writes before it has claimed the
-  bucket, and keeps retrying when the claim fails, for example because the
-  bucket cannot be reached or refuses writes. When it ends before a claim
-  succeeds, the bucket still shows the clean stop of the run before, and a
-  writer started elsewhere serves without those writes.
+- **Replication: one case is still not refused** (#1542). A server can
+  take writes before it has claimed the bucket, and keeps retrying when
+  the claim fails, for example because the bucket cannot be reached or
+  refuses writes. When it ends before a claim succeeds, the bucket still
+  shows the clean stop of the run before, and a writer started elsewhere
+  serves without those writes.
 
-In both cases, start again on the same data directory before you move the
-writer. Everything is in the bucket when that run logged `replication
-generation claimed` and its graceful stop did not warn that the
-generation was not marked retired.
+In both cases, start again on the same data directory and stop that
+server gracefully before you move the writer. It logs `replication
+generation claimed` with a number; everything is in the bucket once the
+object `retired` exists under `gen-` and that number, padded to 20
+digits.
 
 ### Fixed
 
