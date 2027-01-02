@@ -8,7 +8,7 @@ in order:
 ```sh
 cargo fmt --check
 cargo clippy --all-targets --locked -- -D warnings
-cargo nextest run --locked
+scripts/test_leaves_no_scratch.sh cargo nextest run --locked
 cargo test --doc --locked
 ```
 
@@ -20,7 +20,9 @@ binary on a free port), and the QA recall floor — all against the
 committed `Cargo.lock`, in one parallel pool with per-test process
 isolation and a stall-killing slow timeout (`.config/nextest.toml`);
 plain `cargo test --locked` runs the same tests serially if you don't
-have nextest installed (`cargo install cargo-nextest`). The doctest
+have nextest installed (`cargo install cargo-nextest`). The script
+around it runs the tests with an empty temp directory and fails when
+they leave anything in it. The doctest
 step exists because nextest never runs doctests — the tree has none
 that execute today, but the step keeps a future one from silently
 dropping out of CI.

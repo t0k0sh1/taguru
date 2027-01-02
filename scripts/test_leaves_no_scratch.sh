@@ -2,13 +2,13 @@
 set -euo pipefail
 
 scratch=$(mktemp -d)
-trap 'rm -r -- "${scratch:?}"' EXIT
+trap 'rm -rf -- "${scratch:?}"' EXIT
 
 TMPDIR=$scratch "$@"
 
-left=$(find "$scratch" -mindepth 1 -maxdepth 1 -name 'taguru-*' | sed 's|.*/||' | sort)
+left=$(find "$scratch" -mindepth 1 -maxdepth 1 | sed 's|.*/||' | sort)
 if [ -n "$left" ]; then
-  echo "these tests' scratch paths outlived the run; hold them in ScratchPath (src/scratch.rs):" >&2
+  echo "the run left these in the temp directory; a test holds its scratch paths in ScratchPath (src/scratch.rs):" >&2
   echo "$left" >&2
   exit 1
 fi
