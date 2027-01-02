@@ -7,6 +7,27 @@ Entries that change an on-disk format or a response shape say so.
 
 ## [Unreleased]
 
+## [0.14.1] - 2027-01-02
+
+A patch release of seven fixes, six of them for replication. A writer
+started elsewhere against the bucket no longer begins without the
+acknowledged writes that a graceful stop had failed to ship (#1323), and
+a context deleted and created again under the same id no longer mixes
+with the deleted one in the bucket (#1519). `serve --replica` started on
+a directory that another process uses leaves it as it is (#1322), and
+`taguru_replication_lag_records` no longer reads too low in the cases
+below (#1516, #1523). Without replication, a failed fsync after a schema
+PUT no longer leaves a data directory that the next start refuses
+(#1319). The on-disk and bucket formats, the HTTP response shapes and
+`PROMPT_VERSION` are unchanged, and the SDKs change only in version.
+
+After a graceful stop whose last shipping cycle failed, a writer started
+elsewhere against the bucket without `--take-over` is now refused until
+the stopped server's last heartbeat is 300 seconds old, as after a crash.
+Start again on the same data directory instead, which ships what is
+missing; a takeover would serve without it. The manifests under `deploy/`
+in the `v0.14.1` tag still pin the 0.14.0 image.
+
 ### Fixed
 
 - `taguru_replication_lag_records` no longer leaves out records that were
@@ -7444,7 +7465,8 @@ OTLP tracing, OAuth for remote MCP), the MCP stdio bridge, and the
 offline tooling (`import`, `extract`, `inspect`, `estimate`).
 Published to crates.io and GHCR.
 
-[Unreleased]: https://github.com/t0k0sh1/taguru/compare/v0.14.0...HEAD
+[Unreleased]: https://github.com/t0k0sh1/taguru/compare/v0.14.1...HEAD
+[0.14.1]: https://github.com/t0k0sh1/taguru/compare/v0.14.0...v0.14.1
 [0.14.0]: https://github.com/t0k0sh1/taguru/compare/v0.13.1...v0.14.0
 [0.13.1]: https://github.com/t0k0sh1/taguru/compare/v0.13.0...v0.13.1
 [0.13.0]: https://github.com/t0k0sh1/taguru/compare/v0.12.1...v0.13.0

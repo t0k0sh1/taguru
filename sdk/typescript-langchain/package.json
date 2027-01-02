@@ -1,6 +1,6 @@
 {
   "name": "langchain-taguru",
-  "version": "0.14.0",
+  "version": "0.14.1",
   "description": "LangChain.js integration for the Taguru long-term semantic memory server",
   "license": "MIT",
   "repository": {
@@ -33,7 +33,7 @@
     "test:unit": "vitest run tests/unit"
   },
   "peerDependencies": {
-    "taguru": "^0.14.0",
+    "taguru": "^0.14.1",
     "@langchain/core": ">=1.0.0 <2.0.0",
     "pdfjs-dist": ">=6.2.108 <7.0.0",
     "fast-xml-parser": ">=4.5.5 <5.0.0 || >=5.3.8 <6.0.0",
@@ -59,7 +59,7 @@
     "@napi-rs/canvas": { "optional": true }
   },
   "devDependencies": {
-    "taguru": "^0.14.0",
+    "taguru": "^0.14.1",
     "@langchain/core": "^1.5.7",
     "pdfjs-dist": "^6.4.299",
     "fflate": "^0.8.4",
