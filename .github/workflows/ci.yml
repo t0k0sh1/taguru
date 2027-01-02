@@ -46,7 +46,7 @@ jobs:
       # (.config/nextest.toml), instead of cargo test's serial
       # binary-by-binary pass.
       - name: Test
-        run: cargo nextest run --locked
+        run: scripts/test_leaves_no_scratch.sh cargo nextest run --locked
       # nextest never runs doctests (rustdoc owns those). The tree has
       # none that execute today — every doc fence is `text`/`json` — but
       # this keeps a future runnable doctest from silently dropping out
