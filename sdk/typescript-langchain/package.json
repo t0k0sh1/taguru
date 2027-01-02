@@ -70,7 +70,7 @@
     "@tesseract.js-data/eng": "^1.0.0",
     "@napi-rs/canvas": "^1.2.1",
     "@types/node": "^26.6.12",
-    "ajv": "^8.20.0",
+    "ajv": "^8.21.0",
     "oxlint": "^1.99.0",
     "tsup": "^9.0.0",
     "typescript": "^7.0.2",
