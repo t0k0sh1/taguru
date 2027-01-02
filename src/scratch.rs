@@ -35,15 +35,23 @@ pub fn scratch_file(tag: &str, contents: &str) -> ScratchPath {
 const WAIT_FOR_A_LATE_WRITER: Duration = Duration::from_secs(5);
 
 fn remove(path: &Path) -> std::io::Result<()> {
-    let give_up = Instant::now() + WAIT_FOR_A_LATE_WRITER;
-    loop {
+    until_late_writers_stop(|| {
         let removed = match std::fs::symlink_metadata(path) {
             Ok(found) if found.is_dir() => std::fs::remove_dir_all(path),
             Ok(_) => std::fs::remove_file(path),
             Err(error) => Err(error),
         };
         match removed {
-            Err(error) if error.kind() == ErrorKind::NotFound => return Ok(()),
+            Err(error) if error.kind() == ErrorKind::NotFound => Ok(()),
+            other => other,
+        }
+    })
+}
+
+fn until_late_writers_stop(mut sweep: impl FnMut() -> std::io::Result<()>) -> std::io::Result<()> {
+    let give_up = Instant::now() + WAIT_FOR_A_LATE_WRITER;
+    loop {
+        match sweep() {
             Err(error)
                 if error.kind() == ErrorKind::DirectoryNotEmpty && Instant::now() < give_up =>
             {
@@ -105,28 +113,17 @@ mod tests {
     }
 
     #[test]
-    fn a_thread_that_still_writes_does_not_keep_the_directory() {
-        let dir = scratch_dir("guard-busy");
-        let path = dir.to_path_buf();
-        let busy = path.clone();
-        let (started, has_started) = std::sync::mpsc::channel();
-        let writer = std::thread::spawn(move || {
-            for name in ["a", "b", "c", "d", "e"] {
-                std::fs::write(busy.join(name), "").unwrap();
-            }
-            started.send(()).unwrap();
-            let until = Instant::now() + Duration::from_millis(200);
-            let mut written = 0;
-            while Instant::now() < until
-                && std::fs::write(busy.join(written.to_string()), "").is_ok()
-            {
-                written += 1;
-            }
-        });
-        has_started.recv().unwrap();
-        drop(dir);
-        writer.join().unwrap();
-        assert!(!path.exists());
+    fn a_file_written_during_a_sweep_is_removed_by_the_next_one() {
+        let dir = scratch_dir("guard-late");
+        let written_late = dir.join("late");
+        std::fs::write(&written_late, "x").unwrap();
+        until_late_writers_stop(|| {
+            let swept = std::fs::remove_dir(&dir);
+            let _ = std::fs::remove_file(&written_late);
+            swept
+        })
+        .unwrap();
+        assert!(!dir.exists());
     }
 
     #[test]

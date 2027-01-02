@@ -1,8 +1,8 @@
 ## Top-Level Rules
 
 - Only an explicit fix instruction authorizes fixing. Investigating never rolls into fixing on its own — not because the fix is small, not because a command or skill you ran also fixes. Asked to investigate: stop at findings, ask before changing anything.
-- Once fixing is authorized, fix every problem you find by default — whatever its source (your own discovery, the user, a PR review, a review tool) and whatever its scope. Handle obvious ones silently; for anything large or out of scope, list them as checkboxes and have the user deselect what to defer. Default is fix, not defer.
-- A fix isn't complete until `cargo fmt`, `cargo clippy` (issues resolved), and `cargo test` (full suite passing) all succeed.
+- Once fixing is authorized, fix every problem you find by default — whatever its source (your own discovery, the user, a PR review, a review tool) and whatever its scope. Handle obvious ones silently; for anything large or out of scope, list them as checkboxes and have the user deselect what to defer. Default is fix, not defer. Every problem left unfixed gets a GitHub issue before you report the work as done; a note in a PR body or a report alone gets lost. A CodeRabbit finding declined under the temporary rule below needs none.
+- A fix isn't complete until `cargo fmt`, `cargo clippy` (issues resolved), and `cargo test` (full suite passing) all succeed. Judge each by its exit code, not by output that was cut or filtered, which can hide a failure.
 
 ## Pre-PR Mutation Gate
 
@@ -29,7 +29,7 @@ These loosen the rules above until the bug backlog is cleared. Each names what t
 - The mutation budget is 10, down from 25, and over-budget diffs are skipped outright: do not dispatch a module sweep (mutants-sweep.yml) for them and do not run them locally. CI skips them too, so such a diff merges without mutation coverage. Restore: set the budget back to 25 here and in mutants-diff.yml, and cover over-budget diffs with a dispatched module sweep again.
 - The mutation gate runs only before `gh pr create`, not before pushing fix commits to an existing PR. CI's mutants-diff run on the push stands in for it: after the push, read its sticky comment or run summary and resolve every missed or timed-out mutant before merge. A push that takes the PR's whole diff over the budget is skipped by CI and gets no mutation check at all. Restore: run the gate before fix-commit pushes too.
 - Diffs skipped in this window stay uncovered after the restore. Only a sweep of the modules touched by PRs merged since 2026-12-28 re-measures them.
-- CodeRabbit findings: fix Critical and Major ones only. For a Minor or Trivial finding, reply on its thread with the reason and resolve the thread, without a fix commit — this overrides "fix every problem you find" for that source. Resolve a declined thread yourself instead of leaving it for the user. Do not ask for a re-review (`@coderabbitai review`) after fix commits. Restore: drop this bullet.
+- CodeRabbit findings: fix Critical and Major ones only. For a Minor or Trivial finding, reply on its thread with the reason and resolve the thread, without a fix commit — this overrides "fix every problem you find" for that source. Resolve a declined thread yourself instead of leaving it for the user. Do not ask for a re-review (`@coderabbitai review`) after fix commits. Restore: drop this bullet and the sentence about declined CodeRabbit findings in Top-Level Rules.
 - CI no longer runs two jobs on pull requests. `msrv` (ci.yml) runs on pushes to main only, so an MSRV break surfaces after the merge. `callgrind-regression` (perf.yml) runs on a PR only when it carries the `perf` label; add the label to a PR that touches a hot path, otherwise nothing measures it. Restore: drop the `if:` on both jobs.
 
 ## Disk Hygiene
