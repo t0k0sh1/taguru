@@ -45,6 +45,8 @@ jobs:
       # per-test process isolation and kills any test that stalls
       # (.config/nextest.toml), instead of cargo test's serial
       # binary-by-binary pass.
+      - name: Build the tests
+        run: cargo nextest run --no-run --locked
       - name: Test
         run: scripts/test_leaves_no_scratch.sh cargo nextest run --locked
       # nextest never runs doctests (rustdoc owns those). The tree has
