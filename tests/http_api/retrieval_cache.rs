@@ -468,7 +468,7 @@ fn a_recreated_context_never_serves_the_old_incarnations_results() {
 /// answering with content compaction just removed.
 #[test]
 fn compaction_invalidates_cache_entries_filled_before_it() {
-    let server = Server::start("rcache-compact");
+    let server = Server::start_with_env("rcache-compact", &[NO_FLUSH]);
     server.ok(
         "POST",
         "/contexts",
