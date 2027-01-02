@@ -38,6 +38,8 @@ jobs:
       # builds; -D warnings holds the tree at its current zero.
       - name: Lint
         run: cargo clippy --all-targets --locked -- -D warnings
+      - name: Build the tests
+        run: cargo nextest run --no-run --locked
       # Unit tests (lib + server + MCP bridge), the HTTP integration
       # tests (spawn the real binary on a free port), and the QA recall
       # floor all run here; --locked pins the committed Cargo.lock.
@@ -45,8 +47,6 @@ jobs:
       # per-test process isolation and kills any test that stalls
       # (.config/nextest.toml), instead of cargo test's serial
       # binary-by-binary pass.
-      - name: Build the tests
-        run: cargo nextest run --no-run --locked
       - name: Test
         run: scripts/test_leaves_no_scratch.sh cargo nextest run --locked
       # nextest never runs doctests (rustdoc owns those). The tree has
