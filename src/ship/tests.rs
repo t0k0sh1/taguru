@@ -5961,8 +5961,11 @@ async fn a_file_read_while_its_context_is_created_again_is_not_uploaded() {
             .unwrap();
     });
     writer.shipper.ship_scan(scan).await.unwrap();
-    let never_read = std::fs::metadata(&image).is_ok_and(|file| file.file_type().is_fifo());
-    assert!(!never_read, "the shipper never opened the image");
+    let not_deleted = std::fs::metadata(&image).is_ok_and(|file| file.file_type().is_fifo());
+    assert!(
+        !not_deleted,
+        "the shipper never opened the image, or deleting its context failed"
+    );
     created_again.join().unwrap();
 
     assert_eq!(images(&writer.store).await, shipped);
