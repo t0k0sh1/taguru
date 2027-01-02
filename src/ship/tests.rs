@@ -5934,6 +5934,7 @@ async fn a_cycle_uploads_nothing_of_a_context_whose_deletion_is_under_way() {
 #[tokio::test]
 async fn a_file_read_while_its_context_is_created_again_is_not_uploaded() {
     use std::io::Write;
+    use std::os::unix::fs::FileTypeExt;
     let mut writer = LiveWriter::with_one_shipped_record("recreated-mid-read", "none").await;
     let before = writer.restored().await;
     let images = async |store: &dyn ObjectStore| {
@@ -5949,9 +5950,9 @@ async fn a_file_read_while_its_context_is_created_again_is_not_uploaded() {
     std::fs::remove_file(&image).unwrap();
     let made = std::process::Command::new("mkfifo").arg(&image).status();
     assert!(made.unwrap().success());
-    let (state, id) = (writer.state.clone(), writer.id.clone());
+    let (state, id, fifo) = (writer.state.clone(), writer.id.clone(), image.clone());
     let created_again = std::thread::spawn(move || {
-        let mut being_read = std::fs::File::options().write(true).open(&image).unwrap();
+        let mut being_read = std::fs::File::options().write(true).open(&fifo).unwrap();
         state.delete(&id).unwrap().unwrap();
         let created = state.create_if_absent(&id, "sake", Default::default());
         assert!(created.unwrap());
@@ -5960,6 +5961,8 @@ async fn a_file_read_while_its_context_is_created_again_is_not_uploaded() {
             .unwrap();
     });
     writer.shipper.ship_scan(scan).await.unwrap();
+    let never_read = std::fs::metadata(&image).is_ok_and(|file| file.file_type().is_fifo());
+    assert!(!never_read, "the shipper never opened the image");
     created_again.join().unwrap();
 
     assert_eq!(images(&writer.store).await, shipped);
