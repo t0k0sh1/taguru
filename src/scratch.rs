@@ -111,15 +111,16 @@ mod tests {
         let busy = path.clone();
         let (started, has_started) = std::sync::mpsc::channel();
         let writer = std::thread::spawn(move || {
+            for name in ["a", "b", "c", "d", "e"] {
+                std::fs::write(busy.join(name), "").unwrap();
+            }
+            started.send(()).unwrap();
             let until = Instant::now() + Duration::from_millis(200);
             let mut written = 0;
             while Instant::now() < until
                 && std::fs::write(busy.join(written.to_string()), "").is_ok()
             {
                 written += 1;
-                if written == 100 {
-                    started.send(()).unwrap();
-                }
             }
         });
         has_started.recv().unwrap();

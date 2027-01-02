@@ -59,11 +59,13 @@ fn serve_with_config(config: &std::path::Path, extra_env: &[(&str, &str)]) -> St
     for (key, value) in extra_env {
         command.env(key, value);
     }
-    let mut child = command
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .expect("server must spawn");
+    let mut child = common::KilledOnDrop(
+        command
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("server must spawn"),
+    );
 
     let stdout = child.stdout.take().expect("stdout must be piped");
     common::read_listen_line("cli server", stdout);
@@ -208,15 +210,15 @@ fn taguru_config_variable_names_the_file_too() {
     let (_dir, config) = write_config("viaenv", "TAGURU_ADDR=127.0.0.1:0\n");
     let mut command = Command::new(env!("CARGO_BIN_EXE_taguru"));
     common::scrub_taguru_env(&mut command).env("TAGURU_CONFIG", &config);
-    let mut child = command
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .spawn()
-        .expect("server must spawn");
+    let mut child = common::KilledOnDrop(
+        command
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("server must spawn"),
+    );
     let stdout = child.stdout.take().expect("stdout must be piped");
     common::read_listen_line("cli server", stdout);
-    let _ = child.kill();
-    let _ = child.wait();
 }
 
 #[test]
