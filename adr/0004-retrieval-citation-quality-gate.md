@@ -792,7 +792,7 @@ suite):
    claim AC 8 makes.
 
 The two are also run through `scrub_taguru_env`
-(`tests/common/spawn.rs:15-45`), which already strips `TAGURU_EMBED_*`
+(`tests/common/spawn.rs`), which already strips `TAGURU_EMBED_*`
 and `TAGURU_EXTRACT_*` before a hermetic subprocess spawn — #278 is
 required to run its fixture server through it.
 

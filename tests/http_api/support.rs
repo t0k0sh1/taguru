@@ -752,7 +752,7 @@ impl Drop for Server {
 }
 
 /// Runs `taguru import` against `data_dir`, hermetic the same way the
-/// server spawns are: nothing from the developer shell reaches it.
+/// server spawns are: no setting from the developer shell reaches it.
 pub fn run_import(data_dir: &std::path::Path, args: &[&str]) -> (i32, String, String) {
     let mut full_args = vec!["import"];
     full_args.extend_from_slice(args);
@@ -762,19 +762,14 @@ pub fn run_import(data_dir: &std::path::Path, args: &[&str]) -> (i32, String, St
     )
 }
 
-/// Runs any `taguru` subcommand hermetically — nothing from the
+/// Runs any `taguru` subcommand hermetically — no setting from the
 /// developer's own shell environment reaches the child. A more general
 /// version of [`run_import`] (which fixes the subcommand and
 /// `TAGURU_DATA_DIR` itself) for callers that need to pass the
 /// subcommand and every flag themselves — e.g. `export --url`.
 pub fn run_cli(args: &[&str], extra_env: &[(&str, &str)]) -> (i32, String, String) {
     let mut command = Command::new(env!("CARGO_BIN_EXE_taguru"));
-    common::scrub_taguru_env(&mut command)
-        // import-only vars scrub_taguru_env doesn't know about.
-        .env_remove("TAGURU_WAL")
-        .env_remove("TAGURU_WAL_MAX_BYTES")
-        .env_remove("TAGURU_CACHE_BYTES")
-        .args(args);
+    common::scrub_taguru_env(&mut command).args(args);
     for (key, value) in extra_env {
         command.env(key, value);
     }

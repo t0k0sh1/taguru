@@ -9,6 +9,11 @@ use std::fs;
 use std::path::PathBuf;
 use std::process::Command;
 
+#[path = "common/spawn.rs"]
+mod common;
+
+use common::context_stem;
+
 struct Repo {
     dir: PathBuf,
     /// Where this test's usage log lands. Every spawn of the binary
@@ -69,17 +74,22 @@ impl Repo {
         self.git(&["commit", "-q", "-m", message]);
     }
 
+    fn command(&self) -> Command {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_taguru-code"));
+        common::scrub_taguru_env(&mut command)
+            .current_dir(&self.dir)
+            .env("TAGURU_USAGE_LOG_DIR", &self.logs_dir);
+        command
+    }
+
     /// Runs taguru-code in the repo; returns (exit code, stdout).
     fn run(&self, args: &[&str]) -> (i32, String) {
         self.run_with_env(args, &[])
     }
 
     fn run_with_env(&self, args: &[&str], envs: &[(&str, &str)]) -> (i32, String) {
-        let mut command = Command::new(env!("CARGO_BIN_EXE_taguru-code"));
-        command
-            .current_dir(&self.dir)
-            .env("TAGURU_USAGE_LOG_DIR", &self.logs_dir)
-            .args(args);
+        let mut command = self.command();
+        command.args(args);
         for (key, value) in envs {
             command.env(key, value);
         }
@@ -119,29 +129,6 @@ impl Drop for Repo {
         let _ = fs::remove_dir_all(&self.dir);
         let _ = fs::remove_dir_all(&self.logs_dir);
     }
-}
-
-/// The file stem (the context's id, ADR 0045) of the context named
-/// `name` in `data_dir`, read from the sidecar metas — stems stopped
-/// encoding names, so tests reach files through this.
-fn context_stem(data_dir: &std::path::Path, name: &str) -> String {
-    for entry in fs::read_dir(data_dir).expect("data dir must list") {
-        let path = entry.expect("entry must read").path();
-        let Some(file_name) = path.file_name().and_then(|n| n.to_str()) else {
-            continue;
-        };
-        let Some(stem) = file_name.strip_suffix(".meta.json") else {
-            continue;
-        };
-        let Ok(bytes) = fs::read(&path) else { continue };
-        let Ok(value) = serde_json::from_slice::<serde_json::Value>(&bytes) else {
-            continue;
-        };
-        if value.get("name").and_then(|v| v.as_str()) == Some(name) {
-            return stem.to_string();
-        }
-    }
-    panic!("no sidecar records the name '{name}'");
 }
 
 #[test]
@@ -641,9 +628,8 @@ fn watch_catches_an_edit_racing_the_initial_sync() {
     }
     repo.commit("base");
 
-    let child = Command::new(env!("CARGO_BIN_EXE_taguru-code"))
-        .current_dir(&repo.dir)
-        .env("TAGURU_USAGE_LOG_DIR", &repo.logs_dir)
+    let child = repo
+        .command()
         .args(["watch", ".", "--interval-ms", "100"])
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null())
@@ -672,9 +658,8 @@ fn watch_follows_edits_without_manual_syncs() {
     repo.write("src/lib.rs", "pub fn already_here() {}\n");
     repo.commit("base");
 
-    let child = Command::new(env!("CARGO_BIN_EXE_taguru-code"))
-        .current_dir(&repo.dir)
-        .env("TAGURU_USAGE_LOG_DIR", &repo.logs_dir)
+    let child = repo
+        .command()
         .args(["watch", ".", "--interval-ms", "100"])
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null())
@@ -742,7 +727,7 @@ fn sync_refuses_outside_a_git_repository() {
     let _ = fs::remove_dir_all(&dir);
     fs::create_dir_all(&dir).unwrap();
     let logs_dir = dir.join("logs"); // hermetic: never the real $HOME
-    let output = Command::new(env!("CARGO_BIN_EXE_taguru-code"))
+    let output = common::scrub_taguru_env(&mut Command::new(env!("CARGO_BIN_EXE_taguru-code")))
         .current_dir(&dir)
         .env("TAGURU_USAGE_LOG_DIR", &logs_dir)
         .args(["sync", "."])
@@ -906,9 +891,8 @@ fn closed_downstream_pipe_kills_quietly_instead_of_panicking() {
     let (code, out) = repo.run(&["sync", "."]);
     assert_eq!(code, 0, "{out}");
 
-    let mut child = Command::new(env!("CARGO_BIN_EXE_taguru-code"))
-        .current_dir(&repo.dir)
-        .env("TAGURU_USAGE_LOG_DIR", &repo.logs_dir)
+    let mut child = repo
+        .command()
         .args(["tree", "src/lib.rs"])
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())

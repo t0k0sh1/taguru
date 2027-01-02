@@ -11,22 +11,34 @@ use std::process::{Command, Output, Stdio};
 mod common;
 
 fn run(args: &[&str]) -> Output {
-    Command::new(env!("CARGO_BIN_EXE_taguru"))
-        .args(args)
-        .env_remove("TAGURU_CONFIG")
-        .output()
-        .expect("binary must run")
+    run_with_env(args, &[])
 }
 
-/// Like [`run`], but setting (rather than removing) environment
-/// variables — for exercising `TAGURU_CONFIG` itself.
 fn run_with_env(args: &[&str], env: &[(&str, &str)]) -> Output {
     let mut command = Command::new(env!("CARGO_BIN_EXE_taguru"));
-    command.args(args);
+    common::scrub_taguru_env(&mut command).args(args);
     for (key, value) in env {
         command.env(key, value);
     }
     command.output().expect("binary must run")
+}
+
+fn run_on(data_dir: &std::path::Path, args: &[&str]) -> Output {
+    run_with_env(args, &[("TAGURU_DATA_DIR", &data_dir.to_string_lossy())])
+}
+
+fn spawn_bridge(url: &str, extra_env: &[(&str, &str)]) -> std::process::Child {
+    let mut command = Command::new(env!("CARGO_BIN_EXE_taguru-mcp"));
+    common::scrub_taguru_env(&mut command).env("TAGURU_URL", url);
+    for (key, value) in extra_env {
+        command.env(key, value);
+    }
+    command
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("bridge must spawn")
 }
 
 /// A scratch directory holding a config file (and doubling as the data
@@ -229,12 +241,7 @@ fn health_prints_the_json_ok_body_against_a_live_server() {
 #[test]
 fn health_derives_its_target_from_taguru_addr() {
     let (mut child, addr, dir) = spawn_server("health-env");
-    let output = Command::new(env!("CARGO_BIN_EXE_taguru"))
-        .arg("health")
-        .env_remove("TAGURU_CONFIG")
-        .env("TAGURU_ADDR", &addr)
-        .output()
-        .expect("binary must run");
+    let output = run_with_env(&["health"], &[("TAGURU_ADDR", &addr)]);
     let _ = child.kill();
     let _ = child.wait();
     assert_eq!(
@@ -255,14 +262,7 @@ fn health_reads_taguru_addr_from_the_config_file() {
     let (mut child, addr, dir) = spawn_server("health-config");
     let config = dir.join("probe.env");
     std::fs::write(&config, format!("TAGURU_ADDR={addr}\n")).unwrap();
-    let output = Command::new(env!("CARGO_BIN_EXE_taguru"))
-        .arg("health")
-        .arg("--config")
-        .arg(&config)
-        .env_remove("TAGURU_CONFIG")
-        .env_remove("TAGURU_ADDR")
-        .output()
-        .expect("binary must run");
+    let output = run(&["health", "--config", &config.display().to_string()]);
     let _ = child.kill();
     let _ = child.wait();
     assert_eq!(
@@ -2322,15 +2322,7 @@ fn the_mcp_bridge_answers_initialize_despite_a_stalled_protocol_probe() {
     let stall = std::net::TcpListener::bind("127.0.0.1:0").expect("stall listener must bind");
     let addr = stall.local_addr().unwrap();
 
-    let mut child = Command::new(env!("CARGO_BIN_EXE_taguru-mcp"))
-        .env("TAGURU_URL", format!("http://{addr}"))
-        .env_remove("TAGURU_API_TOKEN")
-        .env_remove("TAGURU_MCP_TIMEOUT_SECS")
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .spawn()
-        .expect("bridge must spawn");
+    let mut child = spawn_bridge(&format!("http://{addr}"), &[]);
 
     let mut stdin = child.stdin.take().unwrap();
     writeln!(
@@ -2372,14 +2364,7 @@ fn the_mcp_bridge_applies_a_multi_line_import_stream_through_a_live_server() {
 
     let (mut server, addr, dir) = spawn_server("mcp-bridge-import");
 
-    let mut bridge = Command::new(env!("CARGO_BIN_EXE_taguru-mcp"))
-        .env("TAGURU_URL", format!("http://{addr}"))
-        .env_remove("TAGURU_API_TOKEN")
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .spawn()
-        .expect("bridge must spawn");
+    let mut bridge = spawn_bridge(&format!("http://{addr}"), &[]);
 
     let stream = "{\"type\": \"source\", \"context_id\": \"cef2e28b-43f0-4b6c-8201-abab0785399f\", \"id\": \"doc-bridge\", \
                  \"create\": {\"name\": \"sake\", \"description\": \"d\"}}\n\
@@ -2438,14 +2423,7 @@ fn the_mcp_bridge_carries_structured_content_on_a_rejected_write() {
 
     let (mut server, addr, dir) = spawn_server("mcp-bridge-structured");
 
-    let mut bridge = Command::new(env!("CARGO_BIN_EXE_taguru-mcp"))
-        .env("TAGURU_URL", format!("http://{addr}"))
-        .env_remove("TAGURU_API_TOKEN")
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .spawn()
-        .expect("bridge must spawn");
+    let mut bridge = spawn_bridge(&format!("http://{addr}"), &[]);
 
     let create = serde_json::json!({
         "jsonrpc": "2.0", "id": 1, "method": "tools/call",
@@ -2537,15 +2515,10 @@ fn the_mcp_bridge_drains_a_pipelined_backlog_through_a_small_worker_pool() {
 
     let (mut server, addr, dir) = spawn_server("mcp-bridge-backlog");
 
-    let mut bridge = Command::new(env!("CARGO_BIN_EXE_taguru-mcp"))
-        .env("TAGURU_URL", format!("http://{addr}"))
-        .env_remove("TAGURU_API_TOKEN")
-        .env("TAGURU_MCP_MAX_CONCURRENT_TOOLS", "2")
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .spawn()
-        .expect("bridge must spawn");
+    let mut bridge = spawn_bridge(
+        &format!("http://{addr}"),
+        &[("TAGURU_MCP_MAX_CONCURRENT_TOOLS", "2")],
+    );
 
     let calls: i64 = 50;
     let mut stdin = bridge.stdin.take().unwrap();
@@ -2654,25 +2627,15 @@ fn export_round_trips_a_data_directory_through_batch_streams() {
     )
     .expect("fixture must be writable");
 
-    let run_in = |data_dir: &std::path::Path, args: &[&str]| -> Output {
-        Command::new(env!("CARGO_BIN_EXE_taguru"))
-            .args(args)
-            .env("TAGURU_DATA_DIR", data_dir)
-            .env_remove("TAGURU_CONFIG")
-            .env_remove("TAGURU_EMBED_URL")
-            .output()
-            .expect("binary must run")
-    };
-
     let data_a = dir.join("data-a");
-    let seeded = run_in(
+    let seeded = run_on(
         &data_a,
         &["import", &dir.join("batches").display().to_string()],
     );
     assert_eq!(seeded.status.code(), Some(0), "{seeded:?}");
 
     let exports = dir.join("exports");
-    let exported = run_in(
+    let exported = run_on(
         &data_a,
         &["export", "--out", &exports.display().to_string()],
     );
@@ -2698,7 +2661,7 @@ fn export_round_trips_a_data_directory_through_batch_streams() {
     );
 
     // --dry-run validates the export without a data directory or lock.
-    let checked = run_in(
+    let checked = run_on(
         &data_a,
         &["import", "--dry-run", &exports.display().to_string()],
     );
@@ -2711,14 +2674,14 @@ fn export_round_trips_a_data_directory_through_batch_streams() {
     );
 
     let data_b = dir.join("data-b");
-    let restored = run_in(&data_b, &["import", &exports.display().to_string()]);
+    let restored = run_on(&data_b, &["import", &exports.display().to_string()]);
     assert_eq!(restored.status.code(), Some(0), "{restored:?}");
     assert!(
         String::from_utf8_lossy(&restored.stdout).contains("1 of 1 group record(s) restored"),
         "{}",
         String::from_utf8_lossy(&restored.stdout)
     );
-    let inspected = run_in(&data_b, &["inspect", &data_b.display().to_string()]);
+    let inspected = run_on(&data_b, &["inspect", &data_b.display().to_string()]);
     assert_eq!(inspected.status.code(), Some(0), "{inspected:?}");
     let inspected_out = String::from_utf8_lossy(&inspected.stdout);
     assert!(inspected_out.contains("kura: ok"), "{inspected_out}");
@@ -2728,7 +2691,7 @@ fn export_round_trips_a_data_directory_through_batch_streams() {
     );
 
     let re_exports = dir.join("exports-b");
-    let re_exported = run_in(
+    let re_exported = run_on(
         &data_b,
         &["export", "--out", &re_exports.display().to_string()],
     );
@@ -2759,15 +2722,7 @@ fn export_round_trips_a_data_directory_through_batch_streams() {
 fn export_refuses_an_empty_data_directory_and_an_uncreatable_out() {
     let dir = common::scratch_dir("cli-export-empty");
     std::fs::create_dir_all(dir.join("data")).expect("scratch dir must be creatable");
-    let run_in = |args: &[&str]| -> Output {
-        Command::new(env!("CARGO_BIN_EXE_taguru"))
-            .args(args)
-            .env("TAGURU_DATA_DIR", dir.join("data"))
-            .env_remove("TAGURU_CONFIG")
-            .env_remove("TAGURU_EMBED_URL")
-            .output()
-            .expect("binary must run")
-    };
+    let run_in = |args: &[&str]| -> Output { run_on(&dir.join("data"), args) };
     let out = dir.join("out");
     let output = run_in(&["export", "--out", &out.display().to_string()]);
     assert_eq!(output.status.code(), Some(1), "{output:?}");
@@ -2841,15 +2796,7 @@ fn a_full_export_prunes_streams_for_deleted_contexts_and_groups() {
     )
     .expect("fixture must be writable");
     let data = dir.join("data");
-    let run_in = |args: &[&str]| -> Output {
-        Command::new(env!("CARGO_BIN_EXE_taguru"))
-            .args(args)
-            .env("TAGURU_DATA_DIR", &data)
-            .env_remove("TAGURU_CONFIG")
-            .env_remove("TAGURU_EMBED_URL")
-            .output()
-            .expect("binary must run")
-    };
+    let run_in = |args: &[&str]| -> Output { run_on(&data, args) };
     let seeded = run_in(&["import", &dir.join("a.jsonl").display().to_string()]);
     assert_eq!(seeded.status.code(), Some(0), "{seeded:?}");
 
@@ -2971,13 +2918,7 @@ fn a_full_export_into_the_same_directory_never_loses_a_renamed_context() {
                 exit_code,
             ),
         ] {
-            let output = Command::new(env!("CARGO_BIN_EXE_taguru"))
-                .args(args)
-                .env("TAGURU_DATA_DIR", dir.join(data))
-                .env_remove("TAGURU_CONFIG")
-                .env_remove("TAGURU_EMBED_URL")
-                .output()
-                .expect("binary must run");
+            let output = run_on(&dir.join(data), args);
             assert_eq!(output.status.code(), Some(exit_code), "{output:?}");
         }
     };
@@ -3021,13 +2962,7 @@ fn a_subset_export_never_replaces_the_backup_of_a_context_with_the_same_name() {
     std::fs::write(&only_second, source(second)).expect("fixture must be writable");
     let out = dir.join("out");
     let run_in = |data: &str, args: &[&str]| {
-        let output = Command::new(env!("CARGO_BIN_EXE_taguru"))
-            .args(args)
-            .env("TAGURU_DATA_DIR", dir.join(data))
-            .env_remove("TAGURU_CONFIG")
-            .env_remove("TAGURU_EMBED_URL")
-            .output()
-            .expect("binary must run");
+        let output = run_on(&dir.join(data), args);
         assert_eq!(output.status.code(), Some(0), "{output:?}");
     };
     let exported = || -> Vec<(String, bool)> {
@@ -3082,15 +3017,7 @@ fn export_counts_an_unknown_context_as_a_failure() {
     )
     .expect("fixture must be writable");
     let data = dir.join("data");
-    let run_in = |args: &[&str]| -> Output {
-        Command::new(env!("CARGO_BIN_EXE_taguru"))
-            .args(args)
-            .env("TAGURU_DATA_DIR", &data)
-            .env_remove("TAGURU_CONFIG")
-            .env_remove("TAGURU_EMBED_URL")
-            .output()
-            .expect("binary must run")
-    };
+    let run_in = |args: &[&str]| -> Output { run_on(&data, args) };
     let seeded = run_in(&["import", &dir.join("a.jsonl").display().to_string()]);
     assert_eq!(seeded.status.code(), Some(0), "{seeded:?}");
 
@@ -3137,15 +3064,7 @@ fn export_counts_an_unwritable_group_file_as_a_failure() {
     )
     .expect("fixture must be writable");
     let data = dir.join("data");
-    let run_in = |args: &[&str]| -> Output {
-        Command::new(env!("CARGO_BIN_EXE_taguru"))
-            .args(args)
-            .env("TAGURU_DATA_DIR", &data)
-            .env_remove("TAGURU_CONFIG")
-            .env_remove("TAGURU_EMBED_URL")
-            .output()
-            .expect("binary must run")
-    };
+    let run_in = |args: &[&str]| -> Output { run_on(&data, args) };
     for file in ["a.jsonl", "kura.jsonl"] {
         let seeded = run_in(&["import", &dir.join(file).display().to_string()]);
         assert_eq!(seeded.status.code(), Some(0), "{seeded:?}");
@@ -3584,15 +3503,7 @@ fn compact_rewrites_a_data_directory_offline() {
     .expect("fixture must be writable");
 
     let data = dir.join("data");
-    let run_in = |args: &[&str]| -> Output {
-        Command::new(env!("CARGO_BIN_EXE_taguru"))
-            .args(args)
-            .env("TAGURU_DATA_DIR", &data)
-            .env_remove("TAGURU_CONFIG")
-            .env_remove("TAGURU_EMBED_URL")
-            .output()
-            .expect("binary must run")
-    };
+    let run_in = |args: &[&str]| -> Output { run_on(&data, args) };
     let first = run_in(&["import", &dir.join("a.jsonl").display().to_string()]);
     assert_eq!(first.status.code(), Some(0), "{first:?}");
     let second = run_in(&["import", &dir.join("b.jsonl").display().to_string()]);
@@ -3633,15 +3544,7 @@ fn compact_dry_run_reports_dead_weight_without_rewriting() {
     .expect("fixture must be writable");
 
     let data = dir.join("data");
-    let run_in = |args: &[&str]| -> Output {
-        Command::new(env!("CARGO_BIN_EXE_taguru"))
-            .args(args)
-            .env("TAGURU_DATA_DIR", &data)
-            .env_remove("TAGURU_CONFIG")
-            .env_remove("TAGURU_EMBED_URL")
-            .output()
-            .expect("binary must run")
-    };
+    let run_in = |args: &[&str]| -> Output { run_on(&data, args) };
     let first = run_in(&["import", &dir.join("a.jsonl").display().to_string()]);
     assert_eq!(first.status.code(), Some(0), "{first:?}");
     let second = run_in(&["import", &dir.join("b.jsonl").display().to_string()]);
@@ -3702,15 +3605,7 @@ fn compact_json_emits_a_single_parseable_document_dry_run_and_real() {
     .expect("fixture must be writable");
 
     let data = dir.join("data");
-    let run_in = |args: &[&str]| -> Output {
-        Command::new(env!("CARGO_BIN_EXE_taguru"))
-            .args(args)
-            .env("TAGURU_DATA_DIR", &data)
-            .env_remove("TAGURU_CONFIG")
-            .env_remove("TAGURU_EMBED_URL")
-            .output()
-            .expect("binary must run")
-    };
+    let run_in = |args: &[&str]| -> Output { run_on(&data, args) };
     let first = run_in(&["import", &dir.join("a.jsonl").display().to_string()]);
     assert_eq!(first.status.code(), Some(0), "{first:?}");
     let second = run_in(&["import", &dir.join("b.jsonl").display().to_string()]);
@@ -3790,13 +3685,7 @@ fn compact_parallel_output_matches_the_sequential_run_byte_for_byte() {
     }
 
     fn run_in(dir: &std::path::Path, args: &[&str]) -> Output {
-        Command::new(env!("CARGO_BIN_EXE_taguru"))
-            .args(args)
-            .env("TAGURU_DATA_DIR", dir.join("data"))
-            .env_remove("TAGURU_CONFIG")
-            .env_remove("TAGURU_EMBED_URL")
-            .output()
-            .expect("binary must run")
+        run_on(&dir.join("data"), args)
     }
 
     let seq_dir = seed("seq");
@@ -3867,15 +3756,7 @@ fn compact_counts_an_unknown_context_as_a_failure_on_every_local_path() {
     )
     .expect("fixture must be writable");
     let data = dir.join("data");
-    let run_in = |args: &[&str]| -> Output {
-        Command::new(env!("CARGO_BIN_EXE_taguru"))
-            .args(args)
-            .env("TAGURU_DATA_DIR", &data)
-            .env_remove("TAGURU_CONFIG")
-            .env_remove("TAGURU_EMBED_URL")
-            .output()
-            .expect("binary must run")
-    };
+    let run_in = |args: &[&str]| -> Output { run_on(&data, args) };
     let seeded = run_in(&["import", &dir.join("a.jsonl").display().to_string()]);
     assert_eq!(seeded.status.code(), Some(0), "{seeded:?}");
 
@@ -3924,13 +3805,10 @@ fn compact_accepts_a_single_config_flag() {
     )
     .expect("fixture must be writable");
     let data = dir.join("data");
-    let seeded = Command::new(env!("CARGO_BIN_EXE_taguru"))
-        .args(["import", &dir.join("a.jsonl").display().to_string()])
-        .env("TAGURU_DATA_DIR", &data)
-        .env_remove("TAGURU_CONFIG")
-        .env_remove("TAGURU_EMBED_URL")
-        .output()
-        .expect("binary must run");
+    let seeded = run_on(
+        &data,
+        &["import", &dir.join("a.jsonl").display().to_string()],
+    );
     assert_eq!(seeded.status.code(), Some(0), "{seeded:?}");
 
     let config = dir.join("taguru.env");
@@ -4384,18 +4262,15 @@ fn call_bridge_tool(bridge: &mut std::process::Child, request: serde_json::Value
 fn the_stdio_bridge_injects_traceparent_into_its_outbound_calls() {
     let capture = HeaderCapture::start();
 
-    let mut bridge = Command::new(env!("CARGO_BIN_EXE_taguru-mcp"))
-        .env("TAGURU_URL", format!("http://{}", capture.addr))
-        .env_remove("TAGURU_API_TOKEN")
-        // The endpoint need not be reachable — building the exporter
-        // (what makes `trace::enabled()` true) does not require
-        // connectivity, only actually delivering a batch would.
-        .env("OTEL_EXPORTER_OTLP_ENDPOINT", "http://127.0.0.1:1")
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .spawn()
-        .expect("bridge must spawn");
+    let mut bridge = spawn_bridge(
+        &format!("http://{}", capture.addr),
+        &[
+            // The endpoint need not be reachable — building the exporter
+            // (what makes `trace::enabled()` true) does not require
+            // connectivity, only actually delivering a batch would.
+            ("OTEL_EXPORTER_OTLP_ENDPOINT", "http://127.0.0.1:1"),
+        ],
+    );
 
     let reply = call_bridge_tool(
         &mut bridge,
@@ -4427,15 +4302,10 @@ fn the_stdio_bridge_injects_traceparent_into_its_outbound_calls() {
 fn the_stdio_bridge_adopts_a_parent_from_meta() {
     let capture = HeaderCapture::start();
 
-    let mut bridge = Command::new(env!("CARGO_BIN_EXE_taguru-mcp"))
-        .env("TAGURU_URL", format!("http://{}", capture.addr))
-        .env_remove("TAGURU_API_TOKEN")
-        .env("OTEL_EXPORTER_OTLP_ENDPOINT", "http://127.0.0.1:1")
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .spawn()
-        .expect("bridge must spawn");
+    let mut bridge = spawn_bridge(
+        &format!("http://{}", capture.addr),
+        &[("OTEL_EXPORTER_OTLP_ENDPOINT", "http://127.0.0.1:1")],
+    );
 
     let inbound_trace_id = "4bf92f3577b34da6a3ce929d0e0e4736";
     let reply = call_bridge_tool(
@@ -4479,15 +4349,10 @@ fn the_stdio_bridge_adopts_a_parent_from_meta() {
 fn the_stdio_bridge_starts_a_fresh_trace_on_a_malformed_meta_traceparent() {
     let capture = HeaderCapture::start();
 
-    let mut bridge = Command::new(env!("CARGO_BIN_EXE_taguru-mcp"))
-        .env("TAGURU_URL", format!("http://{}", capture.addr))
-        .env_remove("TAGURU_API_TOKEN")
-        .env("OTEL_EXPORTER_OTLP_ENDPOINT", "http://127.0.0.1:1")
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .spawn()
-        .expect("bridge must spawn");
+    let mut bridge = spawn_bridge(
+        &format!("http://{}", capture.addr),
+        &[("OTEL_EXPORTER_OTLP_ENDPOINT", "http://127.0.0.1:1")],
+    );
 
     let reply = call_bridge_tool(
         &mut bridge,
@@ -4522,15 +4387,10 @@ fn the_stdio_bridge_starts_a_fresh_trace_on_a_malformed_meta_traceparent() {
 fn the_stdio_bridge_forwards_tracestate_from_meta() {
     let capture = HeaderCapture::start();
 
-    let mut bridge = Command::new(env!("CARGO_BIN_EXE_taguru-mcp"))
-        .env("TAGURU_URL", format!("http://{}", capture.addr))
-        .env_remove("TAGURU_API_TOKEN")
-        .env("OTEL_EXPORTER_OTLP_ENDPOINT", "http://127.0.0.1:1")
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .spawn()
-        .expect("bridge must spawn");
+    let mut bridge = spawn_bridge(
+        &format!("http://{}", capture.addr),
+        &[("OTEL_EXPORTER_OTLP_ENDPOINT", "http://127.0.0.1:1")],
+    );
 
     let inbound_trace_id = "4bf92f3577b34da6a3ce929d0e0e4736";
     let reply = call_bridge_tool(
@@ -5073,15 +4933,7 @@ fn groups_sharing_a_name_export_apart_and_inspect_tells_them_apart() {
     let dir = common::scratch_dir("cli-groups-shared-name");
     std::fs::create_dir_all(&dir).unwrap();
     let data = dir.join("data");
-    let taguru = |args: &[&str]| -> Output {
-        Command::new(env!("CARGO_BIN_EXE_taguru"))
-            .args(args)
-            .env("TAGURU_DATA_DIR", &data)
-            .env_remove("TAGURU_CONFIG")
-            .env_remove("TAGURU_EMBED_URL")
-            .output()
-            .expect("binary must run")
-    };
+    let taguru = |args: &[&str]| -> Output { run_on(&data, args) };
     // Export needs a context to export; the groups are planted after.
     std::fs::write(
         dir.join("a.jsonl"),
@@ -5153,15 +5005,7 @@ fn an_offline_export_counts_a_context_it_cannot_write() {
     )
     .expect("fixture must be writable");
     let data = dir.join("data");
-    let run_in = |args: &[&str]| -> Output {
-        Command::new(env!("CARGO_BIN_EXE_taguru"))
-            .args(args)
-            .env("TAGURU_DATA_DIR", &data)
-            .env_remove("TAGURU_CONFIG")
-            .env_remove("TAGURU_EMBED_URL")
-            .output()
-            .expect("binary must run")
-    };
+    let run_in = |args: &[&str]| -> Output { run_on(&data, args) };
     let seeded = run_in(&["import", &dir.join("a.jsonl").display().to_string()]);
     assert_eq!(seeded.status.code(), Some(0), "{seeded:?}");
 

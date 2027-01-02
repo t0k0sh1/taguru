@@ -1,64 +1,23 @@
-//! Shared harness for spawning the real `taguru` binary hermetically
-//! (http_api/support.rs, cli.rs): scrubbing a developer shell's
-//! TAGURU_*/OTEL_*/RUST_LOG vars before a spawn, and reading a child's
-//! stdout for its `"listening on <addr>"` line.
-
+use std::ffi::{OsStr, OsString};
 use std::io::{BufRead, BufReader, Lines};
 use std::process::{ChildStdout, Command};
 
-/// Every TAGURU_*/OTEL_*/RUST_LOG var a hermetic spawn should scrub so
-/// a developer's live shell (a configured embed provider, a live OTel
-/// collector, stray auth tokens or a config file, a `warn`-level log
-/// filter that would silence the info-level audit/access/search
-/// events log-assertion tests parse) never leaks into a test run. A
-/// spawn that needs one of these set does so with `Command::env`
-/// afterward — it always wins over an earlier `env_remove`.
 pub fn scrub_taguru_env(command: &mut Command) -> &mut Command {
-    for key in [
-        "RUST_LOG",
-        "TAGURU_ADDR",
-        "TAGURU_DATA_DIR",
-        "TAGURU_EMBED_URL",
-        "TAGURU_EMBED_MODEL",
-        "TAGURU_EMBED_AUTO",
-        "TAGURU_EMBED_PASSAGES",
-        "TAGURU_PASSAGE_VECTOR_LIMIT",
-        "TAGURU_PASSAGES_WAL_MAX_BYTES",
-        "TAGURU_SEMANTIC_FLOOR",
-        "TAGURU_RERANK_URL",
-        "TAGURU_RERANK_MODEL",
-        "TAGURU_RERANK_API_KEY",
-        "TAGURU_RERANK_TIMEOUT_SECS",
-        "TAGURU_API_TOKEN",
-        "TAGURU_API_TOKENS",
-        "TAGURU_KEY_GRANTS",
-        // The pre-0.10.0 grants name refuses boot (#959): a developer
-        // shell still exporting it would fail every spawn.
-        "TAGURU_KEY_SCOPES",
-        "TAGURU_EXTRACT_URL",
-        "TAGURU_EXTRACT_MODEL",
-        "TAGURU_EXTRACT_API_KEY",
-        "TAGURU_EXTRACT_TIMEOUT_SECS",
-        "TAGURU_EXTRACT_PARALLEL",
-        "TAGURU_RATE_LIMIT_PER_MIN",
-        "TAGURU_PUBLIC_URL",
-        "TAGURU_REPLICATE_URL",
-        "TAGURU_REPLICA",
-        "TAGURU_TAKEOVER",
-        "TAGURU_CONTEXT_QUOTAS",
-        "TAGURU_LOG_SEARCHES",
-        "TAGURU_ROUTE_MAP",
-        "TAGURU_CONFIG",
-        // A shell value would override a test's config file (real
-        // environment variables win over --config).
-        "TAGURU_CROSS_SEARCH_CONCURRENCY",
-        "OTEL_EXPORTER_OTLP_ENDPOINT",
-        "OTEL_EXPORTER_OTLP_TRACES_ENDPOINT",
-        "OTEL_EXPORTER_OTLP_PROTOCOL",
-    ] {
-        command.env_remove(key);
+    let set_by_the_test: Vec<OsString> = command
+        .get_envs()
+        .map(|(key, _)| key.to_os_string())
+        .collect();
+    for (key, _) in std::env::vars_os() {
+        if is_taguru_setting(&key) && !set_by_the_test.contains(&key) {
+            command.env_remove(key);
+        }
     }
     command
+}
+
+fn is_taguru_setting(key: &OsStr) -> bool {
+    let key = key.as_encoded_bytes();
+    key.starts_with(b"TAGURU_") || key.starts_with(b"OTEL_") || key == b"RUST_LOG"
 }
 
 /// A fresh scratch directory under the OS temp dir, named
@@ -67,6 +26,7 @@ pub fn scrub_taguru_env(command: &mut Command) -> &mut Command {
 /// callers that need it to exist call `std::fs::create_dir_all`
 /// themselves (some want the bare directory, some a subdirectory,
 /// some let the spawned server create it on first write).
+#[allow(dead_code)]
 pub fn scratch_dir(prefix: &str) -> std::path::PathBuf {
     let dir = std::env::temp_dir().join(format!("taguru-{prefix}-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
@@ -77,6 +37,7 @@ pub fn scratch_dir(prefix: &str) -> std::path::PathBuf {
 /// returning the address plus the still-open line iterator so the
 /// caller can decide whether to keep draining it. `label` names the
 /// process in the panic message if it exits before listening.
+#[allow(dead_code)]
 pub fn read_listen_line(
     label: &str,
     stdout: ChildStdout,

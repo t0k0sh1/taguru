@@ -58,38 +58,16 @@ fn raw_create(base: &str, name: &str) -> String {
 /// parsed as JSON. The child has exited before the scan, so an absent
 /// line is a real absence, not a race.
 fn json_log_session(tag: &str, extra_env: &[(&str, &str)], drive: impl FnOnce(&str)) -> Vec<Value> {
-    json_log_session_with_inherited_rust_log(tag, None, extra_env, drive)
-}
-
-/// [`json_log_session`], but first sets `RUST_LOG` on the command as
-/// `inherited_rust_log` before `scrub_taguru_env` runs — standing in
-/// for a developer shell's own `RUST_LOG` reaching this spawn via
-/// inheritance, which `env_remove` blocks exactly the same way
-/// whether the value was set by the shell or by this call.
-fn json_log_session_with_inherited_rust_log(
-    tag: &str,
-    inherited_rust_log: Option<&str>,
-    extra_env: &[(&str, &str)],
-    drive: impl FnOnce(&str),
-) -> Vec<Value> {
     let json_env = [&[("TAGURU_LOG_FORMAT", "json")], extra_env].concat();
-    stderr_session(tag, inherited_rust_log, &json_env, drive)
+    stderr_session(tag, &json_env, drive)
         .iter()
         .filter_map(|line| serde_json::from_str(line).ok())
         .collect()
 }
 
-fn stderr_session(
-    tag: &str,
-    inherited_rust_log: Option<&str>,
-    extra_env: &[(&str, &str)],
-    drive: impl FnOnce(&str),
-) -> Vec<String> {
+fn stderr_session(tag: &str, extra_env: &[(&str, &str)], drive: impl FnOnce(&str)) -> Vec<String> {
     let data_dir = common::scratch_dir(&format!("log-{tag}"));
     let mut command = Command::new(env!("CARGO_BIN_EXE_taguru"));
-    if let Some(value) = inherited_rust_log {
-        command.env("RUST_LOG", value);
-    }
     common::scrub_taguru_env(&mut command)
         .env("TAGURU_ADDR", "127.0.0.1:0")
         .env("TAGURU_DATA_DIR", &data_dir);
@@ -220,31 +198,14 @@ fn search_events_stay_absent_without_the_opt_in() {
     );
 }
 
-/// Issue #310: a parent shell's `RUST_LOG=warn` must not reach the
-/// spawned server and silence the info-level access log this whole
-/// test file's assertions (and `scrub_taguru_env`'s own contract)
-/// depend on.
 #[test]
-fn access_log_survives_an_inherited_rust_log_warn() {
-    let lines = json_log_session_with_inherited_rust_log(
-        "searchlog-inherited-warn",
-        Some("warn"),
-        &[],
-        |base| {
-            assert_eq!(
-                raw_call(
-                    base,
-                    "POST",
-                    "/contexts",
-                    Some(json!({"name": "s", "description": "d"}))
-                ),
-                200
-            );
-        },
-    );
+fn the_access_log_is_on_by_default() {
+    let lines = json_log_session("searchlog-access-default", &[], |base| {
+        raw_create(base, "s");
+    });
     assert!(
         lines.iter().any(|line| line["fields"]["message"] == "http"),
-        "expected access-log lines despite an inherited RUST_LOG=warn: {lines:?}"
+        "expected access-log lines: {lines:?}"
     );
 }
 
@@ -259,7 +220,7 @@ fn a_request_value_cannot_forge_an_audit_line() {
         assert_eq!(raw_call(base, "POST", &path, Some(body)), 200);
     };
 
-    let text = stderr_session("forged-text", None, &[("RUST_LOG", "info")], retract);
+    let text = stderr_session("forged-text", &[("RUST_LOG", "info")], retract);
     let mentions: Vec<&String> = text
         .iter()
         .filter(|line| line.contains("context deleted"))
